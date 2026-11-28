@@ -2,7 +2,7 @@
 //
 // EAS Tasks and Notes, backed by Stalwart Mailserver.
 //
-// Stalwart has no native Tasks or Notes object type (no JMAP Task in v0.16),
+// Stalwart has no native Tasks or Notes object type (no JMAP Task in v1.1.0),
 // but its CalDAV calendar store accepts the full iCalendar component set —
 // including VTODO (RFC 5545 §3.6.2) and VJOURNAL (§3.6.3) — so the gateway
 // maps EAS Tasks to VTODOs and EAS Notes to VJOURNALs in two per-user CalDAV

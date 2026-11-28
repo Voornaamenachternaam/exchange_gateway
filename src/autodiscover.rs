@@ -780,7 +780,7 @@ fn handle_outlook_xml(
             format!(
                 r#"<Protocol Type="mapiHttp" Version="1">
 <Server>{host}</Server>
-<ServerExclusiveConnect>on</ServerExclusiveConnect>
+<ServerExclusiveConnect>off</ServerExclusiveConnect>
 <SSL>on</SSL>
 <AuthRequired>on</AuthRequired>
 <LoginName>{email}</LoginName>

@@ -414,13 +414,20 @@ fn encode_logon_success(env: &RopLogonSuccess, out: &mut Vec<u8>) {
     env.encode(out);
 }
 
-/// The maximum server-side duration of a `NotificationWait` long-poll, per
-/// MS-OXCMAPIHTTP §3.2.5.5 ("not sent until either the current server event
-/// completes or the 5-minute maximum time limit expires"). Keeping this at
-/// the spec ceiling maximises the window in which New Outlook receives a
-/// real push instead of re-issuing the poll, without ever overrunning the
-/// documented bound.
-const NOTIFICATION_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// Default server-side duration of a `NotificationWait` long-poll, per
+/// MS-OXCMAPIHTTP §3.2.5.5 (the 5-minute maximum). Overridable with
+/// `GATEWAY_MAPI_NOTIFICATION_WAIT_SECS` so an operator behind a stricter
+/// proxy can shorten it (AUDIT.md §6).
+const NOTIFICATION_WAIT_DEFAULT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// The configured long-poll budget.
+fn notification_wait_budget(cfg: &crate::config::Config) -> std::time::Duration {
+    if cfg.mapi_notification_wait_secs == 0 {
+        NOTIFICATION_WAIT_DEFAULT
+    } else {
+        std::time::Duration::from_secs(cfg.mapi_notification_wait_secs)
+    }
+}
 
 /// Maximum number of `RopNotify` responses emitted in a single `Execute`
 /// after a `NotificationWait` with `EventPending=1`, to bound the response
@@ -654,7 +661,7 @@ async fn notification_wait_poll(state: &MapiState, session_id: &uuid::Uuid) -> b
     //    `pending` queue for the post-wait `Execute`). Non-matching (wrong
     //    owner / filtered type / filtered scope) keeps the turn alive for the
     //    remaining budget.
-    let deadline = tokio::time::Instant::now() + NOTIFICATION_WAIT_MAX;
+    let deadline = tokio::time::Instant::now() + notification_wait_budget(&state.cfg);
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {

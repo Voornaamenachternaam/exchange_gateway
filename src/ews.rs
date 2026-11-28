@@ -8429,11 +8429,12 @@ async fn handle_create_item(state: &Arc<AppState>, auth: &AuthContext, body: &st
                     return soap_ok(response);
                 }
                 Err(e) => {
-                    tracing::error!(error = %e, "SMTP send failed for CreateItem email");
+                    tracing::error!(error = %e, "sending failed for CreateItem email");
+                    let (code, text) = crate::email::ews_send_error(&e);
                     return operation_error_response(
                         &EwsAction::CreateItem,
-                        "ErrorInternalServerError",
-                        "Failed to send email message",
+                        code,
+                        text,
                         StatusCode::INTERNAL_SERVER_ERROR,
                     );
                 }
@@ -9721,7 +9722,7 @@ async fn send_draft_item(
     {
         tracing::error!(error = %e, item_id = %jmap_id, "SendItem: submission failed");
         // Do NOT delete the draft: the user can retry and nothing is lost.
-        return Some(("ErrorInternalServerError", "Failed to send the message"));
+        return Some(crate::email::ews_send_error(&e));
     }
 
     // The draft was sent. Removing it is best-effort: a failure here must NOT
@@ -10800,7 +10801,7 @@ async fn handle_get_user_oof_settings(
 
     // Get OOF settings from manager if available, else return disabled defaults.
     let settings = if let Some(oof_mgr) = &state.oof_manager {
-        match oof_mgr.get_oof_settings(username) {
+        match oof_mgr.get_oof_settings(username, &auth.password).await {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(target: "ews", user = %username, error = %e, "Failed to get OOF settings");
@@ -11011,7 +11012,10 @@ async fn handle_set_user_oof_settings(
             "Out-of-office settings are not available on this server",
         );
     };
-    if let Err(e) = oof_mgr.set_oof_settings(&auth.username, settings) {
+    if let Err(e) = oof_mgr
+        .set_oof_settings(&auth.username, &auth.password, settings)
+        .await
+    {
         tracing::warn!(target: "ews", user = %auth.username, error = %e, "Failed to set OOF settings");
         return set_user_oof_error_response(
             "ErrorInternalServerError",
@@ -11359,23 +11363,28 @@ async fn handle_get_mail_tips(state: &Arc<AppState>, auth: &AuthContext, body: &
     let mut tips_xml = String::new();
     for recipient in recipients {
         let owner = crate::util::normalize_email(&recipient);
-        // Read OOF state for THIS recipient's mailbox (admin-authenticated
-        // Sieve lookup keyed by the recipient address).
+        // A mailbox owner's OOF is read with THAT user's own credentials, so
+        // only the caller's own mailbox can be queried here. Reporting another
+        // user as "not sending OOF" is the spec-compliant empty shape and
+        // avoids cross-account access (AUDIT.md §3).
+        let is_self = owner == crate::util::normalize_email(&auth.username);
         let (oofing, reply_message) = match &state.oof_manager {
-            Some(oof_mgr) => match oof_mgr.get_oof_settings(&owner) {
-                Ok(settings) => (
-                    settings.enabled,
-                    settings
-                        .external_reply
-                        .or(settings.internal_reply)
-                        .unwrap_or_default(),
-                ),
-                Err(e) => {
-                    tracing::warn!(target: "ews", recipient = %owner, error = %e, "GetMailTips OOF lookup failed");
-                    (false, String::new())
+            Some(oof_mgr) if is_self => {
+                match oof_mgr.get_oof_settings(&owner, &auth.password).await {
+                    Ok(settings) => (
+                        settings.enabled,
+                        settings
+                            .external_reply
+                            .or(settings.internal_reply)
+                            .unwrap_or_default(),
+                    ),
+                    Err(e) => {
+                        tracing::warn!(target: "ews", recipient = %owner, error = %e, "GetMailTips OOF lookup failed");
+                        (false, String::new())
+                    }
                 }
-            },
-            None => (false, String::new()),
+            }
+            _ => (false, String::new()),
         };
 
         let oof_block = if oofing {
@@ -13887,7 +13896,7 @@ async fn update_calendar_via_caldav(
         }
     };
 
-    // If we didn't get an etag from GET, try PROPFIND (Stalwart v0.16.5 quirk)
+    // If we didn't get an etag from GET, try PROPFIND (Stalwart v1.1.0 quirk)
     let etag_for_if_match = match existing_etag {
         Some(etag) => Some(etag),
         None => {

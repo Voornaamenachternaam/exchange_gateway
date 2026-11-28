@@ -460,20 +460,53 @@ curl -v https://calendar.example.com/autodiscover/autodiscover.xml
 
 | Variable | Description | Required | Default |
 |----------|-------------|----------|---------|
-| `GATEWAY_BIND` | Listen address | Yes | `[::]:8134` |
-| `GATEWAY_CALDAV_BASE` | Stalwart CalDAV URL | Yes | - |
-| `GATEWAY_HMAC_SECRET` | HMAC key (min 32 chars) | Yes | - |
-| `GATEWAY_HOST` | Public hostname | Yes | - |
-| `GATEWAY_MAIL_DOMAIN` | Mail domain | Yes | - |
+| `GATEWAY_BIND` | Listen address. Use `0.0.0.0:8134` on Docker's default bridge (IPv6 is often disabled and `[::]` fails with `EADDRNOTAVAIL`; the binary also retries on IPv4) | Yes | `[::]:8134` |
+| `GATEWAY_CALDAV_BASE` | Stalwart CalDAV URL (e.g. `http://stalwart:8080/dav`) | Yes | - |
+| `GATEWAY_JMAP_BASE` | Stalwart JMAP base URL (e.g. `http://stalwart:8080/jmap`); required for email, JMAP calendar/contacts, OOF and rules | Yes | - |
+| `GATEWAY_CARDDAV_BASE` | Stalwart CardDAV root (e.g. `http://stalwart:8080/dav/card`; derived from the CalDAV base when unset) | No | derived |
+| `GATEWAY_HMAC_SECRET` | HMAC key (min 32 chars; `GATEWAY_HMAC_SECRET_FILE` is also honoured and wins) | Yes | - |
+| `GATEWAY_HOST` | Public hostname (one canonical host for EAS/EWS/MAPI/Autodiscover) | Yes | - |
+| `GATEWAY_MAIL_DOMAIN` | Mail domain (domain part of users' addresses) | Yes | - |
+| `GATEWAY_MAIL_HOST` | Publicly resolvable MX hostname advertised in Autodiscover's IMAP/SMTP blocks | Yes | - |
 | `GATEWAY_DATABASE_PATH` | SQLite path | No | `/var/lib/exchange-gateway/gateway.db` |
-| `GATEWAY_MAX_ATTACHMENT_BYTES` | Max attachment size | No | `5242880` |
+| `GATEWAY_MAX_ATTACHMENT_BYTES` | Max attachment size (bytes) | No | `26214400` (25 MiB) |
 | `GATEWAY_ROOM_BOOKING_ENABLED` | Enable room booking | No | `true` |
+| `GATEWAY_EMAIL_ENABLED` | Enable the email surfaces (requires `GATEWAY_JMAP_BASE`) | No | `true` |
+| `GATEWAY_JMAP_MAX_CONCURRENT_REQUESTS` | In-flight JMAP request cap per client; requests queue locally instead of tripping Stalwart's `maxConcurrentRequests` | No | `4` |
 | `GATEWAY_AUTH_CACHE_TTL_SECS` | Positive auth cache TTL (seconds; minimum `30`) | No | `300` |
 | `GATEWAY_AUTH_CACHE_NEGATIVE_TTL_SECS` | Negative auth cache TTL base (seconds; up to 25% deterministic jitter is added, so the effective lifetime is `base`..`base`+25%); `0` disables negative caching | No | `30` |
 | `GATEWAY_AUTH_CACHE_MAX_ENTRIES` | Auth cache max entries (also bounds the shared JMAP session-auth cache) | No | `10000` |
 | `GATEWAY_AUTH_PROBE_MIN_INTERVAL_MS` | Minimum spacing between consecutive cold backend credential probes for one user (ms); bounds the per-request Basic-auth probe. Per-user, not global | No | `1000` |
 | `GATEWAY_AUTH_BACKEND_FAILURE_THRESHOLD` | Consecutive backend-auth failures that open a user's circuit breaker (per-user, not global) | No | `5` |
 | `GATEWAY_AUTH_BACKEND_MAX_BACKOFF_SECS` | Cap on the circuit breaker's exponential backoff (seconds); `0` disables the breaker | No | `60` |
+| `GATEWAY_SMTP_HOST` | SMTP host the gateway relays through (bridge service name, e.g. `stalwart`) | No | - |
+| `GATEWAY_SMTP_PORT` | SMTP port (`465` implicit TLS, `587` STARTTLS) | No | `465` |
+| `GATEWAY_SMTP_TLS_SERVER_NAME` | Certificate name verified for the SMTP relay; defaults to `GATEWAY_MAIL_HOST` (Stalwart's ACME cert names the public MX host, never the container name) | No | `GATEWAY_MAIL_HOST` |
+| `GATEWAY_IMAP_HOST` | IMAP host advertised to clients (not used by the gateway itself) | No | - |
+| `GATEWAY_IMAP_PORT` | IMAP port advertised to clients | No | `993` |
+| `GATEWAY_PREFER_JMAP_CALENDAR` | JMAP-first calendar reads/writes/free-busy (CalDAV fallback) | No | `true` |
+| `GATEWAY_PREFER_JMAP_CONTACTS` | JMAP-first contacts (CardDAV fallback) | No | `true` |
+| `GATEWAY_PREFER_CALDAV_FREEBUSY` | Force CalDAV for free/busy | No | `false` |
+| `GATEWAY_FORCE_CALDAV_CALENDAR` | Emergency escape hatch: force CalDAV for all calendar I/O | No | `false` |
+| `GATEWAY_EAS_REQUIRE_POLICY_KEY` | Answer non-Provision EAS commands without a current policy key with Status 142 | No | `false` |
+| `GATEWAY_MAX_PING_HEARTBEAT` | Cap on the EAS Ping hold time (seconds) to stay under Cloudflare's edge timeout | No | `80` |
+| `GATEWAY_RATE_LIMIT_ENABLED` | Per-client-IP rate limiting | No | `true` |
+| `GATEWAY_RATE_LIMIT_REQUESTS_PER_MINUTE` | Requests per minute per client IP | No | `1200` |
+| `GATEWAY_RATE_LIMIT_MAX_CONCURRENT` | Concurrent requests per client IP | No | `2000` |
+| `GATEWAY_ADMIN_USERNAME` | Stalwart **admin** account; REQUIRED for GAL autocomplete (NSPI) and OAB. OOF and rules use the user's own credentials and do not need it | Yes for GAL/OAB | - |
+| `GATEWAY_ADMIN_PASSWORD` | Password for `GATEWAY_ADMIN_USERNAME` | Yes for GAL/OAB | - |
+| `GATEWAY_MAPI_ENABLED` | Serve the MAPI/HTTP surface (New Outlook for Windows) | No | `true` |
+| `GATEWAY_MAPI_HMA_ENABLED` | Enable the MAPI HMA bearer path (needs issuer + audience) | No | `false` |
+| `GATEWAY_MAPI_OIDC_ISSUER` | HMA token issuer | No | - |
+| `GATEWAY_MAPI_OIDC_AUDIENCE` | HMA token audience | No | - |
+| `GATEWAY_MAPI_ORG` | Organization name reported in the MAPI connect response | No | - |
+| `GATEWAY_MAPI_NOTIFICATION_WAIT_SECS` | NotificationWait ceiling (seconds); the wait is streamed as chunked PROCESSING/PENDING/DONE | No | `300` |
+| `GATEWAY_MAPI_PENDING_PERIOD_MS` | `X-PendingPeriod` keep-alive spacing for NotificationWait (ms) | No | `15000` |
+| `GATEWAY_MAPI_CONTENTS_PAGE_SIZE` | MAPI contents-table page size | No | `256` |
+| `GATEWAY_MAPI_MAX_CONTENTS_ROWS` | MAPI contents-table row ceiling | No | `10000` |
+| `GATEWAY_SMIME_CERT_STORE_DIR` | Directory of GAL S/MIME certificates imported at startup | No | - |
+| `GATEWAY_SERVER_VERSION` | Build string advertised in EAS/EWS responses | No | `15.2.2562.45` |
+| `GATEWAY_SERVER_EXCHANGE_VERSION` | Exchange version label advertised to clients | No | `Exchange2016` |
 | `GATEWAY_ALLOW_INSECURE_HTTP` | Permit plain HTTP to the backend (JMAP) | No | `false` |
 
 ### Boolean Values

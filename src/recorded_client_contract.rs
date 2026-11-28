@@ -776,6 +776,33 @@ async fn eas_sendmail_over_http() {
         .mount(&gateway.backend)
         .await;
 
+    // `EmailSubmission/set` REQUIRES an `identityId` (RFC 8621 §7.5, AUDIT.md
+    // §1), so the gateway resolves the caller's identity first.
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains(r#""Identity/get""#))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "sessionId": "contract",
+            "methodResponses": [
+                ["Identity/get", {
+                    "accountId": "a",
+                    "state": "i1",
+                    "list": [{
+                        "id": "identity-1",
+                        "name": "Sender",
+                        "email": "sender@example.com",
+                        "replyTo": null,
+                        "bcc": null,
+                        "textSignature": "",
+                        "htmlSignature": "",
+                        "mayDelete": false
+                    }]
+                }, "ig0"]
+            ]
+        })))
+        .mount(&gateway.backend)
+        .await;
+
     // The submission batch (Email/set + EmailSubmission/set, RFC 8621 §7.5).
     // The `created` ids echo the CLIENT's creation ids (`e0`/`s0`); a send is
     // confirmed only by `EmailSubmission/set` `created.s0`.

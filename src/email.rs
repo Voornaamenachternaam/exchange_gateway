@@ -1287,6 +1287,19 @@ pub async fn send_email(
                 );
                 return Err(e);
             }
+            Err(e)
+                if e.downcast_ref::<crate::jmap::FromAddressNotPermitted>()
+                    .is_some()
+                    || e.downcast_ref::<crate::jmap::MessageTooLarge>().is_some() =>
+            {
+                // A `From` that is not the account's identity is rejected by
+                // the submission SERVER and by SMTP alike; a message over the
+                // backend's size cap is likewise permanent for this transport.
+                // Falling back would only burn a connection and change the
+                // error, so report the typed failure (AUDIT.md §1/§8).
+                tracing::error!(error = %e, "JMAP submission rejected permanently; not retrying over SMTP");
+                return Err(e);
+            }
             Err(e) => {
                 tracing::warn!(
                     error = %e,
@@ -1298,6 +1311,38 @@ pub async fn send_email(
 
     // Fallback to SMTP
     send_email_smtp(state, msg, username, password).await
+}
+
+/// Map a send failure to an EWS `ResponseCode` ([MS-OXWSCDATA] §2.2.3.28).
+///
+/// The size and `From` failures are PERMANENT for the message, so they must
+/// not be reported as a generic server error the client will retry unchanged
+/// (AUDIT.md §8).
+pub fn ews_send_error(e: &anyhow::Error) -> (&'static str, &'static str) {
+    if e.downcast_ref::<crate::jmap::MessageTooLarge>().is_some() {
+        (
+            "ErrorMessageSizeExceeded",
+            "The message exceeds the maximum permitted size",
+        )
+    } else if e
+        .downcast_ref::<crate::jmap::FromAddressNotPermitted>()
+        .is_some()
+    {
+        (
+            "ErrorSendAsDenied",
+            "The From address is not permitted for this account",
+        )
+    } else if e
+        .downcast_ref::<crate::jmap::SubmissionUnconfirmed>()
+        .is_some()
+    {
+        (
+            "ErrorServerBusy",
+            "The message may already have been sent; retry later",
+        )
+    } else {
+        ("ErrorInternalServerError", "Failed to send email message")
+    }
 }
 
 /// Send an email via JMAP EmailSubmission/set (RFC 8621 §2.7).
@@ -3134,23 +3179,15 @@ pub async fn send_eas_mime_message(
         return send_email(state, &msg, username, password).await;
     }
 
-    // Complex MIME (attachments, S/MIME, TNEF, nested messages): relay the
-    // message bytes through SMTP to guarantee losslessness, then import the
-    // copy into Sent Items via JMAP when requested. Before relaying, the
-    // header block is minimally rewritten (body, boundaries, encodings and
-    // all unrelated bytes stay verbatim):
+    // Complex MIME (attachments, S/MIME, TNEF, nested messages). The header
+    // block is minimally rewritten first (body, boundaries, encodings and all
+    // unrelated bytes stay verbatim):
     //  - Bcc fields are stripped so hidden recipients are never exposed to
     //    the receiving sides of the conversation; they still receive the
-    //    message via the SMTP envelope.
+    //    message via the envelope (`rcptTo` / SMTP RCPT).
     //  - For SmartReply, the resolved In-Reply-To/References fields replace
     //    (or add) the client's own threading fields, so replies with
     //    attachments thread even when the client omitted those headers.
-    let smtp = state.smtp_client.as_ref().ok_or_else(|| {
-        anyhow::anyhow!(
-            "Complex EAS MIME message (attachments/S-MIME) requires SMTP, which is not configured"
-        )
-    })?;
-
     let from = if parsed.from.is_empty() {
         username.to_string()
     } else {
@@ -3181,6 +3218,76 @@ pub async fn send_eas_mime_message(
         relay_header_ops.push(("References", bracketed_ids(&references)));
     }
     let mut relay_bytes = rewrite_mime_headers(raw_mime, &relay_header_ops);
+
+    // AUDIT.md §8: JMAP-first raw-MIME submission. Stalwart accepts a COMPLETE
+    // RFC 5322 blob via Blob/upload → Email/import → EmailSubmission/set, so
+    // the attachment/S-MIME path no longer depends on an SMTP relay, and the
+    // send stays within the normal submission pipeline (identity, Sent copy).
+    // SMTP remains the fallback for a backend without the submission path.
+    // The path applies whether or not the client asked for a Sent copy: the
+    // submission patch always leaves the message in a real mailbox (RFC 8621
+    // forbids zero `mailboxIds`), and a send-only message is destroyed after
+    // the server confirms the submission (`submit_raw_mime`'s
+    // `save_in_sent=false` branch).
+    if let Some(jmap) = state.jmap_client.as_ref() {
+        match jmap.get_account_id(username, password).await {
+            Ok(account_id) => {
+                match jmap
+                    .submit_raw_mime(
+                        &account_id,
+                        &relay_bytes,
+                        &from,
+                        &parsed.to,
+                        &parsed.cc,
+                        &parsed.bcc,
+                        save_in_sent,
+                        username,
+                        password,
+                    )
+                    .await
+                {
+                    Ok(email_id) => {
+                        info!(
+                            target: "email",
+                            email_id = %email_id,
+                            "raw MIME submitted via JMAP (Blob/upload + Email/import + EmailSubmission)"
+                        );
+                        return Ok(email_id);
+                    }
+                    Err(e)
+                        if e.downcast_ref::<crate::jmap::SubmissionUnconfirmed>()
+                            .is_some()
+                            || e.downcast_ref::<crate::jmap::MessageTooLarge>().is_some()
+                            || e.downcast_ref::<crate::jmap::FromAddressNotPermitted>()
+                                .is_some() =>
+                    {
+                        // Never retry a message that may already be on its way,
+                        // a permanently oversized message, or a rejected From.
+                        tracing::error!(error = %e, "JMAP raw-MIME submission is terminal; not retrying over SMTP");
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "JMAP raw-MIME submission failed; falling back to SMTP relay"
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "JMAP account lookup failed for raw-MIME submission; falling back to SMTP relay"
+                );
+            }
+        }
+    }
+
+    let smtp = state.smtp_client.as_ref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "Complex MIME message (attachments/S-MIME) requires JMAP submission or SMTP, and neither is configured"
+        )
+    })?;
 
     let result = smtp
         .send_raw_message(&from, &all_recipients, &relay_bytes, username, password)

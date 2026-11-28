@@ -11,6 +11,7 @@
 use lettre::message::header::ContentType;
 use lettre::message::{Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use secrecy::{ExposeSecret, SecretString};
 use tracing::{debug, error, info, warn};
@@ -25,6 +26,11 @@ pub struct SmtpClient {
     port: u16,
     /// Whether to use implicit TLS (SMTPS on port 465) vs STARTTLS (port 587)
     implicit_tls: bool,
+    /// Explicit TLS SNI / certificate-verification name. When set, the TCP
+    /// target stays `host` but the certificate is verified against this name —
+    /// the standard "internal connection, public certificate" override
+    /// (AUDIT.md §2). `None` falls back to deriving it from `host`.
+    tls_server_name: Option<String>,
 }
 
 /// Result of an SMTP send operation.
@@ -72,21 +78,41 @@ pub struct SendImipParams<'a> {
 impl SmtpClient {
     /// Create a new SMTP client configuration.
     ///
-    /// `host` is the Stalwart SMTP hostname (e.g., "stalwart").
-    /// `port` is the SMTP port (465 for SMTPS, 587 for STARTTLS).
-    pub fn new(host: &str, port: u16) -> Self {
+    /// `host` is the Stalwart SMTP hostname reached over the bridge network
+    /// (e.g., `stalwart`). `port` is the SMTP port (465 for SMTPS, 587 for
+    /// STARTTLS). `tls_server_name` is the name the server certificate is
+    /// issued for (the public MX host); `None`/empty derives it from `host`.
+    pub fn new(host: &str, port: u16, tls_server_name: Option<&str>) -> Self {
         let implicit_tls = port == 465;
+        let tls_server_name = tls_server_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         Self {
             host: host.to_string(),
             port,
             implicit_tls,
+            tls_server_name,
         }
+    }
+
+    /// Resolve the TLS parameters: the TCP target is always `host`, but the
+    /// verified/SNI name is `tls_server_name` when configured so an internal
+    /// bridge connection can verify a certificate issued for the public host.
+    fn tls_parameters(&self) -> anyhow::Result<TlsParameters> {
+        let name = self
+            .tls_server_name
+            .as_deref()
+            .unwrap_or(self.host.as_str())
+            .to_string();
+        TlsParameters::new(name)
+            .map_err(|e| anyhow::anyhow!("Invalid SMTP TLS server name configuration: {e}"))
     }
 
     /// Build an SMTP transport for the given credentials.
     ///
-    /// For port 465, uses implicit TLS (SMTPS — `relay()`).
-    /// For port 587, uses STARTTLS (`starttls_relay()`).
+    /// For port 465, uses implicit TLS (SMTPS — `Tls::Wrapper`).
+    /// For port 587, uses STARTTLS (`Tls::Required`).
     fn build_transport(
         &self,
         username: &str,
@@ -94,33 +120,34 @@ impl SmtpClient {
     ) -> anyhow::Result<AsyncSmtpTransport<Tokio1Executor>> {
         let creds = Credentials::new(username.to_string(), password.expose_secret().to_string());
 
-        let transport = if self.implicit_tls {
-            // Port 465: SMTPS (implicit TLS)
-            AsyncSmtpTransport::<Tokio1Executor>::relay(&self.host)?
-                .port(self.port)
-                .credentials(creds)
-                .build()
+        let tls = if self.implicit_tls {
+            Tls::Wrapper(self.tls_parameters()?)
         } else {
-            // Port 587: STARTTLS
-            AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&self.host)?
-                .port(self.port)
-                .credentials(creds)
-                .build()
+            Tls::Required(self.tls_parameters()?)
         };
+        // `builder_dangerous` sets NO TLS on its own; the explicit `.tls()`
+        // below installs the wrapper/STARTTLS policy while keeping the TCP
+        // target on the bridge host (AUDIT.md §2). lettre's `relay()` /
+        // `starttls_relay()` cannot express a separate verification name.
+        let transport = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&self.host)
+            .port(self.port)
+            .tls(tls)
+            .credentials(creds)
+            .build();
         Ok(transport)
     }
 
     /// Build a bare transport without credentials (for health checks).
     fn build_bare_transport(&self) -> anyhow::Result<AsyncSmtpTransport<Tokio1Executor>> {
-        let transport = if self.implicit_tls {
-            AsyncSmtpTransport::<Tokio1Executor>::relay(&self.host)?
-                .port(self.port)
-                .build()
+        let tls = if self.implicit_tls {
+            Tls::Wrapper(self.tls_parameters()?)
         } else {
-            AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&self.host)?
-                .port(self.port)
-                .build()
+            Tls::Required(self.tls_parameters()?)
         };
+        let transport = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&self.host)
+            .port(self.port)
+            .tls(tls)
+            .build();
         Ok(transport)
     }
 
@@ -596,21 +623,21 @@ mod tests {
 
     #[test]
     fn test_smtp_client_new_465_implicit_tls() {
-        let client = SmtpClient::new("stalwart", 465);
+        let client = SmtpClient::new("stalwart", 465, None);
         assert!(client.implicit_tls);
         assert_eq!(client.port, 465);
     }
 
     #[test]
     fn test_smtp_client_new_587_starttls() {
-        let client = SmtpClient::new("stalwart", 587);
+        let client = SmtpClient::new("stalwart", 587, None);
         assert!(!client.implicit_tls);
         assert_eq!(client.port, 587);
     }
 
     #[test]
     fn test_smtp_client_default_port_is_465() {
-        let client = SmtpClient::new("stalwart", 465);
+        let client = SmtpClient::new("stalwart", 465, None);
         assert_eq!(client.port, 465);
         assert!(client.implicit_tls);
     }

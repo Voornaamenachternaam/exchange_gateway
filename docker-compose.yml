@@ -41,7 +41,13 @@ services:
       # GATEWAY_LOG_NO_TIMESTAMPS=0    # 1 drops timestamps (for an external log shipper)
       # GATEWAY_LOG_THREADS=1          # 0 hides the thread id column
       # GATEWAY_LOG_TARGET=1           # 0 hides the module target column
-      - GATEWAY_BIND=[::]:8134
+      # Bind IPv4: Docker's default bridge frequently disables IPv6 in the
+      # container netns, and the published mapping 127.0.0.1:8134:8134 is
+      # IPv4. `[::]:8134` would then fail with EADDRNOTAVAIL ("container
+      # starts then exits"). 0.0.0.0 is exactly what the host loopback and
+      # cloudflared reach (AUDIT §10). The binary still retries on IPv4 if an
+      # IPv6 bind is ever configured and fails.
+      - GATEWAY_BIND=0.0.0.0:8134
       # Optional: path to a TOML config file. The container image ships none;
       # a missing file is tolerated and env vars are used (the deployment
       # contract is compose-only, so leave this unset unless you mount one).
@@ -58,6 +64,11 @@ services:
       # CardDAV root (Stalwart serves the addressbook home at
       # /dav/card/{user}/). The gateway appends "/{user}/".
       - GATEWAY_CARDDAV_BASE=http://stalwart:8080/dav/card
+      # In-flight JMAP request cap (AUDIT §7). Stalwart advertises
+      # `maxConcurrentRequests` (4 by default) and closes connections past it;
+      # the gateway queues locally instead. Raise only if the backend's own
+      # limit is raised; lower it to 1-2 on a very small host.
+      # - GATEWAY_JMAP_MAX_CONCURRENT_REQUESTS=4
 
       # Deploy-time JMAP Calendars capability verification: off | warn | enforce.
       # `warn` logs findings and falls back to CalDAV; `enforce` refuses startup.
@@ -132,14 +143,22 @@ services:
 
       # --- Mail plumbing (SMTP/IMAP on Stalwart) --------------------------
       # *_HOST/*_PORT are the backend the gateway talks to over the bridge
-      # network; keep them on the Docker service name. AUDIT4 items 18-19:
-      # the SMTP/IMAP connection host stays `stalwart` (the bridge service
-      # name), while the advertised host (`GATEWAY_MAIL_HOST` + the
-      # Autodiscover IMAP/SMTP <Protocol> blocks) is the public MX hostname
-      # so TLS verification succeeds. Setting GATEWAY_SMTP_HOST to the
-      # public MX name would break the bridge connection; do not do that.
+      # network; keep them on the Docker service name. The SMTP/IMAP
+      # connection host stays `stalwart` (the bridge service name), while
+      # the advertised host (`GATEWAY_MAIL_HOST` + the Autodiscover
+      # IMAP/SMTP <Protocol> blocks) is the public MX hostname. Setting
+      # GATEWAY_SMTP_HOST to the public MX name would break the bridge
+      # connection (hairpin NAT); do not do that.
       - GATEWAY_SMTP_HOST=stalwart
       - GATEWAY_SMTP_PORT=465
+      # AUDIT §2: Stalwart presents an ACME certificate for its PUBLIC MX
+      # host, never for the bridge service name `stalwart`. This override
+      # keeps the TCP target on the bridge but verifies the certificate
+      # against the public name, so attachment/S-MIME sends (raw-MIME relay)
+      # do not fail the handshake. Defaults to GATEWAY_MAIL_HOST when unset.
+      # PLACEHOLDER: `mail.example.com` = your real MX host (same value as
+      # GATEWAY_MAIL_HOST).
+      - GATEWAY_SMTP_TLS_SERVER_NAME=mail.example.com
       - GATEWAY_IMAP_HOST=stalwart
       - GATEWAY_IMAP_PORT=993
       # GATEWAY_MAIL_HOST is ADVERTISED to clients inside Autodiscover's
@@ -170,11 +189,10 @@ services:
       - GATEWAY_PREFER_CALDAV_FREEBUSY=0
       - GATEWAY_FORCE_CALDAV_CALENDAR=0
       - GATEWAY_ROOM_BOOKING_ENABLED=true
-      # AUDIT4 item 22: on Stalwart v1.0.3 there is NO JMAP Task/Note type
-      # (v1.0.1 did not have one either; the JMAP-first mandate cannot be met
-      # for Tasks/Notes). Do NOT set GATEWAY_PREFER_JMAP_TASKS=1 — it is
-      # intentionally omitted; Tasks/Notes stay on CalDAV (VTODO/VJOURNAL)
-      # by design, mirroring §15.
+      # On Stalwart v1.1.0 there is NO JMAP Task/Note type; the JMAP-first
+      # mandate cannot be met for Tasks/Notes. Do NOT set
+      # GATEWAY_PREFER_JMAP_TASKS=1 — it is intentionally omitted;
+      # Tasks/Notes stay on CalDAV (VTODO/VJOURNAL) by design, mirroring §15.
 
       # --- EAS device policy (Provision) ----------------------------------
       # The gateway advertises an all-off, no-op policy, so PolicyKey
@@ -201,6 +219,12 @@ services:
       # only consulted when MAPI is enabled.
       # - GATEWAY_MAPI_CONTENTS_PAGE_SIZE=256
       # - GATEWAY_MAPI_MAX_CONTENTS_ROWS=100000
+      # AUDIT §6: NotificationWait long-poll is streamed as a chunked
+      # PROCESSING/PENDING/DONE response so it can exceed the Cloudflare
+      # 100 s edge timeout. Both knobs have spec-sane defaults; lower the
+      # wait only if a proxy in front is stricter than 300 s.
+      # - GATEWAY_MAPI_NOTIFICATION_WAIT_SECS=300
+      # - GATEWAY_MAPI_PENDING_PERIOD_MS=15000
       # - GATEWAY_MAPI_ORG=
       # - GATEWAY_MAPI_OIDC_ISSUER=
       # - GATEWAY_MAPI_OIDC_AUDIENCE=
@@ -210,8 +234,13 @@ services:
       - GATEWAY_SERVER_EXCHANGE_VERSION=Exchange2016
 
       # --- Stalwart admin account for the full GAL (NSPI + OAB) -----------
-      # Leave empty to fall back to the self-only minimal GAL stub. If set,
-      # these sit in cleartext in this file — restrict the file's permissions
+      # REQUIRED for full GAL / offline address book / name resolution in
+      # classic Outlook (MAPI). When empty, the gateway starts and serves
+      # EAS/EWS mail + calendar normally, but NSPI/OAB answer the self-only
+      # minimal GAL stub, and `/health/ready` lists `gal,oab,nspi` as
+      # degraded (AUDIT §9). OOF and Inbox rules no longer need this account:
+      # they run with the authenticated user's own credentials (AUDIT §3/§4).
+      # These sit in cleartext in this file — restrict the file's permissions
       # (chmod 600) or use Docker secrets (see AUDIT2.md #22).
       - GATEWAY_ADMIN_USERNAME=
       - GATEWAY_ADMIN_PASSWORD=

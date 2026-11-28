@@ -994,7 +994,7 @@ impl CaldavClient {
     }
 
     /// Fetch the current server-side ETag for a CalDAV resource via PROPFIND.
-    /// This is needed because Stalwart v0.16.5 may not return an ETag header on GET,
+    /// This is needed because Stalwart v1.1.0 may not return an ETag header on GET,
     /// but always includes it in PROPFIND/REPORT multistatus responses.
     pub async fn get_etag(
         &self,
@@ -1089,7 +1089,7 @@ impl CaldavClient {
 
         // Only use If-Match with a server-recognized etag (not a synthetic one).
         // Synthetic etags are prefixed with "sgw-" by this gateway, or "W/" (weak).
-        // Sending a synthetic etag would cause Stalwart v0.16.5 to return
+        // Sending a synthetic etag would cause Stalwart v1.1.0 to return
         // 412 Precondition Failed.
         let valid_if_match = if_match.filter(|e| !Self::is_synthetic_etag(e));
         let mut req = self

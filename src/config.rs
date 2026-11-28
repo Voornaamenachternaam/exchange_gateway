@@ -8,6 +8,9 @@ const DEFAULT_MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
 const DEFAULT_AUTH_CACHE_TTL_SECS: u64 = 300;
 const DEFAULT_AUTH_CACHE_NEGATIVE_TTL_SECS: u64 = 30;
 const DEFAULT_AUTH_CACHE_MAX_ENTRIES: usize = 10000;
+/// Default in-flight cap on JMAP backend requests (Stalwart's default
+/// `maxConcurrentRequests`).
+const DEFAULT_JMAP_MAX_CONCURRENT_REQUESTS: usize = 4;
 /// Default spacing between cold backend probes for one user.
 const DEFAULT_AUTH_PROBE_MIN_INTERVAL_MS: u64 = 1000;
 /// Default consecutive-failure count that opens the per-user circuit.
@@ -28,6 +31,7 @@ const ENV_ROOM_BOOKING_ENABLED: &str = "GATEWAY_ROOM_BOOKING_ENABLED";
 const ENV_AUTH_CACHE_TTL_SECS: &str = "GATEWAY_AUTH_CACHE_TTL_SECS";
 const ENV_AUTH_CACHE_NEGATIVE_TTL_SECS: &str = "GATEWAY_AUTH_CACHE_NEGATIVE_TTL_SECS";
 const ENV_AUTH_CACHE_MAX_ENTRIES: &str = "GATEWAY_AUTH_CACHE_MAX_ENTRIES";
+const ENV_JMAP_MAX_CONCURRENT_REQUESTS: &str = "GATEWAY_JMAP_MAX_CONCURRENT_REQUESTS";
 /// Minimum interval between consecutive *cold* backend credential probes for
 /// one user (AUDIT.md §18). Bounds the per-request Basic-auth probe, which is
 /// the SPOF, even when a user's credential cache is continuously missing.
@@ -39,6 +43,11 @@ const ENV_AUTH_BACKEND_FAILURE_THRESHOLD: &str = "GATEWAY_AUTH_BACKEND_FAILURE_T
 const ENV_AUTH_BACKEND_MAX_BACKOFF_SECS: &str = "GATEWAY_AUTH_BACKEND_MAX_BACKOFF_SECS";
 const ENV_SMTP_HOST: &str = "GATEWAY_SMTP_HOST";
 const ENV_SMTP_PORT: &str = "GATEWAY_SMTP_PORT";
+/// Explicit TLS SNI / certificate-verification name for the SMTP relay
+/// (AUDIT.md §2). Stalwart serves an ACME certificate for its PUBLIC MX host,
+/// never for the Docker bridge service name, so `GATEWAY_SMTP_HOST=stalwart`
+/// would fail certificate name verification. Defaults to `GATEWAY_MAIL_HOST`.
+const ENV_SMTP_TLS_SERVER_NAME: &str = "GATEWAY_SMTP_TLS_SERVER_NAME";
 const ENV_IMAP_HOST: &str = "GATEWAY_IMAP_HOST";
 const ENV_IMAP_PORT: &str = "GATEWAY_IMAP_PORT";
 const ENV_JMAP_BASE: &str = "GATEWAY_JMAP_BASE";
@@ -75,9 +84,20 @@ const ENV_MAPI_MAX_CONTENTS_ROWS: &str = "GATEWAY_MAPI_MAX_CONTENTS_ROWS";
 /// Per audit §2f.1 — JMAP `Email/query` page size used while draining a folder
 /// contents table. See `mapi_contents_page_size`.
 const ENV_MAPI_CONTENTS_PAGE_SIZE: &str = "GATEWAY_MAPI_CONTENTS_PAGE_SIZE";
+/// Maximum server-side duration of a MAPI/HTTP `NotificationWait` long-poll
+/// (AUDIT.md §6). The spec ceiling is five minutes; an operator behind a
+/// stricter proxy can shorten it. Defaults to 300 seconds.
+const ENV_MAPI_NOTIFICATION_WAIT_SECS: &str = "GATEWAY_MAPI_NOTIFICATION_WAIT_SECS";
+/// Spacing between keep-alive `PENDING` chunks in a chunked MAPI/HTTP response
+/// (AUDIT.md §6). Defaults to 15000 ms (the spec example value).
+const ENV_MAPI_PENDING_PERIOD_MS: &str = "GATEWAY_MAPI_PENDING_PERIOD_MS";
 
 const DEFAULT_MAPI_MAX_CONTENTS_ROWS: usize = 10_000;
 const DEFAULT_MAPI_CONTENTS_PAGE_SIZE: usize = 256;
+/// Spec maximum for a `NotificationWait` long-poll (MS-OXCMAPIHTTP §3.2.5.5).
+const DEFAULT_MAPI_NOTIFICATION_WAIT_SECS: u64 = 300;
+/// Spec example keep-alive spacing for a chunked MAPI/HTTP response.
+const DEFAULT_MAPI_PENDING_PERIOD_MS: u64 = 15_000;
 
 /// Exchange server version string ("Major.Minor.Build.Revision") advertised in
 /// Autodiscover outlook `<ServerVersion>` and parsed into the numeric
@@ -122,6 +142,13 @@ pub struct Config {
     /// (AUDIT.md §18).
     #[serde(default = "default_auth_probe_min_interval_ms")]
     pub auth_probe_min_interval_ms: u64,
+    /// Maximum number of in-flight JMAP backend requests per client
+    /// (AUDIT.md §7). Stalwart answers `maxConcurrentRequests` (4 by default)
+    /// in its session; exceeding it closes connections instead of queueing.
+    /// The gateway caps itself at this value so a burst of EAS/EWS/MAPI work
+    /// queues locally.
+    #[serde(default = "default_jmap_max_concurrent_requests")]
+    pub jmap_max_concurrent_requests: usize,
     /// Consecutive backend-auth failures that open a user's circuit breaker.
     #[serde(default = "default_auth_backend_failure_threshold")]
     pub auth_backend_failure_threshold: u32,
@@ -134,6 +161,14 @@ pub struct Config {
     pub smtp_host: String,
     #[serde(default = "default_smtp_port")]
     pub smtp_port: u16,
+    /// TLS SNI / certificate-verification name used when connecting to
+    /// `smtp_host` (AUDIT.md §2). lettre derives both the TCP target and the
+    /// verified name from a single string; because the backend is reached by
+    /// its Docker service name (`stalwart`) while Stalwart serves an ACME
+    /// certificate for the public MX host (`mail.<domain>`), this override is
+    /// required for the handshake to verify. Empty means "use `mail_host`".
+    #[serde(default)]
+    pub smtp_tls_server_name: String,
     // IMAP for legacy clients (informational — JMAP is preferred)
     #[serde(default)]
     pub imap_host: String,
@@ -153,7 +188,7 @@ pub struct Config {
     #[serde(default)]
     pub mail_host: String,
     // Force calendar operations to use CalDAV instead of JMAP Calendar.
-    // Stalwart v0.16.26 treats calendars as first-class JMAP objects, so this
+    // Stalwart v1.1.0 treats calendars as first-class JMAP objects, so this
     // should remain disabled (default) unless an operator explicitly opts into
     // the legacy CalDAV posture.
     #[serde(default = "default_force_caldav_calendar")]
@@ -163,13 +198,13 @@ pub struct Config {
     #[serde(default = "default_prefer_jmap_calendar")]
     pub prefer_jmap_calendar: bool,
     // Prefer JMAP Contacts (RFC 9610 `urn:ietf:params:jmap:contacts`,
-    // ContactCard/AddressBook) over CardDAV. Stalwart v0.16 exposes full
+    // ContactCard/AddressBook) over CardDAV. Stalwart v1.1.0 exposes full
     // first-class JMAP Contacts support, so this defaults to true (honoring
     // the JMAP-first directive), with CardDAV kept as fallback.
     #[serde(default = "default_prefer_jmap_contacts")]
     pub prefer_jmap_contacts: bool,
     // Prefer CalDAV over JMAP for free/busy queries. Disabled by default on
-    // Stalwart v0.16.26, which exposes full JMAP Calendar/availability
+    // Stalwart v1.1.0, which exposes full JMAP Calendar/availability
     // (`Calendar/availability`) support; enable only for legacy compatibility.
     #[serde(default = "default_prefer_caldav_freebusy")]
     pub prefer_caldav_freebusy: bool,
@@ -274,6 +309,21 @@ pub struct Config {
     /// via `GATEWAY_MAPI_CONTENTS_PAGE_SIZE`.
     #[serde(default = "default_mapi_contents_page_size")]
     pub mapi_contents_page_size: usize,
+    /// Maximum server-side duration of a MAPI/HTTP `NotificationWait`
+    /// long-poll, in seconds (AUDIT.md §6). The gateway streams the spec's
+    /// chunked response (PROCESSING/PENDING/DONE) so a request can exceed the
+    /// Cloudflare 100 s edge timeout; this bounds how long one poll is held.
+    /// Defaults to 300 (the §3.2.5.5 five-minute maximum). Configurable via
+    /// `GATEWAY_MAPI_NOTIFICATION_WAIT_SECS`.
+    #[serde(default = "default_mapi_notification_wait_secs")]
+    pub mapi_notification_wait_secs: u64,
+    /// Spacing between keep-alive `PENDING` meta-tag chunks in a chunked
+    /// MAPI/HTTP response, in milliseconds (AUDIT.md §6). Advertised to the
+    /// client via the `X-PendingPeriod` header. Defaults to 15000 (the
+    /// MS-OXCMAPIHTTP §4.2 example value). Configurable via
+    /// `GATEWAY_MAPI_PENDING_PERIOD_MS`.
+    #[serde(default = "default_mapi_pending_period_ms")]
+    pub mapi_pending_period_ms: u64,
     /// Exchange server version string ("Major.Minor.Build.Revision", e.g.
     /// "15.2.2562.45") advertised across all protocol surfaces. Defaults to
     /// the latest stable on-premises build the gateway emulates —
@@ -318,6 +368,14 @@ fn default_mapi_max_contents_rows() -> usize {
 
 fn default_mapi_contents_page_size() -> usize {
     DEFAULT_MAPI_CONTENTS_PAGE_SIZE
+}
+
+fn default_mapi_notification_wait_secs() -> u64 {
+    DEFAULT_MAPI_NOTIFICATION_WAIT_SECS
+}
+
+fn default_mapi_pending_period_ms() -> u64 {
+    DEFAULT_MAPI_PENDING_PERIOD_MS
 }
 
 fn default_max_attachment_bytes() -> usize {
@@ -368,6 +426,10 @@ fn default_auth_probe_min_interval_ms() -> u64 {
     DEFAULT_AUTH_PROBE_MIN_INTERVAL_MS
 }
 
+fn default_jmap_max_concurrent_requests() -> usize {
+    DEFAULT_JMAP_MAX_CONCURRENT_REQUESTS
+}
+
 fn default_auth_backend_failure_threshold() -> u32 {
     DEFAULT_AUTH_BACKEND_FAILURE_THRESHOLD
 }
@@ -401,20 +463,20 @@ fn default_force_caldav_calendar() -> bool {
 }
 
 fn default_prefer_jmap_contacts() -> bool {
-    // Stalwart v0.16 exposes full first-class JMAP Contacts support
+    // Stalwart v1.1.0 exposes full first-class JMAP Contacts support
     // (RFC 9610), so default to JMAP-first with CardDAV as fallback.
     true
 }
 
 fn default_prefer_jmap_calendar() -> bool {
     // Prefer JMAP Calendar over CalDAV when available.
-    // Stalwart v0.16.26 exposes full first-class JMAP Calendar support, so this
+    // Stalwart v1.1.0 exposes full first-class JMAP Calendar support, so this
     // defaults to true (honoring the JMAP-first directive).
     true
 }
 
 fn default_prefer_caldav_freebusy() -> bool {
-    // Stalwart v0.16.26 exposes JMAP Calendar/availability, so prefer JMAP for
+    // Stalwart v1.1.0 exposes JMAP Calendar/availability, so prefer JMAP for
     // free/busy instead of the legacy CalDAV posture.
     false
 }
@@ -541,6 +603,7 @@ impl Config {
             auth_cache_negative_ttl_secs = cfg.auth_cache_negative_ttl_secs,
             auth_cache_max_entries = cfg.auth_cache_max_entries,
             auth_probe_min_interval_ms = cfg.auth_probe_min_interval_ms,
+            jmap_max_concurrent_requests = cfg.jmap_max_concurrent_requests,
             auth_backend_failure_threshold = cfg.auth_backend_failure_threshold,
             auth_backend_max_backoff_secs = cfg.auth_backend_max_backoff_secs,
             "Configuration validated successfully"
@@ -676,6 +739,41 @@ impl Config {
                 ENV_MAPI_MAX_CONTENTS_ROWS,
                 ENV_MAPI_CONTENTS_PAGE_SIZE
             ));
+        }
+        // AUDIT.md §6 — a zero-length NotificationWait would answer immediately
+        // with EventPending=0 and spin the client; a sub-second PENDING period
+        // would flood the response stream. Fail closed on both.
+        if self.mapi_notification_wait_secs == 0 {
+            return Err(anyhow::anyhow!(
+                "Config: 'mapi_notification_wait_secs' must be > 0 (set via {})",
+                ENV_MAPI_NOTIFICATION_WAIT_SECS
+            ));
+        }
+        if self.mapi_pending_period_ms < 1000 {
+            return Err(anyhow::anyhow!(
+                "Config: 'mapi_pending_period_ms' must be >= 1000 (set via {})",
+                ENV_MAPI_PENDING_PERIOD_MS
+            ));
+        }
+        // AUDIT.md §2 — warn when neither an explicit TLS server name nor a
+        // dotted `mail_host` is available: lettre then verifies the relay
+        // against the bridge service name (`stalwart`), which Stalwart's ACME
+        // certificate never covers, so every SMTP send would fail its
+        // handshake.
+        let tls_name = self
+            .smtp_tls_server_name
+            .trim()
+            .is_empty()
+            .then(|| self.mail_host.trim())
+            .filter(|s| !s.is_empty());
+        if !self.smtp_host.is_empty() && tls_name.is_none_or(|n| !n.contains('.')) {
+            tracing::warn!(
+                target: "config",
+                smtp_host = %self.smtp_host,
+                "GATEWAY_SMTP_TLS_SERVER_NAME is unset and GATEWAY_MAIL_HOST is not a dotted \
+                 public name; TLS verification will use the SMTP host name and likely fail \
+                 (set GATEWAY_SMTP_TLS_SERVER_NAME to the public MX host)"
+            );
         }
         Ok(())
     }
@@ -889,6 +987,28 @@ fn apply_environment_overrides(cfg: &mut Config) {
         }
     }
 
+    if let Some(val) = env::var(ENV_JMAP_MAX_CONCURRENT_REQUESTS)
+        .ok()
+        .filter(|v| !v.is_empty())
+    {
+        match val.parse::<usize>() {
+            Ok(parsed) => {
+                tracing::debug!(
+                    "Applying {} from environment",
+                    ENV_JMAP_MAX_CONCURRENT_REQUESTS
+                );
+                cfg.jmap_max_concurrent_requests = parsed;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "Invalid value for {}: '{}', using default",
+                    ENV_JMAP_MAX_CONCURRENT_REQUESTS,
+                    val
+                );
+            }
+        }
+    }
+
     if let Some(val) = env::var(ENV_AUTH_BACKEND_FAILURE_THRESHOLD)
         .ok()
         .filter(|v| !v.is_empty())
@@ -936,6 +1056,13 @@ fn apply_environment_overrides(cfg: &mut Config) {
     apply_env_string(cfg, get_env_with_fallback(ENV_SMTP_HOST, None), |c, v| {
         c.smtp_host = v;
     });
+    apply_env_string(
+        cfg,
+        get_env_with_fallback(ENV_SMTP_TLS_SERVER_NAME, None),
+        |c, v| {
+            c.smtp_tls_server_name = v;
+        },
+    );
 
     if let Some(val) = env::var(ENV_SMTP_PORT).ok().filter(|v| !v.is_empty()) {
         match val.parse::<u16>() {
@@ -1178,6 +1305,36 @@ fn apply_environment_overrides(cfg: &mut Config) {
     apply_env_usize(cfg, ENV_MAPI_CONTENTS_PAGE_SIZE, |c, v| {
         c.mapi_contents_page_size = v;
     });
+    // AUDIT.md §6 — chunked NotificationWait bounds.
+    if let Some(val) = get_env_with_fallback(ENV_MAPI_NOTIFICATION_WAIT_SECS, None) {
+        match val.trim().parse::<u64>() {
+            Ok(parsed) => {
+                tracing::debug!(
+                    "Applying {} from environment",
+                    ENV_MAPI_NOTIFICATION_WAIT_SECS
+                );
+                cfg.mapi_notification_wait_secs = parsed;
+            }
+            Err(_) => tracing::warn!(
+                "Invalid value for {}: '{}', using default",
+                ENV_MAPI_NOTIFICATION_WAIT_SECS,
+                val
+            ),
+        }
+    }
+    if let Some(val) = get_env_with_fallback(ENV_MAPI_PENDING_PERIOD_MS, None) {
+        match val.trim().parse::<u64>() {
+            Ok(parsed) => {
+                tracing::debug!("Applying {} from environment", ENV_MAPI_PENDING_PERIOD_MS);
+                cfg.mapi_pending_period_ms = parsed;
+            }
+            Err(_) => tracing::warn!(
+                "Invalid value for {}: '{}', using default",
+                ENV_MAPI_PENDING_PERIOD_MS,
+                val
+            ),
+        }
+    }
     // Co-validation: enabling HMA requires an issuer and an audience.
     if cfg.mapi_hma_enabled
         && (cfg.mapi_oidc_issuer.is_empty() || cfg.mapi_oidc_audience.is_empty())
@@ -1427,10 +1584,12 @@ impl Default for Config {
             auth_cache_negative_ttl_secs: DEFAULT_AUTH_CACHE_NEGATIVE_TTL_SECS,
             auth_cache_max_entries: DEFAULT_AUTH_CACHE_MAX_ENTRIES,
             auth_probe_min_interval_ms: DEFAULT_AUTH_PROBE_MIN_INTERVAL_MS,
+            jmap_max_concurrent_requests: DEFAULT_JMAP_MAX_CONCURRENT_REQUESTS,
             auth_backend_failure_threshold: DEFAULT_AUTH_BACKEND_FAILURE_THRESHOLD,
             auth_backend_max_backoff_secs: DEFAULT_AUTH_BACKEND_MAX_BACKOFF_SECS,
             smtp_host: String::new(),
             smtp_port: DEFAULT_SMTP_PORT,
+            smtp_tls_server_name: String::new(),
             imap_host: String::new(),
             imap_port: DEFAULT_IMAP_PORT,
             jmap_base: String::new(),
@@ -1455,6 +1614,8 @@ impl Default for Config {
             mapi_org: String::new(),
             mapi_max_contents_rows: DEFAULT_MAPI_MAX_CONTENTS_ROWS,
             mapi_contents_page_size: DEFAULT_MAPI_CONTENTS_PAGE_SIZE,
+            mapi_notification_wait_secs: DEFAULT_MAPI_NOTIFICATION_WAIT_SECS,
+            mapi_pending_period_ms: DEFAULT_MAPI_PENDING_PERIOD_MS,
             server_version: default_server_version(),
             server_exchange_version: default_server_exchange_version(),
             smime_cert_store_dir: String::new(),

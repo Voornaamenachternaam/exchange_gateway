@@ -4,10 +4,8 @@
 
 use chrono::Utc;
 use secrecy::SecretString;
-use tokio::runtime::Runtime;
 
-use crate::jmap::{JMAP_SIEVE_CAPABILITY, JmapClient};
-use serde_json::json;
+use crate::jmap::JmapClient;
 
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
@@ -69,20 +67,35 @@ pub enum OofError {
 }
 
 /// Trait for OOF management service.
+///
+/// Every method takes the AUTHENTICATED USER's password: OOF is read and
+/// written on the user's own mailbox (the JMAP `VacationResponse` singleton),
+/// so no administrator account is required and no cross-account access is
+/// attempted (AUDIT.md §3).
+#[async_trait::async_trait]
 pub trait OofManager: Send + Sync {
     /// Get current OOF settings for a user.
-    fn get_oof_settings(&self, username: &str) -> Result<OofSettings, OofError>;
-
-    /// Set OOF settings for a user.
-    fn set_oof_settings(
+    async fn get_oof_settings(
         &self,
         username: &str,
+        password: &SecretString,
+    ) -> Result<OofSettings, OofError>;
+
+    /// Set OOF settings for a user.
+    async fn set_oof_settings(
+        &self,
+        username: &str,
+        password: &SecretString,
         settings: OofSettings,
     ) -> Result<OofSettings, OofError>;
 
     /// Check if OOF is currently active.
-    fn is_oof_active(&self, username: &str) -> Result<bool, OofError> {
-        let settings = self.get_oof_settings(username)?;
+    async fn is_oof_active(
+        &self,
+        username: &str,
+        password: &SecretString,
+    ) -> Result<bool, OofError> {
+        let settings = self.get_oof_settings(username, password).await?;
         if !settings.enabled {
             return Ok(false);
         }
@@ -280,6 +293,7 @@ pub fn build_sieve_script(
 /// body with Sieve escapes (`\\`, `\"`, `\n`) reversed, and returns
 /// `(internal_reply, external_reply)`. A `None` on either side means that
 /// audience has no reply configured (OOF disabled for it).
+#[cfg(test)]
 fn parse_vacation_replies(script: &str) -> (Option<String>, Option<String>) {
     let mut internal = None;
     let mut external = None;
@@ -348,6 +362,7 @@ pub fn parse_vacation_window(
 /// each tagged `(is_internal, body)`. Skips the `"vacation"` capability string
 /// inside `require [ ... ]` (where the keyword is a quoted literal, not a
 /// command), and skips any `vacation` that appears inside a running string.
+#[cfg(test)]
 fn vacation_commands(script: &str) -> Vec<(bool, Option<String>)> {
     let bytes = script.as_bytes();
     let mut out = Vec::new();
@@ -385,6 +400,7 @@ fn vacation_commands(script: &str) -> Vec<(bool, Option<String>)> {
 /// the `v` of the `vacation` keyword). Returns `(is_internal, body)` where
 /// `is_internal` comes from the enclosing `if` condition and `body` is the last
 /// string literal before the command's terminating `;`.
+#[cfg(test)]
 fn parse_vacation_command(script: &str, start: usize) -> (bool, Option<String>) {
     let is_internal = is_internal_audience(script, start);
     let body = last_string_literal_before_terminator(script, start);
@@ -397,6 +413,7 @@ fn parse_vacation_command(script: &str, start: usize) -> (bool, Option<String>) 
 /// scripts place the command directly inside its `if allof (...)` block, so the
 /// nearest `envelope` before the command is the governing test; the token
 /// immediately preceding that `envelope` is `not` exactly for the external block.
+#[cfg(test)]
 fn is_internal_audience(script: &str, start: usize) -> bool {
     let before = &script[..start];
     let Some(env) = before.rfind("envelope") else {
@@ -412,6 +429,7 @@ fn is_internal_audience(script: &str, start: usize) -> bool {
 /// Extract the body of the `vacation` command at `start`: the last non-empty
 /// string literal before the command's top-level `;`, with Sieve escapes
 /// reversed. Returns `None` if the command carries no body string.
+#[cfg(test)]
 fn last_string_literal_before_terminator(script: &str, start: usize) -> Option<String> {
     let chars: Vec<char> = script[start..].chars().collect();
     let mut i = 0usize;
@@ -454,188 +472,127 @@ fn last_string_literal_before_terminator(script: &str, start: usize) -> Option<S
         .find(|s| !s.trim().is_empty())
 }
 
-/// JMAP‑based OOF manager using Stalwart's JMAP Sieve extension.
-/// Stores vacation scripts via the `SieveScript` JMAP methods.
+/// JMAP-based OOF manager backed by the JMAP `VacationResponse` singleton
+/// (RFC 8621 §8).
+///
+/// Stalwart keeps the OOF autoresponder as its own managed Sieve script,
+/// SEPARATE from the user's inbox-rules script, so enabling OOF can no longer
+/// overwrite rules and editing rules can no longer disable OOF (AUDIT.md
+/// §3/§4). The manager is built from the JMAP endpoint alone and authenticates
+/// per call as the mailbox owner, so no administrator account is required.
 pub struct JmapOofManager {
-    /// Built once, in [`JmapOofManager::create`] (called from `AppState::new`),
-    /// and reused for every call: `JmapClient` clones share their connection
-    /// pool and caches, so a call never constructs a client.
+    /// Built once in [`JmapOofManager::create`] and reused for every call:
+    /// `JmapClient` clones share their HTTP pool and caches.
     jmap_client: JmapClient,
-    username: String,
-    password: SecretString,
+    /// Kept for the EAS/EWS default-sender computation; not needed to write
+    /// the vacation object itself.
     mail_domain: String,
-    runtime: std::sync::Arc<Runtime>,
 }
 
-// Implementation of JmapOofManager
 impl JmapOofManager {
-    /// Create a new JMAP OOF manager.
-    pub fn create(
-        jmap_base: &str,
-        username: &str,
-        password: &str,
-        mail_domain: &str,
-    ) -> Result<Arc<dyn OofManager>, OofError> {
+    /// Create a new JMAP OOF manager. No credentials are stored.
+    pub fn create(jmap_base: &str, mail_domain: &str) -> Result<Arc<dyn OofManager>, OofError> {
         let client =
             JmapClient::new(jmap_base).map_err(|e| OofError::NetworkError(e.to_string()))?;
         Ok(Arc::new(Self {
             jmap_client: client,
-            username: username.to_string(),
-            password: SecretString::from(password.to_string()),
             mail_domain: mail_domain.to_string(),
-            runtime: std::sync::Arc::new(
-                Runtime::new().map_err(|e| OofError::Internal(e.to_string()))?,
-            ),
         }) as Arc<dyn OofManager>)
     }
 
-    fn get_script_blocking(&self, username: &str) -> Result<Option<String>, OofError> {
-        let rt = self.runtime.clone();
-        let client = self.jmap_client.clone();
-        let usr = self.username.clone();
-        let pwd = self.password.clone();
-        let uname = username.to_string();
-        rt.block_on(async move {
-            let account_id = client
-                .get_account_id(&usr, &pwd)
-                .await
-                .map_err(|e| OofError::NetworkError(e.to_string()))?;
-            let args = json!({"accountId": account_id, "ids": [uname]});
-            let resp = client
-                .api_call(
-                    client.base_url(),
-                    &["urn:ietf:params:jmap:core", JMAP_SIEVE_CAPABILITY],
-                    vec![("SieveScript/get", args, "a0")],
-                    &usr,
-                    &pwd,
-                )
-                .await
-                .map_err(|e| OofError::NetworkError(e.to_string()))?;
-            if let Some((_name, value, _id)) = resp.method_responses.first()
-                && let Some(list) = value.get("list").and_then(|v| v.as_array())
-                && let Some(entry) = list.first()
-                && let Some(script) = entry.get("script").and_then(|s| s.as_str())
-            {
-                return Ok(Some(script.to_string()));
-            }
-            Ok(None)
-        })
-    }
-
-    fn set_script_blocking(&self, username: &str, script: &str) -> Result<(), OofError> {
-        let rt = self.runtime.clone();
-        let client = self.jmap_client.clone();
-        let usr = self.username.clone();
-        let pwd = self.password.clone();
-        let uname = username.to_string();
-        rt.block_on(async move {
-            let account_id = client
-                .get_account_id(&usr, &pwd)
-                .await
-                .map_err(|e| OofError::NetworkError(e.to_string()))?;
-            let mut create_map = serde_json::Map::new();
-            create_map.insert(uname.clone(), json!({"script": script}));
-            let args = json!({
-                "accountId": account_id,
-                "update": create_map
-            });
-            client
-                .api_call(
-                    client.base_url(),
-                    &["urn:ietf:params:jmap:core", JMAP_SIEVE_CAPABILITY],
-                    vec![("SieveScript/set", args, "a0")],
-                    &usr,
-                    &pwd,
-                )
-                .await
-                .map_err(|e| OofError::NetworkError(e.to_string()))?;
-            Ok(())
-        })
+    async fn account_id(
+        &self,
+        username: &str,
+        password: &SecretString,
+    ) -> Result<String, OofError> {
+        self.jmap_client
+            .get_account_id(username, password)
+            .await
+            .map_err(|e| OofError::NetworkError(e.to_string()))
     }
 }
 
-impl OofManager for JmapOofManager {
-    fn get_oof_settings(&self, username: &str) -> Result<OofSettings, OofError> {
-        let script_opt = self.get_script_blocking(username)?;
-        let enabled = script_opt.as_ref().is_some_and(|s| s.contains("vacation"));
-        // Surface the actual OOF reply text so `GetMailTips`/`GetUserOofSettings`
-        // report the message the mailbox would send rather than an empty body.
-        // The Sieve script keys replies by audience (`envelope :domain "from"`
-        // vs `not envelope :domain "from"`), and this parser recovers each
-        // audience's body independently rather than collapsing both to a single
-        // reply. A script with no vacation action yields `None` for both.
-        let (internal_reply, external_reply) = script_opt
+/// Map a `VacationResponse` onto the gateway's `OofSettings`.
+fn oof_settings_from_vacation(vr: crate::jmap::VacationResponse) -> OofSettings {
+    let reply = vr.text_body.clone().or_else(|| vr.html_body.clone());
+    OofSettings {
+        enabled: vr.is_enabled,
+        // Stalwart's vacation response has a single body, so both audiences
+        // report it; the audience distinction has no backend representation.
+        external_audience: ExternalAudience::All,
+        internal_reply: reply.clone(),
+        external_reply: reply,
+        start_time: vr
+            .from_date
             .as_deref()
-            .map(parse_vacation_replies)
-            .unwrap_or((None, None));
-        // Recover a `Scheduled` window from the emitted `currentdate` wrapper so
-        // GetUserOofSettings can report `Scheduled` with its real Duration
-        // instead of collapsing every scheduled OOF into a plain `Enabled`.
-        let (start_time, end_time) = script_opt
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc)),
+        end_time: vr
+            .to_date
             .as_deref()
-            .map(parse_vacation_window)
-            .unwrap_or((None, None));
-        Ok(OofSettings {
-            enabled,
-            external_audience: ExternalAudience::All,
-            internal_reply,
-            external_reply,
-            start_time,
-            end_time,
-        })
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc)),
     }
+}
 
-    fn set_oof_settings(
+/// Map the gateway's `OofSettings` onto a `VacationResponse`.
+fn vacation_from_oof(settings: &OofSettings) -> crate::jmap::VacationResponse {
+    let body = settings
+        .internal_reply
+        .clone()
+        .or_else(|| settings.external_reply.clone())
+        .filter(|s| !s.trim().is_empty());
+    crate::jmap::VacationResponse {
+        is_enabled: settings.enabled,
+        from_date: settings
+            .start_time
+            .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        to_date: settings
+            .end_time
+            .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        subject: None,
+        text_body: body,
+        html_body: None,
+    }
+}
+
+#[async_trait::async_trait]
+impl OofManager for JmapOofManager {
+    async fn get_oof_settings(
         &self,
         username: &str,
-        settings: OofSettings,
+        password: &SecretString,
     ) -> Result<OofSettings, OofError> {
-        // The Sieve script is a shared resource: the MAPI rules engine
-        // (`mapi::rules`) persists inbox rules in the same active script. Any
-        // rewrite (enable or disable OOF) must carry the rules block across,
-        // otherwise changing OOF would silently delete the user's rules.
-        // Propagate a read failure rather than replacing what we could not
-        // read.
-        let carry_rules = self
-            .get_script_blocking(username)?
-            .and_then(|existing| crate::mapi::rules::rules_segment(&existing));
-        let append_rules = |script: &mut String| {
-            if let Some(block) = &carry_rules
-                && !script.contains(block.as_str())
-            {
-                script.push('\n');
-                script.push_str(block);
-                script.push('\n');
-            }
-        };
-        if !settings.enabled {
-            let mut script = String::new();
-            append_rules(&mut script);
-            self.set_script_blocking(username, &script)?;
-            return Ok(settings);
-        }
-        let mut script = build_sieve_script(
-            &self.mail_domain,
-            settings.internal_reply.as_deref(),
-            settings.external_reply.as_deref(),
-            settings.external_audience,
-            settings.start_time,
-            settings.end_time,
-        )?;
-        append_rules(&mut script);
-        self.set_script_blocking(username, &script)?;
+        let account_id = self.account_id(username, password).await?;
+        let vr = self
+            .jmap_client
+            .get_vacation_response(&account_id, username, password)
+            .await
+            .map_err(|e| OofError::NetworkError(e.to_string()))?;
+        let settings = oof_settings_from_vacation(vr);
+        tracing::debug!(
+            target: "oof",
+            %username,
+            domain = %self.mail_domain,
+            enabled = settings.enabled,
+            "read OOF settings from VacationResponse"
+        );
         Ok(settings)
     }
 
-    fn is_oof_active(&self, username: &str) -> Result<bool, OofError> {
-        let settings = self.get_oof_settings(username)?;
-        if !settings.enabled {
-            return Ok(false);
-        }
-        let now = Utc::now();
-        let active = settings.start_time.is_none_or(|s| now >= s)
-            && settings.end_time.is_none_or(|e| now <= e);
-        Ok(active)
+    async fn set_oof_settings(
+        &self,
+        username: &str,
+        password: &SecretString,
+        settings: OofSettings,
+    ) -> Result<OofSettings, OofError> {
+        let account_id = self.account_id(username, password).await?;
+        let vr = vacation_from_oof(&settings);
+        self.jmap_client
+            .set_vacation_response(&account_id, &vr, username, password)
+            .await
+            .map_err(|e| OofError::NetworkError(e.to_string()))?;
+        Ok(settings)
     }
 }
 
@@ -643,8 +600,13 @@ impl OofManager for JmapOofManager {
 #[derive(Debug, Clone)]
 pub struct NullOofManager;
 
+#[async_trait::async_trait]
 impl OofManager for NullOofManager {
-    fn get_oof_settings(&self, _username: &str) -> Result<OofSettings, OofError> {
+    async fn get_oof_settings(
+        &self,
+        _username: &str,
+        _password: &SecretString,
+    ) -> Result<OofSettings, OofError> {
         Ok(OofSettings {
             enabled: false,
             external_audience: ExternalAudience::All,
@@ -655,52 +617,36 @@ impl OofManager for NullOofManager {
         })
     }
 
-    fn set_oof_settings(
+    async fn set_oof_settings(
         &self,
         _username: &str,
+        _password: &SecretString,
         settings: OofSettings,
     ) -> Result<OofSettings, OofError> {
         Ok(settings)
     }
 
-    fn is_oof_active(&self, _username: &str) -> Result<bool, OofError> {
+    async fn is_oof_active(
+        &self,
+        _username: &str,
+        _password: &SecretString,
+    ) -> Result<bool, OofError> {
         Ok(false)
     }
 }
 
 /// Create an OOF manager based on configuration.
 ///
-/// OOF management is backed exclusively by Stalwart's JMAP Sieve extension
-/// (`urn:ietf:params:jmap:sieve` `SieveScript/get`/`set`, RFC 9666): `jmap_base`
-/// is the Stalwart JMAP endpoint and `admin_username`/`admin_password` are the
-/// Stalwart account credentials whose Sieve scripts are managed. The deprecated
-/// REST admin API (`/api/.../sieve`) is no longer used.
-///
-/// Returns a `JmapOofManager` when a non-blank `jmap_base` *and* both admin
-/// credentials are present; otherwise a `NullOofManager` (OOF always reported
-/// disabled). Blank credentials are treated the same as a missing endpoint so
-/// that a partially-configured manager never issues requests that would only
-/// fail at runtime.
-pub fn create_oof_manager(
-    jmap_base: Option<&str>,
-    admin_username: Option<&str>,
-    admin_password: Option<&str>,
-    mail_domain: &str,
-) -> Arc<dyn OofManager> {
+/// OOF uses the JMAP `VacationResponse` singleton (`urn:ietf:params:jmap:
+/// vacationresponse`, RFC 8621 §8) on the user's OWN account, authenticated
+/// with that user's password, so no administrator account is required
+/// (AUDIT.md §3). Returns a `JmapOofManager` whenever `jmap_base` is set;
+/// otherwise a `NullOofManager` (OOF always reported disabled).
+pub fn create_oof_manager(jmap_base: Option<&str>, mail_domain: &str) -> Arc<dyn OofManager> {
     let Some(jmap_base) = jmap_base.filter(|s| !s.trim().is_empty()) else {
         return Arc::new(NullOofManager) as Arc<dyn OofManager>;
     };
-    let (Some(user), Some(pass)) = (
-        admin_username.filter(|s| !s.trim().is_empty()),
-        admin_password.filter(|s| !s.is_empty()),
-    ) else {
-        tracing::warn!(
-            target: "oof",
-            "JMAP admin credentials are not configured; OOF will be reported disabled"
-        );
-        return Arc::new(NullOofManager) as Arc<dyn OofManager>;
-    };
-    match JmapOofManager::create(jmap_base, user, pass, mail_domain) {
+    match JmapOofManager::create(jmap_base, mail_domain) {
         Ok(manager) => manager,
         Err(e) => {
             tracing::warn!(
@@ -718,12 +664,70 @@ mod tests {
     use super::*;
     use chrono::{Duration, Timelike};
 
-    #[test]
-    fn test_null_oof_manager() {
+    #[tokio::test]
+    async fn test_null_oof_manager() {
         let manager = NullOofManager;
-        let settings = manager.get_oof_settings("user@example.com").unwrap();
+        let password = SecretString::from("pw".to_string());
+        let settings = manager
+            .get_oof_settings("user@example.com", &password)
+            .await
+            .unwrap();
         assert!(!settings.enabled);
-        assert!(!manager.is_oof_active("user@example.com").unwrap());
+        assert!(
+            !manager
+                .is_oof_active("user@example.com", &password)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn vacation_round_trips_oof_settings() {
+        let settings = OofSettings {
+            enabled: true,
+            external_audience: ExternalAudience::All,
+            internal_reply: Some("I am away".to_string()),
+            external_reply: Some("External only".to_string()),
+            start_time: Some(
+                chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+            ),
+            end_time: Some(
+                chrono::DateTime::parse_from_rfc3339("2026-01-09T03:04:05Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+            ),
+        };
+        let vr = vacation_from_oof(&settings);
+        assert!(vr.is_enabled);
+        // The internal reply wins when both are present.
+        assert_eq!(vr.text_body.as_deref(), Some("I am away"));
+        assert_eq!(vr.from_date.as_deref(), Some("2026-01-02T03:04:05Z"));
+        assert_eq!(vr.to_date.as_deref(), Some("2026-01-09T03:04:05Z"));
+        let back = oof_settings_from_vacation(vr);
+        assert!(back.enabled);
+        assert_eq!(back.internal_reply.as_deref(), Some("I am away"));
+        assert_eq!(back.external_reply.as_deref(), Some("I am away"));
+        assert_eq!(back.start_time, settings.start_time);
+        assert_eq!(back.end_time, settings.end_time);
+    }
+
+    #[test]
+    fn vacation_disable_clears_schedule() {
+        let settings = OofSettings {
+            enabled: false,
+            external_audience: ExternalAudience::All,
+            internal_reply: None,
+            external_reply: None,
+            start_time: None,
+            end_time: None,
+        };
+        let vr = vacation_from_oof(&settings);
+        assert!(!vr.is_enabled);
+        assert!(vr.text_body.is_none());
+        assert!(vr.from_date.is_none());
+        assert!(vr.to_date.is_none());
     }
 
     #[test]
