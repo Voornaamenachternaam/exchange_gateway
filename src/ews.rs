@@ -33,8 +33,8 @@ use crate::room::{
 use crate::storage::EwsItemRow;
 use crate::sync::generate_server_id;
 use crate::util::{
-    canonicalize_username, format_ews_datetime, forwarded_https_enforced, nfc, normalize_username,
-    resolve_xml_reference, xml_escape,
+    canonicalize_username, format_ews_datetime, nfc, normalize_username, resolve_xml_reference,
+    xml_escape,
 };
 use crate::version;
 use anyhow::anyhow;
@@ -312,10 +312,10 @@ pub async fn handle(
     headers: HeaderMap,
     body: String,
 ) -> Response {
-    if !forwarded_https_enforced(&headers) {
+    if !state.cfg.forwarded_https_ok(&headers) {
         return soap_fault(
             "ErrorInvalidRequest",
-            "x-forwarded-proto must be https",
+            &format!("{} must be https", state.cfg.trusted_proxy_header),
             StatusCode::BAD_REQUEST,
         );
     }
@@ -2839,6 +2839,7 @@ async fn handle_find_email_item(
 ) -> Response {
     let max = extract_int(body, b"MaxEntriesReturned", 50);
     let offset = extract_int(body, b"Offset", 0);
+    let include_mime = include_mime_content_requested(body);
     let mailbox_role = match folder {
         DistinguishedFolder::Inbox => "inbox",
         DistinguishedFolder::SentItems => "sentitems",
@@ -2927,14 +2928,53 @@ async fn handle_find_email_item(
             let emails = result.emails;
             let total_items = result.total; // JMAP calculateTotal, not page length
             let mut item_xml = String::new();
+            // A page of up to MaxEntriesReturned messages with MIME content
+            // would multiply the per-message ceiling (50 x 34 MiB) into an OOM.
+            // The SUM of raw MIME bytes across the page is bounded by the
+            // attachment budget; base64 inflation adds the usual ~4/3.
+            let mut mime_budget = state.cfg.max_attachment_bytes();
             for email in &emails {
                 let jmap_id = email.id.as_deref().unwrap_or("unknown");
                 let server_id = crate::email::email_server_id_from_jmap_id(jmap_id);
                 let change_key = server_id.clone();
-                item_xml.push_str(&crate::email::render_jmap_email_as_ews_message(
+                let mime = if include_mime {
+                    match fetch_message_mime(state, auth, &account_id, email).await {
+                        Ok(bytes) if bytes.len() <= mime_budget => {
+                            mime_budget -= bytes.len();
+                            Some(bytes)
+                        }
+                        Ok(bytes) => {
+                            tracing::warn!(
+                                item_id = %jmap_id,
+                                size = bytes.len(),
+                                remaining = mime_budget,
+                                "FindItem MIME content exceeds the per-request budget"
+                            );
+                            return operation_error_response(
+                                &EwsAction::FindItem,
+                                "ErrorServerBusy",
+                                "The requested MIME content exceeds the per-request limit",
+                                StatusCode::SERVICE_UNAVAILABLE,
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, item_id = %jmap_id, "Failed to fetch MIME content for FindItem");
+                            return operation_error_response(
+                                &EwsAction::FindItem,
+                                "ErrorServerBusy",
+                                "Failed to read a message's MIME content",
+                                StatusCode::SERVICE_UNAVAILABLE,
+                            );
+                        }
+                    }
+                } else {
+                    None
+                };
+                item_xml.push_str(&crate::email::render_jmap_email_as_ews_message_with_mime(
                     email,
                     &server_id,
                     &change_key,
+                    mime.as_deref(),
                 ));
             }
             let includes_last = if offset as u64 + emails.len() as u64 >= total_items {
@@ -4197,6 +4237,53 @@ async fn handle_find_item(state: &Arc<AppState>, auth: &AuthContext, body: &str)
     soap_ok(response)
 }
 
+/// AUDIT.md §16 — parse the `IncludeMimeContent` child of the GetItem
+/// `ItemShape` ([MS-OXWSMSG] §2.2.4.1). Accepts the xs:boolean forms `true`
+/// and `1`; absent or `false` keeps the metadata-only response.
+fn include_mime_content_requested(body: &str) -> bool {
+    extract_first_tag_text(body, b"IncludeMimeContent")
+        .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1"))
+        .unwrap_or(false)
+}
+
+/// Fetch the complete RFC 5322 source of a message from the JMAP `Blob`
+/// endpoint. Fails closed when the backend cannot produce the whole blob:
+/// a partial `<t:MimeContent>` would corrupt every client that saves or
+/// forwards the message.
+async fn fetch_message_mime(
+    state: &Arc<AppState>,
+    auth: &AuthContext,
+    account_id: &str,
+    email: &crate::jmap::JmapEmail,
+) -> anyhow::Result<Vec<u8>> {
+    let jmap = state
+        .jmap_client
+        .as_ref()
+        .ok_or_else(|| anyhow!("JMAP client not configured"))?;
+    let blob_id = email
+        .blob_id
+        .as_deref()
+        .ok_or_else(|| anyhow!("message has no blobId"))?;
+    let fetch = jmap
+        .download_blob_range(
+            account_id,
+            blob_id,
+            &auth.username,
+            &auth.password,
+            None,
+            state.cfg.max_mime_data_bytes(),
+        )
+        .await?;
+    if !fetch.complete {
+        return Err(anyhow!(
+            "message blob was only partially read ({} of {:?} bytes)",
+            fetch.window.1.saturating_sub(fetch.window.0),
+            fetch.total_size
+        ));
+    }
+    Ok(fetch.data)
+}
+
 /// Handle EWS GetItem for email messages by routing to JMAP.
 ///
 /// Per MS-OXWSCORE §3.1.4.4, GetItem retrieves the full content of an item.
@@ -4205,6 +4292,7 @@ async fn handle_get_email_item(
     state: &Arc<AppState>,
     auth: &AuthContext,
     item_id: &str,
+    include_mime: bool,
 ) -> Response {
     let jmap = match state.jmap_client.as_ref() {
         Some(j) => j,
@@ -4250,8 +4338,28 @@ async fn handle_get_email_item(
         Ok(Some(email)) => {
             let server_id = crate::email::email_server_id_from_jmap_id(&jmap_id);
             let change_key = server_id.clone();
-            let item_xml =
-                crate::email::render_jmap_email_as_ews_message(&email, &server_id, &change_key);
+            let mime = if include_mime {
+                match fetch_message_mime(state, auth, &account_id, &email).await {
+                    Ok(bytes) => Some(bytes),
+                    Err(e) => {
+                        tracing::warn!(error = %e, item_id = %item_id, "Failed to fetch MIME content for GetItem");
+                        return operation_error_response(
+                            &EwsAction::GetItem,
+                            "ErrorServerBusy",
+                            "Failed to read the message's MIME content",
+                            StatusCode::SERVICE_UNAVAILABLE,
+                        );
+                    }
+                }
+            } else {
+                None
+            };
+            let item_xml = crate::email::render_jmap_email_as_ews_message_with_mime(
+                &email,
+                &server_id,
+                &change_key,
+                mime.as_deref(),
+            );
             let response = format!(
                 r#"<m:GetItemResponse xmlns:m="{}" xmlns:t="{}"><m:ResponseMessages><m:GetItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Items>{}</m:Items></m:GetItemResponseMessage></m:ResponseMessages></m:GetItemResponse>"#,
                 EWS_MSG_NS, EWS_TYPE_NS, item_xml
@@ -4508,6 +4616,10 @@ async fn handle_meeting_response_object(
 
 async fn handle_get_item(state: &Arc<AppState>, auth: &AuthContext, body: &str) -> Response {
     let item_id = extract_first_attr(body, b"ItemId", b"Id").unwrap_or_default();
+    // AUDIT.md §16: `IncludeMimeContent` is an ItemShape child on GetItem.
+    // SyncFolderItems deliberately ignores it (Exchange 2013+ behavior,
+    // [MS-OXWSCDATA] note 53), so only GetItem/FindItem carry MIME source.
+    let include_mime = include_mime_content_requested(body);
     if item_id.is_empty() {
         return operation_error_response(
             &EwsAction::GetItem,
@@ -4547,17 +4659,17 @@ async fn handle_get_item(state: &Arc<AppState>, auth: &AuthContext, body: &str) 
 
     // Fast path: if the item ID has the email prefix, route directly to JMAP
     if crate::email::is_email_server_id(&item_id) && state.email_available() {
-        return handle_get_email_item(state, auth, &item_id).await;
+        return handle_get_email_item(state, auth, &item_id, include_mime).await;
     }
 
     // If item not found in calendar DB and email is enabled, try JMAP
     if item_owner.is_none() && state.cfg.email_enabled && state.jmap_client.is_some() {
-        return handle_get_email_item(state, auth, &item_id).await;
+        return handle_get_email_item(state, auth, &item_id, include_mime).await;
     }
 
     // If explicitly requesting email type, route to JMAP
     if is_email_request && state.cfg.email_enabled && state.jmap_client.is_some() {
-        return handle_get_email_item(state, auth, &item_id).await;
+        return handle_get_email_item(state, auth, &item_id, include_mime).await;
     }
 
     let item_owner = match item_owner {
@@ -10811,6 +10923,8 @@ async fn handle_get_user_oof_settings(
                     external_audience: crate::oof::ExternalAudience::All,
                     internal_reply: None,
                     external_reply: None,
+                    internal_body_type: 1,
+                    external_body_type: 1,
                     start_time: None,
                     end_time: None,
                 }
@@ -10822,6 +10936,8 @@ async fn handle_get_user_oof_settings(
             external_audience: crate::oof::ExternalAudience::All,
             internal_reply: None,
             external_reply: None,
+            internal_body_type: 1,
+            external_body_type: 1,
             start_time: None,
             end_time: None,
         }
@@ -10999,6 +11115,10 @@ async fn handle_set_user_oof_settings(
         external_audience,
         internal_reply,
         external_reply,
+        // EWS `ReplyBody` is plain text ([MS-OXWOOF] §2.2.3.2); the HTML
+        // representation arrives only through the EAS `BodyType` wire element.
+        internal_body_type: 1,
+        external_body_type: 1,
         start_time,
         end_time,
     };
@@ -19807,5 +19927,21 @@ mod tests {
             Some("S1"),
             "the window is still acknowledged"
         );
+    }
+
+    #[test]
+    fn include_mime_content_shape_parsing_is_xs_boolean() {
+        assert!(include_mime_content_requested(
+            "<m:GetItem><m:ItemShape><t:IncludeMimeContent>true</t:IncludeMimeContent></m:ItemShape></m:GetItem>"
+        ));
+        assert!(include_mime_content_requested(
+            "<m:GetItem><m:ItemShape><t:IncludeMimeContent>1</t:IncludeMimeContent></m:ItemShape></m:GetItem>"
+        ));
+        assert!(!include_mime_content_requested(
+            "<m:GetItem><m:ItemShape><t:IncludeMimeContent>false</t:IncludeMimeContent></m:ItemShape></m:GetItem>"
+        ));
+        assert!(!include_mime_content_requested(
+            "<m:GetItem><m:ItemShape/></m:GetItem>"
+        ));
     }
 }

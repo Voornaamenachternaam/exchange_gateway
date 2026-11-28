@@ -23,10 +23,21 @@ pub struct OofSettings {
     pub internal_reply: Option<String>,
     /// External reply message (if any)
     pub external_reply: Option<String>,
+    /// Body representation of `internal_reply`: 1 = plain text, 2 = HTML
+    /// ([MS-ASCMD] §2.2.3.123 `BodyType`).
+    #[serde(default = "default_body_type")]
+    pub internal_body_type: u8,
+    /// Body representation of `external_reply` (1 = text, 2 = HTML).
+    #[serde(default = "default_body_type")]
+    pub external_body_type: u8,
     /// Start time (UTC) for OOF, if scheduled
     pub start_time: Option<chrono::DateTime<Utc>>,
     /// End time (UTC) for OOF, if scheduled
     pub end_time: Option<chrono::DateTime<Utc>>,
+}
+
+fn default_body_type() -> u8 {
+    1
 }
 
 /// Who receives external OOF replies.
@@ -514,13 +525,25 @@ impl JmapOofManager {
 
 /// Map a `VacationResponse` onto the gateway's `OofSettings`.
 fn oof_settings_from_vacation(vr: crate::jmap::VacationResponse) -> OofSettings {
-    let reply = vr.text_body.clone().or_else(|| vr.html_body.clone());
+    // Prefer the rich representation when the backend holds one: EAS carries a
+    // single body per audience, and a text-only render of an HTML reply loses
+    // the formatting the user wrote.
+    let (reply, body_type) = match (
+        vr.html_body.as_ref().filter(|s| !s.trim().is_empty()),
+        vr.text_body.as_ref().filter(|s| !s.trim().is_empty()),
+    ) {
+        (Some(html), _) => (Some(html.clone()), 2),
+        (None, Some(text)) => (Some(text.clone()), 1),
+        (None, None) => (None, 1),
+    };
     OofSettings {
         enabled: vr.is_enabled,
         // Stalwart's vacation response has a single body, so both audiences
         // report it; the audience distinction has no backend representation.
         external_audience: ExternalAudience::All,
         internal_reply: reply.clone(),
+        external_body_type: body_type,
+        internal_body_type: body_type,
         external_reply: reply,
         start_time: vr
             .from_date
@@ -537,11 +560,27 @@ fn oof_settings_from_vacation(vr: crate::jmap::VacationResponse) -> OofSettings 
 
 /// Map the gateway's `OofSettings` onto a `VacationResponse`.
 fn vacation_from_oof(settings: &OofSettings) -> crate::jmap::VacationResponse {
-    let body = settings
+    let internal = settings
         .internal_reply
+        .clone()
+        .filter(|s| !s.trim().is_empty());
+    let body = internal
         .clone()
         .or_else(|| settings.external_reply.clone())
         .filter(|s| !s.trim().is_empty());
+    // Stalwart's vacation response holds ONE text/HTML pair, so an HTML reply
+    // is stored in `htmlBody`, with a tag-stripped `textBody` for clients that
+    // cannot render HTML. A plain-text reply is stored as `textBody` only.
+    let is_html = body.is_some()
+        && if internal.is_some() {
+            settings.internal_body_type == 2
+        } else {
+            settings.external_body_type == 2
+        };
+    let (text_body, html_body) = match body {
+        Some(body) if is_html => (Some(strip_html_for_text(&body)), Some(body)),
+        other => (other, None),
+    };
     crate::jmap::VacationResponse {
         is_enabled: settings.enabled,
         from_date: settings
@@ -551,9 +590,36 @@ fn vacation_from_oof(settings: &OofSettings) -> crate::jmap::VacationResponse {
             .end_time
             .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
         subject: None,
-        text_body: body,
-        html_body: None,
+        text_body,
+        html_body,
     }
+}
+
+/// Reduce an HTML auto-reply to a readable plain-text fallback (RFC 8621 §8
+/// wants both representations and Outlook renders whichever it prefers).
+fn strip_html_for_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                if !out.ends_with(' ') {
+                    out.push(' ');
+                }
+            }
+            '>' => in_tag = false,
+            c if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    let decoded = out
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"");
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[async_trait::async_trait]
@@ -612,6 +678,8 @@ impl OofManager for NullOofManager {
             external_audience: ExternalAudience::All,
             internal_reply: None,
             external_reply: None,
+            internal_body_type: 1,
+            external_body_type: 1,
             start_time: None,
             end_time: None,
         })
@@ -688,6 +756,8 @@ mod tests {
             external_audience: ExternalAudience::All,
             internal_reply: Some("I am away".to_string()),
             external_reply: Some("External only".to_string()),
+            internal_body_type: 1,
+            external_body_type: 1,
             start_time: Some(
                 chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
                     .unwrap()
@@ -720,6 +790,8 @@ mod tests {
             external_audience: ExternalAudience::All,
             internal_reply: None,
             external_reply: None,
+            internal_body_type: 1,
+            external_body_type: 1,
             start_time: None,
             end_time: None,
         };
@@ -978,5 +1050,41 @@ mod tests {
             (None, None)
         );
         assert_eq!(parse_vacation_replies(""), (None, None));
+    }
+
+    #[test]
+    fn html_reply_is_stored_in_both_vacation_representations() {
+        let settings = OofSettings {
+            enabled: true,
+            external_audience: ExternalAudience::All,
+            internal_reply: Some("<p>I am <b>away</b></p>".to_string()),
+            external_reply: None,
+            internal_body_type: 2,
+            external_body_type: 1,
+            start_time: None,
+            end_time: None,
+        };
+        let vr = vacation_from_oof(&settings);
+        assert_eq!(vr.html_body.as_deref(), Some("<p>I am <b>away</b></p>"));
+        assert_eq!(vr.text_body.as_deref(), Some("I am away"));
+    }
+
+    #[test]
+    fn vacation_html_reads_back_as_body_type_two_for_eas() {
+        let vr = crate::jmap::VacationResponse {
+            is_enabled: true,
+            from_date: None,
+            to_date: None,
+            subject: None,
+            text_body: Some("I am away".to_string()),
+            html_body: Some("<p>I am <b>away</b></p>".to_string()),
+        };
+        let settings = oof_settings_from_vacation(vr);
+        assert_eq!(settings.internal_body_type, 2);
+        assert_eq!(settings.external_body_type, 2);
+        assert_eq!(
+            settings.internal_reply.as_deref(),
+            Some("<p>I am <b>away</b></p>")
+        );
     }
 }

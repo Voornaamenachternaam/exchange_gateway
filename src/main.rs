@@ -7,9 +7,10 @@ use std::time::Duration;
 use anyhow::Result;
 use axum::{
     Router,
-    extract::{Path, Query, State},
-    http::{HeaderValue, StatusCode, header},
-    middleware,
+    body::Body,
+    extract::{Path, Query, Request, State},
+    http::{HeaderValue, StatusCode, Uri, header},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{any, get, post},
 };
@@ -24,19 +25,14 @@ use tokio::signal;
 use tower_http::{
     compression::CompressionLayer, limit::RequestBodyLimitLayer,
     sensitive_headers::SetSensitiveRequestHeadersLayer, set_header::SetResponseHeaderLayer,
-    timeout::RequestBodyTimeoutLayer, trace::TraceLayer,
+    timeout::DeadlineBody, trace::TraceLayer,
 };
-use tracing::{debug, info, warn};
+use tracing::{Level, debug, info, warn};
 
 #[cfg(test)]
 mod http_wire_tests;
 
-/// Route-level request body ceiling for EAS/EWS/Autodiscover. Must cover
-/// a 25 MiB attachment as base64 MIMEData (~33.3 MiB) plus envelope margin:
-/// 4 MiB base of small requests + 36 MiB of encoded MIME. MAPI/HTTP routes
-/// keep their own transport-level cap (128 MiB per MS-OXCMAPIHTTP).
-const MAX_BODY_BYTES: usize = 4 * 1024 * 1024 + 36 * 1024 * 1024;
-const REQUEST_TIMEOUT_SECS: u64 = 60;
+const REQUEST_BODY_LIMIT_MARGIN: usize = 1024;
 
 /// AUDIT.md §25: predicate that only compresses responses with a known
 /// content length >= `n`. Small responses (Ping Status 1/2 bodies ~100–200
@@ -60,6 +56,145 @@ impl tower_http::compression::Predicate for MinCompressionLen {
         };
         len >= self.0
     }
+}
+
+/// AUDIT.md §13 — decide whether a request belongs under the LARGE body-read
+/// budget. EAS multiplexes every command on one path, so the decision reads
+/// `Cmd`; EWS multiplexes every operation in the SOAP body, so it reads the
+/// `SOAPAction` header (an absent header defaults to LARGE: an unrecognised
+/// upload must not be cut short).
+fn wants_large_body_budget(uri: &Uri, headers: &axum::http::HeaderMap) -> bool {
+    let path = uri.path().trim_end_matches('/').to_ascii_lowercase();
+    if path == "/microsoft-server-activesync" {
+        return uri.query().is_some_and(|query| {
+            query.split('&').any(|pair| {
+                let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+                key.eq_ignore_ascii_case("Cmd")
+                    && matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "sendmail" | "smartreply" | "smartforward"
+                    )
+            })
+        });
+    }
+    if path.starts_with("/ews/") {
+        return match headers
+            .get("soapaction")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim().trim_matches('"'))
+        {
+            Some(action) => {
+                let operation = action.rsplit('/').next().unwrap_or(action);
+                matches!(
+                    operation.to_ascii_lowercase().as_str(),
+                    "createitem" | "senditem" | "updateitem"
+                )
+            }
+            None => true,
+        };
+    }
+    path.starts_with("/mapi/")
+}
+
+/// AUDIT.md §13 — apply the per-command body-read budget. `DeadlineBody`
+/// bounds the total time to read the body (unlike an idle timeout, a slow but
+/// steady 20 MiB upload on a 2 Mbit/s link would never trip an idle timer).
+async fn body_read_deadline(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let budget = if wants_large_body_budget(&parts.uri, &parts.headers) {
+        Duration::from_secs(state.cfg.body_timeout_large_secs)
+    } else {
+        Duration::from_secs(state.cfg.body_timeout_secs)
+    };
+    let request = Request::from_parts(parts, Body::new(DeadlineBody::new(budget, body)));
+    next.run(request).await
+}
+
+/// AUDIT.md §24 — request span that never carries the query string at
+/// INFO/DEBUG unless the operator opted out. EAS puts `User=<email>` and
+/// `DeviceId=` in the query, which the default `TraceLayer` span emitted in
+/// full.
+#[derive(Clone)]
+struct RedactedRequestSpan {
+    include_query: bool,
+}
+
+/// The value a request span logs: the path alone (default) or the full URI
+/// when the operator opted out of redaction.
+fn request_span_target(uri: &http::Uri, include_query: bool) -> String {
+    if include_query {
+        uri.to_string()
+    } else {
+        uri.path().to_string()
+    }
+}
+
+impl<B> tower_http::trace::MakeSpan<B> for RedactedRequestSpan {
+    fn make_span(&mut self, request: &http::Request<B>) -> tracing::Span {
+        if self.include_query {
+            tracing::span!(
+                Level::DEBUG,
+                "request",
+                method = %request.method(),
+                uri = %request_span_target(request.uri(), true),
+                version = ?request.version(),
+            )
+        } else {
+            tracing::span!(
+                Level::DEBUG,
+                "request",
+                method = %request.method(),
+                path = %request_span_target(request.uri(), false),
+                version = ?request.version(),
+            )
+        }
+    }
+}
+
+/// AUDIT.md §20 — IIS matches the EAS path case-insensitively and tolerates a
+/// trailing slash. Canonical spellings are registered as routes; every other
+/// casing lands here and is dispatched to the same handler.
+async fn eas_path_fallback(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    if !request
+        .uri()
+        .path()
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case("/Microsoft-Server-ActiveSync")
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let (parts, body) = request.into_parts();
+    let limit = state
+        .cfg
+        .max_mime_data_bytes()
+        .saturating_add(REQUEST_BODY_LIMIT_MARGIN);
+    let body = match axum::body::to_bytes(body, limit).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return (StatusCode::PAYLOAD_TOO_LARGE, "Request body too large").into_response();
+        }
+    };
+    let query = query_map(parts.uri.query().unwrap_or(""));
+    eas::handle(
+        State(state),
+        parts.method,
+        Query(query),
+        parts.headers,
+        body,
+    )
+    .await
+}
+
+fn query_map(query: &str) -> HashMap<String, String> {
+    // Mirror axum's `Query` decoding so the case/trailing-slash fallback sees
+    // the same `User`/`DeviceId` values as the canonical routes.
+    url::form_urlencoded::parse(query.as_bytes())
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect()
 }
 
 /// Build the authentication advertisement the Autodiscover Outlook response
@@ -529,28 +664,32 @@ async fn mapi_http_path(
         }
         _ => return mapi_auth_challenge(),
     };
-    let mut req =
-        match exchange_gateway::mapi::transport::parse_request(&headers, body.to_vec(), enabled) {
-            Ok(r) => r,
-            Err(hdr_err) => {
-                let code = hdr_err.to_response_code();
-                let request_id = headers
-                    .get("x-requestid")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_string();
-                let resp = exchange_gateway::mapi::transport::MapiResponse::error(code, request_id);
-                let (status, hdrs_out, ct, body_out) = resp.render();
-                info!(
-                    target: "http",
-                    path = "/mapi/...",
-                    response_code = code.as_u8(),
-                    elapsed_ms = start.elapsed().as_millis(),
-                    "MAPI/HTTP transport header-reject"
-                );
-                return render_mapi(status, hdrs_out, ct, body_out);
-            }
-        };
+    let mut req = match exchange_gateway::mapi::transport::parse_request_with_limit(
+        &headers,
+        body.to_vec(),
+        enabled,
+        state.cfg.max_mapi_body_bytes(),
+    ) {
+        Ok(r) => r,
+        Err(hdr_err) => {
+            let code = hdr_err.to_response_code();
+            let request_id = headers
+                .get("x-requestid")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let resp = exchange_gateway::mapi::transport::MapiResponse::error(code, request_id);
+            let (status, hdrs_out, ct, body_out) = resp.render();
+            info!(
+                target: "http",
+                path = "/mapi/...",
+                response_code = code.as_u8(),
+                elapsed_ms = start.elapsed().as_millis(),
+                "MAPI/HTTP transport header-reject"
+            );
+            return render_mapi(status, hdrs_out, ct, body_out);
+        }
+    };
     req.password = basic_password;
     req.username = basic_username;
 
@@ -1022,6 +1161,8 @@ async fn main() -> anyhow::Result<()> {
 }
 
 fn build_router(app_state: Arc<AppState>) -> Router {
+    let max_body_bytes = app_state.cfg.max_body_bytes;
+    let max_mapi_body_bytes = app_state.cfg.max_mapi_body_bytes();
     Router::new()
         // §20: liveness/readiness split. `/health/live` answers whether the
         // gateway PROCESS is up (router reachable, event loop responsive);
@@ -1033,65 +1174,54 @@ fn build_router(app_state: Arc<AppState>) -> Router {
         .route("/health/live", get(liveness_check))
         .route("/health/ready", get(health_check))
         .route("/metrics", get(metrics_handler))
-        .route(
-            "/health/smoke",
-            get(|| async {
-                (
-                    StatusCode::OK,
-                    [("content-type", "application/json")],
-                    concat!(
-                        r#"{"status":"ok","build":""#,
-                        env!("CARGO_PKG_VERSION"),
-                        r#"","protocol":"16.1"}"#
-                    ),
-                )
-            }),
-        )
+        .route("/health/smoke", get(health_smoke))
         .route(
             "/EWS/Exchange.asmx",
-            post(ews::handle).layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES)),
+            post(ews::handle).layer(RequestBodyLimitLayer::new(max_body_bytes)),
         )
         .route(
             "/EWS/{*path}",
-            post(ews::handle).layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES)),
+            post(ews::handle).layer(RequestBodyLimitLayer::new(max_body_bytes)),
         )
         .route(
             "/Microsoft-Server-ActiveSync",
-            any(eas::handle).layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES)),
+            any(eas::handle).layer(RequestBodyLimitLayer::new(max_body_bytes)),
         )
-        // MAPI/HTTP advertises up to 128 MiB per request (MS-OXCMAPIHTTP);
-        // apply the larger body limit per-route, not globally, so the
-        // route-level cap on EWS/EAS/Autodiscover does not silently reject
-        // large ROP batches before `mapi::transport::parse_request` ever
-        // runs. The transport layer's own `MAX_MAPI_BODY_BYTES` check is
-        // the authoritative envelope bound.
+        // AUDIT.md §20: IIS tolerates a trailing slash; every other casing
+        // lands on `eas_path_fallback` (registered as the router fallback).
+        .route(
+            "/Microsoft-Server-ActiveSync/",
+            any(eas::handle).layer(RequestBodyLimitLayer::new(max_body_bytes)),
+        )
+        // AUDIT.md §18: MAPI/HTTP keeps its own ceiling, capped below
+        // Cloudflare's 100 MB request limit. It is applied per-route, not
+        // globally, so the smaller EWS/EAS/Autodiscover cap never blocks a
+        // large ROP batch before `mapi::transport::parse_request` runs.
         .route(
             "/mapi/emsmdb",
-            post(|st, h, b| mapi_http_path("/mapi/emsmdb", st, h, b)).layer(
-                RequestBodyLimitLayer::new(exchange_gateway::mapi::transport::MAX_MAPI_BODY_BYTES),
-            ),
+            post(|st, h, b| mapi_http_path("/mapi/emsmdb", st, h, b))
+                .layer(RequestBodyLimitLayer::new(max_mapi_body_bytes)),
         )
         .route(
             "/mapi/nspi",
-            post(|st, h, b| mapi_http_path("/mapi/nspi", st, h, b)).layer(
-                RequestBodyLimitLayer::new(exchange_gateway::mapi::transport::MAX_MAPI_BODY_BYTES),
-            ),
+            post(|st, h, b| mapi_http_path("/mapi/nspi", st, h, b))
+                .layer(RequestBodyLimitLayer::new(max_mapi_body_bytes)),
         )
         .route(
             "/autodiscover/autodiscover.xml",
-            any(autodiscover_xml).layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES)),
+            any(autodiscover_xml).layer(RequestBodyLimitLayer::new(max_body_bytes)),
         )
         .route(
             "/Autodiscover/Autodiscover.xml",
-            any(autodiscover_xml).layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES)),
+            any(autodiscover_xml).layer(RequestBodyLimitLayer::new(max_body_bytes)),
         )
         .route(
             "/autodiscover/autodiscover.svc",
-            post(autodiscover_soap).layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES)),
+            post(autodiscover_soap).layer(RequestBodyLimitLayer::new(max_body_bytes)),
         )
         .route(
             "/Autodiscover/Autodiscover.svc",
-            post(autodiscover_soap).layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES)),
+            post(autodiscover_soap).layer(RequestBodyLimitLayer::new(max_body_bytes)),
         )
         .route("/autodiscover/autodiscover.json", get(autodiscover_json))
         .route("/Autodiscover/autodiscover.json", get(autodiscover_json))
@@ -1122,6 +1252,8 @@ fn build_router(app_state: Arc<AppState>) -> Router {
         .route("/ecp", get(ecp_root))
         .route("/ecp/", get(ecp_root))
         .route("/ecp/{*path}", get(ecp_path))
+        // AUDIT.md §20: case-insensitive / trailing-slash-tolerant EAS path.
+        .fallback(eas_path_fallback)
         .with_state(app_state.clone())
         .layer(middleware::from_fn_with_state(
             app_state.clone(),
@@ -1138,10 +1270,17 @@ fn build_router(app_state: Arc<AppState>) -> Router {
         .layer(SetSensitiveRequestHeadersLayer::new([
             header::AUTHORIZATION,
         ]))
-        .layer(TraceLayer::new_for_http())
-        .layer(RequestBodyTimeoutLayer::new(Duration::from_secs(
-            REQUEST_TIMEOUT_SECS,
-        )))
+        .layer(
+            TraceLayer::new_for_http().make_span_with(RedactedRequestSpan {
+                include_query: !app_state.cfg.log_redact_query,
+            }),
+        )
+        // AUDIT.md §13: the per-command body-read budget is applied inside
+        // this middleware (control vs MIME), replacing the single 60 s gate.
+        .layer(middleware::from_fn_with_state(
+            app_state.clone(),
+            body_read_deadline,
+        ))
         // AUDIT.md §25: avoid compressing tiny responses (Ping Status 1/2
         // bodies are ~100–200 bytes) so they flush immediately without the
         // Content-Length → chunked round-trip that CompressionLayer forces.
@@ -1240,6 +1379,26 @@ async fn shutdown_signal() {
 /// readiness failure, not a reason to restart the process (AUDIT.md §20).
 async fn liveness_check() -> Response {
     (StatusCode::OK, "alive").into_response()
+}
+
+/// AUDIT.md §25 — unauthenticated build identity endpoint. Reports the crate
+/// version and the git commit the binary was built from (never a manual
+/// literal), and is explicitly `no-store`.
+async fn health_smoke() -> Response {
+    let body = format!(
+        r#"{{"status":"ok","version":"{}","git":"{}","protocol":"16.1"}}"#,
+        env!("CARGO_PKG_VERSION"),
+        env!("GATEWAY_GIT_SHA")
+    );
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 /// Directory surfaces degraded when no admin credentials are configured
@@ -1435,6 +1594,17 @@ async fn metrics_handler() -> impl IntoResponse {
         .into_response()
 }
 
+/// `maxSizeUpload` from the JMAP core capability (RFC 8620 §2). The session
+/// may legitimately omit it; `None` means "no declared limit".
+fn jmap_core_upload_limit(
+    capabilities: &std::collections::HashMap<String, serde_json::Value>,
+) -> Option<u64> {
+    capabilities
+        .get("urn:ietf:params:jmap:core")?
+        .get("maxSizeUpload")?
+        .as_u64()
+}
+
 /// Startup warm path for the authentication/session stack (AUDIT.md §18).
 ///
 /// On a cold start the shared JMAP client's session cache is empty, so the
@@ -1462,11 +1632,32 @@ async fn warm_backend_session(state: &Arc<AppState>) {
         .warm_session(&state.cfg.admin_username, &password)
         .await
     {
-        Ok(session) => info!(
-            target: "startup",
-            api_url = %session.api_url,
-            "Warmed JMAP session cache against Stalwart backend"
-        ),
+        Ok(session) => {
+            info!(
+                target: "startup",
+                api_url = %session.api_url,
+                "Warmed JMAP session cache against Stalwart backend"
+            );
+            if let Some(upload_limit) = jmap_core_upload_limit(&session.capabilities) {
+                info!(
+                    target: "startup",
+                    backend_max_size_upload = upload_limit,
+                    max_attachment_bytes = state.cfg.max_attachment_bytes,
+                    derived_body_ceiling = state.cfg.max_body_bytes,
+                    "Effective attachment/body ceilings (AUDIT.MD §18)"
+                );
+                if upload_limit < state.cfg.max_attachment_bytes as u64 {
+                    warn!(
+                        target: "startup",
+                        backend_max_size_upload = upload_limit,
+                        max_attachment_bytes = state.cfg.max_attachment_bytes,
+                        "GATEWAY_MAX_ATTACHMENT_BYTES exceeds Stalwart's maxSizeUpload; \
+                         oversize uploads will be rejected by the backend. Lower the knob \
+                         or raise Stalwart's maxSizeUpload."
+                    );
+                }
+            }
+        }
         Err(e) => warn!(
             target: "startup",
             error = %e,
@@ -2007,6 +2198,117 @@ mod tests {
             text[done..].contains("X-ResponseCode: "),
             "DONE must carry the response code: {text:?}"
         );
+    }
+
+    fn request(uri: &str, soap_action: Option<&str>) -> axum::http::Request<()> {
+        let mut builder = axum::http::Request::builder().uri(uri);
+        if let Some(action) = soap_action {
+            builder = builder.header("soapaction", format!("\"{action}\""));
+        }
+        builder.body(()).unwrap()
+    }
+
+    #[test]
+    fn large_body_budget_selected_for_mime_carrying_commands_only() {
+        let large = |uri: &str, action: Option<&str>| {
+            let req = request(uri, action);
+            wants_large_body_budget(req.uri(), req.headers())
+        };
+        // EAS multiplexes on `Cmd`.
+        assert!(large(
+            "/Microsoft-Server-ActiveSync?Cmd=SendMail&User=a%40example.com",
+            None
+        ));
+        assert!(large("/microsoft-server-activesync/?Cmd=SmartReply", None));
+        assert!(large("/Microsoft-Server-ActiveSync?Cmd=SmartForward", None));
+        assert!(!large("/Microsoft-Server-ActiveSync?Cmd=Sync", None));
+        assert!(!large("/Microsoft-Server-ActiveSync?Cmd=Ping", None));
+        // EWS multiplexes on SOAPAction.
+        assert!(large(
+            "/EWS/Exchange.asmx",
+            Some("http://schemas.microsoft.com/exchange/services/2006/messages/CreateItem")
+        ));
+        assert!(large(
+            "/EWS/Exchange.asmx",
+            Some("http://schemas.microsoft.com/exchange/services/2006/messages/SendItem")
+        ));
+        assert!(!large(
+            "/EWS/Exchange.asmx",
+            Some("http://schemas.microsoft.com/exchange/services/2006/messages/FindItem")
+        ));
+        // An absent SOAPAction is treated as an upload (never cut it short).
+        assert!(large("/EWS/Exchange.asmx", None));
+        // MAPI Execute carries ROP payloads on every request.
+        assert!(large("/mapi/emsmdb", None));
+        // Control-only surfaces stay on the short budget.
+        assert!(!large("/autodiscover/autodiscover.xml", None));
+        assert!(!large("/health/live", None));
+    }
+
+    #[test]
+    fn query_map_parses_eas_parameters() {
+        let map = query_map("Cmd=Sync&User=u%40example.com&DeviceId=A%2Bb+C&Empty=");
+        assert_eq!(map.get("Cmd").map(String::as_str), Some("Sync"));
+        assert_eq!(map.get("User").map(String::as_str), Some("u@example.com"));
+        assert_eq!(map.get("DeviceId").map(String::as_str), Some("A+b C"));
+        assert!(map.contains_key("Empty"));
+        assert!(query_map("").is_empty());
+    }
+
+    #[test]
+    fn jmap_core_upload_limit_reads_the_session_capability() {
+        let caps: std::collections::HashMap<String, serde_json::Value> = serde_json::json!({
+            "urn:ietf:params:jmap:core": { "maxSizeUpload": 50_000_000u64 }
+        })
+        .as_object()
+        .expect("object")
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+        assert_eq!(jmap_core_upload_limit(&caps), Some(50_000_000));
+        assert_eq!(
+            jmap_core_upload_limit(&std::collections::HashMap::new()),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn health_smoke_reports_version_and_git_with_no_store() {
+        let response = health_smoke().await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.contains("no-store")),
+            "AUDIT.md §25: /health/smoke must never be cached"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("smoke body");
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(value["status"], "ok");
+        assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
+        assert!(
+            value["git"].as_str().is_some_and(|sha| !sha.is_empty()),
+            "git sha must be present: {value}"
+        );
+        assert_eq!(value["protocol"], "16.1");
+    }
+
+    #[test]
+    fn redacted_span_omits_query_but_keeps_path() {
+        let uri: http::Uri =
+            "/microsoft-server-activesync?Cmd=Sync&User=secret%40example.com&DeviceId=XYZ"
+                .parse()
+                .expect("uri");
+        let redacted = request_span_target(&uri, false);
+        assert_eq!(redacted, "/microsoft-server-activesync");
+        assert!(!redacted.contains("secret%40example.com"));
+        assert!(!redacted.contains("DeviceId"));
+        // The operator opt-out keeps the full URI for protocol debugging.
+        assert!(request_span_target(&uri, true).contains("User=secret%40example.com"));
     }
 }
 

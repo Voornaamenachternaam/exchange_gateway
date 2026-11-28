@@ -17,9 +17,13 @@ This guide configures Cloudflare Tunnel to expose the Exchange Gateway container
 > A/AAAA records) - only the `calendar.` and `autodiscover.` routes to
 > port 8134 are needed.
 
-**Two deployment options are supported:**
-1. **Token-based (recommended)**: Use `--token <TUNNEL_TOKEN>` in systemd service - no config file needed
-2. **Config-file based**: Use `--config /path/to/config.yml` with `cloudflared/config.yml` from this repository
+**Deployment model (this use-case): dashboard-managed tunnel.** The tunnel,
+its public hostnames and their DNS records are configured in the Cloudflare
+Zero Trust dashboard, and the connector runs with `--token <TUNNEL_TOKEN>`.
+In this model `cloudflared/config.yml` from this repository is an OPTIONAL
+reference only: it is **ignored** by a token-managed connector. There is no
+repository-supplied config file to deploy, and no root-domain route is ever
+created (the root already has A/AAAA records).
 
 ---
 
@@ -179,18 +183,22 @@ Autodiscover's IMAP/SMTP `<Protocol>` blocks advertise `GATEWAY_MAIL_HOST`
 Set it to the **publicly resolvable MX host** (`mail.example.com` =
 placeholder for your real MX hostname, matching your MX record) — never the internal Docker service name
 (`stalwart`), which IMAP/SMTP-capable clients cannot resolve. The backend
-plumbing variables `GATEWAY_SMTP_HOST`/`GATEWAY_IMAP_HOST` stay on the
+plumbing variables `GATEWAY_SMTP_HOST`/`GATEWAY_SMTP_TLS_SERVER_NAME` stay on the
 internal service name and are never advertised.
 
 ---
 
 ## Step 3: Create DNS Records
 
-Create one **CNAME** per public hostname from Step 2 (exactly two -
-there is no root-domain record), all pointing at the same tunnel target
-(`<tunnel-id>.cfargotunnel.com`, shown in the tunnel settings). With the
-placeholders as shipped (`GATEWAY_MAIL_DOMAIN=example.com`,
-`GATEWAY_HOST=calendar.example.com`):
+A tunnel only routes hostnames that **exist in DNS**. Adding a public
+hostname in the dashboard normally creates the matching DNS record for you;
+if the record already exists (or was created manually), verify it is
+**Proxied**. `calendar.<domain>` (`GATEWAY_HOST`) must resolve, and
+`autodiscover.<domain>` must have its own **proxied A/AAAA** (or proxied
+CNAME to `<tunnel-id>.cfargotunnel.com`) record — without it Android's first
+Autodiscover probe never reaches the tunnel even though the hostname is
+configured. With the placeholders as shipped
+(`GATEWAY_MAIL_DOMAIN=example.com`, `GATEWAY_HOST=calendar.example.com`):
 
 | Type  | Name                        | Target                              | Proxy status              |
 |-------|-----------------------------|-------------------------------------|---------------------------|
@@ -239,7 +247,7 @@ curl --fail-with-body -sS https://calendar.example.com/health
 
 ## Step 4: Deploy cloudflared
 
-### Option A: Token-Based Deployment (Recommended)
+### Token-managed deployment (the deployment model used here)
 
 Create the systemd service file:
 
@@ -275,9 +283,12 @@ sudo systemctl start cloudflared
 sudo systemctl status cloudflared
 ```
 
-### Option B: Config-File Based Deployment
+### Optional reference: locally-managed tunnel (not used here)
 
-If you prefer using a config file instead of tokens:
+Only for a tunnel you create and run yourself with `--config`. A
+token-managed connector **ignores** this file, and the dashboard's Public
+Hostname entries remain authoritative. Do not follow this section for the
+target deployment; it is kept so the ingress shape is documented.
 
 1. Prepare the cloudflared config directory:
 ```bash
@@ -469,7 +480,12 @@ curl -v https://calendar.example.com/autodiscover/autodiscover.xml
 | `GATEWAY_MAIL_DOMAIN` | Mail domain (domain part of users' addresses) | Yes | - |
 | `GATEWAY_MAIL_HOST` | Publicly resolvable MX hostname advertised in Autodiscover's IMAP/SMTP blocks | Yes | - |
 | `GATEWAY_DATABASE_PATH` | SQLite path | No | `/var/lib/exchange-gateway/gateway.db` |
-| `GATEWAY_MAX_ATTACHMENT_BYTES` | Max attachment size (bytes) | No | `26214400` (25 MiB) |
+| `GATEWAY_MAX_ATTACHMENT_BYTES` | Max attachment size (bytes). **Single source of truth**: every request-body ceiling is derived from it (`×4/3` base64 + 1 MiB envelope) | No | `26214400` (25 MiB) |
+| `GATEWAY_BODY_TIMEOUT_SECS` | Total body-read budget for control commands (seconds) | No | `60` |
+| `GATEWAY_BODY_TIMEOUT_LARGE_SECS` | Total body-read budget for MIME-carrying commands (SendMail/SmartReply/SmartForward, CreateItem/SendItem/UpdateItem, MAPI Execute) | No | `300` |
+| `GATEWAY_REQUIRE_HTTPS_HEADER` | Reject requests whose trusted-proxy scheme header is not `https` | No | `true` |
+| `GATEWAY_TRUSTED_PROXY_HEADER` | Header carrying the client-visible scheme | No | `X-Forwarded-Proto` |
+| `GATEWAY_LOG_REDACT_QUERY` | Omit EAS `User=`/`DeviceId=` query strings from request spans | No | `true` |
 | `GATEWAY_ROOM_BOOKING_ENABLED` | Enable room booking | No | `true` |
 | `GATEWAY_EMAIL_ENABLED` | Enable the email surfaces (requires `GATEWAY_JMAP_BASE`) | No | `true` |
 | `GATEWAY_JMAP_MAX_CONCURRENT_REQUESTS` | In-flight JMAP request cap per client; requests queue locally instead of tripping Stalwart's `maxConcurrentRequests` | No | `4` |
@@ -482,8 +498,6 @@ curl -v https://calendar.example.com/autodiscover/autodiscover.xml
 | `GATEWAY_SMTP_HOST` | SMTP host the gateway relays through (bridge service name, e.g. `stalwart`) | No | - |
 | `GATEWAY_SMTP_PORT` | SMTP port (`465` implicit TLS, `587` STARTTLS) | No | `465` |
 | `GATEWAY_SMTP_TLS_SERVER_NAME` | Certificate name verified for the SMTP relay; defaults to `GATEWAY_MAIL_HOST` (Stalwart's ACME cert names the public MX host, never the container name) | No | `GATEWAY_MAIL_HOST` |
-| `GATEWAY_IMAP_HOST` | IMAP host advertised to clients (not used by the gateway itself) | No | - |
-| `GATEWAY_IMAP_PORT` | IMAP port advertised to clients | No | `993` |
 | `GATEWAY_PREFER_JMAP_CALENDAR` | JMAP-first calendar reads/writes/free-busy (CalDAV fallback) | No | `true` |
 | `GATEWAY_PREFER_JMAP_CONTACTS` | JMAP-first contacts (CardDAV fallback) | No | `true` |
 | `GATEWAY_PREFER_CALDAV_FREEBUSY` | Force CalDAV for free/busy | No | `false` |
@@ -504,6 +518,7 @@ curl -v https://calendar.example.com/autodiscover/autodiscover.xml
 | `GATEWAY_MAPI_PENDING_PERIOD_MS` | `X-PendingPeriod` keep-alive spacing for NotificationWait (ms) | No | `15000` |
 | `GATEWAY_MAPI_CONTENTS_PAGE_SIZE` | MAPI contents-table page size | No | `256` |
 | `GATEWAY_MAPI_MAX_CONTENTS_ROWS` | MAPI contents-table row ceiling | No | `10000` |
+| `GATEWAY_MAPI_MAX_BODY_BYTES` | MAPI/HTTP request-body ceiling (bytes, max `94371840` = 90 MiB; Cloudflare rejects bodies above 100 MB) | No | `94371840` |
 | `GATEWAY_SMIME_CERT_STORE_DIR` | Directory of GAL S/MIME certificates imported at startup | No | - |
 | `GATEWAY_SERVER_VERSION` | Build string advertised in EAS/EWS responses | No | `15.2.2562.45` |
 | `GATEWAY_SERVER_EXCHANGE_VERSION` | Exchange version label advertised to clients | No | `Exchange2016` |
@@ -651,9 +666,12 @@ nslookup calendar.example.com
 
 ---
 
-## Cloudflare Tunnel Ingress Configuration Reference
+## Optional Cloudflare Tunnel Ingress Reference (locally-managed tunnels only)
 
-The `cloudflared/config.yml` file provides a template for ingress rules. Key configuration options:
+`cloudflared/config.yml` is a template for a **locally-managed** tunnel run
+with `--config`. It is **ignored** when cloudflared runs with `--token`, which
+is the deployment model here; the dashboard's Public Hostname table is then
+the single source of truth. The template's fields:
 
 | Field | Description |
 |-------|-------------|

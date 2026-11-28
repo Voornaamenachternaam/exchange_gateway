@@ -459,3 +459,69 @@ async fn eas_composemail_namespaced_sendmail_reaches_submission_over_http() {
         response.xml
     );
 }
+
+#[tokio::test]
+async fn eas_path_is_case_insensitive_and_trailing_slash_tolerant() {
+    // AUDIT.md §20: IIS matches the EAS path case-insensitively and accepts a
+    // trailing slash. Both spellings must reach the EAS handler (OPTIONS needs
+    // no credentials and returns the Allow header set).
+    let gw = WireGateway::spawn().await;
+    for path in [
+        "/microsoft-server-activesync/",
+        "/MICROSOFT-SERVER-ACTIVESYNC",
+        "/Microsoft-Server-ActiveSync/",
+    ] {
+        let response = gw
+            .client
+            .request(reqwest::Method::OPTIONS, format!("{}{path}", gw.base))
+            .send()
+            .await
+            .expect("request");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{path} must be dispatched to EAS"
+        );
+        assert!(
+            response.headers().contains_key("ms-asprotocolversions"),
+            "{path} must answer the EAS OPTIONS handshake"
+        );
+    }
+    // A different resource stays a 404 through the fallback.
+    let response = gw
+        .client
+        .request(
+            reqwest::Method::OPTIONS,
+            format!("{}/Not-The-Eas-Path", gw.base),
+        )
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn health_smoke_reports_build_identity_and_no_store() {
+    // AUDIT.md §25: unauthenticated build identity, never cached.
+    let gw = WireGateway::spawn().await;
+    let response = gw
+        .client
+        .get(format!("{}/health/smoke", gw.base))
+        .send()
+        .await
+        .expect("smoke request");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("no-store")),
+        "AUDIT.md §25: /health/smoke must never be cached"
+    );
+    let body: Value = response.json().await.expect("json body");
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+    assert!(body["git"].as_str().is_some_and(|sha| !sha.is_empty()));
+    assert_eq!(body["protocol"], "16.1");
+}

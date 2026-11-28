@@ -13,7 +13,30 @@ use unicode_normalization::UnicodeNormalization;
 /// empty or unparseable `cf-visitor` value with no usable `x-forwarded-proto`
 /// is rejected — a malformed visitor scheme is treated as an explicit
 /// cleartext indication, not as HTTPS.
-pub(crate) fn forwarded_https_enforced(headers: &HeaderMap) -> bool {
+/// AUDIT.md §15 — configurable form of the scheme gate.
+///
+/// `enforce = false` accepts every scheme (for deployments without a
+/// TLS-terminating proxy). A custom `header_name` other than the default
+/// `X-Forwarded-Proto` is consulted alone; when it is absent the request is
+/// accepted, exactly like the default header's absent case.
+pub(crate) fn forwarded_https_enforced_with(
+    headers: &HeaderMap,
+    enforce: bool,
+    header_name: &str,
+) -> bool {
+    if !enforce {
+        return true;
+    }
+    if !header_name.eq_ignore_ascii_case("x-forwarded-proto") {
+        return match headers
+            .get(header_name)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim().to_ascii_lowercase())
+        {
+            Some(proto) => proto == "https",
+            None => true,
+        };
+    }
     if let Some(proto) = headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())

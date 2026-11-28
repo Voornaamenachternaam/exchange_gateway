@@ -303,7 +303,19 @@ pub fn render_jmap_email_as_ews_message(
     server_id: &str,
     change_key: &str,
 ) -> String {
-    render_jmap_email_as_ews_message_inner(email, server_id, change_key, None)
+    render_jmap_email_as_ews_message_inner(email, server_id, change_key, None, None)
+}
+
+/// Render the EWS Message with the raw RFC 5322 message inline as
+/// `<t:MimeContent>` ([MS-OXWSMSG] §2.2.4.1, `IncludeMimeContent`). Used by
+/// GetItem when the client asks for the pristine MIME source.
+pub fn render_jmap_email_as_ews_message_with_mime(
+    email: &JmapEmail,
+    server_id: &str,
+    change_key: &str,
+    mime_content: Option<&[u8]>,
+) -> String {
+    render_jmap_email_as_ews_message_inner(email, server_id, change_key, mime_content, None)
 }
 
 /// Render the same EWS Message but inline the supplied attachment *content*
@@ -316,13 +328,20 @@ pub fn render_jmap_email_as_ews_message_with_attachments(
     change_key: &str,
     attachment_blobs: &HashMap<String, Vec<u8>>,
 ) -> String {
-    render_jmap_email_as_ews_message_inner(email, server_id, change_key, Some(attachment_blobs))
+    render_jmap_email_as_ews_message_inner(
+        email,
+        server_id,
+        change_key,
+        None,
+        Some(attachment_blobs),
+    )
 }
 
 fn render_jmap_email_as_ews_message_inner(
     email: &JmapEmail,
     server_id: &str,
     change_key: &str,
+    mime_content: Option<&[u8]>,
     attachment_blobs: Option<&HashMap<String, Vec<u8>>>,
 ) -> String {
     let subject = sanitize_for_xml(email.subject.as_deref().unwrap_or("(No Subject)"));
@@ -398,6 +417,15 @@ fn render_jmap_email_as_ews_message_inner(
     // Body of the message — must be wrapped after the BccRecipients to satisfy
     // the MS-OXWSMSG MessageType element ordering.
     let attachments_xml = render_ews_attachments_xml(email, attachment_blobs);
+    let mime_content_xml = mime_content
+        .map(|bytes| {
+            use base64::Engine;
+            format!(
+                r#"<t:MimeContent CharacterSet="UTF-8">{}</t:MimeContent>"#,
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            )
+        })
+        .unwrap_or_default();
     let internet_headers_xml = render_ews_internet_headers_xml(email);
 
     let size_xml = email
@@ -449,7 +477,8 @@ fn render_jmap_email_as_ews_message_inner(
         .unwrap_or_default();
 
     format!(
-        r#"<t:Message><t:ItemId Id="{server_id}" ChangeKey="{change_key}" />{convo_id_xml}<t:Subject>{subject}</t:Subject><t:Sender><t:Mailbox><t:Name>{sender_name}</t:Name><t:EmailAddress>{sender_email}</t:EmailAddress></t:Mailbox></t:Sender><t:ToRecipients>{to_xml}</t:ToRecipients><t:CcRecipients>{cc_xml}</t:CcRecipients><t:BccRecipients>{bcc_xml}</t:BccRecipients>{size_xml}<t:DateTimeReceived>{received_at}</t:DateTimeReceived><t:DateTimeSent>{sent_at}</t:DateTimeSent><t:Importance>{importance}</t:Importance><t:IsRead>{is_read}</t:IsRead><t:IsDraft>{is_draft}</t:IsDraft><t:HasAttachments>{has_attachment}</t:HasAttachments><t:Preview>{body_preview}</t:Preview>{message_id_xml}{in_reply_to_xml}{references_xml}<t:Body BodyType="{body_type}">{body_text}</t:Body>{attachments_xml}{internet_headers_xml}</t:Message>"#,
+        r#"<t:Message>{mime_content_xml}<t:ItemId Id="{server_id}" ChangeKey="{change_key}" />{convo_id_xml}<t:Subject>{subject}</t:Subject><t:Sender><t:Mailbox><t:Name>{sender_name}</t:Name><t:EmailAddress>{sender_email}</t:EmailAddress></t:Mailbox></t:Sender><t:ToRecipients>{to_xml}</t:ToRecipients><t:CcRecipients>{cc_xml}</t:CcRecipients><t:BccRecipients>{bcc_xml}</t:BccRecipients>{size_xml}<t:DateTimeReceived>{received_at}</t:DateTimeReceived><t:DateTimeSent>{sent_at}</t:DateTimeSent><t:Importance>{importance}</t:Importance><t:IsRead>{is_read}</t:IsRead><t:IsDraft>{is_draft}</t:IsDraft><t:HasAttachments>{has_attachment}</t:HasAttachments><t:Preview>{body_preview}</t:Preview>{message_id_xml}{in_reply_to_xml}{references_xml}<t:Body BodyType="{body_type}">{body_text}</t:Body>{attachments_xml}{internet_headers_xml}</t:Message>"#,
+        mime_content_xml = mime_content_xml,
         convo_id_xml = convo_id_xml,
         size_xml = size_xml,
         server_id = xml_escape(server_id),
@@ -3602,6 +3631,31 @@ mod tests {
         assert!(xml.contains("ck456"));
         assert!(xml.contains("Hello"));
         assert!(xml.contains("<t:Message>"));
+    }
+
+    #[test]
+    fn render_ews_message_places_base64_mime_content_before_item_id() {
+        let email = JmapEmail {
+            subject: Some("With MIME".to_string()),
+            ..Default::default()
+        };
+        let raw = b"From: a@example.com\r\nSubject: With MIME\r\n\r\nBody\r\n";
+        let xml = render_jmap_email_as_ews_message_with_mime(&email, "em-1", "ck-1", Some(raw));
+        let mime_start = xml.find("<t:MimeContent").expect("MimeContent element");
+        let item_id = xml.find("<t:ItemId").expect("ItemId element");
+        assert!(
+            mime_start < item_id,
+            "MimeContent must precede ItemId in MessageType: {xml}"
+        );
+        let encoded = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(raw)
+        };
+        assert!(xml.contains(&encoded));
+
+        // Without MIME content the element is absent.
+        let plain = render_jmap_email_as_ews_message(&email, "em-1", "ck-1");
+        assert!(!plain.contains("MimeContent"));
     }
 
     #[test]
