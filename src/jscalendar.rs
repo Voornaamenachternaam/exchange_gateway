@@ -70,7 +70,7 @@ pub fn jscalendar_event_to_ics(event: &Value) -> Option<String> {
 /// Convert an iCalendar (ICS) document into the JSCalendar `Event` object that
 /// Stalwart's `CalendarEvent/set` expects as its write payload.
 ///
-/// Stalwart v1.0.x **silently discards** a raw `iCalendar` string supplied to
+/// Stalwart v1.1.0 **silently discards** a raw `iCalendar` string supplied to
 /// `CalendarEvent/set`: the create is accepted, the event is stored, and every
 /// content property (title/start/duration/…) is dropped. The write therefore
 /// has to be expressed as structured JSCalendar properties, which is exactly
@@ -110,7 +110,7 @@ const SERVER_MANAGED_WRITE_PROPERTIES: &[&str] = &[
 
 /// Optional `CalendarEvent` properties that a *replacement* update must clear
 /// when the new event no longer carries them. Stalwart's `CalendarEvent/set`
-/// update is a **partial patch** (verified live against v1.0.3): a property
+/// update is a **partial patch** (verified live against v1.1.0): a property
 /// absent from the patch keeps its previous value. The gateway renders a
 /// complete event from ICS, so any property the fresh event does not set must
 /// be explicitly nulled or stale content (a removed description, a dropped

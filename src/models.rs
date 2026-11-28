@@ -124,7 +124,9 @@ impl AppState {
                 negative_ttl,
                 max_entries,
             ) {
-                Ok(c) => Some(Arc::new(c)),
+                Ok(c) => Some(Arc::new(
+                    c.with_concurrency_limit(cfg.jmap_max_concurrent_requests),
+                )),
                 Err(e) => {
                     tracing::warn!(
                         target: "models",
@@ -184,14 +186,12 @@ impl AppState {
             None
         };
 
-        let oof_manager = if !cfg.jmap_base.is_empty()
-            && !cfg.admin_username.is_empty()
-            && !cfg.admin_password.is_empty()
-        {
+        // OOF runs on the user's own JMAP `VacationResponse` with that user's
+        // credentials, so it needs only the JMAP endpoint — never the admin
+        // account (AUDIT.md §3).
+        let oof_manager = if !cfg.jmap_base.is_empty() {
             Some(oof::create_oof_manager(
                 Some(&cfg.jmap_base),
-                Some(&cfg.admin_username),
-                Some(&cfg.admin_password),
                 &cfg.mail_domain,
             ))
         } else {
@@ -228,7 +228,31 @@ impl AppState {
         );
 
         let smtp_client = if cfg.email_enabled && !cfg.smtp_host.is_empty() {
-            Some(Arc::new(SmtpClient::new(&cfg.smtp_host, cfg.smtp_port)))
+            // The TCP target stays the bridge host, but TLS verifies against
+            // the public MX name so Stalwart's ACME certificate matches
+            // (AUDIT.md §2). An explicit override wins over `mail_host`.
+            let tls_name = if !cfg.smtp_tls_server_name.trim().is_empty() {
+                cfg.smtp_tls_server_name.as_str()
+            } else {
+                cfg.mail_host.as_str()
+            };
+            // A bridge/container name cannot appear on a public certificate, so
+            // verifying against it fails the handshake on every send. Name the
+            // exact risk at startup rather than at the first attachment
+            // (AUDIT.md §2).
+            if !tls_name.contains('.') || tls_name == cfg.smtp_host {
+                tracing::warn!(
+                    target: "models",
+                    smtp_host = %cfg.smtp_host,
+                    tls_name = %tls_name,
+                    "SMTP TLS verification name is not a dotted public hostname; set GATEWAY_SMTP_TLS_SERVER_NAME (or GATEWAY_MAIL_HOST) to the certificate's name or attachment/S-MIME sends will fail the TLS handshake"
+                );
+            }
+            Some(Arc::new(SmtpClient::new(
+                &cfg.smtp_host,
+                cfg.smtp_port,
+                Some(tls_name),
+            )))
         } else {
             None
         };

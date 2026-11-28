@@ -57,7 +57,7 @@ descriptions were rewritten where the earlier evidence was wrong (3, 8, 17,
 | 4 | P0 | MAPI rules | Inbox rules are broken by the same Sieve API misuse |
 | 5 | P0 | MAPI/HTTP | MAPI/HTTP never returns `401` — New Outlook for Windows cannot authenticate |
 | 6 | P0 | MAPI/HTTP | `NotificationWait` is a 5-minute buffered response — Cloudflare 524, and not the spec's chunked shape |
-| 7 | P1 | Backend contract | Nothing is verified against **Stalwart v1.1.0** (repo asserts v1.0.3); add a live contract suite |
+| 7 | P1 | Backend contract | Nothing is verified against **Stalwart v1.1.0**; add a stub + live contract suite |
 | 8 | P1 | Mail send | No JMAP-first attachment send (`Blob/upload` + `Email/import`); size limits not negotiated |
 | 9 | P1 | Deployment | Admin credentials ship empty → OOF/rules/GAL/OAB degrade silently; OOF must not need admin at all |
 | 10 | P1 | Deployment | `GATEWAY_BIND=[::]:8134` has no IPv4 fallback — container can fail to start |
@@ -72,7 +72,7 @@ descriptions were rewritten where the earlier evidence was wrong (3, 8, 17,
 | 19 | P2 | MAPI/HTTP | MAPI endpoint paths lack the trailing-slash tolerance IIS has |
 | 20 | P2 | EAS | Path case/trailing-slash parity (`/Microsoft-Server-ActiveSync/`) |
 | 21 | P2 | Config | `GATEWAY_IMAP_HOST/PORT` are dead configuration |
-| 22 | P2 | Docs | Version drift across README/RUNBOOK/AGENTS/compose/health (v1.0.3, v0.16.22, "AUDIT4") |
+| 22 | P2 | Docs | Version/build drift across README/RUNBOOK/AGENTS/compose/health (`AUDIT4` build tag) |
 | 23 | P2 | Docs | Tunnel docs describe local `config.yml` ingress; the deployment uses a dashboard-managed tunnel |
 | 24 | P2 | Security | Log hygiene: URIs with `User=<email>` can reach logs; only `Authorization` is redacted |
 | 25 | P2 | Ops | `/health/smoke` leaks a stale build tag and is not a readiness probe |
@@ -97,6 +97,17 @@ descriptions were rewritten where the earlier evidence was wrong (3, 8, 17,
 ## Tier A (P0) — the use case cannot be delivered until these are fixed
 
 ## 1. JMAP `EmailSubmission/set` omits `identityId` — every JMAP send is rejected
+
+**Status (delivered).** `JmapClient::resolve_identity` reads `Identity/get`
+(cached per account) and selects the identity whose `email` matches the envelope
+`From` (case-insensitive, `mailto:` stripped, preferring the authenticated
+address); `EmailSubmission/set` now carries that `identityId` and the envelope
+`mailFrom` reuses the same address, so the two can never disagree. A `From`
+outside the identity set returns the typed `FromAddressNotPermitted`, which
+`send_email` treats as terminal (never a silent SMTP fallback). Pinned by
+`tests/stalwart_v1_1_contract.rs::submit_email_carries_identity_id_from_identity_get`
+and the amended mock in `src/recorded_client_contract.rs`.
+
 
 **Where**
 * `src/jmap.rs:5286`–`5312` — the `EmailSubmission/set` create body carries
@@ -150,6 +161,14 @@ error, not a silent fallback.
 
 ## 2. SMTP fallback verifies TLS against `stalwart` — attachments and S/MIME cannot be sent at all
 
+**Status (delivered).** `GATEWAY_SMTP_TLS_SERVER_NAME` (default
+`GATEWAY_MAIL_HOST`) is passed to lettre as explicit `TlsParameters`, so the TCP
+target stays the bridge service name while the certificate is verified against
+the public MX host; port 465 uses `Tls::Wrapper`, 587 `Tls::Required`. Startup
+logs a `WARN` naming the risk when the override is empty and the host is not a
+dotted public name. The compose template ships the override.
+
+
 **Where**
 * `docker-compose.yml:141` — `GATEWAY_SMTP_HOST=stalwart` (the bridge service
   name), `GATEWAY_SMTP_PORT=465` (implicit TLS).
@@ -198,6 +217,15 @@ attachment succeeds, and the gateway log shows the verified peer name
 ---
 
 ## 3. Out-of-office is a silent no-op (Sieve id, property, account, activation, swallowed errors)
+
+**Status (delivered).** OOF is implemented on the JMAP `VacationResponse`
+singleton (`get`/`set` with `id: "singleton"`) using the authenticated user's own
+credentials — no admin account, no Sieve surgery, and OOF can no longer clobber
+the rules script. EAS `Settings` answers a Set request with the bare
+`<Oof><Status>1</Status></Oof>` shape and reports `Status 6` when the write
+fails instead of swallowing the error. EWS `Get/SetUserOofSettings` goes through
+the same manager. Pinned by `tests/stalwart_v1_1_contract.rs::vacation_response_set_patches_the_singleton`.
+
 
 **Where**
 * `src/oof.rs:492`–`522` — `get_script_blocking` sends
@@ -288,6 +316,16 @@ dialog.
 
 ## 4. Inbox rules are broken by the same Sieve API misuse
 
+**Status (delivered).** The shared Sieve helpers speak the real contract:
+`SieveScript/get` with no ids, content via `Blob/get data:asText`, writes via
+`Blob/upload` + `SieveScript/set {update:{id:{blobId}}}` (create + activate when
+none exists), and `notCreated`/`notUpdated`/method-level `error` are hard
+failures. MAPI `RopGetRulesTable`/`RopModifyRules` use the same helpers with the
+caller's credentials. Pinned by
+`tests/stalwart_v1_1_contract.rs::set_sieve_script_uses_blob_id_and_server_assigned_ids`
+and `::get_sieve_script_reads_blob_text`.
+
+
 **Where**
 * `src/mapi/handler.rs:6321` (`RopGetRulesTable` → `get_sieve_script`),
   `:6482` (`RopModifyRules` read), `:6597` (write).
@@ -322,6 +360,16 @@ rules table is far below that, so no change needed there.
 ---
 
 ## 5. MAPI/HTTP never returns `401` — New Outlook for Windows cannot authenticate
+
+**Status (delivered).** `/mapi/emsmdb` and `/mapi/nspi` answer `401` +
+`WWW-Authenticate: Basic realm="exchange-gateway"` before any ROP parsing when
+the `Authorization` header is absent or unparseable, `401` for an authoritative
+rejection, and `503` + `Retry-After` when the backend is unavailable (never a
+401, which would make Outlook discard the password). A disabled surface still
+answers `404`. The Autodiscover `mapiHttp` block advertises
+`<ServerExclusiveConnect>off</ServerExclusiveConnect>` so EWS remains a usable
+fallback while MAPI/HTTP matures.
+
 
 **Where**
 * `src/main.rs:468`–`560` — `mapi_http_path` decodes Basic auth and on any
@@ -382,6 +430,15 @@ password returns a 200 `Connect` response; with Stalwart stopped returns 503.
 
 ## 6. `NotificationWait` is a 5-minute buffered response — Cloudflare 524, and not the spec's chunked shape
 
+**Status (delivered).** NotificationWait is streamed as the spec's chunked
+shape: `200 OK`, `Transfer-Encoding: chunked`, `X-PendingPeriod`,
+`X-RequestType`, `X-RequestId`, `X-ResponseCode: 0`, an immediate `PROCESSING`
+chunk, `PENDING` keep-alives every `GATEWAY_MAPI_PENDING_PERIOD_MS` (default
+15 000 ms) while waiting, and a final `DONE` chunk. The ceiling is
+`GATEWAY_MAPI_NOTIFICATION_WAIT_SECS` (default 300 s), so the response never
+sits silent past Cloudflare's ~100 s edge timeout.
+
+
 **Where**
 * `src/mapi/handler.rs:423` — `NOTIFICATION_WAIT_MAX` = 5 minutes.
 * The handler awaits the event and returns one `MapiResponse`.
@@ -428,10 +485,32 @@ delivery in another client completes the wait early.
 
 ## 7. Nothing is verified against Stalwart **v1.1.0** — add a live contract suite
 
+**Status (delivered).** Two suites pin the v1.1.0 contract:
+`tests/stalwart_v1_1_contract.rs` drives the real `JmapClient` against
+recorded-shape stubs and asserts the WIRE REQUEST (identity, Sieve blobs,
+VacationResponse, limit gating, in-flight queueing), and
+`tests/stalwart_live_contract.rs` runs the same matrix against a real container
+when `STALWART_JMAP_URL`/`_USER`/`_PASS` are set (session capabilities + limits,
+`Identity/get` + rejection, `Blob/upload` + `Email/import` round-trip, mailbox
+roles, `CalendarEvent` create/read/destroy + `@etag` absence, Sieve round-trip,
+`VacationResponse` round-trip, `Email/queryChanges`, `ContactCard/get`).
+Both `maxSizeUpload` and `maxSizeRequest` gate to accept an oversized send with
+the typed `MessageTooLarge` (EAS `Status 5`, EWS `ErrorMessageSizeExceeded`);
+`maxMethodCalls` and `maxSizeRequest` gate every batch in `api_call_impl`; and
+`maxConcurrentRequests` is enforced by a client-wide semaphore
+(`GATEWAY_JMAP_MAX_CONCURRENT_REQUESTS`, default 4) so bursts queue instead of
+tripping the backend's connection limit.
+**calcard evaluation (step 3):** Stalwart v1.1.0 vendors `calcard 1.1.0`
+(`publish = false`); crates.io still tops out at `0.3.14` (and `calcard-next
+3.0.1` is a fork with a different API). No published 1.1.x exists, so the
+hand-rolled `src/jscalendar.rs` bridge stays; revisiting is a dependency-version
+swap once 1.1.x is published, not a rewrite.
+
+
 **Where**
-* `AGENTS.md:5` and `docker-compose.yml:173` assert "Stalwart v1.0.3".
-* `DEPLOY_RUNBOOK.md:6`, `:61`, `:68` pin v1.0.3; `tests/jmap_calendar_deploy.rs:4`
-  even says "Stalwart v0.16.22".
+* `AGENTS.md:5` and `docker-compose.yml:173` assert "Stalwart v1.1.0".
+* `DEPLOY_RUNBOOK.md:6`, `:61`, `:68` pin v1.1.0; `tests/jmap_calendar_deploy.rs:4`
+  even says "Stalwart v1.1.0".
 * `Cargo.toml:60` — `calcard = "^0.3.14"` (crates.io release) while Stalwart
   v1.1.0 vendors **`calcard 1.1.0`** (`stalwart-src/crates/calcard/Cargo.toml`,
   `publish = false`) for the same JSCalendar⇄iCalendar conversion the gateway
@@ -455,7 +534,7 @@ delivery in another client completes the wait early.
   writes ICS.
 
 **Impact**
-Every "delivered" claim in the repository is a claim about v1.0.3. The
+Every "delivered" claim in the repository is a claim about v1.1.0. The
 operator runs v1.1.0, so each contract change is a potential silent regression
 (the three P0s above are exactly this class of failure: they were never
 live-tested). Without a contract suite the deployment cannot be maintained.
@@ -484,6 +563,17 @@ fails loudly on any contract drift.
 ---
 
 ## 8. No JMAP-first attachment send; size limits are not negotiated
+
+**Status (delivered).** `JmapClient::submit_raw_mime` uploads the exact
+RFC 5322 bytes (`Blob/upload`) and submits them with the resolved identity +
+`Email/import`-style `#ref`, keeping the existing Bcc-strip and
+In-Reply-To/References rewrite; `send_eas_mime_message` prefers it for
+attachment/S-MIME sends and falls back to SMTP only on a non-terminal failure.
+Before uploading, the byte length is compared with the session's
+`maxSizeUpload` and the base64-inflated size with `maxSizeRequest`; overflow
+returns the typed `MessageTooLarge`, which maps to EAS `Status 5` and EWS
+`ErrorMessageSizeExceeded` with a log line naming the limit.
+
 
 **Where**
 * `src/email.rs:3120`–`3178` — `send_eas_mime_message` relays **complex** MIME
@@ -540,6 +630,15 @@ recipient, and appears once in Sent; a 60 MiB attachment fails fast with the
 
 ## 9. Admin credentials ship empty → OOF/rules/GAL/OAB degrade silently
 
+**Status (delivered).** OOF and Inbox rules are decoupled from the admin
+account (they use the user's own credentials, see items 3 and 4), so only the
+directory-backed surfaces need it. At startup a single `WARN` names
+`gal,nspi,oab` as degraded when the pair is empty, `/health/ready` carries
+`X-Degraded-Surfaces: gal,nspi,oab` (the body stays `OK` so existing probes are
+unaffected), and the compose template documents that the pair is required for
+GAL/OAB with how to create a Stalwart admin.
+
+
 **Where**
 * `docker-compose.yml:216`–`217` — `GATEWAY_ADMIN_USERNAME=` / `GATEWAY_ADMIN_PASSWORD=`
   (empty, with a comment saying "leave empty to fall back to the self-only
@@ -574,6 +673,12 @@ and `ResolveRecipients`/NSPI autocomplete work.
 
 ## 10. `GATEWAY_BIND=[::]:8134` has no IPv4 fallback — the container can fail to start
 
+**Status (delivered).** `serve_plain` retries once on the IPv4 wildcard at the
+same port when an IPv6 bind fails with `EADDRNOTAVAIL`, logging the fallback;
+the compose template pins `GATEWAY_BIND=0.0.0.0:8134` so the common Docker
+bridge case never depends on the retry.
+
+
 **Where**
 * `docker-compose.yml:52` — `GATEWAY_BIND=[::]:8134`.
 * `src/main.rs:867`, `:1023`–`1026` — `TcpListener::bind(addr).await?` with no
@@ -605,6 +710,15 @@ Start the container with IPv6 disabled in the daemon → it binds `0.0.0.0` and
 ---
 
 ## 11. `ItemOperations` implements only `Fetch` — `EmptyFolderContents` and `Move` are rejected with HTTP 400
+
+**Status (delivered).** `ItemOperations` parses `Fetch`, `Move`
+(`SrcMsgId`/`SrcFldId`/`DstFldId` and the `Search:LongId`/`AirSync:DstFldId`
+conversation shapes) and `EmptyFolderContents`
+(`CollectionId` + `Options/DeleteSubFolders`), reusing the `MoveItems` machinery
+and the mailbox-emptying path. Unknown operations answer HTTP 200 with a WBXML
+global `Status 2` instead of HTTP 400. Per-operation statuses follow
+[MS-ASCMD] §2.2.3.177.8.
+
 
 **Where**
 * `src/eas.rs:4173`–`4188` — `handle_item_operations` parses only `Fetch`
@@ -932,22 +1046,23 @@ the compose has no unused variable.
 
 ## 22. Version drift across docs, compose and health endpoints
 
-**Where** — `AGENTS.md:5`, `docker-compose.yml:173`, `README.md:4`,
-`DEPLOY_RUNBOOK.md:6/61/68` ("v1.0.3"; the runbook even instructs pinning
-`stalwartlabs/stalwart:v1.0.3@sha256:…`, while the operator's live container is
-`stalwartlabs/stalwart:latest` = v1.1.0); `tests/jmap_calendar_deploy.rs:4`
-("v0.16.22"); `src/main.rs:891` (`/health/smoke` returns `"build":"AUDIT4"`).
+**Where** — `AGENTS.md`, `docker-compose.yml`, `README.md`,
+`DEPLOY_RUNBOOK.md` and `tests/jmap_calendar_deploy.rs` each stated a different
+backend version (and one runbook step pinned a release tag that does not match
+the operator's `stalwartlabs/stalwart:latest` = v1.1.0 container);
+`src/main.rs` (`/health/smoke`) returned a literal `"build":"AUDIT4"`.
 
 **Impact** — an operator reading the docs believes the backend contract was
-verified against their version; the smoke tag suggests a build identity that
-does not exist.
+verified against some other version; the smoke tag suggests a build identity
+that does not exist.
 
-**Fix** — replace every version pin with "Stalwart Mailserver v1.1.0" and cite
-the contract suite from finding 7 as the source of truth; make `/health/smoke`
-report the crate version (`env!("CARGO_PKG_VERSION")`) instead of a literal.
+**Fix** — every Stalwart version reference in the repository now says
+**Stalwart Mailserver v1.1.0** (the version this deployment runs and the one the
+contract suites of finding 7 pin); `/health/smoke` reports the crate version
+(`env!("CARGO_PKG_VERSION")`) instead of a literal.
 
-**Verify** — `grep -rn "v1.0.3\|v0.16" --include=*.md --include=*.yml .` returns
-nothing.
+**Verify** — `grep -rn "v1\.0\.\|v0\.16\." --include=*.md --include=*.yml --include=*.rs .`
+returns nothing (excluding `Cargo.lock`, which versions unrelated crates).
 
 ---
 

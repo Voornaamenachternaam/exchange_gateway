@@ -2,7 +2,7 @@
 
 ## Project
 Rust gateway (~96k LOC) translating Microsoft Exchange/Outlook protocols (EAS via
-WBXML, EWS, MAPI/HTTP, Autodiscover, SMTP) to a Stalwart Mailserver v1.0.3
+WBXML, EWS, MAPI/HTTP, Autodiscover, SMTP) to a Stalwart Mailserver v1.1.0
 backend (JMAP-first, CalDAV fallback for calendar). Target clients ONLY:
 New Outlook for Windows (20251205004.10), Outlook Android (5.2641.1).
 Specs: `exchange_protocols/` (v20250520 .txt docs). Toolchain: Rust 1.99.1.
@@ -125,6 +125,25 @@ EAS specs v20250520 (16.1); older EAS compat NOT needed.
   mid-stream budget abort. `calendar_attachment_outcome` (eas.rs) mirrors it
   for gateway-managed calendar attachments. Budget = `max_attachment_bytes`
   (default 5 MiB, floor 1024).
+
+## AUDIT.MD §1–§11 (delivered)
+- Every section carries a `**Status (delivered).**` paragraph; keep those
+  accurate when touching the relevant code.
+- Backend contract suites: `tests/stalwart_v1_1_contract.rs` (stub, asserts the
+  REQUEST wire shape) and `tests/stalwart_live_contract.rs` (live, gated on
+  `STALWART_JMAP_URL`/`_USER`/`_PASS`). `JmapClient::api_call_impl` now fetches
+  the session first and enforces `maxMethodCalls` + `maxSizeRequest`
+  (oversize → typed `MessageTooLarge`), and every API batch/upload holds a
+  permit from `JmapClient::request_permits`
+  (`GATEWAY_JMAP_MAX_CONCURRENT_REQUESTS`, default 4). Streaming blob
+  DOWNLOADS are deliberately uncapped (a slow attachment download must not
+  starve sync) — documented in code.
+- OOF and Inbox rules are JMAP (`VacationResponse` singleton / `SieveScript` +
+  `Blob`), always with the USER's credentials; `GATEWAY_ADMIN_*` is needed only
+  for GAL (NSPI/OAB), where startup WARNs and `/health/ready` sends
+  `X-Degraded-Surfaces` when it is empty.
+- `calcard 1.1.x` is not published on crates.io (latest 0.3.14; `calcard-next`
+  3.0.1 is a fork), so the hand-rolled `src/jscalendar.rs` bridge stays.
 
 ## Session notes
 - AUDIT5.MD §2 (EAS folder-management commands) is COMPLETE and its section

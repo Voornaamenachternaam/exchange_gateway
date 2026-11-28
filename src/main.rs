@@ -502,6 +502,33 @@ async fn mapi_http_path(
     let (basic_username, basic_password) = decode_basic_auth(&headers)
         .map(|(u, p)| (Some(u), Some(p)))
         .unwrap_or((None, None));
+
+    // [MS-OXCMAPIHTTP] §2.2.2: the server departs from "200 OK" ONLY for
+    // authentication failures (401 + challenge), redirects, or exceptional
+    // conditions. A 200 carrying a ROP-level logon error is treated by
+    // Outlook as a permanent protocol error and the credential prompt never
+    // appears, so New Outlook for Windows cannot authenticate (AUDIT.md §5).
+    // Probe once here, before any ROP work:
+    //   absent/unparseable creds  → 401 + WWW-Authenticate
+    //   authoritative rejection   → 401 + WWW-Authenticate
+    //   backend unavailable       → 503 + Retry-After (never 401: that would
+    //                               make Outlook discard the password)
+    let (basic_username, basic_password) = match (basic_username, basic_password) {
+        (Some(user), Some(pass)) if !user.trim().is_empty() => {
+            let canonical =
+                exchange_gateway::util::canonicalize_username(&user, &state.cfg.mail_domain);
+            match state.auth_verifier.verify_outcome(&canonical, &pass).await {
+                exchange_gateway::auth::AuthOutcome::Verified => (Some(canonical), Some(pass)),
+                exchange_gateway::auth::AuthOutcome::InvalidCredentials => {
+                    return mapi_auth_challenge();
+                }
+                exchange_gateway::auth::AuthOutcome::BackendUnavailable => {
+                    return mapi_backend_unavailable();
+                }
+            }
+        }
+        _ => return mapi_auth_challenge(),
+    };
     let mut req =
         match exchange_gateway::mapi::transport::parse_request(&headers, body.to_vec(), enabled) {
             Ok(r) => r,
@@ -546,6 +573,19 @@ async fn mapi_http_path(
         return render_mapi(status, hdrs_out, ct, body_out);
     }
 
+    // AUDIT.md §6 / [MS-OXCMAPIHTTP] §3.2.5.2/§3.2.5.5: NotificationWait must
+    // answer with a CHUNKED stream — an immediate `PROCESSING` meta-tag,
+    // `PENDING` keep-alives every X-PendingPeriod, then `DONE` with the body —
+    // so the poll can outlive Cloudflare's ~100 s edge timeout (HTTP 524).
+    if matches!(
+        req.kind,
+        exchange_gateway::mapi::transport::RpcKind::Mailbox(
+            exchange_gateway::mapi::transport::MapiRequestType::NotificationWait
+        )
+    ) {
+        return mapi_notification_wait_chunked(req, mapi_state);
+    }
+
     let resp = exchange_gateway::mapi::handler::handle(req, &mapi_state).await;
     let response_code = resp.code.as_u8();
     let (status, hdrs_out, ct, body_out) = resp.render();
@@ -557,6 +597,108 @@ async fn mapi_http_path(
         "MAPI/HTTP request completed"
     );
     render_mapi(status, hdrs_out, ct, body_out)
+}
+
+/// 401 + Basic challenge for the MAPI/HTTP surface ([MS-OXCMAPIHTTP] §2.2.2).
+/// An empty body is deliberate: Outlook only prompts for credentials when the
+/// origin answers 401 with `WWW-Authenticate`.
+fn mapi_auth_challenge() -> Response {
+    let mut resp = StatusCode::UNAUTHORIZED.into_response();
+    resp.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static("Basic realm=\"exchange-gateway\""),
+    );
+    resp
+}
+
+/// 503 + `Retry-After` for a backend outage on the MAPI/HTTP surface.
+/// The tri-state auth probe keeps an outage from being answered as a 401, so a
+/// transient Stalwart failure never makes Outlook discard the password
+/// (AUDIT.md §5/§17).
+fn mapi_backend_unavailable() -> Response {
+    let mut resp = (StatusCode::SERVICE_UNAVAILABLE, "").into_response();
+    if let Ok(v) =
+        HeaderValue::from_str(&exchange_gateway::eas::AUTH_BACKEND_RETRY_AFTER_SECS.to_string())
+    {
+        resp.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    resp
+}
+
+/// Serve a MAPI/HTTP `NotificationWait` as the spec's CHUNKED response
+/// ([MS-OXCMAPIHTTP] §3.2.5.2/§3.2.5.5): `PROCESSING` immediately, `PENDING`
+/// every `X-PendingPeriod` while the poll is held, then `DONE` with the real
+/// body. A single buffered response cannot outlive an edge proxy's idle
+/// timeout (Cloudflare answers 524 after ~100 s) (AUDIT.md §6).
+fn mapi_notification_wait_chunked(
+    req: exchange_gateway::mapi::transport::MapiRequest,
+    mapi_state: std::sync::Arc<exchange_gateway::mapi::handler::MapiState>,
+) -> Response {
+    use bytes::Bytes;
+    let pending_ms = mapi_state.cfg.mapi_pending_period_ms.max(1000);
+    let request_id = req.request_id.clone();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+
+    tokio::spawn(async move {
+        let _ = tx.send(Ok(Bytes::from_static(b"PROCESSING\r\n"))).await;
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(pending_ms));
+        // The first tick fires immediately; consume it so the first PENDING is
+        // one full period after PROCESSING.
+        interval.tick().await;
+        let fut = exchange_gateway::mapi::handler::handle(req, &mapi_state);
+        tokio::pin!(fut);
+        loop {
+            tokio::select! {
+                resp = &mut fut => {
+                    let code = resp.code.as_u8();
+                    let (_status, _hdrs, _ct, body) = resp.render();
+                    let mut chunk = Vec::with_capacity(body.len() + 64);
+                    chunk.extend_from_slice(b"DONE\r\n");
+                    chunk.extend_from_slice(format!("X-ResponseCode: {code}\r\n").as_bytes());
+                    chunk.extend_from_slice(b"\r\n");
+                    chunk.extend_from_slice(&body);
+                    let _ = tx.send(Ok(Bytes::from(chunk))).await;
+                    return;
+                }
+                _ = interval.tick() => {
+                    if tx
+                        .send(Ok(Bytes::from_static(b"PENDING\r\n")))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+
+    let body = axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
+    let mut resp = Response::new(body);
+    *resp.status_mut() = StatusCode::OK;
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/mapi-http"),
+    );
+    h.insert(
+        header::HeaderName::from_static("x-pendingperiod"),
+        HeaderValue::from_str(&pending_ms.to_string())
+            .unwrap_or_else(|_| HeaderValue::from_static("15000")),
+    );
+    h.insert(
+        header::HeaderName::from_static("x-requesttype"),
+        HeaderValue::from_static("NotificationWait"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&request_id) {
+        h.insert(header::HeaderName::from_static("x-requestid"), v);
+    }
+    h.insert(
+        header::HeaderName::from_static("x-responsecode"),
+        HeaderValue::from_static("0"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp
 }
 
 /// Render a MAPI/HTTP response tuple (status, headers, content-type, body)
@@ -814,6 +956,13 @@ async fn main() -> anyhow::Result<()> {
     //   - "enforce" — fail startup unless verification is fully clean.
     verify_calendar_capability_at_startup(&app_state).await;
 
+    // AUDIT.md §9: with no admin credentials the directory-backed surfaces
+    // (GAL autocomplete, NSPI address book, OAB) degrade to the self-only
+    // stub. OOF and rules are NOT affected — they use the user's own
+    // credentials. Say so once, explicitly, instead of leaving the operator
+    // to discover it.
+    warn_degraded_directory_surfaces(&app_state);
+
     // Change-journal maintenance: the journal is an append-only SQLite table
     // whose seq ids are the Ping/Sync watermarks. It survives container
     // restarts (by design — restart replay keeps `seq:` watermarks valid), so
@@ -890,7 +1039,11 @@ fn build_router(app_state: Arc<AppState>) -> Router {
                 (
                     StatusCode::OK,
                     [("content-type", "application/json")],
-                    r#"{"status":"ok","build":"AUDIT4","protocol":"16.1"}"#,
+                    concat!(
+                        r#"{"status":"ok","build":""#,
+                        env!("CARGO_PKG_VERSION"),
+                        r#"","protocol":"16.1"}"#
+                    ),
                 )
             }),
         )
@@ -1021,8 +1174,27 @@ fn build_router(app_state: Arc<AppState>) -> Router {
 }
 
 async fn serve_plain(addr: SocketAddr, app: Router) -> anyhow::Result<()> {
-    let listener = TcpListener::bind(addr).await?;
-    tracing::info!("Listening on {} (HTTP)", addr);
+    // AUDIT.md §10: a container whose netns has IPv6 disabled (Docker's
+    // default bridge in many configurations sets `disable_ipv6=1`) cannot
+    // bind an IPv6 address and fails with EADDRNOTAVAIL. Retry once on the
+    // IPv4 wildcard with the same port so the container still starts and is
+    // reachable over the published IPv4 mapping.
+    let listener = match TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(e) if addr.is_ipv6() && e.kind() == std::io::ErrorKind::AddrNotAvailable => {
+            let v4 = SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), addr.port());
+            tracing::warn!(
+                bind = %addr,
+                fallback = %v4,
+                error = %e,
+                "IPv6 bind failed (EADDRNOTAVAIL); retrying on IPv4"
+            );
+            TcpListener::bind(v4).await?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let bound = listener.local_addr().unwrap_or(addr);
+    tracing::info!("Listening on {} (HTTP)", bound);
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
@@ -1070,6 +1242,48 @@ async fn liveness_check() -> Response {
     (StatusCode::OK, "alive").into_response()
 }
 
+/// Directory surfaces degraded when no admin credentials are configured
+/// (AUDIT.md §9). Empty when the directory is fully wired.
+fn degraded_directory_surfaces(cfg: &Config) -> &'static [&'static str] {
+    if cfg.admin_username.is_empty() || cfg.admin_password.is_empty() {
+        &["gal", "nspi", "oab"]
+    } else {
+        &[]
+    }
+}
+
+fn warn_degraded_directory_surfaces(state: &Arc<AppState>) {
+    let surfaces = degraded_directory_surfaces(&state.cfg);
+    if surfaces.is_empty() {
+        return;
+    }
+    warn!(
+        target: "startup",
+        surfaces = ?surfaces,
+        "GATEWAY_ADMIN_USERNAME/GATEWAY_ADMIN_PASSWORD are empty: GAL autocomplete, the NSPI \
+         address book and OAB downloads degrade to the self-only stub. OOF and inbox rules are \
+         unaffected (they use the user's own credentials). Create a Stalwart admin account \
+         (Settings → Account → role `admin`) to enable them."
+    );
+}
+
+/// Build the readiness success response. The body stays the plain `OK` that
+/// load balancers and the container HEALTHCHECK already rely on; degraded
+/// surfaces travel as a header so an operator can see them without a restart
+/// (AUDIT.md §9).
+fn readiness_ok(state: &Arc<AppState>) -> Response {
+    let mut resp = (StatusCode::OK, "OK").into_response();
+    let surfaces = degraded_directory_surfaces(&state.cfg);
+    if !surfaces.is_empty() {
+        resp.headers_mut().insert(
+            header::HeaderName::from_static("x-degraded-surfaces"),
+            HeaderValue::from_str(&surfaces.join(","))
+                .unwrap_or_else(|_| HeaderValue::from_static("directory")),
+        );
+    }
+    resp
+}
+
 async fn health_check(State(state): State<Arc<AppState>>) -> Response {
     let start = std::time::Instant::now();
 
@@ -1094,6 +1308,22 @@ async fn health_check(State(state): State<Arc<AppState>>) -> Response {
         return (StatusCode::SERVICE_UNAVAILABLE, "Database unavailable").into_response();
     }
 
+    // SMTP is a submission dependency (AUDIT.md §9/§2). Never fatal in a JMAP
+    // deployment (submission is JMAP-first and SMTP only a fallback); REQUIRED
+    // when SMTP is the only submission path.
+    if let Err(e) = smtp_readiness_gate(&state).await {
+        let elapsed_ms = start.elapsed().as_millis();
+        warn!(
+            target: "health",
+            status = "unhealthy",
+            check = "smtp",
+            elapsed_ms = elapsed_ms,
+            error = %e,
+            "Health check failed - SMTP backend unavailable"
+        );
+        return (StatusCode::SERVICE_UNAVAILABLE, "SMTP backend unavailable").into_response();
+    }
+
     // Readiness mirrors the arbiter choice of AuthVerifier::verify_backend
     // (AUDIT.md §17): when JMAP is configured it is the sole arbiter and a
     // JMAP probe failure makes every front door answer 503 — CalDAV is NOT a
@@ -1115,7 +1345,7 @@ async fn health_check(State(state): State<Arc<AppState>>) -> Response {
                     elapsed_ms = elapsed_ms,
                     "Health check passed (JMAP)"
                 );
-                (StatusCode::OK, "OK").into_response()
+                readiness_ok(&state)
             }
             Err(e) => {
                 let elapsed_ms = start.elapsed().as_millis();
@@ -1146,7 +1376,7 @@ async fn health_check(State(state): State<Arc<AppState>>) -> Response {
                     elapsed_ms = elapsed_ms,
                     "Health check passed (CalDAV)"
                 );
-                (StatusCode::OK, "OK").into_response()
+                readiness_ok(&state)
             }
             Err(e) => {
                 let elapsed_ms = start.elapsed().as_millis();
@@ -1339,7 +1569,7 @@ async fn verify_calendar_capability_at_startup(state: &Arc<AppState>) {
                 } else {
                     // The functional probes passed; the backend simply does
                     // not advertise every §1.5.1 metadata field (Stalwart
-                    // v1.0.x advertises `{}`). This is not a failure.
+                    // v1.1.0 advertises `{}`). This is not a failure.
                     info!(
                         target: "startup",
                         account_id = ?report.account_id,
@@ -1388,6 +1618,39 @@ async fn verify_calendar_capability_at_startup(state: &Arc<AppState>) {
             warn!(target: "startup", "{}", msg);
         }
     }
+}
+
+/// SMTP readiness probe (AUDIT.md §9).
+///
+/// A TCP connect is enough: the gateway only needs to know the submission
+/// endpoint accepts connections, not that a particular credential works.
+/// Advisory (logged, `Ok`) when JMAP submission is configured; required
+/// (`Err`) when SMTP is the only submission path, because then the gateway
+/// cannot send mail without it.
+async fn smtp_readiness_gate(state: &Arc<AppState>) -> Result<()> {
+    if !state.cfg.email_enabled || state.cfg.smtp_host.trim().is_empty() {
+        return Ok(());
+    }
+    let target = format!("{}:{}", state.cfg.smtp_host, state.cfg.smtp_port);
+    let probe = tokio::time::timeout(
+        std::time::Duration::from_millis(750),
+        tokio::net::TcpStream::connect(&target),
+    )
+    .await;
+    if matches!(probe, Ok(Ok(_))) {
+        return Ok(());
+    }
+    if state.cfg.jmap_base.is_empty() {
+        return Err(anyhow::anyhow!("SMTP endpoint {target} unreachable"));
+    }
+    warn!(
+        target: "health",
+        status = "degraded",
+        check = "smtp",
+        endpoint = %target,
+        "SMTP probe failed; JMAP submission is the primary path so readiness is unaffected"
+    );
+    Ok(())
 }
 
 async fn verify_jmap_health(state: &Arc<AppState>) -> Result<()> {
@@ -1580,6 +1843,169 @@ mod tests {
             shared.health_probe_count(),
             before + 1,
             "readiness probe must be handled by the shared client"
+        );
+    }
+
+    async fn state_with_cfg(cfg: Config) -> Arc<AppState> {
+        let storage = Storage::new("sqlite::memory:")
+            .await
+            .expect("in-memory storage");
+        storage.init_schema().await.expect("schema init");
+        Arc::new(AppState::new(cfg, Arc::new(storage)))
+    }
+
+    /// AUDIT.md §9: SMTP is advisory when JMAP submission is configured (a
+    /// JMAP deployment can send without it) and REQUIRED when SMTP is the only
+    /// submission path.
+    #[tokio::test]
+    async fn smtp_gate_advisory_with_jmap_and_required_without() {
+        let base = Config {
+            jmap_base: "http://127.0.0.1:1".to_string(),
+            email_enabled: true,
+            smtp_host: "127.0.0.1".to_string(),
+            smtp_port: 1,
+            hmac_secret: SecretString::from("a".repeat(32)),
+            ..Default::default()
+        };
+        let state = state_with_cfg(base.clone()).await;
+        assert!(
+            smtp_readiness_gate(&state).await.is_ok(),
+            "a failed SMTP probe must not fail readiness while JMAP submission exists"
+        );
+
+        let smtp_only = Config {
+            jmap_base: String::new(),
+            ..base
+        };
+        let state = state_with_cfg(smtp_only).await;
+        assert!(
+            smtp_readiness_gate(&state).await.is_err(),
+            "SMTP-only submission must fail readiness when the endpoint is unreachable"
+        );
+
+        let no_smtp = Config {
+            email_enabled: false,
+            smtp_host: String::new(),
+            ..Default::default()
+        };
+        let state = state_with_cfg(no_smtp).await;
+        assert!(smtp_readiness_gate(&state).await.is_ok());
+    }
+
+    /// AUDIT.md §5: a MAPI request without Basic credentials must get a 401
+    /// challenge, never a 200 carrying a ROP-level logon error (which Outlook
+    /// treats as fatal and never prompts for a password again).
+    #[tokio::test]
+    async fn mapi_without_credentials_challenges_with_401() {
+        let cfg = Config {
+            jmap_base: "http://127.0.0.1:1".to_string(),
+            email_enabled: true,
+            mapi_enabled: true,
+            hmac_secret: SecretString::from("a".repeat(32)),
+            ..Default::default()
+        };
+        let state = state_with_cfg(cfg).await;
+        let resp = mapi_http_path(
+            "/mapi/emsmdb",
+            State(state),
+            axum::http::HeaderMap::new(),
+            axum::body::Bytes::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let challenge = resp
+            .headers()
+            .get(header::WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(
+            challenge.eq_ignore_ascii_case("Basic realm=\"Exchange Gateway\"")
+                || challenge.to_ascii_lowercase().starts_with("basic"),
+            "unexpected challenge: {challenge:?}"
+        );
+    }
+
+    /// AUDIT.md §5: an unreachable auth backend answers 503 + Retry-After, not
+    /// a 401 — a 401 would make Outlook discard an otherwise valid password.
+    #[tokio::test]
+    async fn mapi_backend_outage_answers_503_with_retry_after() {
+        use base64::Engine as _;
+        let cfg = Config {
+            jmap_base: "http://127.0.0.1:1".to_string(),
+            email_enabled: true,
+            mapi_enabled: true,
+            hmac_secret: SecretString::from("a".repeat(32)),
+            ..Default::default()
+        };
+        let state = state_with_cfg(cfg).await;
+        let mut headers = axum::http::HeaderMap::new();
+        let creds = base64::engine::general_purpose::STANDARD.encode("user@example.com:pw");
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Basic {creds}")).unwrap(),
+        );
+        let resp = mapi_http_path(
+            "/mapi/emsmdb",
+            State(state),
+            headers,
+            axum::body::Bytes::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(resp.headers().get(header::RETRY_AFTER).is_some());
+        assert!(resp.headers().get(header::WWW_AUTHENTICATE).is_none());
+    }
+
+    /// AUDIT.md §6: NotificationWait must stream chunks (immediate PROCESSING,
+    /// then DONE with the response body) instead of blocking one HTTP response
+    /// past Cloudflare's ~100 s edge timeout.
+    #[tokio::test]
+    async fn mapi_notification_wait_is_chunked() {
+        let cfg = Config {
+            jmap_base: "http://127.0.0.1:1".to_string(),
+            email_enabled: true,
+            mapi_enabled: true,
+            mapi_notification_wait_secs: 1,
+            mapi_pending_period_ms: 1000,
+            hmac_secret: SecretString::from("a".repeat(32)),
+            ..Default::default()
+        };
+        let mapi_state = std::sync::Arc::new(exchange_gateway::mapi::handler::MapiState::new(
+            cfg.clone(),
+            std::sync::Arc::new(exchange_gateway::auth::AuthVerifier::new(&cfg)),
+        ));
+        let req = exchange_gateway::mapi::transport::MapiRequest {
+            kind: exchange_gateway::mapi::transport::RpcKind::Mailbox(
+                exchange_gateway::mapi::transport::MapiRequestType::NotificationWait,
+            ),
+            request_id: "req-1".to_string(),
+            client_application: None,
+            client_info: None,
+            cookies: Vec::new(),
+            password: None,
+            username: None,
+            body: Vec::new(),
+        };
+        let resp = mapi_notification_wait_chunked(req, mapi_state);
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-pendingperiod")
+                .and_then(|v| v.to_str().ok()),
+            Some("1000")
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("chunked body");
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.starts_with("PROCESSING\r\n"),
+            "first chunk must be PROCESSING, got: {text:?}"
+        );
+        let done = text.find("DONE\r\n").expect("DONE chunk");
+        assert!(
+            text[done..].contains("X-ResponseCode: "),
+            "DONE must carry the response code: {text:?}"
         );
     }
 }

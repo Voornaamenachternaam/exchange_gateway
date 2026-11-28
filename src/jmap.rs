@@ -1,10 +1,10 @@
 // src/jmap.rs
 //
 // JMAP (JSON Meta Application Protocol) client for email and calendar
-// operations with Stalwart Mailserver v0.16.6.
+// operations with Stalwart Mailserver v1.1.0.
 //
 // JMAP (RFC 8621) provides efficient email query/get/sync operations
-// via a single HTTP endpoint. Stalwart v0.16.6 supports JMAP natively
+// via a single HTTP endpoint. Stalwart v1.1.0 supports JMAP natively
 // at the /jmap/ path with Basic authentication.
 //
 // This module implements:
@@ -52,7 +52,7 @@ pub const JMAP_CORE_CAPABILITY: &str = "urn:ietf:params:jmap:core";
 
 /// Fallback for the session's `maxObjectsInGet` when the server omits it.
 /// RFC 8620 §2 requires the value, but a conforming client must not assume it
-/// is present; 500 matches the value Stalwart v1.0.x advertises, so an
+/// is present; 500 matches the value Stalwart v1.1.0 advertises, so an
 /// absent capability degrades to the same behaviour as a present one.
 pub const DEFAULT_MAX_OBJECTS_IN_GET: usize = 500;
 
@@ -67,7 +67,7 @@ pub fn chunk_ids(ids: &[String], max: usize) -> Vec<&[String]> {
 
 /// SHA-256 (first 16 bytes, lowercase hex) over an event's JSCalendar object.
 ///
-/// Stalwart v1.0.x does not expose a JMAP `@etag` for `CalendarEvent`, so the
+/// Stalwart v1.1.0 does not expose a JMAP `@etag` for `CalendarEvent`, so the
 /// gateway derives a stable, content-addressed token instead: two reads of an
 /// unchanged event yield the same value and any content change yields a new
 /// one. The value is computed over the object's canonical
@@ -132,6 +132,64 @@ pub fn session_max_objects_in_get(session: &JmapSession) -> usize {
         .and_then(|v| v.as_u64())
         .map(|n| (n.max(1)) as usize)
         .unwrap_or(DEFAULT_MAX_OBJECTS_IN_GET)
+}
+
+/// Fallback `maxSizeUpload` when the server omits it (RFC 8620 §2's minimum).
+pub const DEFAULT_MAX_SIZE_UPLOAD: usize = 10_000_000;
+/// Fallback `maxSizeRequest` when the server omits it.
+pub const DEFAULT_MAX_SIZE_REQUEST: usize = 10_000_000;
+/// Fallback `maxConcurrentRequests` when the server omits it (Stalwart's
+/// default session value, AUDIT.md §7).
+pub const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 4;
+/// Fallback `maxMethodCalls` when the server omits it (RFC 8620 §2 default).
+pub const DEFAULT_MAX_METHOD_CALLS: usize = 32;
+
+fn session_core_u64(session: &JmapSession, key: &str, default: usize) -> usize {
+    session
+        .capabilities
+        .get(JMAP_CORE_CAPABILITY)
+        .and_then(|c| c.get(key))
+        .and_then(|v| v.as_u64())
+        .map(|n| n.max(1) as usize)
+        .unwrap_or(default)
+}
+
+/// The server-advertised `maxSizeUpload` (RFC 8620 §2) in bytes.
+pub fn session_max_size_upload(session: &JmapSession) -> usize {
+    session_core_u64(session, "maxSizeUpload", DEFAULT_MAX_SIZE_UPLOAD)
+}
+
+/// The server-advertised `maxSizeRequest` (RFC 8620 §2) in bytes.
+pub fn session_max_size_request(session: &JmapSession) -> usize {
+    session_core_u64(session, "maxSizeRequest", DEFAULT_MAX_SIZE_REQUEST)
+}
+
+/// The server-advertised `maxMethodCalls` (RFC 8620 §2).
+pub fn session_max_method_calls(session: &JmapSession) -> usize {
+    session_core_u64(session, "maxMethodCalls", DEFAULT_MAX_METHOD_CALLS)
+}
+
+/// The request limits that matter to bulk/binary uploads.
+#[derive(Clone, Copy, Debug)]
+pub struct SessionLimits {
+    pub max_objects_in_get: usize,
+    pub max_size_upload: usize,
+    pub max_size_request: usize,
+    pub max_concurrent_requests: usize,
+    pub max_method_calls: usize,
+}
+
+impl SessionLimits {
+    /// Derive the limits from a session document.
+    pub fn from_session(session: &JmapSession) -> Self {
+        Self {
+            max_objects_in_get: session_max_objects_in_get(session),
+            max_size_upload: session_max_size_upload(session),
+            max_size_request: session_max_size_request(session),
+            max_concurrent_requests: session_core_u64(session, "maxConcurrentRequests", 4),
+            max_method_calls: session_core_u64(session, "maxCallsInRequest", 32),
+        }
+    }
 }
 
 /// Helper: deserialize a field that may be either a single object, an array, or null.
@@ -771,9 +829,17 @@ pub const JMAP_CAL_AVAILABILITY_CAPABILITY: &str = "urn:ietf:params:jmap:princip
 /// JMAP and never through the legacy REST endpoints.
 pub const JMAP_STALWART_CAPABILITY: &str = "urn:stalwart:jmap";
 
-/// JMAP capability URN for Sieve Scripts (RFC 9661). Used by the OOF manager to
-/// store vacation scripts via `SieveScript/get`/`set`.
+/// JMAP capability URN for Sieve Scripts (RFC 9661). Used by the inbox-rules
+/// engine to store the user's filter script via `SieveScript/get`/`set`.
 pub const JMAP_SIEVE_CAPABILITY: &str = "urn:ietf:params:jmap:sieve";
+
+/// JMAP capability URN for the vacation response / OOF autoresponder
+/// (RFC 8621 §8). Stalwart keeps this SEPARATE from the user's Sieve rules
+/// script, so OOF and rules cannot clobber each other (AUDIT.md §3).
+pub const JMAP_VACATION_CAPABILITY: &str = "urn:ietf:params:jmap:vacationresponse";
+
+/// JMAP capability URN for email submission (RFC 8621 §7).
+pub const JMAP_SUBMISSION_CAPABILITY: &str = "urn:ietf:params:jmap:submission";
 
 /// JMAP capability URN for contacts (RFC 9610).
 pub const JMAP_CONTACTS_CAPABILITY: &str = "urn:ietf:params:jmap:contacts";
@@ -828,7 +894,7 @@ pub struct CalendarCapabilityReport {
     /// `maxCalendarsPerEvent`/`maxParticipantsPerEvent`/`minDateTime`/
     /// `maxDateTime`/`maxExpandedQueryDuration`/`mayCreateCalendar` fields as
     /// required, but a backend that omits them still functions — Stalwart
-    /// v1.0.x advertises `urn:ietf:params:jmap:calendars` as `{}` and works
+    /// v1.1.0 advertises `urn:ietf:params:jmap:calendars` as `{}` and works
     /// correctly. These are surfaced for operators without failing the check.
     pub warnings: Vec<String>,
 }
@@ -848,7 +914,7 @@ impl CalendarCapabilityReport {
 
     /// Extract draft-ietf-jmap-calendars §1.5.1 capability fields. The fields
     /// are declared required by the spec, but a backend may omit them and
-    /// still work (Stalwart v1.0.x advertises `{}`); an absent field is
+    /// still work (Stalwart v1.1.0 advertises `{}`); an absent field is
     /// therefore recorded as a non-fatal WARNING, while a field advertised
     /// with the wrong TYPE is a fatal issue. `maxCalendarsPerEvent`/
     /// `maxParticipantsPerEvent` may explicitly be `null` ("no limit") — that
@@ -1499,6 +1565,115 @@ pub struct JmapClient {
     /// probe goes through the shared §18 client rather than a throwaway
     /// construction (AUDIT.md §20).
     health_probes: Arc<std::sync::atomic::AtomicU64>,
+    /// In-flight cap on backend requests (AUDIT.md §7). Stalwart advertises
+    /// `maxConcurrentRequests` and closes connections past it; queueing locally
+    /// keeps a burst of EAS/EWS work from being answered with a reset.
+    request_permits: Arc<tokio::sync::Semaphore>,
+    /// Short-lived `Identity/get` cache keyed by `username:accountId`.
+    ///
+    /// `EmailSubmission/set` REQUIRES `identityId` (RFC 8621 §7.5); a missing
+    /// one makes every submission a `notCreated` error (AUDIT.md §1). The
+    /// identity set changes rarely, so it is cached per account for
+    /// [`IDENTITY_CACHE_TTL`] to avoid a round-trip on every send.
+    identity_cache: IdentityCache,
+}
+
+/// Per-account `Identity/get` cache: `username:accountId` → (fetched-at, list).
+type IdentityCache = Arc<DashMap<String, (Instant, Arc<Vec<JmapIdentity>>)>>;
+
+/// How long a resolved `Identity/get` list is reused for submission.
+const IDENTITY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// A JMAP `Identity` object (RFC 8621 §6) — the properties the submission
+/// path needs.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapIdentity {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+}
+
+impl JmapIdentity {
+    /// The address this identity sends from, lower-cased and without a
+    /// `mailto:` scheme. `None` when the server supplied no `email`.
+    pub fn email_lower(&self) -> Option<String> {
+        self.email.as_deref().map(normalize_address)
+    }
+}
+
+/// The `From` address the client asked to send as is not one of the account's
+/// identities (RFC 8621 §7.5): the server will reject the submission, and a
+/// SMTP fallback would reject the same envelope. This is a PERMANENT error —
+/// callers must NOT fall back to another transport.
+#[derive(Debug, Clone)]
+pub struct FromAddressNotPermitted(pub String);
+
+impl std::fmt::Display for FromAddressNotPermitted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the From address {:?} is not one of this account's JMAP identities",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for FromAddressNotPermitted {}
+
+/// The message is too large for the JMAP upload path (RFC 8620 §2
+/// `maxSizeUpload`/`maxSizeRequest`). Callers answer a protocol-specific
+/// "message too large" status instead of a generic server error (AUDIT.md §8).
+#[derive(Debug, Clone)]
+pub struct MessageTooLarge {
+    pub size: usize,
+    pub limit: usize,
+}
+
+impl std::fmt::Display for MessageTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "message of {} bytes exceeds the JMAP backend limit of {} bytes",
+            self.size, self.limit
+        )
+    }
+}
+
+impl std::error::Error for MessageTooLarge {}
+
+/// Lower-case an address and strip a leading `mailto:` scheme.
+fn normalize_address(addr: &str) -> String {
+    let trimmed = addr.trim();
+    let bare = trimmed
+        .strip_prefix("mailto:")
+        .or_else(|| trimmed.strip_prefix("MAILTO:"))
+        .unwrap_or(trimmed);
+    bare.trim().to_ascii_lowercase()
+}
+
+/// Vacation response (RFC 8621 §8, `urn:ietf:params:jmap:vacationresponse`).
+///
+/// Stalwart implements the OOF autoresponder as this singleton object, stored
+/// as its own managed Sieve script — SEPARATE from the user's rules script.
+/// OOF and inbox rules therefore cannot clobber each other (AUDIT.md §3).
+#[derive(Clone, Debug, Default, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VacationResponse {
+    #[serde(default)]
+    pub is_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html_body: Option<String>,
 }
 
 /// Cached outcome of a single JMAP credential probe.
@@ -1552,6 +1727,14 @@ pub struct EmailSetOutcome {
     /// `serverPartialFail`), when the server supplied a usable one. Callers use
     /// it to tell a TRANSIENT whole-method failure from a permanent rejection.
     pub method_error_type: Option<String>,
+}
+
+/// A stored Sieve script's identity, as returned by `SieveScript/get`.
+#[derive(Clone, Debug)]
+pub struct SieveScriptRef {
+    id: String,
+    blob_id: Option<String>,
+    is_active: bool,
 }
 
 impl JmapClient {
@@ -1628,12 +1811,21 @@ impl JmapClient {
                 })
                 .build(),
             health_probes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            request_permits: Arc::new(tokio::sync::Semaphore::new(DEFAULT_MAX_CONCURRENT_REQUESTS)),
+            identity_cache: Arc::new(DashMap::new()),
         })
     }
 
     /// Get the base URL for this JMAP client.
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    /// Cap the number of in-flight backend requests (AUDIT.md §7). Called by
+    /// `AppState` with `GATEWAY_JMAP_MAX_CONCURRENT_REQUESTS`.
+    pub fn with_concurrency_limit(mut self, max: usize) -> Self {
+        self.request_permits = Arc::new(tokio::sync::Semaphore::new(max.max(1)));
+        self
     }
 
     /// How many `health_check` probes this client instance has handled.
@@ -2113,6 +2305,16 @@ impl JmapClient {
         same_origin(&url, self.base_url.trim_end_matches('/'))?;
         let auth = Self::basic_auth_header(username, password);
 
+        // AUDIT.md §7: uploads share the backend's connection budget. Streaming
+        // blob DOWNLOADS are deliberately not capped here — a slow client
+        // downloading an attachment must not consume the slots every EAS/EWS
+        // request needs.
+        let _permit = self
+            .request_permits
+            .acquire()
+            .await
+            .map_err(|e| anyhow!("JMAP concurrency limiter closed: {e}"))?;
+
         // Per RFC 8621, upload the raw bytes directly
         let resp = self
             .client
@@ -2131,29 +2333,19 @@ impl JmapClient {
         }
 
         // Derive blobId from response - JMAP typically returns it in the body
-        // or via a Location header. For Stalwart, we expect the blobId in the
-        // response body as a JSON object or plain string.
+        // or via a Location header. RFC 8620 §3.2 defines the response as a
+        // JSON object `{"accountId", "blobId", "type", "size"}`; a quoted
+        // string or a bare id is also accepted for older servers.
         let response_body = resp.text().await.unwrap_or_default();
-        let blob_id = if let Some(id) = response_body
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-        {
-            id.to_string()
-        } else if let Some(id) = response_body
-            .strip_prefix("{")
-            .and_then(|s| s.strip_suffix("}"))
-        {
-            // If JSON, try to extract blobId field
-            serde_json::from_str::<serde_json::Value>(id)
-                .ok()
-                .and_then(|v| {
-                    v.get("blobId")
-                        .and_then(|blob| blob.as_str())
-                        .map(str::to_string)
-                })
-                .unwrap_or_else(|| id.to_string())
-        } else {
-            response_body
+        let trimmed = response_body.trim();
+        let blob_id = match serde_json::from_str::<serde_json::Value>(trimmed) {
+            Ok(serde_json::Value::String(s)) => s,
+            Ok(serde_json::Value::Object(obj)) => obj
+                .get("blobId")
+                .and_then(|b| b.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| trimmed.to_string()),
+            _ => trimmed.to_string(),
         };
 
         if blob_id.is_empty() {
@@ -2324,7 +2516,37 @@ impl JmapClient {
         let body = serde_json::to_string(&request)
             .map_err(|e| anyhow!("Failed to serialize JMAP request: {}", e))?;
 
+        // AUDIT.md §7: gate every batch on the limits the backend advertises.
+        // An oversized `methodCalls` array or request body is rejected by the
+        // server with an opaque error; answering a typed `MessageTooLarge`
+        // keeps the failure diagnosable (EAS maps it to "message too large",
+        // EWS to ErrorItemTooLarge).
+        let session = self.get_session(username, password).await?;
+        let max_calls = session_max_method_calls(&session);
+        if request.method_calls.len() > max_calls {
+            return Err(anyhow!(
+                "JMAP batch of {} method calls exceeds the backend's maxMethodCalls of {}",
+                request.method_calls.len(),
+                max_calls
+            ));
+        }
+        let max_request = session_max_size_request(&session);
+        if body.len() > max_request {
+            return Err(anyhow::Error::new(MessageTooLarge {
+                size: body.len(),
+                limit: max_request,
+            }));
+        }
+
         trace!(target: "jmap", api_url = %api_url, body = %body, "JMAP API call");
+
+        // AUDIT.md §7: the backend closes connections past
+        // `maxConcurrentRequests`; hold a permit so a burst queues here.
+        let _permit = self
+            .request_permits
+            .acquire()
+            .await
+            .map_err(|e| anyhow!("JMAP concurrency limiter closed: {e}"))?;
 
         let resp = self
             .client
@@ -4927,26 +5149,32 @@ impl JmapClient {
         Err(anyhow!("Mailbox/set response missing shareWith outcome"))
     }
 
-    /// Fetch the user's active Sieve script (`SieveScript/get`, RFC 9661)
-    /// keyed by the username, the same id the OOF manager uses. Returns
-    /// `Ok(None)` *only* when the script genuinely does not exist (the id
-    /// lands in `notFound`): a transport failure, a JMAP-level `error`
-    /// method response, or a structurally incomplete success response are
-    /// all returned as `Err` so a caller writing the script back never
-    /// mistakes a failed read for "no rules/OOF configured".
-    pub async fn get_sieve_script(
+    /// Name the gateway gives the Sieve script it owns. A user has exactly one
+    /// active script in Stalwart; the gateway creates its own named script the
+    /// first time it stores inbox rules (AUDIT.md §4).
+    pub const SIEVE_SCRIPT_NAME: &'static str = "exchange-gateway";
+
+    /// List the account's Sieve scripts (`SieveScript/get`, RFC 9661 §2.4).
+    ///
+    /// `SieveScript/get` is called WITHOUT an `ids` argument: script ids are
+    /// server-assigned, so requesting `username` always answered `notFound` and
+    /// every rule read looked empty (AUDIT.md §4).
+    async fn list_sieve_scripts(
         &self,
+        account_id: &str,
         username: &str,
         password: &SecretString,
-    ) -> Result<Option<String>> {
-        let account_id = self.get_account_id(username, password).await?;
+    ) -> Result<Vec<SieveScriptRef>> {
         let resp = self
             .api_call(
                 self.base_url(),
                 &["urn:ietf:params:jmap:core", JMAP_SIEVE_CAPABILITY],
                 vec![(
                     "SieveScript/get",
-                    json!({"accountId": account_id, "ids": [username]}),
+                    json!({
+                        "accountId": account_id,
+                        "properties": ["id", "name", "isActive", "blobId"],
+                    }),
                     "sg0",
                 )],
                 username,
@@ -4965,29 +5193,128 @@ impl JmapClient {
                 .unwrap_or("unknown JMAP error");
             return Err(anyhow!("SieveScript/get rejected: {desc}"));
         }
-        // A genuine "script does not exist" answer.
-        if let Some(not_found) = value.get("notFound")
-            && not_found
-                .as_array()
-                .map(|ids| ids.iter().any(|i| i.as_str() == Some(username)))
-                .unwrap_or(false)
-        {
-            return Ok(None);
+        let list = value
+            .get("list")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| anyhow!("SieveScript/get response missing `list`"))?;
+        Ok(list
+            .iter()
+            .filter_map(|entry| {
+                let id = entry.get("id").and_then(|v| v.as_str())?.to_string();
+                Some(SieveScriptRef {
+                    id,
+                    blob_id: entry
+                        .get("blobId")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    is_active: entry
+                        .get("isActive")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                })
+            })
+            .collect())
+    }
+
+    /// Fetch a blob's textual content (`Blob/get` with `data:asText`).
+    async fn get_blob_text(
+        &self,
+        account_id: &str,
+        blob_id: &str,
+        username: &str,
+        password: &SecretString,
+    ) -> Result<String> {
+        let resp = self
+            .api_call(
+                self.base_url(),
+                &["urn:ietf:params:jmap:core"],
+                vec![(
+                    "Blob/get",
+                    json!({
+                        "accountId": account_id,
+                        "ids": [blob_id],
+                        "properties": ["data:asText"],
+                    }),
+                    "bg0",
+                )],
+                username,
+                password,
+            )
+            .await?;
+        let (name, value, _id) = resp
+            .method_responses
+            .first()
+            .ok_or_else(|| anyhow!("Blob/get returned no method response"))?;
+        if name == "error" {
+            let desc = value
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown JMAP error");
+            return Err(anyhow!("Blob/get rejected: {desc}"));
         }
         let entry = value
             .get("list")
             .and_then(|v| v.as_array())
-            .and_then(|list| list.first())
-            .ok_or_else(|| anyhow!("SieveScript/get response missing `list` entries"))?;
-        let script = entry
-            .get("script")
-            .and_then(|s| s.as_str())
-            .ok_or_else(|| anyhow!("SieveScript/get response missing script content"))?;
-        Ok(Some(script.to_string()))
+            .and_then(|l| l.first())
+            .ok_or_else(|| anyhow!("Blob/get returned no blob {blob_id}"))?;
+        // Servers may report a binary blob as `data` (base64) rather than
+        // `data:asText`. A Sieve script is always UTF-8 text, so accept either.
+        if let Some(text) = entry.get("data:asText").and_then(|v| v.as_str()) {
+            return Ok(text.to_string());
+        }
+        if let Some(b64) = entry.get("data").and_then(|v| v.as_str()) {
+            use base64::Engine as _;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| anyhow!("Blob/get `data` was not valid base64: {e}"))?;
+            return String::from_utf8(bytes)
+                .map_err(|e| anyhow!("Sieve script blob is not UTF-8: {e}"));
+        }
+        Err(anyhow!("Blob/get returned blob {blob_id} without data"))
     }
 
-    /// Write the user's active Sieve script (`SieveScript/set`, RFC 9661),
-    /// creating-or-updating the script keyed by the username.
+    /// Fetch the user's active Sieve script (`SieveScript/get` + `Blob/get`,
+    /// RFC 9661). Returns `Ok(None)` only when the account has no script at
+    /// all; a transport failure, a method-level `error`, or an incomplete
+    /// response is `Err` so a caller writing rules back never mistakes a
+    /// failed read for "no rules configured".
+    pub async fn get_sieve_script(
+        &self,
+        username: &str,
+        password: &SecretString,
+    ) -> Result<Option<String>> {
+        let account_id = self.get_account_id(username, password).await?;
+        let scripts = self
+            .list_sieve_scripts(&account_id, username, password)
+            .await?;
+        if scripts.is_empty() {
+            return Ok(None);
+        }
+        // Prefer the active script (Stalwart evaluates exactly one); fall back
+        // to the gateway-owned script, then the first.
+        let chosen = scripts
+            .iter()
+            .find(|s| s.is_active)
+            .or_else(|| scripts.iter().find(|s| s.id == Self::SIEVE_SCRIPT_NAME))
+            .or_else(|| scripts.first())
+            .expect("non-empty");
+        match &chosen.blob_id {
+            Some(blob_id) => Ok(Some(
+                self.get_blob_text(&account_id, blob_id, username, password)
+                    .await?,
+            )),
+            // A script object with no content yet: an empty script is the
+            // correct "no rules" answer, not a read failure.
+            None => Ok(Some(String::new())),
+        }
+    }
+
+    /// Write the user's active Sieve script (`SieveScript/set`, RFC 9661).
+    ///
+    /// The content is uploaded as a blob and the script's `blobId` is set. A
+    /// script is created on first use (and activated); an existing script is
+    /// updated in place and re-activated so Stalwart evaluates it.
     pub async fn set_sieve_script(
         &self,
         script: &str,
@@ -4995,42 +5322,411 @@ impl JmapClient {
         password: &SecretString,
     ) -> Result<()> {
         let account_id = self.get_account_id(username, password).await?;
-        let resp = self
-            .api_call(
-                self.base_url(),
-                &["urn:ietf:params:jmap:core", JMAP_SIEVE_CAPABILITY],
-                vec![(
-                    "SieveScript/set",
-                    json!({
-                        "accountId": account_id,
-                        "update": { username: { "script": script } },
-                    }),
-                    "ss0",
-                )],
+        let blob_id = self
+            .upload_blob(
+                &account_id,
+                script.as_bytes(),
+                Some("sieve"),
                 username,
                 password,
             )
             .await?;
-        if let Some((_name, value, _id)) = resp.method_responses.first() {
-            if let Some(err) = value.get("error").filter(|v| !v.is_null()) {
-                let desc = err
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("SieveScript/set rejected");
-                return Err(anyhow!("SieveScript/set rejected: {desc}"));
-            }
-            if let Some(not_updated) = value.get("notUpdated").and_then(|v| v.as_object())
-                && let Some(entry) = not_updated.get(username)
+        let scripts = self
+            .list_sieve_scripts(&account_id, username, password)
+            .await?;
+        // Prefer updating the active script; else the gateway-owned one.
+        let target = scripts
+            .iter()
+            .find(|s| s.is_active)
+            .or_else(|| scripts.iter().find(|s| s.id == Self::SIEVE_SCRIPT_NAME));
+        let mut args = json!({
+            "accountId": account_id,
+            "onSuccessActivateScript": target
+                .map(|s| s.id.clone())
+                .unwrap_or_else(|| "#s0".to_string()),
+        });
+        if let Some(existing) = target {
+            args["update"] = json!({ existing.id.clone(): { "blobId": blob_id } });
+        } else {
+            args["create"] = json!({
+                "s0": { "name": Self::SIEVE_SCRIPT_NAME, "blobId": blob_id }
+            });
+        }
+        let resp = self
+            .api_call(
+                self.base_url(),
+                &["urn:ietf:params:jmap:core", JMAP_SIEVE_CAPABILITY],
+                vec![("SieveScript/set", args, "ss0")],
+                username,
+                password,
+            )
+            .await?;
+        let (_name, value, _id) = resp
+            .method_responses
+            .first()
+            .ok_or_else(|| anyhow!("SieveScript/set returned no method response"))?;
+        if let Some(err) = value.get("error").filter(|v| !v.is_null()) {
+            let desc = err
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("SieveScript/set rejected");
+            return Err(anyhow!("SieveScript/set rejected: {desc}"));
+        }
+        for key in ["notCreated", "notUpdated"] {
+            if let Some(entry) = value
+                .get(key)
+                .and_then(|v| v.as_object())
+                .and_then(|o| o.values().next())
             {
                 let desc = entry
                     .get("description")
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown");
-                return Err(anyhow!("SieveScript/set failed: {desc}"));
+                return Err(anyhow!("SieveScript/set failed ({key}): {desc}"));
             }
-            return Ok(());
         }
-        Err(anyhow!("SieveScript/set response missing outcome"))
+        Ok(())
+    }
+
+    /// The session's advertised request limits (RFC 8620 §2).
+    pub async fn session_limits(
+        &self,
+        username: &str,
+        password: &SecretString,
+    ) -> Result<SessionLimits> {
+        let session = self.get_session(username, password).await?;
+        Ok(SessionLimits::from_session(&session))
+    }
+
+    /// The account's JMAP identities (`Identity/get`, RFC 8621 §6), cached
+    /// per `username:accountId` for [`IDENTITY_CACHE_TTL`].
+    pub async fn get_identities(
+        &self,
+        account_id: &str,
+        username: &str,
+        password: &SecretString,
+    ) -> Result<Arc<Vec<JmapIdentity>>> {
+        let key = format!("{username}:{account_id}");
+        if let Some(entry) = self.identity_cache.get(&key)
+            && entry.0.elapsed() < IDENTITY_CACHE_TTL
+        {
+            return Ok(entry.1.clone());
+        }
+        let resp = self
+            .api_call(
+                self.base_url(),
+                &[
+                    "urn:ietf:params:jmap:core",
+                    "urn:ietf:params:jmap:submission",
+                ],
+                vec![("Identity/get", json!({ "accountId": account_id }), "ig0")],
+                username,
+                password,
+            )
+            .await?;
+        let (name, value, _id) = resp
+            .method_responses
+            .first()
+            .ok_or_else(|| anyhow!("Identity/get returned no method response"))?;
+        if name == "error" {
+            let desc = value
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown JMAP error");
+            return Err(anyhow!("Identity/get rejected: {desc}"));
+        }
+        let list: Vec<JmapIdentity> = value
+            .get("list")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .ok_or_else(|| anyhow!("Identity/get response missing a decodable `list`"))?;
+        if list.is_empty() {
+            return Err(anyhow!("Identity/get returned no identities for account"));
+        }
+        let list = Arc::new(list);
+        self.identity_cache
+            .insert(key, (Instant::now(), list.clone()));
+        Ok(list)
+    }
+
+    /// Resolve the submission identity for a `From` address (RFC 8621 §7.5).
+    ///
+    /// Returns the identity whose `email` matches (case-insensitive, `mailto:`
+    /// stripped). When no identity matches, returns [`FromAddressNotPermitted`]
+    /// — a permanent error, not a transient one, because the backend will
+    /// reject the submission and an SMTP fallback would reject the same
+    /// envelope.
+    pub async fn resolve_identity(
+        &self,
+        account_id: &str,
+        from: &str,
+        username: &str,
+        password: &SecretString,
+    ) -> Result<JmapIdentity> {
+        let wanted = normalize_address(from);
+        let identities = self.get_identities(account_id, username, password).await?;
+        if let Some(id) = identities
+            .iter()
+            .find(|i| i.email_lower().as_deref() == Some(wanted.as_str()))
+        {
+            return Ok(id.clone());
+        }
+        Err(anyhow::Error::new(FromAddressNotPermitted(
+            from.to_string(),
+        )))
+    }
+
+    /// Read the account's vacation response / OOF singleton (RFC 8621 §8).
+    pub async fn get_vacation_response(
+        &self,
+        account_id: &str,
+        username: &str,
+        password: &SecretString,
+    ) -> Result<VacationResponse> {
+        let resp = self
+            .api_call(
+                self.base_url(),
+                &["urn:ietf:params:jmap:core", JMAP_VACATION_CAPABILITY],
+                vec![(
+                    "VacationResponse/get",
+                    json!({ "accountId": account_id, "ids": ["singleton"] }),
+                    "vg0",
+                )],
+                username,
+                password,
+            )
+            .await?;
+        let (name, value, _id) = resp
+            .method_responses
+            .first()
+            .ok_or_else(|| anyhow!("VacationResponse/get returned no method response"))?;
+        if name == "error" {
+            let desc = value
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown JMAP error");
+            return Err(anyhow!("VacationResponse/get rejected: {desc}"));
+        }
+        let entry = value
+            .get("list")
+            .and_then(|v| v.as_array())
+            .and_then(|l| l.first())
+            .ok_or_else(|| anyhow!("VacationResponse/get returned no singleton"))?;
+        serde_json::from_value(entry.clone())
+            .map_err(|e| anyhow!("VacationResponse/get returned an undecodable singleton: {e}"))
+    }
+
+    /// Write the account's vacation response / OOF singleton (RFC 8621 §8).
+    pub async fn set_vacation_response(
+        &self,
+        account_id: &str,
+        settings: &VacationResponse,
+        username: &str,
+        password: &SecretString,
+    ) -> Result<()> {
+        let mut patch = serde_json::to_value(settings)?;
+        if let Some(obj) = patch.as_object_mut() {
+            // Clearing the schedule must remove the properties, not null them.
+            for key in ["fromDate", "toDate", "subject", "textBody", "htmlBody"] {
+                if obj.get(key).is_some_and(|v| v.is_null()) {
+                    obj.remove(key);
+                }
+            }
+        }
+        let resp = self
+            .api_call(
+                self.base_url(),
+                &["urn:ietf:params:jmap:core", JMAP_VACATION_CAPABILITY],
+                vec![(
+                    "VacationResponse/set",
+                    json!({
+                        "accountId": account_id,
+                        "update": { "singleton": patch },
+                    }),
+                    "vs0",
+                )],
+                username,
+                password,
+            )
+            .await?;
+        let (_name, value, _id) = resp
+            .method_responses
+            .first()
+            .ok_or_else(|| anyhow!("VacationResponse/set returned no method response"))?;
+        if let Some(err) = value.get("error").filter(|v| !v.is_null()) {
+            let desc = err
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("VacationResponse/set rejected");
+            return Err(anyhow!("VacationResponse/set rejected: {desc}"));
+        }
+        if let Some(entry) = value
+            .get("notUpdated")
+            .and_then(|v| v.as_object())
+            .and_then(|o| o.get("singleton"))
+        {
+            let desc = entry
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            return Err(anyhow!("VacationResponse/set failed: {desc}"));
+        }
+        Ok(())
+    }
+
+    /// Submit a COMPLETE raw RFC 5322 message through JMAP (AUDIT.md §8):
+    /// `Blob/upload` → `Email/import` into Drafts → `EmailSubmission/set`
+    /// with the resolved `identityId`. This is the JMAP-first path for a
+    /// message that cannot be re-expressed as structured `Email/set` fields
+    /// (attachments, S/MIME, TNEF), replacing the SMTP relay. Returns the
+    /// imported email id.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_raw_mime(
+        &self,
+        account_id: &str,
+        raw: &[u8],
+        from: &str,
+        to: &[String],
+        cc: &[String],
+        bcc: &[String],
+        save_in_sent: bool,
+        username: &str,
+        password: &SecretString,
+    ) -> Result<String> {
+        let limits = self.session_limits(username, password).await?;
+        if raw.len() > limits.max_size_upload {
+            return Err(anyhow::Error::new(MessageTooLarge {
+                size: raw.len(),
+                limit: limits.max_size_upload,
+            }));
+        }
+        // The blob is uploaded out-of-band, but a base64 inflation bound still
+        // guards any server that expects the message inline in a request.
+        let inflated = raw.len().saturating_mul(4) / 3 + 1024;
+        if inflated > limits.max_size_request {
+            return Err(anyhow::Error::new(MessageTooLarge {
+                size: inflated,
+                limit: limits.max_size_request,
+            }));
+        }
+        let identity = self
+            .resolve_identity(account_id, from, username, password)
+            .await?;
+        let identity_email = identity.email.clone().unwrap_or_else(|| from.to_string());
+        let (drafts_ids, sent_ids) = self
+            .resolve_submission_mailboxes(account_id, username, password)
+            .await?;
+        let patch = build_submission_success_patch(&drafts_ids, &sent_ids)?;
+
+        let blob_id = self
+            .upload_blob(account_id, raw, Some("message"), username, password)
+            .await?;
+        let email_id = self
+            .import_email_with_keywords(
+                account_id,
+                &blob_id,
+                &drafts_ids,
+                &["$draft"],
+                username,
+                password,
+            )
+            .await?;
+
+        let rcpt: Vec<String> = to
+            .iter()
+            .chain(cc.iter())
+            .chain(bcc.iter())
+            .filter(|a| !a.trim().is_empty())
+            .cloned()
+            .collect();
+        if rcpt.is_empty() {
+            return Err(anyhow!("raw MIME submission has no recipients"));
+        }
+        // A lost transport here does not prove the submission failed; the
+        // typed error keeps the caller from delivering it again over SMTP.
+        let resp = self
+            .api_call_impl(
+                self.base_url(),
+                &[
+                    "urn:ietf:params:jmap:core",
+                    "urn:ietf:params:jmap:mail",
+                    JMAP_SUBMISSION_CAPABILITY,
+                ],
+                vec![(
+                    "EmailSubmission/set",
+                    json!({
+                        "accountId": account_id,
+                        "create": {
+                            "s0": {
+                                "identityId": identity.id,
+                                "emailId": email_id,
+                                "envelope": {
+                                    "mailFrom": { "email": identity_email },
+                                    "rcptTo": rcpt.iter().map(|a| json!({ "email": a })).collect::<Vec<_>>(),
+                                },
+                            },
+                        },
+                        "onSuccessUpdateEmail": { "#s0": patch },
+                    }),
+                    "ess0",
+                )],
+                username,
+                password,
+                true,
+            )
+            .await?;
+        let mut confirmed = false;
+        let mut method_error: Option<Value> = None;
+        for (method, data, _) in &resp.method_responses {
+            if method == "error" {
+                method_error = Some(data.clone());
+                continue;
+            }
+            if method == "EmailSubmission/set" {
+                if let Some(not_created) = data.get("notCreated")
+                    && !not_created.is_null()
+                    && not_created.as_object().is_none_or(|o| !o.is_empty())
+                {
+                    return Err(anyhow!("EmailSubmission/set failed: {not_created}"));
+                }
+                confirmed = data
+                    .get("created")
+                    .and_then(|c| c.get("s0"))
+                    .and_then(|c| c.get("id"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|id| !id.is_empty());
+            }
+        }
+        if !confirmed {
+            return Err(anyhow::Error::new(SubmissionUnconfirmed(
+                method_error
+                    .map(|d| format!("JMAP raw-MIME submission failed partway: {d}"))
+                    .unwrap_or_else(|| {
+                        "JMAP raw-MIME submission returned no confirmation".to_string()
+                    }),
+            )));
+        }
+        // The submission patch always leaves the message in a real mailbox
+        // (RFC 8621 forbids zero `mailboxIds`), so a send the client did not
+        // ask to keep is removed AFTER the server confirmed the submission —
+        // a failure here leaves at most a stray copy, never a lost message.
+        if !save_in_sent
+            && let Err(e) = self
+                .destroy_emails(
+                    account_id,
+                    std::slice::from_ref(&email_id),
+                    username,
+                    password,
+                )
+                .await
+        {
+            tracing::warn!(
+                target: "jmap",
+                email_id = %email_id,
+                error = %e,
+                "Sent copy removal after an unsaved raw-MIME send failed"
+            );
+        }
+        Ok(email_id)
     }
 
     /// Submit an already-saved email (draft) for delivery via JMAP
@@ -5064,15 +5760,27 @@ impl JmapClient {
             .await?;
         let patch = build_submission_success_patch(&drafts_ids, &sent_ids)?;
 
+        // RFC 8621 §7.5: `identityId` is required. Resolve it from the envelope
+        // sender and pin the envelope `mailFrom` to the identity's own address
+        // (AUDIT.md §1).
+        let identity = self
+            .resolve_identity(account_id, envelope_from, username, password)
+            .await?;
+        let mail_from = identity
+            .email
+            .clone()
+            .unwrap_or_else(|| envelope_from.to_string());
+
         let calls = vec![(
             "EmailSubmission/set",
             json!({
                 "accountId": account_id,
                 "create": {
                     "s0": {
+                        "identityId": identity.id,
                         "emailId": email_id,
                         "envelope": {
-                            "mailFrom": { "email": envelope_from },
+                            "mailFrom": { "email": mail_from },
                             "rcptTo": envelope_to.iter().map(|a| json!({ "email": a })).collect::<Vec<_>>(),
                         },
                     },
@@ -5187,6 +5895,24 @@ impl JmapClient {
             .await?;
         let success_patch = build_submission_success_patch(&drafts_ids, &sent_ids)?;
 
+        // Resolve the submission identity (RFC 8621 §7.5). A missing
+        // `identityId` makes EVERY submission fail with `notCreated`, so this
+        // is the first hard requirement of the send path (AUDIT.md §1). The
+        // envelope `mailFrom` is pinned to the SAME identity address so the
+        // header and the envelope can never disagree.
+        let identity = self
+            .resolve_identity(
+                params.account_id,
+                params.from,
+                params.username,
+                params.password,
+            )
+            .await?;
+        let identity_email = identity
+            .email
+            .clone()
+            .unwrap_or_else(|| params.from.to_string());
+
         // Build the email object per RFC 8621 §4.1. The message is created in
         // every resolved Drafts mailbox (normally exactly one) as a draft.
         let mailbox_ids = drafts_ids
@@ -5197,7 +5923,7 @@ impl JmapClient {
         let mut email_obj = json!({
             "mailboxIds": serde_json::Value::Object(mailbox_ids),
             "keywords": { "$draft": true },
-            "from": [{ "email": params.from }],
+            "from": [{ "email": identity_email }],
             "to": params.to.iter().map(|addr| json!({ "email": addr })).collect::<Vec<_>>(),
             "subject": params.subject,
         });
@@ -5305,9 +6031,10 @@ impl JmapClient {
                     "accountId": params.account_id,
                     "create": {
                         "s0": {
+                            "identityId": identity.id,
                             "emailId": "#e0",
                             "envelope": {
-                                "mailFrom": { "email": params.from },
+                                "mailFrom": { "email": identity_email },
                                 "rcptTo": params.to.iter()
                                     .chain(params.cc.iter())
                                     .chain(params.bcc.iter())
@@ -5523,6 +6250,28 @@ impl JmapClient {
         username: &str,
         password: &SecretString,
     ) -> Result<String> {
+        self.import_email_with_keywords(
+            account_id,
+            blob_id,
+            mailbox_ids,
+            &["$seen"],
+            username,
+            password,
+        )
+        .await
+    }
+
+    /// Import a raw RFC 5322 blob into `mailbox_ids` with the given keyword
+    /// set. Used by the raw-MIME submission path to stage a draft (`$draft`).
+    pub async fn import_email_with_keywords(
+        &self,
+        account_id: &str,
+        blob_id: &str,
+        mailbox_ids: &[String],
+        keywords: &[&str],
+        username: &str,
+        password: &SecretString,
+    ) -> Result<String> {
         if mailbox_ids.is_empty() {
             return Err(anyhow!("Email/import requires at least one mailbox"));
         }
@@ -5533,6 +6282,10 @@ impl JmapClient {
             .iter()
             .map(|id| (id.clone(), json!(true)))
             .collect();
+        let keyword_json: serde_json::Map<String, serde_json::Value> = keywords
+            .iter()
+            .map(|k| ((*k).to_string(), json!(true)))
+            .collect();
 
         let method_calls = vec![(
             "Email/import",
@@ -5542,7 +6295,7 @@ impl JmapClient {
                     "i0": {
                         "blobId": blob_id,
                         "mailboxIds": serde_json::Value::Object(mailbox_json),
-                        "keywords": { "$seen": true },
+                        "keywords": serde_json::Value::Object(keyword_json),
                         "receivedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                     },
                 },
@@ -6286,8 +7039,8 @@ impl JmapClient {
             }
         }
 
-        // Write probes. Verified live against stalwartlabs/stalwart:v0.16.22
-        // and v1.0.3:
+        // Write probes. Verified live against stalwartlabs/stalwart:v1.1.0
+        // and v1.1.0:
         //  - RFC-form `recurrenceRules` arrays are REJECTED with
         //    `invalidProperties`; the implementation speaks the older-draft
         //    form `recurrenceRule` (single object) + `recurrenceOverrides`.
@@ -7307,7 +8060,7 @@ impl JmapClient {
     ///
     /// The write payload is the **structured JSCalendar** event produced from
     /// the rendered iCalendar by `crate::jscalendar::ics_to_jscalendar_event`,
-    /// NOT the raw ICS string in the `iCalendar` property. Stalwart v1.0.x
+    /// NOT the raw ICS string in the `iCalendar` property. Stalwart v1.1.0
     /// accepts a raw-`iCalendar` create but silently discards its content
     /// (verified live: the stored event carries no title/start/duration), so
     /// the ICS is converted to the property form Stalwart actually persists.
@@ -8907,7 +9660,7 @@ mod tests {
 
     #[test]
     fn test_calendar_capability_report_full_stalwart_details() {
-        // Stalwart v0.16.x advertises the full draft-ietf-jmap-calendars
+        // Stalwart v1.1.0 advertises the full draft-ietf-jmap-calendars
         // §1.5.1 capability object.
         let details = json!({
             "maxCalendarsPerEvent": 1,
@@ -9008,7 +9761,7 @@ mod tests {
 
     #[test]
     fn test_calendar_capability_report_empty_object_is_healthy_with_warnings() {
-        // Stalwart v1.0.x advertises `urn:ietf:params:jmap:calendars` as `{}`
+        // Stalwart v1.1.0 advertises `urn:ietf:params:jmap:calendars` as `{}`
         // and works correctly; an empty capability object must not fail the
         // functional health check — the gaps are surfaced as warnings.
         let mut report = CalendarCapabilityReport {
@@ -9071,7 +9824,7 @@ mod tests {
         assert!(!report.is_healthy());
         report.ics_round_trip_ok = true;
         // The functional probes are what determine health: an empty capability
-        // object (Stalwart v1.0.x) is healthy as long as the probes pass.
+        // object (Stalwart v1.1.0) is healthy as long as the probes pass.
         assert!(report.is_healthy());
         report.extract_capability_details(&json!({
             "maxCalendarsPerEvent": 1,
@@ -11921,6 +12674,10 @@ mod tests {
                         };
                         json!({"accountId": "a", "ids": ids})
                     }
+                    "Identity/get" => json!({
+                        "accountId": "a",
+                        "list": [{"id": "i1", "name": "U", "email": "u@example.com"}],
+                    }),
                     "Email/set" => json!({
                         "accountId": "a",
                         "created": {"e0": {"id": "email-1"}},

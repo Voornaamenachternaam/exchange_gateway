@@ -63,7 +63,7 @@ const MAX_MIMEDATA_BODY_SIZE: usize = 40 * 1024 * 1024;
 /// recovers; the value is advisory and clients typically apply their own
 /// backoff on top. Shared with the EWS 503 path (`ews::ews_backend_unavailable`)
 /// so both front doors advertise the same backoff.
-pub(crate) const AUTH_BACKEND_RETRY_AFTER_SECS: u64 = 12;
+pub const AUTH_BACKEND_RETRY_AFTER_SECS: u64 = 12;
 const CALDAV_TIMEOUT: StdDuration = StdDuration::from_secs(30);
 const MAX_PING_CACHE_ENTRIES: usize = 10_000;
 /// How long a cached Ping parameter set stays usable without the device
@@ -1139,6 +1139,50 @@ fn parse_item_operations_fetches(xml: &str) -> Vec<ItemOperationsFetch> {
         }
     }
     fetches
+}
+
+/// One `<Move>` operation inside an `ItemOperations` request
+/// ([MS-ASCMD] §2.2.3.117.1). The spec shape is a conversation move
+/// (`ConversationId` + `DstFldId`); the gateway also accepts a single-message
+/// address (`SrcMsgId`/`SrcFldId`) because that is the shape Outlook clients
+/// have been observed to send and it maps 1:1 onto the MoveItems machinery.
+#[derive(Debug, Clone, Default)]
+struct ItemOperationsMove {
+    conversation_id: Option<String>,
+    src_msg_id: Option<String>,
+    src_fld_id: Option<String>,
+    dst_fld_id: String,
+}
+
+/// One `<EmptyFolderContents>` operation inside an `ItemOperations` request
+/// ([MS-ASCMD] §2.2.3.58).
+#[derive(Debug, Clone, Default)]
+struct ItemOperationsEmptyFolder {
+    collection_id: String,
+    delete_subfolders: bool,
+}
+
+fn parse_item_operations_moves(xml: &str) -> Vec<ItemOperationsMove> {
+    extract_all_tag_blocks(xml, b"Move")
+        .into_iter()
+        .map(|block| ItemOperationsMove {
+            conversation_id: extract_first_tag_text(&block, b"ConversationId"),
+            src_msg_id: extract_first_tag_text(&block, b"SrcMsgId"),
+            src_fld_id: extract_first_tag_text(&block, b"SrcFldId"),
+            dst_fld_id: extract_first_tag_text(&block, b"DstFldId").unwrap_or_default(),
+        })
+        .collect()
+}
+
+fn parse_item_operations_empty_folders(xml: &str) -> Vec<ItemOperationsEmptyFolder> {
+    extract_all_tag_blocks(xml, b"EmptyFolderContents")
+        .into_iter()
+        .map(|block| ItemOperationsEmptyFolder {
+            collection_id: extract_first_tag_text(&block, b"CollectionId").unwrap_or_default(),
+            delete_subfolders: block.contains("<DeleteSubFolders>")
+                || block.contains("<DeleteSubFolders/>"),
+        })
+        .collect()
 }
 
 /// Extract the `<Options>` block inner XML from a `<Store>` element in a
@@ -3268,6 +3312,7 @@ async fn handle_meeting_response(
 async fn handle_settings(
     state: &Arc<AppState>,
     username: &str,
+    password: &SecretString,
     wbxml: &Wbxml,
     as_wbxml: bool,
     request_id: &str,
@@ -3280,6 +3325,19 @@ async fn handle_settings(
     let has_oof = xml_body.contains("<Oof>") || xml_body.contains("<Oof/>");
     let has_device_password =
         xml_body.contains("<DevicePassword>") || xml_body.contains("<DevicePassword/>");
+    // [MS-ASCMD] §2.2.3.122: an Oof GET renders the OofState/OofMessage block,
+    // a SET answers a bare `<Oof><Status>…</Status></Oof>`. Decide from the
+    // closest enclosing section marker rather than answering Get to both.
+    let oof_is_set = match xml_body.find("<Oof>").or_else(|| xml_body.find("<Oof/>")) {
+        Some(pos) => {
+            let before = &xml_body[..pos];
+            let get_pos = before.rfind("<Get").unwrap_or(0);
+            let set_pos = before.rfind("<Set").unwrap_or(0);
+            set_pos > get_pos
+        }
+        None => false,
+    };
+    let mut oof_set_status: Option<u8> = None;
 
     // Handle Set - OOF operations if present.
     let oof_inner = {
@@ -3327,10 +3385,19 @@ async fn handle_settings(
             end_time: if time_based { end_time } else { None },
         };
 
-        if let Some(oof_mgr) = &state.oof_manager {
-            let _ = oof_mgr.set_oof_settings(username, settings);
-            // Ignore result; we'll still respond success.
-        }
+        // [MS-ASCMD] §2.2.3.122: Status 1 only when the settings were stored,
+        // Status 6 otherwise. Swallowing the failure made EAS report success
+        // while nothing was ever written (AUDIT.md §3).
+        oof_set_status = Some(match &state.oof_manager {
+            Some(oof_mgr) => match oof_mgr.set_oof_settings(username, password, settings).await {
+                Ok(_) => 1,
+                Err(e) => {
+                    tracing::warn!(target: "eas", user = %username, error = %e, "Failed to set OOF settings");
+                    6
+                }
+            },
+            None => 6,
+        });
     }
 
     if has_user_info || (!has_oof && !has_device_password) {
@@ -3365,12 +3432,19 @@ async fn handle_settings(
             xml_escape(&primary_email)
         );
     }
-    if has_oof {
+    if has_oof && oof_is_set {
+        // A Set request answers a bare Status ([MS-ASCMD] §2.2.3.122); the
+        // client reads its settings back with a separate Get.
+        sections.push_str(&format!(
+            "<Oof><Status>{}</Status></Oof>",
+            oof_set_status.unwrap_or(1)
+        ));
+    } else if has_oof {
         // Query OOF settings for this user. The Oof Get response carries
         // OofState, optional StartTime/EndTime, and one OofMessage node per
         // audience ([MS-ASCMD] §2.2.3.122/§2.2.3.123).
         let oof_section = if let Some(oof_mgr) = &state.oof_manager {
-            match oof_mgr.get_oof_settings(username) {
+            match oof_mgr.get_oof_settings(username, password).await {
                 Ok(settings) => {
                     let (state_val, time_based) = if settings.enabled
                         && settings.start_time.is_some()
@@ -3441,31 +3515,16 @@ async fn handle_settings(
                 }
                 Err(e) => {
                     tracing::warn!(target: "eas", user = %username, error = %e, "Failed to get OOF settings");
-                    // Return OOF disabled in error case.
-                    r#"<Oof>
-    <Status>1</Status>
-    <Get>
-      <OofState>0</OofState>
-      <OofMessage><AppliesToInternal/><Enabled>0</Enabled><ReplyMessage></ReplyMessage><BodyType>1</BodyType></OofMessage>
-      <OofMessage><AppliesToExternalKnown/><Enabled>0</Enabled><ReplyMessage></ReplyMessage><BodyType>1</BodyType></OofMessage>
-      <OofMessage><AppliesToExternalUnknown/><Enabled>0</Enabled><ReplyMessage></ReplyMessage><BodyType>1</BodyType></OofMessage>
-    </Get>
-  </Oof>"#
-                        .to_string()
+                    // Report the failure instead of a false "disabled"
+                    // success: a transient backend error is Status 6, so the
+                    // client retries rather than overwriting the user's real
+                    // settings with an empty reply.
+                    "<Oof><Status>6</Status></Oof>".to_string()
                 }
             }
         } else {
-            // No manager configured; return OOF disabled.
-            r#"<Oof>
-    <Status>1</Status>
-    <Get>
-      <OofState>0</OofState>
-      <OofMessage><AppliesToInternal/><Enabled>0</Enabled><ReplyMessage></ReplyMessage><BodyType>1</BodyType></OofMessage>
-      <OofMessage><AppliesToExternalKnown/><Enabled>0</Enabled><ReplyMessage></ReplyMessage><BodyType>1</BodyType></OofMessage>
-      <OofMessage><AppliesToExternalUnknown/><Enabled>0</Enabled><ReplyMessage></ReplyMessage><BodyType>1</BodyType></OofMessage>
-    </Get>
-  </Oof>"#
-                .to_string()
+            // No OOF backend configured.
+            "<Oof><Status>6</Status></Oof>".to_string()
         };
 
         sections.push_str(&oof_section);
@@ -4170,6 +4229,377 @@ async fn resolve_attachment_fetch(
     }
 }
 
+/// Destination of an `ItemOperations`/`MoveItems` move resolved to a JMAP
+/// target: a distinguished role or a concrete mailbox id.
+enum ItemMoveDest {
+    Role(&'static str),
+    Mailbox(String),
+}
+
+/// Resolve a collection id used as a move DESTINATION into a JMAP target.
+///
+/// `Err(2)` = invalid/unsupported destination (permanent), `Err(3)` = the
+/// backend or the folder map could not answer (retryable). Resolution mirrors
+/// `handle_move_items`: system ids and role aliases map to roles; a
+/// user-created folder maps through the owner-scoped `folder_map`.
+async fn resolve_item_move_destination(
+    state: &Arc<AppState>,
+    username: &str,
+    dst_fld_id: &str,
+) -> Result<ItemMoveDest, u8> {
+    let role = match dst_fld_id {
+        "2" => Some("inbox"),
+        "3" => Some("drafts"),
+        "4" => Some("trash"),
+        "5" => Some("sent"),
+        "6" => return Err(2), // Outbox is not a real mailbox
+        "12" => Some("junk"),
+        other => match other.to_ascii_lowercase().as_str() {
+            "inbox" => Some("inbox"),
+            "drafts" => Some("drafts"),
+            "deleteditems" => Some("trash"),
+            "sentitems" => Some("sent"),
+            "junkemail" => Some("junk"),
+            "outbox" => return Err(2),
+            _ => None,
+        },
+    };
+    if let Some(role) = role {
+        return Ok(ItemMoveDest::Role(role));
+    }
+    match state.storage.get_folder(username, dst_fld_id).await {
+        Ok(Some(row)) if row.backend_kind == "jmap" => Ok(ItemMoveDest::Mailbox(row.backend_id)),
+        Ok(_) => Err(2),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                dst_fld_id,
+                "ItemOperations Move: folder_map lookup failed for the destination"
+            );
+            Err(3)
+        }
+    }
+}
+
+/// Move one message addressed by `SrcMsgId`/`SrcFldId` to `DstFldId`, reusing
+/// the same JMAP move primitives as `MoveItems`. Returns an `ItemOperations`
+/// status (§2.2.3.177.8): 1 success, 2 protocol error, 3 server error,
+/// 6 object not found.
+async fn item_operations_move_one_message(
+    state: &Arc<AppState>,
+    username: &str,
+    password: &SecretString,
+    src_msg_id: &str,
+    src_fld_id: Option<&str>,
+    dst_fld_id: &str,
+) -> u8 {
+    if dst_fld_id.is_empty() {
+        return 2;
+    }
+    if !crate::email::is_email_server_id(src_msg_id) {
+        // Calendar/contact items cannot change collection in this gateway.
+        return 156;
+    }
+    let Some(jmap) = state
+        .jmap_client
+        .as_ref()
+        .filter(|_| state.cfg.email_enabled)
+    else {
+        return 3;
+    };
+    let account_id = match jmap.get_account_id(username, password).await {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::error!(error = %e, "ItemOperations Move: JMAP account lookup failed");
+            return 3;
+        }
+    };
+    let source_mailbox: Option<String> = match src_fld_id.filter(|s| !s.is_empty()) {
+        Some(folder) => {
+            match eas_mail_collection_mailbox_id(
+                state,
+                jmap,
+                &account_id,
+                folder,
+                username,
+                password,
+            )
+            .await
+            {
+                Ok(Some(mb)) => Some(mb),
+                Ok(None) => return 6,
+                Err(e) => {
+                    tracing::warn!(error = %e, folder, "ItemOperations Move: source resolution failed");
+                    return 3;
+                }
+            }
+        }
+        None => None,
+    };
+    let dest = match resolve_item_move_destination(state, username, dst_fld_id).await {
+        Ok(d) => d,
+        Err(status) => return status,
+    };
+    if let Some(src_mb) = source_mailbox.as_deref() {
+        let Some(jmap_id) = crate::email::jmap_id_from_email_server_id(src_msg_id) else {
+            return 6;
+        };
+        match jmap
+            .email_mailbox_membership(&account_id, jmap_id, src_mb, username, password)
+            .await
+        {
+            Ok(crate::jmap::EmailMailboxMembership::Member) => {}
+            Ok(
+                crate::jmap::EmailMailboxMembership::NotMember
+                | crate::jmap::EmailMailboxMembership::Absent,
+            ) => return 6,
+            Err(e) => {
+                tracing::warn!(error = %e, "ItemOperations Move: membership check failed");
+                return 3;
+            }
+        }
+    }
+    let moved = match &dest {
+        ItemMoveDest::Role(role) => {
+            crate::email::move_email_via_jmap(
+                state,
+                jmap,
+                &account_id,
+                src_msg_id,
+                role,
+                source_mailbox.as_deref(),
+                username,
+                password,
+            )
+            .await
+        }
+        ItemMoveDest::Mailbox(mailbox_id) => {
+            crate::email::move_email_to_mailbox_via_jmap(
+                state,
+                jmap,
+                &account_id,
+                src_msg_id,
+                mailbox_id,
+                source_mailbox.as_deref(),
+                username,
+                password,
+            )
+            .await
+        }
+    };
+    match moved {
+        Ok(_) => 1,
+        Err(e) => {
+            tracing::error!(error = %e, "ItemOperations Move failed");
+            3
+        }
+    }
+}
+
+/// Render one `ItemOperations` `<Move>` response element (§2.2.3.117.1).
+async fn item_operations_move_response(
+    state: &Arc<AppState>,
+    username: &str,
+    password: &SecretString,
+    mv: &ItemOperationsMove,
+) -> String {
+    let conversation_echo = mv
+        .conversation_id
+        .as_deref()
+        .map(|c| format!("<ConversationId>{}</ConversationId>", xml_escape(c)))
+        .unwrap_or_default();
+    let status = if let Some(src) = mv.src_msg_id.as_deref().filter(|s| !s.is_empty()) {
+        item_operations_move_one_message(
+            state,
+            username,
+            password,
+            src,
+            mv.src_fld_id.as_deref(),
+            &mv.dst_fld_id,
+        )
+        .await
+    } else if mv.conversation_id.is_some() {
+        // The EAS ConversationId is a one-way GUID over the JMAP thread id
+        // (see `email::conversation_id_bytes`), so a conversation move cannot
+        // be reversed into a message set. Answer "action not supported"
+        // instead of a false success or an HTTP 400.
+        tracing::warn!(
+            "ItemOperations Move by ConversationId is not supported; item left in place"
+        );
+        156
+    } else {
+        2
+    };
+    format!("<Move>{conversation_echo}<Status>{status}</Status></Move>")
+}
+
+/// Empty every message in a JMAP mailbox, paging until it drains. Returns the
+/// number of messages the server confirmed destroyed.
+async fn empty_jmap_mailbox(
+    jmap: &JmapClient,
+    account_id: &str,
+    mailbox_id: &str,
+    username: &str,
+    password: &SecretString,
+) -> anyhow::Result<usize> {
+    const PAGE: u64 = 500;
+    const MAX_PASSES: usize = 10_000;
+    let mut destroyed = 0usize;
+    for _ in 0..MAX_PASSES {
+        let ids = jmap
+            .query_email_ids(crate::jmap::QueryEmailsParams {
+                account_id,
+                filter: Some(serde_json::json!({ "inMailbox": mailbox_id })),
+                sort: None,
+                position: 0,
+                limit: PAGE,
+                anchor: None,
+                anchor_offset: 0,
+                username,
+                password,
+            })
+            .await?;
+        if ids.is_empty() {
+            return Ok(destroyed);
+        }
+        let n = jmap
+            .destroy_emails(account_id, &ids, username, password)
+            .await?;
+        destroyed += n;
+        if n == 0 {
+            // The server refused every id; stop rather than loop forever.
+            return Ok(destroyed);
+        }
+    }
+    Ok(destroyed)
+}
+
+/// Collect every descendant mailbox of `root` (deepest-first) from a flat
+/// `Mailbox/get` list, so a subtree destroy never hits `mailboxHasChild`.
+fn descendant_mailboxes_deepest_first(
+    mailboxes: &[crate::jmap::JmapMailbox],
+    root: &str,
+) -> Vec<String> {
+    let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+    for mb in mailboxes {
+        if let (Some(id), Some(parent)) = (mb.id.as_deref(), mb.parent_id.as_deref()) {
+            children.entry(parent).or_default().push(id);
+        }
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack: Vec<&str> = children.get(root).cloned().unwrap_or_default();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        out.push(id.to_string());
+        if let Some(kids) = children.get(id) {
+            stack.extend(kids.iter().copied());
+        }
+    }
+    out.reverse();
+    out
+}
+
+/// Empty one folder and, when requested, delete its subfolders. Returns an
+/// `ItemOperations` status (§2.2.3.177.8): 1 success, 3 server error,
+/// 17 partial success.
+async fn empty_eas_folder(
+    state: &Arc<AppState>,
+    username: &str,
+    password: &SecretString,
+    collection_id: &str,
+    delete_subfolders: bool,
+) -> u8 {
+    let Some(jmap) = state
+        .jmap_client
+        .as_ref()
+        .filter(|_| state.cfg.email_enabled)
+    else {
+        return 3;
+    };
+    let account_id = match jmap.get_account_id(username, password).await {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::error!(error = %e, "ItemOperations EmptyFolderContents: account lookup failed");
+            return 3;
+        }
+    };
+    let mailbox_id = match eas_mail_collection_mailbox_id(
+        state,
+        jmap,
+        &account_id,
+        collection_id,
+        username,
+        password,
+    )
+    .await
+    {
+        Ok(Some(mb)) => mb,
+        Ok(None) => return 3,
+        Err(e) => {
+            tracing::warn!(error = %e, collection_id, "EmptyFolderContents: collection resolution failed");
+            return 3;
+        }
+    };
+    if let Err(e) = empty_jmap_mailbox(jmap, &account_id, &mailbox_id, username, password).await {
+        tracing::error!(error = %e, "EmptyFolderContents: message deletion failed");
+        return 3;
+    }
+    if !delete_subfolders {
+        return 1;
+    }
+    let mailboxes = match jmap.query_all_mailboxes(username, password).await {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(error = %e, "EmptyFolderContents: mailbox enumeration failed");
+            return 3;
+        }
+    };
+    let mut partial = false;
+    for id in descendant_mailboxes_deepest_first(&mailboxes.mailboxes, &mailbox_id) {
+        match jmap
+            .destroy_mailbox(&account_id, &id, true, username, password)
+            .await
+        {
+            Ok(outcome) if outcome.is_gone() => {}
+            // Not gone (refused) leaves the mailbox behind: report partial.
+            Ok(_) => partial = true,
+            Err(e) => {
+                tracing::error!(error = %e, mailbox_id = %id, "EmptyFolderContents: subfolder destroy failed");
+                return 3;
+            }
+        }
+    }
+    if partial { 17 } else { 1 }
+}
+
+/// Render one `ItemOperations` `<EmptyFolderContents>` response element
+/// (§2.2.3.58, §4.14.4.2 example order: Status then airsync:CollectionId).
+async fn item_operations_empty_response(
+    state: &Arc<AppState>,
+    username: &str,
+    password: &SecretString,
+    ef: &ItemOperationsEmptyFolder,
+) -> String {
+    if ef.collection_id.is_empty() {
+        return "<EmptyFolderContents><Status>2</Status></EmptyFolderContents>".to_string();
+    }
+    let status = empty_eas_folder(
+        state,
+        username,
+        password,
+        &ef.collection_id,
+        ef.delete_subfolders,
+    )
+    .await;
+    format!(
+        "<EmptyFolderContents><Status>{status}</Status><AirSync:CollectionId>{}</AirSync:CollectionId></EmptyFolderContents>",
+        xml_escape(&ef.collection_id)
+    )
+}
+
 async fn handle_item_operations(ctx: &ItemOperationsCtx<'_>) -> Response {
     let ItemOperationsCtx {
         state,
@@ -4183,13 +4613,26 @@ async fn handle_item_operations(ctx: &ItemOperationsCtx<'_>) -> Response {
         multipart,
     } = *ctx;
     let fetches = parse_item_operations_fetches(xml);
-    if fetches.is_empty() {
-        return bad_request_response(request_id, "ItemOperations requires at least one Fetch");
+    let moves = parse_item_operations_moves(xml);
+    let empty_folders = parse_item_operations_empty_folders(xml);
+    if fetches.is_empty() && moves.is_empty() && empty_folders.is_empty() {
+        // [MS-ASCMD] §2.2.3.177.8 status 2 (protocol error): a recognised
+        // operation is required. Answer WBXML/XML with a Status instead of an
+        // HTTP 400 so the client can display a meaningful error (§11).
+        let response = r#"<?xml version="1.0" encoding="utf-8"?><ItemOperations xmlns="ItemOperations:"><Status>2</Status></ItemOperations>"#;
+        return xml_or_wbxml_response(wbxml, as_wbxml, response, request_id);
     }
-    let caldav = match state.caldav() {
-        Ok(c) => c,
-        Err(e) => {
-            return bad_request_response(request_id, &format!("CalDAV client unavailable: {e}"));
+    let caldav = if fetches.is_empty() {
+        None
+    } else {
+        match state.caldav() {
+            Ok(c) => Some(c),
+            Err(e) => {
+                return bad_request_response(
+                    request_id,
+                    &format!("CalDAV client unavailable: {e}"),
+                );
+            }
         }
     };
     let owner_lower = crate::util::normalize_email(username);
@@ -4522,6 +4965,13 @@ async fn handle_item_operations(ctx: &ItemOperationsCtx<'_>) -> Response {
         let (ics, _etag) = if let Some(ics) = jmap_ics {
             (ics, None)
         } else {
+            // The CalDAV client is resolved above whenever `fetches` is
+            // non-empty; a None here is impossible but handled as a server
+            // error rather than an unwrap.
+            let Some(caldav) = caldav.as_ref() else {
+                responses.push_str(&item_operations_fetch_error_xml(&address_xml, 3));
+                continue;
+            };
             let get_future = caldav.get_event(
                 &lookup.resource_href,
                 &owner_lower,
@@ -4556,6 +5006,14 @@ async fn handle_item_operations(ctx: &ItemOperationsCtx<'_>) -> Response {
             "<Fetch><Status>1</Status>{}<AirSync:Class>Calendar</AirSync:Class><Properties>{}</Properties></Fetch>",
             address_xml, app_data
         );
+    }
+    // [MS-ASCMD] §2.2.3.117.1/§2.2.3.58: Move and EmptyFolderContents are
+    // legal siblings of Fetch inside the single <Response> element.
+    for mv in &moves {
+        responses.push_str(&item_operations_move_response(state, username, password, mv).await);
+    }
+    for ef in &empty_folders {
+        responses.push_str(&item_operations_empty_response(state, username, password, ef).await);
     }
     let response = format!(
         r#"<?xml version="1.0" encoding="utf-8"?><ItemOperations xmlns="ItemOperations:" xmlns:AirSync="AirSync:" xmlns:Search="Search:" xmlns:Calendar="Calendar:" xmlns:AirSyncBase="AirSyncBase:"><Status>1</Status><Response>{}</Response></ItemOperations>"#,
@@ -6718,10 +7176,20 @@ async fn handle_send_mail(
             error = %e,
             "Failed to send EAS SendMail/SmartReply/SmartForward message"
         );
+        // [MS-ASCMD] §2.2.3.177.5: a message the backend is configured not to
+        // accept because of its size is Status 5 ("the message is too large"),
+        // not a generic 4. A permanent From rejection is Status 4.
+        let status = if e.downcast_ref::<crate::jmap::MessageTooLarge>().is_some() {
+            5
+        } else {
+            4
+        };
         return xml_or_wbxml_response(
             wbxml,
             as_wbxml,
-            r#"<?xml version="1.0" encoding="utf-8"?><Status xmlns="ComposeMail:">4</Status>"#,
+            &format!(
+                r#"<?xml version="1.0" encoding="utf-8"?><Status xmlns="ComposeMail:">{status}</Status>"#
+            ),
             request_id,
         );
     }
@@ -10712,7 +11180,16 @@ pub async fn handle(
             .await
         }
         "Settings" => {
-            handle_settings(&state, &username, &wbxml, wants_wbxml, &request_id, &xml).await
+            handle_settings(
+                &state,
+                &username,
+                &password,
+                &wbxml,
+                wants_wbxml,
+                &request_id,
+                &xml,
+            )
+            .await
         }
         "ItemOperations" => {
             handle_item_operations(&ItemOperationsCtx {
@@ -21723,6 +22200,315 @@ mod tests {
         assert!(
             empty.contains("<Status>5</Status>"),
             "a MoveItems request with no <Move> must answer root Status 5: {empty}"
+        );
+    }
+
+    #[test]
+    fn parse_item_operations_moves_reads_both_request_shapes() {
+        let conversation = r#"<ItemOperations xmlns="ItemOperations:" xmlns:airsync="AirSync:">
+            <Move><ConversationId>QUJD</ConversationId><airsync:DstFldId>mb-dst</airsync:DstFldId></Move>
+        </ItemOperations>"#;
+        let moves = parse_item_operations_moves(conversation);
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].conversation_id.as_deref(), Some("QUJD"));
+        assert_eq!(moves[0].dst_fld_id, "mb-dst");
+        assert!(moves[0].src_msg_id.is_none());
+
+        let message = r#"<ItemOperations xmlns="ItemOperations:" xmlns:airsync="AirSync:">
+            <Move><airsync:SrcMsgId>em-src</airsync:SrcMsgId>
+              <airsync:SrcFldId>2</airsync:SrcFldId>
+              <airsync:DstFldId>4</airsync:DstFldId></Move>
+            <Move><airsync:SrcMsgId>em-two</airsync:SrcMsgId><airsync:DstFldId>5</airsync:DstFldId></Move>
+        </ItemOperations>"#;
+        let moves = parse_item_operations_moves(message);
+        assert_eq!(moves.len(), 2);
+        assert_eq!(moves[0].src_msg_id.as_deref(), Some("em-src"));
+        assert_eq!(moves[0].src_fld_id.as_deref(), Some("2"));
+        assert_eq!(moves[1].dst_fld_id, "5");
+    }
+
+    #[test]
+    fn parse_item_operations_empty_folders_reads_delete_subfolders() {
+        let xml = r#"<ItemOperations xmlns="ItemOperations:" xmlns:airsync="AirSync:">
+            <EmptyFolderContents><airsync:CollectionId>15</airsync:CollectionId></EmptyFolderContents>
+            <EmptyFolderContents><airsync:CollectionId>mb-x</airsync:CollectionId>
+              <Options><DeleteSubFolders/></Options></EmptyFolderContents>
+        </ItemOperations>"#;
+        let ops = parse_item_operations_empty_folders(xml);
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0].collection_id, "15");
+        assert!(!ops[0].delete_subfolders);
+        assert_eq!(ops[1].collection_id, "mb-x");
+        assert!(
+            ops[1].delete_subfolders,
+            "DeleteSubFolders flag must be read"
+        );
+    }
+
+    #[test]
+    fn descendant_mailboxes_are_deepest_first() {
+        use crate::jmap::JmapMailbox;
+        let mb = |id: &str, parent: Option<&str>| JmapMailbox {
+            id: Some(id.to_string()),
+            name: None,
+            parent_id: parent.map(str::to_string),
+            role: None,
+            sort_order: None,
+            total_emails: None,
+            unread_emails: None,
+            total_threads: None,
+            unread_threads: None,
+            is_subscribed: None,
+            share_with: None,
+        };
+        let list = vec![
+            mb("root", None),
+            mb("a", Some("root")),
+            mb("a1", Some("a")),
+            mb("b", Some("root")),
+        ];
+        let ids = descendant_mailboxes_deepest_first(&list, "root");
+        assert_eq!(ids.len(), 3, "root itself is not a descendant: {ids:?}");
+        assert!(
+            ids.iter().position(|i| i == "a1").unwrap()
+                < ids.iter().position(|i| i == "a").unwrap(),
+            "a1 must precede its parent a: {ids:?}"
+        );
+    }
+
+    /// §11: an ItemOperations request with no recognised operation must answer
+    /// a WBXML/XML Status 2 instead of an HTTP 400.
+    #[tokio::test]
+    async fn item_operations_without_operation_answers_status_2() {
+        let state = test_ping_state().await;
+        let password = SecretString::from("pw");
+        let wbxml = Wbxml::new();
+        let xml = r#"<ItemOperations xmlns="ItemOperations:"></ItemOperations>"#;
+        let resp = handle_item_operations(&ItemOperationsCtx {
+            state: &state,
+            username: "u@example.com",
+            password: &password,
+            xml,
+            wbxml: &wbxml,
+            as_wbxml: false,
+            request_id: "r1",
+            device_id: "dev",
+            multipart: false,
+        })
+        .await;
+        let text = response_text(resp).await;
+        assert!(text.contains("<Status>2</Status>"), "{text}");
+    }
+
+    /// §11: a conversation-scoped `<Move>` cannot be reversed from the EAS
+    /// ConversationId GUID, so it must report "action not supported" (156)
+    /// rather than a false success or an HTTP 400.
+    #[tokio::test]
+    async fn item_operations_conversation_move_reports_not_supported() {
+        let state = test_ping_state().await;
+        let password = SecretString::from("pw");
+        let wbxml = Wbxml::new();
+        let xml = r#"<ItemOperations xmlns="ItemOperations:" xmlns:airsync="AirSync:">
+            <Move><ConversationId>QUJD</ConversationId><airsync:DstFldId>2</airsync:DstFldId></Move>
+        </ItemOperations>"#;
+        let resp = handle_item_operations(&ItemOperationsCtx {
+            state: &state,
+            username: "u@example.com",
+            password: &password,
+            xml,
+            wbxml: &wbxml,
+            as_wbxml: false,
+            request_id: "r2",
+            device_id: "dev",
+            multipart: false,
+        })
+        .await;
+        let text = response_text(resp).await;
+        assert!(
+            text.contains("<Move><ConversationId>QUJD</ConversationId><Status>156</Status></Move>"),
+            "conversation move must be refused with 156 and echo the id: {text}"
+        );
+    }
+
+    /// §11: EmptyFolderContents with no backend configured must report a
+    /// server error (3), never a success that would make the client drop mail
+    /// it believes is deleted.
+    #[tokio::test]
+    async fn item_operations_empty_folder_without_backend_reports_status_3() {
+        let storage = crate::storage::Storage::new("sqlite::memory:")
+            .await
+            .expect("in-memory storage");
+        storage.init_schema().await.expect("schema init");
+        let cfg = crate::config::Config {
+            email_enabled: false,
+            mail_domain: "example.com".to_string(),
+            hmac_secret: SecretString::from("a".repeat(32)),
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::new(cfg, Arc::new(storage)));
+        let password = SecretString::from("pw");
+        let wbxml = Wbxml::new();
+        let xml = r#"<ItemOperations xmlns="ItemOperations:" xmlns:airsync="AirSync:">
+            <EmptyFolderContents><airsync:CollectionId>15</airsync:CollectionId></EmptyFolderContents>
+        </ItemOperations>"#;
+        let resp = handle_item_operations(&ItemOperationsCtx {
+            state: &state,
+            username: "u@example.com",
+            password: &password,
+            xml,
+            wbxml: &wbxml,
+            as_wbxml: false,
+            request_id: "r3",
+            device_id: "dev",
+            multipart: false,
+        })
+        .await;
+        let text = response_text(resp).await;
+        assert!(
+            text.contains("<EmptyFolderContents><Status>3</Status><AirSync:CollectionId>15</AirSync:CollectionId></EmptyFolderContents>"),
+            "empty folder without a backend must report Status 3: {text}"
+        );
+    }
+
+    /// §11 end to end: EmptyFolderContents drains the JMAP mailbox and echoes
+    /// Status 1 + the collection id. The stub answers two messages on the
+    /// first Email/query page, then an empty page once they are destroyed.
+    #[tokio::test]
+    async fn item_operations_empty_folder_drains_mailbox_via_jmap() {
+        use crate::models::AppState;
+        use axum::routing::{get, post};
+        use serde_json::{Value, json};
+        use std::sync::Arc as StdArc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone)]
+        struct Ctl {
+            base: String,
+            destroyed: StdArc<AtomicUsize>,
+            queried: StdArc<AtomicUsize>,
+        }
+
+        async fn session(axum::Extension(ctl): axum::Extension<Ctl>) -> axum::Json<Value> {
+            axum::Json(json!({
+                "apiUrl": ctl.base,
+                "downloadUrl": format!("{}/download/{{accountId}}/{{blobId}}", ctl.base),
+                "uploadUrl": format!("{}/upload/{{accountId}}", ctl.base),
+                "eventSourceUrl": format!("{}/eventsource", ctl.base),
+                "state": "s",
+                "username": "u",
+                "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+                "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+                "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500}}
+            }))
+        }
+
+        async fn api(
+            axum::Extension(ctl): axum::Extension<Ctl>,
+            body: String,
+        ) -> axum::response::Response {
+            let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let mut responses = Vec::new();
+            for call in req
+                .get("methodCalls")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default()
+            {
+                let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+                let cid = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
+                let result = match name {
+                    "Mailbox/query" => json!({"accountId":"a","ids":["mb-in"],"total":1}),
+                    "Mailbox/get" => {
+                        json!({"accountId":"a","state":"m1","list":[{"id":"mb-in","name":"Inbox","role":"inbox"}]})
+                    }
+                    "Email/query" => {
+                        let n = ctl.queried.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            json!({"accountId":"a","ids":["e1","e2"]})
+                        } else {
+                            json!({"accountId":"a","ids":[]})
+                        }
+                    }
+                    "Email/set" => {
+                        let ids = call
+                            .get(1)
+                            .and_then(|a| a.get("destroy"))
+                            .and_then(|d| d.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        ctl.destroyed.fetch_add(ids.len(), Ordering::SeqCst);
+                        let destroyed: Vec<Value> = ids.into_iter().collect();
+                        json!({"accountId":"a","destroyed":destroyed})
+                    }
+                    _ => json!({"accountId":"a"}),
+                };
+                responses.push(json!([name, result, cid]));
+            }
+            let resp = json!({"methodResponses": responses, "sessionState": "s"});
+            axum::response::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(serde_json::to_vec(&resp).unwrap()))
+                .unwrap()
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let destroyed = StdArc::new(AtomicUsize::new(0));
+        let queried = StdArc::new(AtomicUsize::new(0));
+        let ctl = Ctl {
+            base: base.clone(),
+            destroyed: destroyed.clone(),
+            queried: queried.clone(),
+        };
+        let app = axum::Router::new()
+            .route("/session", get(session))
+            .route("/", post(api))
+            .layer(axum::Extension(ctl));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let storage = crate::storage::Storage::new("sqlite::memory:")
+            .await
+            .expect("storage");
+        storage.init_schema().await.expect("schema init");
+        let cfg = crate::config::Config {
+            jmap_base: base,
+            email_enabled: true,
+            mail_domain: "example.com".to_string(),
+            hmac_secret: SecretString::from("a".repeat(32)),
+            ..Default::default()
+        };
+        let state = StdArc::new(AppState::new(cfg, StdArc::new(storage)));
+        let password = SecretString::from("pw");
+        let wbxml = Wbxml::new();
+        let xml = r#"<ItemOperations xmlns="ItemOperations:" xmlns:airsync="AirSync:">
+            <EmptyFolderContents><airsync:CollectionId>2</airsync:CollectionId></EmptyFolderContents>
+        </ItemOperations>"#;
+        let resp = handle_item_operations(&ItemOperationsCtx {
+            state: &state,
+            username: "u@example.com",
+            password: &password,
+            xml,
+            wbxml: &wbxml,
+            as_wbxml: false,
+            request_id: "r4",
+            device_id: "dev",
+            multipart: false,
+        })
+        .await;
+        let text = response_text(resp).await;
+        assert!(
+            text.contains("<EmptyFolderContents><Status>1</Status><AirSync:CollectionId>2</AirSync:CollectionId></EmptyFolderContents>"),
+            "empty folder must succeed: {text}"
+        );
+        assert_eq!(
+            destroyed.load(Ordering::SeqCst),
+            2,
+            "both messages must be destroyed"
+        );
+        assert!(
+            queried.load(Ordering::SeqCst) >= 2,
+            "paging must re-query until empty"
         );
     }
 }

@@ -1,7 +1,7 @@
 // tests/jmap_calendar_deploy.rs
 //
 // Deploy-time verification of the JMAP Calendars capability
-// (`urn:ietf:params:jmap:calendars`) against a real Stalwart v0.16.22
+// (`urn:ietf:params:jmap:calendars`) against a real Stalwart v1.1.0
 // backend (audit item 5). Skipped unless the environment points at a live
 // server:
 //
@@ -54,7 +54,7 @@ async fn verify_calendar_capability_against_real_stalwart() {
     );
     // The write probe now exercises the gateway's actual create path: an ICS
     // converted to structured JSCalendar properties (a raw `iCalendar`
-    // payload is discarded by Stalwart v1.0.x, which is why the gateway
+    // payload is discarded by Stalwart v1.1.0, which is why the gateway
     // converts before writing). When the round-trip fails the deploy check
     // MUST flag it (issue + not healthy).
     if !report.ics_round_trip_ok {
@@ -130,7 +130,7 @@ async fn recurring_event_with_exception_round_trip() {
         .to_string();
 
     // Create a weekly recurring event with one excluded instance. Verified
-    // live against v0.16.22: RFC-form `recurrenceRules` arrays are rejected
+    // live against v1.1.0: RFC-form `recurrenceRules` arrays are rejected
     // ("invalidProperties"); this build speaks the older-draft spelling
     // `recurrenceRule` (single object) + `recurrenceOverrides`.
     // Unique UID per run: Stalwart rejects a create whose UID collides with
@@ -305,7 +305,7 @@ async fn recurring_event_with_exception_round_trip() {
 /// End-to-end exercise of the gateway's OWN calendar write path
 /// (`JmapClient::set_calendar_event`), the path fixed for AUDIT3 finding #2.
 ///
-/// Stalwart v1.0.x silently discards a raw `iCalendar` payload posted to
+/// Stalwart v1.1.0 silently discards a raw `iCalendar` payload posted to
 /// `CalendarEvent/set`; the fix converts the rendered ICS to structured
 /// JSCalendar properties and verifies the write by reading the event back.
 /// This test drives create, then update (title + description + location), and

@@ -306,7 +306,7 @@ require_contains "${TMP_DIR}/availability.xml" "MergedFreeBusy"
 require_contains "${TMP_DIR}/availability.xml" "CalendarEventArray"
 
 # ---------------------------------------------------------------------------
-# Audit item 5: verify JMAP Calendars against Stalwart v0.16.22 at deploy time.
+# Audit item 5: verify JMAP Calendars against Stalwart v1.1.0 at deploy time.
 #
 # When STALWART_JMAP_URL is set (e.g. http://stalwart:8080/jmap), this checks
 # the backend directly — the capability the gateway itself validates at
@@ -360,7 +360,7 @@ if not cal_list:
 calendar_id = cal_list[0]["id"]
 
 # Create a weekly recurring event with one excluded instance (exception).
-# Verified live against stalwartlabs/stalwart:v0.16.22: RFC-form
+# Verified live against stalwartlabs/stalwart:v1.1.0: RFC-form
 # `recurrenceRules` arrays are rejected; this build speaks the older-draft
 # spelling `recurrenceRule` (single object) + `recurrenceOverrides`.
 # Unique UID per run: Stalwart rejects a create whose UID collides with an
