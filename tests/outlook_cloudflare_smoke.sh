@@ -23,6 +23,9 @@ TMP_DIR="$(mktemp -d)"
 # were before the run is captured here and written back on exit (including on
 # failure), so a smoke run never leaves a real mailbox with a smoke reply.
 oof_restore_payload=""
+# Reused literals (SonarQube S1192).
+HTTP_CODE_FMT='%{http_code}'
+EAS_STATUS_OK='<Status>1</Status>'
 restore_oof_on_exit() {
   [ -n "${oof_restore_payload}" ] || return 0
   log "Restoring the pre-run OOF settings"
@@ -39,7 +42,7 @@ restore_oof_on_exit() {
       -H 'Content-Type: application/xml; charset=utf-8' \
       --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Settings xmlns=\"Settings:\"><Oof><Set>${restore_payload}</Set></Oof></Settings>" \
       "${base}/Microsoft-Server-ActiveSync?Cmd=Settings&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" 2>/dev/null)" || body=""
-    if printf '%s' "${body}" | grep -q '<Status>1</Status>'; then
+    if printf '%s' "${body}" | grep -q "${EAS_STATUS_OK}"; then
       return 0
     fi
     sleep 1
@@ -199,13 +202,13 @@ require_contains "${TMP_DIR}/autodiscover.v1path.json" "\"Protocol\":\"ActiveSyn
 require_contains "${TMP_DIR}/autodiscover.v1path.json" "\"Url\":\"${base}/Microsoft-Server-ActiveSync\""
 
 log "Checking Autodiscover JSON rejects missing/unknown Protocol (real Exchange V2 behaviour)"
-status="$(curl -sS -o "${TMP_DIR}/autodiscover-missing.json" -w '%{http_code}' "${base}/autodiscover/autodiscover.json")"
+status="$(curl -sS -o "${TMP_DIR}/autodiscover-missing.json" -w "${HTTP_CODE_FMT}" "${base}/autodiscover/autodiscover.json")"
 [ "${status}" = "400" ] || { echo "FAIL: missing Protocol returned HTTP ${status}, expected 400" >&2; exit 1; }
 require_contains "${TMP_DIR}/autodiscover-missing.json" "\"code\":\"MissingProtocol\""
-status="$(curl -sS -o "${TMP_DIR}/autodiscover-unknown.json" -w '%{http_code}' "${base}/autodiscover/autodiscover.json?Protocol=Substrate")"
+status="$(curl -sS -o "${TMP_DIR}/autodiscover-unknown.json" -w "${HTTP_CODE_FMT}" "${base}/autodiscover/autodiscover.json?Protocol=Substrate")"
 [ "${status}" = "400" ] || { echo "FAIL: unknown Protocol returned HTTP ${status}, expected 400" >&2; exit 1; }
 require_contains "${TMP_DIR}/autodiscover-unknown.json" "\"code\":\"InvalidProtocol\""
-status="$(curl -sS -o "${TMP_DIR}/autodiscover-rest.json" -w '%{http_code}' "${base}/autodiscover/autodiscover.json?Protocol=Rest")"
+status="$(curl -sS -o "${TMP_DIR}/autodiscover-rest.json" -w "${HTTP_CODE_FMT}" "${base}/autodiscover/autodiscover.json?Protocol=Rest")"
 [ "${status}" = "400" ] || { echo "FAIL: Rest Protocol returned HTTP ${status}, expected 400 (no REST endpoint)" >&2; exit 1; }
 
 log "Checking Autodiscover XML mobilesync schema (Outlook Android Exchange-account flow)"
@@ -222,7 +225,7 @@ curl -fsS "${auth[@]}" \
   -H 'Content-Type: application/xml; charset=utf-8' \
   --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><FolderSync xmlns=\"FolderHierarchy:\"><SyncKey>0</SyncKey></FolderSync>" \
   "${base}/Microsoft-Server-ActiveSync?Cmd=FolderSync&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/foldersync.xml"
-require_contains "${TMP_DIR}/foldersync.xml" "<Status>1</Status>"
+require_contains "${TMP_DIR}/foldersync.xml" "${EAS_STATUS_OK}"
 require_contains "${TMP_DIR}/foldersync.xml" "<DisplayName>Calendar</DisplayName>"
 
 log "Checking ActiveSync invalid SyncKey handling"
@@ -242,7 +245,7 @@ curl -fsS "${auth[@]}" \
   -H 'Content-Type: application/xml; charset=utf-8' \
   --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><ResolveRecipients xmlns=\"ResolveRecipients:\"><To>${GATEWAY_USER}</To></ResolveRecipients>" \
   "${base}/Microsoft-Server-ActiveSync?Cmd=ResolveRecipients&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/rr-nocert.xml"
-require_contains "${TMP_DIR}/rr-nocert.xml" "<Status>1</Status>"
+require_contains "${TMP_DIR}/rr-nocert.xml" "${EAS_STATUS_OK}"
 require_contains "${TMP_DIR}/rr-nocert.xml" "<EmailAddress>"
 
 log "Checking EAS ResolveRecipients with CertificateRetrieval=2 (S/MIME GAL certificates)"
@@ -250,7 +253,7 @@ curl -fsS "${auth[@]}" \
   -H 'Content-Type: application/xml; charset=utf-8' \
   --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><ResolveRecipients xmlns=\"ResolveRecipients:\"><To>${GATEWAY_USER}</To><Options><CertificateRetrieval>2</CertificateRetrieval></Options></ResolveRecipients>" \
   "${base}/Microsoft-Server-ActiveSync?Cmd=ResolveRecipients&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/rr-cert.xml"
-require_contains "${TMP_DIR}/rr-cert.xml" "<Status>1</Status>"
+require_contains "${TMP_DIR}/rr-cert.xml" "${EAS_STATUS_OK}"
 require_contains "${TMP_DIR}/rr-cert.xml" "<Certificates>"
 
 log "Checking EAS ResolveRecipients rejects invalid CertificateRetrieval (MS-ASCMD Status 5)"
@@ -515,11 +518,11 @@ fi
 # ---------------------------------------------------------------------------
 
 log "Checking /health/live (process liveness)"
-status="$(curl -sS -o "${TMP_DIR}/health-live.json" -w '%{http_code}' "${base}/health/live")"
+status="$(curl -sS -o "${TMP_DIR}/health-live.json" -w "${HTTP_CODE_FMT}" "${base}/health/live")"
 [ "${status}" = "200" ] || { echo "FAIL: /health/live returned HTTP ${status}" >&2; exit 1; }
 
 log "Checking /health/ready (SQLite + auth backend readiness)"
-status="$(curl -sS -o "${TMP_DIR}/health-ready.json" -w '%{http_code}' "${base}/health/ready")"
+status="$(curl -sS -o "${TMP_DIR}/health-ready.json" -w "${HTTP_CODE_FMT}" "${base}/health/ready")"
 [ "${status}" = "200" ] || {
   echo "FAIL: /health/ready returned HTTP ${status}" >&2
   cat "${TMP_DIR}/health-ready.json" >&2
@@ -531,7 +534,7 @@ curl -fsS "${auth[@]}" \
   -H 'Content-Type: application/xml; charset=utf-8' \
   --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Sync xmlns=\"AirSync:\"><Collections><Collection><Class>Calendar</Class><SyncKey>0</SyncKey><CollectionId>1</CollectionId></Collection></Collections></Sync>" \
   "${base}/Microsoft-Server-ActiveSync?Cmd=Sync&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/sync-prime.xml"
-require_contains "${TMP_DIR}/sync-prime.xml" "<Status>1</Status>"
+require_contains "${TMP_DIR}/sync-prime.xml" "${EAS_STATUS_OK}"
 prime_key="$(python3 - "${TMP_DIR}/sync-prime.xml" <<'PY'
 import re, sys
 data = open(sys.argv[1]).read()
@@ -544,7 +547,7 @@ curl -fsS "${auth[@]}" \
   -H 'Content-Type: application/xml; charset=utf-8' \
   --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Sync xmlns=\"AirSync:\"><Collections><Collection><Class>Calendar</Class><SyncKey>${prime_key}</SyncKey><CollectionId>1</CollectionId></Collection></Collections></Sync>" \
   "${base}/Microsoft-Server-ActiveSync?Cmd=Sync&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/sync-delta.xml"
-require_contains "${TMP_DIR}/sync-delta.xml" "<Status>1</Status>"
+require_contains "${TMP_DIR}/sync-delta.xml" "${EAS_STATUS_OK}"
 
 log "Checking EAS ItemOperations Fetch"
 # Reuse a ServerId the prime/delta delivered when one is present; an empty
@@ -588,7 +591,7 @@ request_xml \
 require_contains "${TMP_DIR}/getoof.xml" "OofState"
 
 log "Checking MAPI/HTTP answers 401 (not a transport error) when unauthenticated"
-status="$(curl -sS -o "${TMP_DIR}/mapi-401.txt" -w '%{http_code}' \
+status="$(curl -sS -o "${TMP_DIR}/mapi-401.txt" -w "${HTTP_CODE_FMT}" \
   -X POST \
   -H 'Content-Type: application/mapi-http' \
   -H 'X-RequestType: Connect' \
@@ -617,7 +620,7 @@ body += dn
 sys.stdout.buffer.write(body)
 PY
 status="$(curl -sS -o "${TMP_DIR}/mapi-connect.out" -D "${TMP_DIR}/mapi-connect.headers" \
-  -w '%{http_code}' \
+  -w "${HTTP_CODE_FMT}" \
   "${auth[@]}" \
   -X POST \
   -H 'Content-Type: application/mapi-http' \
@@ -665,7 +668,7 @@ import sys
 # NotificationTypes(2 LE = 0) WantWholeStore(1 = 1)
 sys.stdout.buffer.write(bytes([0x29, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01]))
 PY
-status="$(curl -sS -o "${TMP_DIR}/mapi-execute.out" -w '%{http_code}' \
+status="$(curl -sS -o "${TMP_DIR}/mapi-execute.out" -w "${HTTP_CODE_FMT}" \
   "${auth[@]}" \
   -X POST \
   -H 'Content-Type: application/mapi-http' \
@@ -710,7 +713,7 @@ log "Checking MAPI/HTTP NotificationWait streams (no Cloudflare 524 buffering)"
 # The session long-polls for GATEWAY_MAPI_NOTIFICATION_WAIT_SECS (300 s), so
 # the curl is expected to still be running when the check ends.
 curl -sS -N --max-time 15 -o "${TMP_DIR}/mapi-wait.txt" -D "${TMP_DIR}/mapi-wait.headers" \
-  -w '%{http_code}' \
+  -w "${HTTP_CODE_FMT}" \
   "${auth[@]}" \
   -X POST \
   -H 'Content-Type: application/mapi-http' \
