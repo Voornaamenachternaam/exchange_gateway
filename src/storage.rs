@@ -4350,6 +4350,46 @@ impl Storage {
         Ok(())
     }
 
+    /// Record a ContactCard id whose create was rolled back unsuccessfully so
+    /// a later contact write can destroy it (AUDIT.MD §29). Idempotent: the
+    /// same card id enqueued twice is one row.
+    pub async fn enqueue_contact_cleanup(&self, owner: &str, card_id: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO contact_cleanup (owner, card_id) VALUES (?1, ?2) \
+             ON CONFLICT(owner, card_id) DO NOTHING",
+        )
+        .bind(owner)
+        .bind(card_id)
+        .execute(self.pool.as_ref())
+        .await
+        .map_err(|e| GatewayError::Storage(format!("Query error: {}", e)))?;
+        Ok(())
+    }
+
+    /// Oldest queued cleanup ids for `owner`, bounded by `limit`.
+    pub async fn pending_contact_cleanup(&self, owner: &str, limit: u32) -> Result<Vec<String>> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT card_id FROM contact_cleanup WHERE owner = ?1 ORDER BY id ASC LIMIT ?2",
+        )
+        .bind(owner)
+        .bind(limit)
+        .fetch_all(self.pool.as_ref())
+        .await
+        .map_err(|e| GatewayError::Storage(format!("Query error: {}", e)))?;
+        Ok(rows.into_iter().map(|(id,)| id).collect())
+    }
+
+    /// Drop a queued cleanup id once its card is gone.
+    pub async fn delete_contact_cleanup(&self, owner: &str, card_id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM contact_cleanup WHERE owner = ?1 AND card_id = ?2")
+            .bind(owner)
+            .bind(card_id)
+            .execute(self.pool.as_ref())
+            .await
+            .map_err(|e| GatewayError::Storage(format!("Query error: {}", e)))?;
+        Ok(())
+    }
+
     /// Fetch a contact by server_id.
     pub async fn get_contact(&self, owner: &str, server_id: &str) -> Result<Option<ContactRow>> {
         let row = sqlx::query_as::<_, ContactRow>(
@@ -4755,6 +4795,29 @@ impl Storage {
             .await
             .map_err(|e| GatewayError::Storage(format!("Query error: {}", e)))?;
         Ok(())
+    }
+
+    /// Store a photo only when `owner` has none yet. Returns `true` when the
+    /// row was inserted. The lazy contact-photo path uses this so a lookup
+    /// that started before an explicit `SetUserPhoto` cannot overwrite it.
+    pub async fn set_user_photo_if_absent(
+        &self,
+        owner: &str,
+        data: &[u8],
+        content_type: &str,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "INSERT INTO user_photo (owner, data, content_type, updated_at) \
+             VALUES (?1, ?2, ?3, CURRENT_TIMESTAMP) \
+             ON CONFLICT(owner) DO NOTHING",
+        )
+        .bind(owner)
+        .bind(data)
+        .bind(content_type)
+        .execute(self.pool.as_ref())
+        .await
+        .map_err(|e| GatewayError::Storage(format!("Query error: {}", e)))?;
+        Ok(result.rows_affected() > 0)
     }
 
     /// Upsert one harvested/S/MIME seed certificate keyed by the email
@@ -8905,5 +8968,76 @@ mod tests {
             .await
             .expect_err("a decode failure must fail the batch");
         assert!(format!("{err}").contains("Decode error"), "{err}");
+    }
+
+    /// AUDIT.MD §28: the lazy contact-photo seed must never clobber a photo the
+    /// owner uploaded explicitly, and the cleanup queue must survive a restart
+    /// so a rolled-back contact create is not silently orphaned.
+    #[tokio::test]
+    async fn user_photo_insert_if_absent_and_contact_cleanup_queue() {
+        let storage = mem_storage().await;
+
+        assert!(
+            storage
+                .set_user_photo_if_absent("user@example.com", b"first", "image/jpeg")
+                .await
+                .unwrap(),
+            "the first insert must win"
+        );
+        assert!(
+            !storage
+                .set_user_photo_if_absent("user@example.com", b"second", "image/png")
+                .await
+                .unwrap(),
+            "an existing photo must not be overwritten"
+        );
+        let stored = storage
+            .get_user_photo("user@example.com")
+            .await
+            .unwrap()
+            .expect("photo");
+        assert_eq!(stored.data, b"first");
+        assert_eq!(stored.content_type, "image/jpeg");
+
+        storage
+            .enqueue_contact_cleanup("user@example.com", "card-a")
+            .await
+            .unwrap();
+        // Idempotent: the same orphan enqueued twice is one row.
+        storage
+            .enqueue_contact_cleanup("user@example.com", "card-a")
+            .await
+            .unwrap();
+        storage
+            .enqueue_contact_cleanup("user@example.com", "card-b")
+            .await
+            .unwrap();
+        storage
+            .enqueue_contact_cleanup("other@example.com", "card-c")
+            .await
+            .unwrap();
+        let pending = storage
+            .pending_contact_cleanup("user@example.com", 10)
+            .await
+            .unwrap();
+        assert_eq!(pending, vec!["card-a".to_string(), "card-b".to_string()]);
+
+        storage
+            .delete_contact_cleanup("user@example.com", "card-a")
+            .await
+            .unwrap();
+        let pending = storage
+            .pending_contact_cleanup("user@example.com", 10)
+            .await
+            .unwrap();
+        assert_eq!(pending, vec!["card-b".to_string()]);
+        // The limit is honoured oldest-first.
+        assert_eq!(
+            storage
+                .pending_contact_cleanup("other@example.com", 1)
+                .await
+                .unwrap(),
+            vec!["card-c".to_string()]
+        );
     }
 }

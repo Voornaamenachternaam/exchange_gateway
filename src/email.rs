@@ -1862,10 +1862,10 @@ pub async fn reconcile_sent_copy(
     let Some(sent_id) = sent.first() else {
         return Err(anyhow!("no Sent mailbox to reconcile a SendMail retry"));
     };
-    let ids = jmap
-        .email_ids_matching_message_id(&account_id, sent_id, message_id, username, password)
+    let found = jmap
+        .sent_copy_by_message_id(&account_id, sent_id, message_id, username, password)
         .await?;
-    Ok(!ids.is_empty())
+    Ok(found != crate::jmap::SentCopyMatch::None)
 }
 
 /// Copy an email to another folder by re-importing its raw blob through JMAP
@@ -3371,16 +3371,16 @@ pub async fn send_eas_mime_message(
             if let (Some(sent_id), Some(message_id)) = (sent_ids.first(), mime_message_id(raw_mime))
             {
                 match jmap
-                    .email_ids_matching_message_id(
-                        &account_id,
-                        sent_id,
-                        &message_id,
-                        username,
-                        password,
-                    )
+                    .sent_copy_by_message_id(&account_id, sent_id, &message_id, username, password)
                     .await
                 {
-                    Ok(existing) if !existing.is_empty() => {
+                    // `Exact` is the same message; `Unconfirmed` matched the
+                    // server's substring filter but the server exposed no
+                    // Message-ID to confirm it, and skipping is the safe answer
+                    // for a Sent copy (a duplicate is worse than a missing
+                    // duplicate).
+                    Ok(crate::jmap::SentCopyMatch::Exact(_))
+                    | Ok(crate::jmap::SentCopyMatch::Unconfirmed) => {
                         info!(
                             target: "email",
                             message_id = %message_id,
@@ -3388,7 +3388,7 @@ pub async fn send_eas_mime_message(
                         );
                         return Ok(None);
                     }
-                    Ok(_) => {}
+                    Ok(crate::jmap::SentCopyMatch::None) => {}
                     // A failed dedup probe must not lose the Sent copy; import
                     // anyway and let the next retry's probe dedupe.
                     Err(e) => tracing::warn!(

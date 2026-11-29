@@ -22,9 +22,11 @@ The script is not a substitute for real Outlook desktop/mobile testing, but it g
 - EWS `GetUserAvailability`,
 - EWS `ResolveNames` and `GetUserOofSettings`,
 - `/health/live` and `/health/ready`,
-- MAPI/HTTP unauthenticated `401` and a `NotificationWait` that streams its
-  `PROCESSING` chunk immediately (a buffered response would show up as a
-  Cloudflare 524),
+- MAPI/HTTP unauthenticated `401`, a real MAPI session (`RopLogon` through a
+  `Connect` request, `MapiContext` cookie), and a `NotificationWait` that is
+  still pending after 3 s yet has already written its `PROCESSING` chunk — the
+  only way that can happen is a chunked, non-buffered response (a buffered one
+  would show up as a Cloudflare 524),
 - optional EAS `Settings` OOF set/get/disable, EAS `SendMail`, and EWS
   `CreateItem`/`SendItem`,
 - optional EWS `CreateItem` / `UpdateItem` / `DeleteItem` write-through probe.
@@ -37,6 +39,10 @@ export GATEWAY_USER="user@example.com"
 export GATEWAY_PASS="password"
 bash tests/outlook_cloudflare_smoke.sh
 ```
+
+The MAPI probes build a mailbox DN from `GATEWAY_MAPI_ORG` (default
+`ExampleOrg`); set it to the organization configured for the deployment
+(`GATEWAY_MAPI_ORG`) if it differs.
 
 To include the live mutation probe:
 
@@ -52,7 +58,9 @@ When `RUN_MUTATION_PROBE=1`, the script:
 1. creates a calendar item through EWS `CreateItem`,
 2. updates that same item through EWS `UpdateItem`,
 3. deletes it through EWS `DeleteItem`,
-4. toggles EAS OOF on, reads it back through `Settings`, then disables it,
+4. captures the current OOF settings, toggles EAS OOF on, reads it back
+   through `Settings` (requiring the reply text and `OofState`), then disables
+   it; an `EXIT` trap restores the captured settings even if the run fails,
 5. sends a message to the authenticated user through EAS `SendMail`,
 6. creates a draft message through EWS `CreateItem` and sends it to the
    authenticated user through EWS `SendItem` (so it lands in Sent Items).

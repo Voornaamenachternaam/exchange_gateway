@@ -12188,6 +12188,7 @@ async fn handle_get_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: 
     // Normalize exactly as every other owner-keyed store does, so a photo saved
     // for `User@Example.com` matches a request for `user@example.com`.
     let owner = crate::util::normalize_email(&email);
+    let requester = crate::util::normalize_email(&auth.username);
     let photo = state.storage.get_user_photo(&owner).await;
 
     let (has_changed, picture_data) = match photo {
@@ -12205,7 +12206,18 @@ async fn handle_get_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: 
             .await
             {
                 Some((bytes, mime)) => {
-                    if let Err(e) = state.storage.set_user_photo(&owner, &bytes, &mime).await {
+                    // Only the owner may seed the shared store: a photo
+                    // resolved from the REQUESTER's address book is that
+                    // user's private contact data, so persisting it under the
+                    // target address would publish it to every other user (and
+                    // bypass the owner-only rule `SetUserPhoto` enforces).
+                    // Other users still receive the photo, just uncached.
+                    if owner == requester
+                        && let Err(e) = state
+                            .storage
+                            .set_user_photo_if_absent(&owner, &bytes, &mime)
+                            .await
+                    {
                         tracing::warn!(
                             target: "ews",
                             owner = %owner,
@@ -12267,7 +12279,19 @@ async fn handle_set_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: 
     if owner != crate::util::normalize_email(&auth.username) {
         return user_photo_error_response("SetUserPhoto", "ErrorAccessDenied");
     }
-    let content = extract_first_tag_text(body, b"Content").unwrap_or_default();
+    // An EXPLICIT empty `Content` clears the photo (the store is the only
+    // avatar the gateway has, so removing it is the only way back to the
+    // monogram). A MISSING element is a malformed request, not a removal.
+    let Some(content) = extract_first_tag_text(body, b"Content") else {
+        return user_photo_error_response("SetUserPhoto", "ErrorInvalidRequest");
+    };
+    if content.trim().is_empty() {
+        if let Err(e) = state.storage.delete_user_photo(&owner).await {
+            tracing::warn!(target: "ews", owner = %owner, error = %e, "SetUserPhoto delete failed");
+            return user_photo_error_response("SetUserPhoto", "ErrorInternalServerError");
+        }
+        return set_user_photo_ok();
+    }
     let Some(bytes) = decode_photo_payload(&content) else {
         return user_photo_error_response("SetUserPhoto", "ErrorInvalidRequest");
     };
@@ -12279,6 +12303,12 @@ async fn handle_set_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: 
         tracing::warn!(target: "ews", owner = %owner, error = %e, "SetUserPhoto storage write failed");
         return user_photo_error_response("SetUserPhoto", "ErrorInternalServerError");
     }
+    set_user_photo_ok()
+}
+
+/// `SetUserPhoto` success shape (`[MS-OXWSCONT] §3.1.4.8`): a bare
+/// `ResponseClass="Success"` message, no payload.
+fn set_user_photo_ok() -> Response {
     let inner = format!(
         r#"<m:SetUserPhotoResponse xmlns:m="{}" xmlns:t="{}">
 <m:ResponseMessages>
@@ -20120,6 +20150,160 @@ mod tests {
         assert!(text.contains("<m:HasChanged>true</m:HasChanged>"), "{text}");
         assert!(
             text.contains(&format!("<m:PictureData>{png}</m:PictureData>")),
+            "{text}"
+        );
+    }
+
+    /// AUDIT.MD §28: a photo resolved from the REQUESTER's address book is
+    /// private contact data. Serving it to the requester is fine, but it must
+    /// NOT be persisted under the target address — that would publish one
+    /// user's contact photo to everyone (and bypass `SetUserPhoto`'s
+    /// owner-only rule). Only the owner seeds the shared store.
+    #[tokio::test]
+    async fn get_user_photo_does_not_publish_another_users_contact_photo() {
+        use axum::routing::any;
+
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let vcard = format!(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:b1\r\nFN:Bob\r\nEMAIL:bob@example.com\r\nPHOTO;ENCODING=b;TYPE=PNG:{png}\r\nEND:VCARD\r\n"
+        );
+        let multistatus = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">
+  <d:response>
+    <d:href>/dav/card/alice/contacts/bob.vcf</d:href>
+    <d:propstat><d:prop>
+      <d:getetag>"e1"</d:getetag>
+      <card:address-data>{}</card:address-data>
+    </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+  </d:response>
+</d:multistatus>"#,
+            vcard
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = multistatus.clone();
+        let app = axum::Router::new().route(
+            "/{*path}",
+            any(move || {
+                let body = body.clone();
+                async move { body }
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let storage = crate::storage::Storage::new("sqlite::memory:")
+            .await
+            .expect("in-memory storage");
+        storage.init_schema().await.expect("schema init");
+        let cfg = crate::config::Config {
+            jmap_base: "http://127.0.0.1:1".to_string(),
+            email_enabled: true,
+            mail_domain: "example.com".to_string(),
+            carddav_base: format!("http://127.0.0.1:{port}/dav/card"),
+            hmac_secret: SecretString::from("a".repeat(32)),
+            ..Default::default()
+        };
+        let state = Arc::new(crate::models::AppState::new(cfg, Arc::new(storage)));
+
+        let get_body = "<m:GetUserPhoto><m:Email>bob@example.com</m:Email><m:SizeRequested>HR48x48</m:SizeRequested></m:GetUserPhoto>";
+
+        // Alice (the requester) sees her own contact photo of Bob...
+        let alice = AuthContext {
+            username: "alice@example.com".to_string(),
+            password: SecretString::from("pw"),
+        };
+        let resp = handle_get_user_photo(&state, &alice, get_body).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("<m:HasChanged>true</m:HasChanged>"), "{text}");
+        assert!(
+            text.contains(&format!("<m:PictureData>{png}</m:PictureData>")),
+            "{text}"
+        );
+        // ...but it is NOT published under Bob's address.
+        assert!(
+            state
+                .storage
+                .get_user_photo("bob@example.com")
+                .await
+                .unwrap()
+                .is_none(),
+            "another user's contact photo must never be persisted as Bob's photo"
+        );
+
+        // Bob asking for his own photo may seed the shared store.
+        let bob = AuthContext {
+            username: "bob@example.com".to_string(),
+            password: SecretString::from("pw"),
+        };
+        let resp = handle_get_user_photo(&state, &bob, get_body).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("<m:HasChanged>true</m:HasChanged>"), "{text}");
+        assert!(
+            state
+                .storage
+                .get_user_photo("bob@example.com")
+                .await
+                .unwrap()
+                .is_some(),
+            "the owner may seed the shared photo store"
+        );
+    }
+
+    /// `SetUserPhoto` with an EXPLICIT empty `Content` clears the stored photo
+    /// (the only avatar the gateway has); a MISSING element stays a malformed
+    /// request. `GetUserPhoto` then reports `HasChanged=false`.
+    #[tokio::test]
+    async fn set_user_photo_clears_on_empty_content() {
+        let state = meeting_test_state().await;
+        let auth = meeting_auth();
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let body = |content: &str| {
+            format!("<m:SetUserPhoto><m:Email>user@example.com</m:Email>{content}</m:SetUserPhoto>")
+        };
+        let text_of = |resp: Response| async move {
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+
+        let text = text_of(
+            handle_set_user_photo(
+                &state,
+                &auth,
+                &body(&format!("<m:Content>{png}</m:Content>")),
+            )
+            .await,
+        )
+        .await;
+        assert!(text.contains(r#"ResponseClass="Success""#), "{text}");
+
+        // A missing Content element is malformed, not a removal.
+        let text = text_of(handle_set_user_photo(&state, &auth, &body("")).await).await;
+        assert!(text.contains("ErrorInvalidRequest"), "{text}");
+
+        let text =
+            text_of(handle_set_user_photo(&state, &auth, &body("<m:Content></m:Content>")).await)
+                .await;
+        assert!(text.contains(r#"ResponseClass="Success""#), "{text}");
+
+        let get_body = "<m:GetUserPhoto><m:Email>user@example.com</m:Email><m:SizeRequested>HR48x48</m:SizeRequested></m:GetUserPhoto>";
+        let text = text_of(handle_get_user_photo(&state, &auth, get_body).await).await;
+        assert!(
+            text.contains("<m:HasChanged>false</m:HasChanged>"),
+            "{text}"
+        );
+        assert!(
+            !text.contains(&format!("<m:PictureData>{png}</m:PictureData>")),
             "{text}"
         );
     }

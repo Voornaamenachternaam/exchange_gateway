@@ -256,6 +256,41 @@ where
     }
 }
 
+/// Exact `Message-ID` comparison. RFC 5322 §3.6.4 wraps the value in angle
+/// brackets, while RFC 8621 §4.1.1 models it bare, and servers differ on which
+/// form they return; the brackets and surrounding whitespace are therefore
+/// ignored. The comparison itself is case-SENSITIVE: the JMAP `header` filter
+/// already matched case-insensitively, and the whole point of this check is to
+/// reject a different message that merely contained the id as a substring.
+fn message_id_eq(a: &str, b: &str) -> bool {
+    fn bare(raw: &str) -> &str {
+        let t = raw.trim();
+        t.strip_prefix('<')
+            .and_then(|r| r.strip_suffix('>'))
+            .unwrap_or(t)
+            .trim()
+    }
+    bare(a) == bare(b)
+}
+
+/// Outcome of the Sent-copy `Message-ID` reconciliation
+/// ([`JmapClient::sent_copy_by_message_id`]).
+///
+/// The JMAP `header` filter (RFC 8621 §4.4.1) is a CASE-INSENSITIVE SUBSTRING
+/// match, so a hit alone does not prove the same message; the candidate's own
+/// `Message-ID` is read back and compared exactly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SentCopyMatch {
+    /// A candidate's `Message-ID` equals the requested id exactly.
+    Exact(String),
+    /// Candidates matched the server's substring filter but the server exposed
+    /// no `Message-ID` to confirm an exact match. Treated as a match so a retry
+    /// cannot append a duplicate Sent copy.
+    Unconfirmed,
+    /// No candidate matched at all.
+    None,
+}
+
 /// JMAP session object (RFC 8621 §2.1)
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2826,57 +2861,112 @@ impl JmapClient {
         })
     }
 
-    /// Ids in `mailbox_id` whose raw `Message-ID` header contains
-    /// `message_id` (RFC 8621 §4.4.1 `header` filter: case-insensitive
-    /// substring match). Used to reconcile a SendMail retry whose earlier
+    /// Whether a Sent copy carrying `message_id` already exists in
+    /// `mailbox_id`. Used to reconcile a SendMail retry whose earlier
     /// attempt's outcome was lost, without fetching any message body.
-    pub async fn email_ids_matching_message_id(
+    pub async fn sent_copy_by_message_id(
         &self,
         account_id: &str,
         mailbox_id: &str,
         message_id: &str,
         username: &str,
         password: &SecretString,
-    ) -> Result<Vec<String>> {
+    ) -> Result<SentCopyMatch> {
         let session = self.get_session(username, password).await?;
         let response = self
             .api_call(
                 &session.api_url,
                 &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
-                vec![(
-                    "Email/query",
-                    json!({
-                        "accountId": account_id,
-                        "filter": { "inMailbox": mailbox_id, "header": ["Message-ID", message_id] },
-                        "limit": 1,
-                    }),
-                    "q0",
-                )],
+                vec![
+                    (
+                        "Email/query",
+                        json!({
+                            "accountId": account_id,
+                            "filter": { "inMailbox": mailbox_id, "header": ["Message-ID", message_id] },
+                            "limit": 10,
+                        }),
+                        "q0",
+                    ),
+                    (
+                        "Email/get",
+                        json!({
+                            "accountId": account_id,
+                            "#ids": {
+                                "resultOf": "q0",
+                                "name": "Email/query",
+                                "path": "/ids",
+                            },
+                            "properties": ["messageId"],
+                        }),
+                        "g0",
+                    ),
+                ],
                 username,
                 password,
             )
             .await?;
+        let mut candidates = 0usize;
+        let mut unconfirmed = false;
+        let mut exact = None;
         for (method, data, _) in response.method_responses {
-            if method == "error" {
-                return Err(anyhow!("Email/query (Message-ID) failed: {}", data));
-            }
-            if method == "Email/query" {
-                let Some(ids) = data.get("ids").and_then(|v| v.as_array()) else {
-                    return Err(anyhow!(
-                        "Email/query (Message-ID) returned no usable ids: {}",
-                        data
-                    ));
-                };
-                return Ok(ids
-                    .iter()
-                    .filter_map(|v| v.as_str())
-                    .map(str::to_string)
-                    .collect());
+            match method.as_str() {
+                "error" => return Err(anyhow!("Sent-copy Message-ID probe failed: {}", data)),
+                "Email/query" => {
+                    let Some(ids) = data.get("ids").and_then(|v| v.as_array()) else {
+                        return Err(anyhow!(
+                            "Email/query (Message-ID) returned no usable ids: {}",
+                            data
+                        ));
+                    };
+                    candidates = ids.len();
+                }
+                "Email/get" => {
+                    let Some(list) = data.get("list").and_then(|v| v.as_array()) else {
+                        return Err(anyhow!(
+                            "Email/get (Message-ID) returned no usable list: {}",
+                            data
+                        ));
+                    };
+                    for email in list {
+                        match email.get("messageId") {
+                            Some(Value::Array(values)) => {
+                                for value in values.iter().filter_map(|v| v.as_str()) {
+                                    if message_id_eq(value, message_id) {
+                                        let id = email
+                                            .get("id")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or_default()
+                                            .to_string();
+                                        exact.get_or_insert(id);
+                                    }
+                                }
+                            }
+                            Some(Value::String(value)) => {
+                                if message_id_eq(value, message_id) {
+                                    let id = email
+                                        .get("id")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or_default()
+                                        .to_string();
+                                    exact.get_or_insert(id);
+                                }
+                            }
+                            // A server that omits `messageId` cannot confirm
+                            // the match; keep the conservative answer.
+                            _ => unconfirmed = true,
+                        }
+                    }
+                }
+                _ => {}
             }
         }
-        Err(anyhow!(
-            "Email/query (Message-ID) returned no method response"
-        ))
+        if let Some(id) = exact {
+            return Ok(SentCopyMatch::Exact(id));
+        }
+        if candidates > 0 && unconfirmed {
+            return Ok(SentCopyMatch::Unconfirmed);
+        }
+        Ok(SentCopyMatch::None)
     }
 
     /// Query only the message ids in a mailbox (no `Email/get`).
@@ -12932,5 +13022,72 @@ mod tests {
             serde_json::from_value::<JmapEmail>(json!({"id": "m1", "messageId": 7})).is_err(),
             "a non-string messageId must fail loudly"
         );
+    }
+
+    /// The JMAP `header` filter is a case-insensitive SUBSTRING match, so a
+    /// Sent-copy reconciliation must read each candidate's `Message-ID` back
+    /// and compare it exactly; a server that hides `messageId` stays
+    /// conservative (a duplicate Sent copy is worse than none).
+    #[tokio::test]
+    async fn sent_copy_by_message_id_requires_an_exact_match() {
+        let pw = SecretString::from("pw");
+        let cases = [
+            (
+                json!({ "methodResponses": [
+                    ["Email/query", { "ids": ["e1"] }, "q0"],
+                    ["Email/get", { "list": [ { "id": "e1", "messageId": ["<abc@example.com>"] } ] }, "g0"]
+                ]}),
+                SentCopyMatch::Exact("e1".into()),
+            ),
+            (
+                // Filter hit, but a DIFFERENT message id (case differs).
+                json!({ "methodResponses": [
+                    ["Email/query", { "ids": ["e2"] }, "q0"],
+                    ["Email/get", { "list": [ { "id": "e2", "messageId": ["<ABC@example.com>"] } ] }, "g0"]
+                ]}),
+                SentCopyMatch::None,
+            ),
+            (
+                // A bare (bracket-less) id still matches exactly.
+                json!({ "methodResponses": [
+                    ["Email/query", { "ids": ["e4"] }, "q0"],
+                    ["Email/get", { "list": [ { "id": "e4", "messageId": "abc@example.com" } ] }, "g0"]
+                ]}),
+                SentCopyMatch::Exact("e4".into()),
+            ),
+            (
+                // The server exposes no messageId: cannot confirm, so keep the
+                // duplicate-avoiding answer.
+                json!({ "methodResponses": [
+                    ["Email/query", { "ids": ["e3"] }, "q0"],
+                    ["Email/get", { "list": [ { "id": "e3" } ] }, "g0"]
+                ]}),
+                SentCopyMatch::Unconfirmed,
+            ),
+            (
+                json!({ "methodResponses": [
+                    ["Email/query", { "ids": [] }, "q0"],
+                    ["Email/get", { "list": [] }, "g0"]
+                ]}),
+                SentCopyMatch::None,
+            ),
+        ];
+        for (response, want) in cases {
+            let (base, recorded) = spawn_recording_stub(vec![response]).await;
+            let client = JmapClient::new(&base).unwrap();
+            let got = client
+                .sent_copy_by_message_id("acct", "sent", "<abc@example.com>", "u", &pw)
+                .await
+                .expect("probe");
+            assert_eq!(got, want);
+            // The probe asks for `messageId` through an `#ids` back-reference
+            // so it never downloads a message body.
+            let body = recorded.lock().unwrap()[0].clone();
+            let calls = body["methodCalls"].as_array().expect("methodCalls");
+            let get = &calls[1];
+            assert_eq!(get[0], "Email/get");
+            assert_eq!(get[1]["#ids"]["resultOf"], "q0");
+            assert_eq!(get[1]["properties"], json!(["messageId"]));
+        }
     }
 }

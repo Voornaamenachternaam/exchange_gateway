@@ -1447,6 +1447,89 @@ pub async fn jmap_contacts_available(
     }
 }
 
+/// Roll back a failed `ContactCard/set` create: destroy the card, and when the
+/// destroy ALSO fails (the same outage that broke the read-back usually
+/// breaks the rollback) persist the id so a later contact write can retry the
+/// cleanup instead of losing it and letting a client retry create a second
+/// contact (AUDIT.MD §29).
+async fn rollback_contact_create(
+    state: &crate::models::AppState,
+    jmap: &crate::jmap::JmapClient,
+    username: &str,
+    secret: &secrecy::SecretString,
+    id: &str,
+) {
+    match jmap.destroy_contact_card(username, secret, id).await {
+        Ok(()) => {}
+        Err(e) => {
+            tracing::warn!(
+                target: "contacts",
+                card_id = %id,
+                error = %e,
+                "ContactCard rollback destroy failed; queueing for retry"
+            );
+            if let Err(e) = state.storage.enqueue_contact_cleanup(username, id).await {
+                tracing::error!(
+                    target: "contacts",
+                    card_id = %id,
+                    error = %e,
+                    "Failed to persist a ContactCard cleanup record; the orphaned card cannot be reaped"
+                );
+            }
+        }
+    }
+}
+
+/// Drain the queued ContactCard cleanups for `username` (best effort): a card
+/// whose destroy succeeds is dropped from the queue, one that fails again is
+/// left in place for the next contact write.
+pub async fn sweep_contact_cleanup(
+    state: &crate::models::AppState,
+    username: &str,
+    secret: &secrecy::SecretString,
+) {
+    let Some(jmap) = state.jmap_client.as_ref() else {
+        return;
+    };
+    const SWEEP_LIMIT: u32 = 32;
+    let pending = match state
+        .storage
+        .pending_contact_cleanup(username, SWEEP_LIMIT)
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(target: "contacts", error = %e, "Contact cleanup queue read failed");
+            return;
+        }
+    };
+    for id in pending {
+        match jmap.destroy_contact_card(username, secret, &id).await {
+            Ok(()) => {
+                if let Err(e) = state.storage.delete_contact_cleanup(username, &id).await {
+                    tracing::warn!(
+                        target: "contacts",
+                        card_id = %id,
+                        error = %e,
+                        "Destroyed a queued ContactCard but failed to drop its cleanup record"
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::debug!(
+                    target: "contacts",
+                    card_id = %id,
+                    error = %e,
+                    "Queued ContactCard cleanup still failing; will retry later"
+                );
+                // One failure means the backend is still unavailable; stop so
+                // a single write does not pay for the whole queue.
+                break;
+            }
+        }
+    }
+}
+
 /// Create a contact through the JMAP `ContactCard/set` path, uploading any
 /// inline photo blob first. Returns `(server_id, stored_vcard_without_photo)`
 /// and persists the `contact_map` row (href `jmap://contacts/{id}`).
@@ -1464,6 +1547,7 @@ pub async fn create_contact_jmap(
         .jmap_client
         .as_ref()
         .ok_or_else(|| anyhow!("JMAP client not configured"))?;
+    sweep_contact_cleanup(state, username, &secret).await;
     let v =
         vcard::parse_vcard_from_data(vcard_str).context("create_contact_jmap: unparsable vCard")?;
 
@@ -1496,19 +1580,19 @@ pub async fn create_contact_jmap(
     let stored_card = match jmap.get_contact_card(username, &secret, &id).await {
         Ok(Some(c)) => c,
         Ok(None) => {
-            let _ = jmap.destroy_contact_card(username, &secret, &id).await;
+            rollback_contact_create(state, jmap, username, &secret, &id).await;
             anyhow::bail!("JMAP contact {id} not found after create");
         }
         Err(e) => {
-            let _ = jmap.destroy_contact_card(username, &secret, &id).await;
-            return Err(e.context(format!("JMAP contact {id} read-back failed after create")));
+            rollback_contact_create(state, jmap, username, &secret, &id).await;
+            return Err(e)
+                .with_context(|| format!("JMAP contact {id} read-back failed after create"));
         }
     };
     if let Err(e) = verify_contact_round_trip(&card, &stored_card) {
-        let _ = jmap.destroy_contact_card(username, &secret, &id).await;
-        return Err(e.context(format!(
-            "JMAP ContactCard create {id} round-trip check failed"
-        )));
+        rollback_contact_create(state, jmap, username, &secret, &id).await;
+        return Err(e)
+            .with_context(|| format!("JMAP ContactCard create {id} round-trip check failed"));
     }
     let stored_etag = jmap_contact_etag(&stored_card, native_card_etag(&stored_card).as_deref());
     let stored = v.with_photo_cleared();
@@ -1548,6 +1632,7 @@ pub async fn update_contact_jmap(
         .jmap_client
         .as_ref()
         .ok_or_else(|| anyhow!("JMAP client not configured"))?;
+    sweep_contact_cleanup(state, username, &secret).await;
 
     let db_contact = state
         .storage
@@ -2245,12 +2330,28 @@ fn verify_contact_round_trip(
         ("nicknames", &["name"], LeafNorm::Exact),
         ("anniversaries", &["date"], LeafNorm::Exact),
         ("media", &["blobId"], LeafNorm::Exact),
+        ("onlineServices", &["uri"], LeafNorm::Exact),
+        ("personalInfo", &["value"], LeafNorm::Exact),
     ];
     for (prop, keys, mode) in checks {
         let Some(want_val) = sent.get(*prop) else {
             continue;
         };
         if want_val.is_null() {
+            // An explicit null-out (a removal) must actually clear the stored
+            // property: a backend that keeps the old value would leave the
+            // client and the backend disagreeing after the client removed the
+            // last entry.
+            let got = contact_leaves(
+                stored.get(*prop).unwrap_or(&serde_json::Value::Null),
+                keys,
+                *mode,
+            );
+            if !got.is_empty() {
+                anyhow::bail!(
+                    "JMAP ContactCard write kept `{prop}` value(s) {got:?} after a null-out"
+                );
+            }
             continue;
         }
         let want = contact_leaves(want_val, keys, *mode);
@@ -2392,6 +2493,40 @@ mod tests {
         dropped_unit["organizations"]["0"]["units"] = serde_json::json!([]);
         let err = verify_contact_round_trip(&sent, &dropped_unit).unwrap_err();
         assert!(err.to_string().contains("organizations"), "{err}");
+    }
+
+    /// The round-trip guard must cover the `onlineServices` and `personalInfo`
+    /// properties too (a dropped URL or spouse name is silent data loss), and
+    /// it must reject a backend that IGNORES an explicit null-out.
+    #[test]
+    fn contact_round_trip_guard_covers_urls_personal_info_and_null_outs() {
+        let sent = serde_json::json!({
+            "@type": "Card",
+            "onlineServices": { "o0": { "@type": "OnlineService", "uri": "https://example.com/jane" } },
+            "personalInfo": { "p0": { "@type": "PersonalInfo", "kind": "spouse", "value": "John Doe" } },
+        });
+        let stored = sent.clone();
+        verify_contact_round_trip(&sent, &stored).expect("complete card must pass");
+
+        let mut dropped_uri = stored.clone();
+        dropped_uri["onlineServices"] = serde_json::json!({});
+        let err = verify_contact_round_trip(&sent, &dropped_uri).unwrap_err();
+        assert!(err.to_string().contains("onlineServices"), "{err}");
+
+        let mut dropped_spouse = stored.clone();
+        dropped_spouse["personalInfo"] = serde_json::json!({});
+        let err = verify_contact_round_trip(&sent, &dropped_spouse).unwrap_err();
+        assert!(err.to_string().contains("personalInfo"), "{err}");
+
+        // A null-out that the backend ignored leaves the stale value behind.
+        let removal = serde_json::json!({ "onlineServices": null, "personalInfo": null });
+        let err = verify_contact_round_trip(&removal, &stored)
+            .expect_err("an ignored null-out must fail the round-trip check");
+        assert!(err.to_string().contains("null-out"), "{err}");
+
+        // A null-out the backend honoured (key absent or empty) passes.
+        let cleared = serde_json::json!({ "onlineServices": {}, "personalInfo": null });
+        verify_contact_round_trip(&removal, &cleared).expect("honoured null-out must pass");
     }
 
     fn sample_carddav(vcard_body: &str) -> CarddavContact {

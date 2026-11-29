@@ -1870,12 +1870,29 @@ async fn execute_one_rop(
                         )
                         .await
                         {
-                            Some(cp) => vec![crate::mapi::session::TableRow {
+                            Ok(Some(cp)) => vec![crate::mapi::session::TableRow {
                                 row_id: 0,
                                 cells: Vec::new(),
                                 source: Some(std::sync::Arc::new(cp)),
                             }],
-                            None => Vec::new(),
+                            Ok(None) => Vec::new(),
+                            // A backend outage must not be reported as "this
+                            // contact has no photo": the client would cache the
+                            // empty table. Fail retryably instead.
+                            Err(e) => {
+                                tracing::warn!(
+                                    target: "mapi",
+                                    error = %e,
+                                    "contact photo lookup failed while building the attachment table"
+                                );
+                                RopErrorResponse {
+                                    rop_id,
+                                    output_handle_index: req.output_handle_index,
+                                    return_value: RopErrorCode::NetworkError,
+                                }
+                                .encode(out);
+                                return Ok(());
+                            }
                         }
                     }
                     None => Vec::new(),
@@ -2047,7 +2064,24 @@ async fn execute_one_rop(
                         contact_photo_by_backend_id(cfg, jmap, carddav, username, pw, &email_id)
                             .await
                     }
-                    None => None,
+                    None => Ok(None),
+                };
+                let photo = match photo {
+                    Ok(p) => p,
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "mapi",
+                            error = %e,
+                            "contact photo lookup failed while opening the photo attachment"
+                        );
+                        RopErrorResponse {
+                            rop_id,
+                            output_handle_index: h4.output_handle_index,
+                            return_value: RopErrorCode::NetworkError,
+                        }
+                        .encode(out);
+                        return Ok(());
+                    }
                 };
                 let Some(cp) = photo.filter(|_| req.attachment_id == 0) else {
                     RopErrorResponse {
@@ -3120,10 +3154,13 @@ async fn execute_one_rop(
                 // values, whose binary payload is what Blob/upload consumes.
                 let store::PropertyPatch { patch, problems } =
                     store::set_values_to_patch(&req.property_values);
-                let attach = req
-                    .property_values
-                    .iter()
-                    .find(|tv| tv.tag.property_id == store::PR_ATTACH_DATA_BIN);
+                let attach = req.property_values.iter().find(|tv| {
+                    tv.tag.property_id == store::PR_ATTACH_DATA_BIN
+                        && store::ttype_matches_pub(
+                            tv.tag.property_type,
+                            crate::mapi::data::PropertyType::PTYP_BINARY,
+                        )
+                });
                 if let (Some(attach_prop), Some(jc), Some(pw)) = (attach, jmap, password)
                     && let crate::mapi::data::PropertyValue::Binary(data) = &attach_prop.value
                 {
@@ -3761,17 +3798,47 @@ async fn execute_one_rop(
                 && req.property_tag.property_id == store::PR_ATTACH_DATA_BIN
                 && req.property_tag.property_type == crate::mapi::data::PropertyType::PTYP_BINARY
             {
-                let bytes = match password {
+                let photo = match password {
                     Some(pw) => {
                         contact_photo_by_backend_id(cfg, jmap, carddav, username, pw, email_id)
                             .await
                     }
-                    None => None,
-                }
-                .map(|cp| (*cp.bytes).clone())
-                .unwrap_or_default();
+                    None => Ok(None),
+                };
+                let photo = match photo {
+                    Ok(p) => p,
+                    // A backend outage is retryable; answering with a
+                    // zero-length success would make the client store an empty
+                    // photo.
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "mapi",
+                            error = %e,
+                            "contact photo lookup failed while opening the photo stream"
+                        );
+                        RopErrorResponse {
+                            rop_id,
+                            output_handle_index: req.output_handle_index,
+                            return_value: RopErrorCode::NetworkError,
+                        }
+                        .encode(out);
+                        return Ok(());
+                    }
+                };
+                let Some(photo) = photo else {
+                    // The attachment handle was opened from this photo, so a
+                    // vanished lookup means the contact changed underneath the
+                    // client; report it instead of streaming zero bytes.
+                    RopErrorResponse {
+                        rop_id,
+                        output_handle_index: req.output_handle_index,
+                        return_value: RopErrorCode::NotFound,
+                    }
+                    .encode(out);
+                    return Ok(());
+                };
                 let cap = cfg.max_attachment_bytes();
-                if cap > 0 && bytes.len() > cap {
+                if cap > 0 && photo.bytes.len() > cap {
                     RopErrorResponse {
                         rop_id,
                         output_handle_index: req.output_handle_index,
@@ -3780,6 +3847,7 @@ async fn execute_one_rop(
                     .encode(out);
                     return Ok(());
                 }
+                let bytes = (*photo.bytes).clone();
                 let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
                 sessions.with_session_mut(session_id, |s| {
                     s.set_handle(
@@ -7932,8 +8000,16 @@ async fn materialize_handle_properties(
             if kind == FolderKind::Contacts && !backend_id.is_empty() =>
         {
             match contact_photo_by_backend_id(cfg, jmap, carddav, username, pw, &backend_id).await {
-                Some(cp) => store::contact_photo_to_cells(&cp, attach_num, tags),
-                None => store::typed_null_cells(tags),
+                Ok(Some(cp)) => store::contact_photo_to_cells(&cp, attach_num, tags),
+                Ok(None) => store::typed_null_cells(tags),
+                Err(e) => {
+                    tracing::warn!(
+                        target: "mapi",
+                        error = %e,
+                        "contact photo lookup failed while materialising attachment cells"
+                    );
+                    store::typed_null_cells(tags)
+                }
             }
         }
         (HandleShape::Attachment, Some(jc), Some(pw))
@@ -8352,17 +8428,38 @@ async fn fetch_contact_rows(
     password: &secrecy::SecretString,
     mailbox_id: &str,
 ) -> Vec<crate::mapi::session::TableRow> {
+    match try_fetch_contact_rows(cfg, jmap, carddav, username, password, mailbox_id).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!("mapi contacts contents: address book read failed: {}", e);
+            Vec::new()
+        }
+    }
+}
+
+/// Fallible [`fetch_contact_rows`]: `Err` means the address book could not be
+/// read at all (both backends failed), which callers that must distinguish a
+/// backend outage from an empty address book have to know.
+async fn try_fetch_contact_rows(
+    cfg: &Config,
+    jmap: Option<&crate::jmap::JmapClient>,
+    carddav: Option<&crate::carddav::CarddavClient>,
+    username: &str,
+    password: &secrecy::SecretString,
+    mailbox_id: &str,
+) -> anyhow::Result<Vec<crate::mapi::session::TableRow>> {
     let _ = mailbox_id; // contacts uses the per-user addressbook home, not the
     // synthetic Contacts folder id.
 
     // JMAP-first: prefer ContactCard/get when the capability is advertised.
+    let mut jmap_error: Option<anyhow::Error> = None;
     if cfg.prefer_jmap_contacts
         && let Some(jmap) = jmap
         && jmap.supports_contacts(username, password).await
     {
         match crate::contacts::list_contacts_jmap(jmap, username, password.expose_secret()).await {
             Ok(contacts) => {
-                return contacts
+                return Ok(contacts
                     .into_iter()
                     .map(|c| {
                         let source: std::sync::Arc<dyn std::any::Any + Send + Sync> =
@@ -8373,13 +8470,14 @@ async fn fetch_contact_rows(
                             source: Some(source),
                         }
                     })
-                    .collect();
+                    .collect());
             }
             Err(e) => {
                 tracing::warn!(
                     "mapi contacts contents: JMAP list_contacts failed, falling back to CardDAV: {}",
                     e
                 );
+                jmap_error = Some(e);
             }
         }
     }
@@ -8398,7 +8496,7 @@ async fn fetch_contact_rows(
             }
             Err(e) => {
                 tracing::warn!("mapi contacts contents: carddav client build failed: {}", e);
-                return Vec::new();
+                return Err(e.context("carddav client build failed for the contacts address book"));
             }
         },
         None if !cfg.caldav_base.is_empty() => {
@@ -8409,7 +8507,12 @@ async fn fetch_contact_rows(
     };
     let Some(carddav) = carddav else {
         tracing::debug!("mapi contacts contents: no carddav_base configured");
-        return Vec::new();
+        return match jmap_error {
+            Some(e) => {
+                Err(e.context("no contact backend answered (JMAP failed, CardDAV unconfigured)"))
+            }
+            None => Ok(Vec::new()),
+        };
     };
     let (contacts, _token) = match carddav
         .list_contacts(username, password.expose_secret(), None)
@@ -8421,10 +8524,15 @@ async fn fetch_contact_rows(
                 "mapi contacts contents: carddav list_contacts failed: {}",
                 e
             );
-            return Vec::new();
+            return Err(match jmap_error {
+                Some(je) => e.context(format!(
+                    "CardDAV list_contacts failed; JMAP also failed: {je}"
+                )),
+                None => e.context("CardDAV list_contacts failed"),
+            });
         }
     };
-    contacts
+    Ok(contacts
         .into_iter()
         .map(|c| {
             let source: std::sync::Arc<dyn std::any::Any + Send + Sync> =
@@ -8435,7 +8543,7 @@ async fn fetch_contact_rows(
                 source: Some(source),
             }
         })
-        .collect()
+        .collect())
 }
 
 /// Resolve the contact vCard behind a MAPI Contacts message handle. Such a
@@ -8449,10 +8557,10 @@ async fn contact_vcard_by_backend_id(
     username: &str,
     password: &secrecy::SecretString,
     backend_id: &str,
-) -> Option<String> {
+) -> anyhow::Result<Option<String>> {
     let target = u64::from_str_radix(backend_id, 16)
         .unwrap_or_else(|_| store::folder_id_from_backend(backend_id));
-    fetch_contact_rows(
+    let rows = try_fetch_contact_rows(
         cfg,
         jmap,
         carddav,
@@ -8460,9 +8568,8 @@ async fn contact_vcard_by_backend_id(
         password,
         store::CONTACTS_BACKEND_ID,
     )
-    .await
-    .into_iter()
-    .find_map(|r| {
+    .await?;
+    Ok(rows.into_iter().find_map(|r| {
         if r.row_id == target
             && let Some(src) = r.source
             && let Some(v) = src.downcast_ref::<String>()
@@ -8471,7 +8578,7 @@ async fn contact_vcard_by_backend_id(
         } else {
             None
         }
-    })
+    }))
 }
 
 /// The contact photo (if any) behind a MAPI Contacts message handle, decoded
@@ -8483,13 +8590,45 @@ async fn contact_photo_by_backend_id(
     username: &str,
     password: &secrecy::SecretString,
     backend_id: &str,
-) -> Option<crate::mapi::session::ContactPhotoAttachment> {
-    let vcard =
-        contact_vcard_by_backend_id(cfg, jmap, carddav, username, password, backend_id).await?;
-    let parsed = crate::vcard::parse_vcard_from_data(&vcard).ok()?;
-    let (bytes, mime) = parsed
-        .photo()
-        .and_then(crate::contacts::decode_photo_data)?;
+) -> anyhow::Result<Option<crate::mapi::session::ContactPhotoAttachment>> {
+    let Some(vcard) =
+        contact_vcard_by_backend_id(cfg, jmap, carddav, username, password, backend_id).await?
+    else {
+        return Ok(None);
+    };
+    let Ok(parsed) = crate::vcard::parse_vcard_from_data(&vcard) else {
+        return Ok(None);
+    };
+    let Some(photo_b64) = parsed.photo() else {
+        return Ok(None);
+    };
+    // Reject an oversized photo BEFORE decoding the base64: a hostile or
+    // misconfigured contact must not make the gateway materialise an unbounded
+    // buffer per request. `max_attachment_bytes` is the same ceiling the mail
+    // attachment paths enforce. base64 expands 3 bytes to 4, so the decoded
+    // size is bounded by `len * 3 / 4`.
+    let cap = cfg.max_attachment_bytes();
+    if cap > 0 && photo_b64.len().saturating_mul(3) / 4 > cap {
+        tracing::warn!(
+            target: "mapi",
+            backend_id = %backend_id,
+            cap,
+            "contact photo exceeds max_attachment_bytes; treated as absent"
+        );
+        return Ok(None);
+    }
+    let Some((bytes, mime)) = crate::contacts::decode_photo_data(photo_b64) else {
+        return Ok(None);
+    };
+    if cap > 0 && bytes.len() > cap {
+        tracing::warn!(
+            target: "mapi",
+            backend_id = %backend_id,
+            cap,
+            "contact photo exceeds max_attachment_bytes; treated as absent"
+        );
+        return Ok(None);
+    }
     let ext = if mime.contains("png") {
         "png"
     } else if mime.contains("gif") {
@@ -8497,11 +8636,11 @@ async fn contact_photo_by_backend_id(
     } else {
         "jpg"
     };
-    Some(crate::mapi::session::ContactPhotoAttachment {
+    Ok(Some(crate::mapi::session::ContactPhotoAttachment {
         bytes: std::sync::Arc::new(bytes),
         mime,
         name: format!("ContactPicture.{ext}"),
-    })
+    }))
 }
 
 /// Build one of the gateway-owned virtual folder rows (Calendar / Contacts)

@@ -838,6 +838,20 @@ Throttle a client to 2 Mbit/s and send a 20 MiB attachment: it completes.
 > wrapper. Single-body backend limit: Stalwart has one text/HTML pair, so
 > per-audience *different* reply texts cannot be stored; both audiences
 > return the same representation.
+>
+> **Get/Set detection (follow-up).** The `Oof` section's `<Get/>` vs `<Set>`
+> marker was searched for in the text *before* `<Oof>`, but the marker lives
+> inside the block (`<Oof><Set>`), so every request read as a Get. Two
+> consequences: a Settings Oof **GET** ran the write path (an absent
+> `OofState` parses as `0`) and silently **disabled the user's auto-reply**,
+> and a real **SET** was answered with the Get form instead of the bare
+> `<Oof><Status>N</Status></Oof>` block [MS-ASCMD] §2.2.3.122 specifies.
+> `oof_is_set` is now derived from the Oof block's own content and gates the
+> write path. Pinned by
+> `settings_oof_get_never_writes_and_set_answers_bare_status`, which drives
+> both request forms against a recording JMAP stub and asserts the GET issues
+> no `VacationResponse/set`, the SET issues exactly one, and only the SET
+> answers a bare Status.
 
 **Where**
 * `src/eas.rs:3408`, `:3449`–`3453` — every `OofMessage` is rendered with
@@ -1357,6 +1371,38 @@ photo (`contact_photo_to_cells`, `ContactPhotoAttachment`). Tests:
 `set_user_photo_rejects_malformed_input`,
 `contact_photo_to_cells_marks_contact_photo_and_by_value`.
 
+> **Follow-up hardening.** Four gaps behind the same surface.
+> (a) The MAPI attachment property IDs are the ones the whole photo path
+> keys on, and several `PR_ATTACH_*` constants were wrong
+> (`PR_ATTACH_DATA_BIN` 0x3702 instead of 0x3701, `PR_ATTACH_ENCODING`
+> 0x3703→0x3702, `PR_ATTACH_EXTENSION` 0x370B→0x3703, `PR_ATTACH_MIME_TAG`
+> 0x3712→0x370E, `PR_ATTACH_FLAGS` 0x3710→0x3714), so a client asking for
+> the photo stream tag received nothing. They are now spec-grounded:
+> `attachment_property_ids_and_types_match_ms_oxprops` parses the in-repo
+> `[MS-OXPROPS]` text and asserts both the ID and the data type of every
+> exported attachment constant.
+> (b) `contact_photo_to_cells` answered only the exact property types, so a
+> client asking with PTYP_UNSPECIFIED got nulls while mail attachments
+> answer it; it now follows the same rule
+> (`contact_photo_to_cells_answers_unspecified_types`).
+> (c) A photo resolved from the *requester's* address book is private
+> contact data: `GetUserPhoto` served it but also persisted it under the
+> target address, publishing one user's contact photo to everyone and
+> bypassing `SetUserPhoto`'s owner-only rule. Only the owner seeds the shared
+> store now, and the write is `set_user_photo_if_absent` so a lazy seed can
+> never clobber an uploaded photo
+> (`get_user_photo_does_not_publish_another_users_contact_photo`,
+> `user_photo_insert_if_absent_and_contact_cleanup_queue`).
+> (d) The MAPI photo lookup was infallible, so a backend outage read as
+> "this contact has no photo" (the client then caches an empty table);
+> `try_fetch_contact_rows`/`contact_photo_by_backend_id` are fallible and the
+> ROP answers `NetworkError` instead, and the photo is size-capped by
+> `max_attachment_bytes` before the base64 is decoded.
+> (e) `SetUserPhoto` with an explicitly EMPTY `Content` now clears the stored
+> photo (a missing element stays `ErrorInvalidRequest`), so a user can return
+> to the monogram without an operator wiping the row
+> (`set_user_photo_clears_on_empty_content`).
+
 ---
 
 ## 29. `ContactCard` writes must read back and reject silently dropped fields
@@ -1390,6 +1436,20 @@ sent card with the stored card; a divergence fails the operation. The create
 path destroys the half-written card before returning the error, and the update
 path reports the failure instead of mirroring a card the server did not store.
 `addressBookIds` is preserved from the server's map, never rewritten.
+
+> **Follow-up hardening.** (a) The read-back comparison is broader — it now
+> covers `onlineServices` (URLs) and `personalInfo` (spouse/other), and it
+> rejects a backend that IGNORES an explicit `null` removal (the sent `null`
+> must leave no stale value behind):
+> `contact_round_trip_guard_covers_urls_personal_info_and_null_outs`.
+> (b) A failed create whose compensating destroy ALSO fails used to leave an
+> orphaned card in Stalwart with nothing recording it. `rollback_contact_create`
+> now enqueues the id in the durable `contact_cleanup` table
+> (`sqlite_schema.sql`) and
+> `sweep_contact_cleanup` retries the destroy at the start of the next
+> create/update, so the orphan is reclaimed after a restart instead of
+> lingering forever (`user_photo_insert_if_absent_and_contact_cleanup_queue`
+> covers the queue's idempotence, ordering and scoping).
 
 ---
 
@@ -1488,7 +1548,9 @@ when the request carried a `Set`, and assert in a test that both sections answer
 carried `DeviceInformation`, and keeps `DevicePassword` at Status 1. The
 `settings_echoes_device_information_and_device_password_status_one` test
 asserts both sections answer Status 1 and that no 142/`WWW-Authenticate` is
-emitted.
+emitted. It also covers a `DeviceInformation`-ONLY request (the
+`!has_device_information` half of the unsolicited-`UserInformation`
+condition), asserting no `UserInformation`/`DevicePassword` block appears.
 
 ---
 
@@ -1535,10 +1597,22 @@ exactly one Sent copy and one delivery.
 
 **Status (delivered).** The SMTP fallback's Sent import probes the Sent
 mailbox for the outbound `Message-ID`
-(`JmapClient::email_ids_matching_message_id`) and skips the import when a copy
+(`JmapClient::sent_copy_by_message_id`) and skips the import when a copy
 already exists; a failed probe imports anyway so the copy is not lost. The
 `SubmissionUnconfirmed` guard now covers "Email/set created but submission
 unconfirmed", so a retry cannot deliver or store the message twice.
+
+> **Exactness (follow-up).** The JMAP `header` filter (RFC 8621 §4.4.1) is a
+> CASE-INSENSITIVE **SUBSTRING** match, so a hit did not prove the same
+> message: a Sent copy whose `Message-ID` merely contained the outbound id
+> suppressed the import, and a case-different id counted as a match. The probe
+> now reads each candidate's own `messageId` back (via an `#ids`
+> back-reference to `Email/query`, so still no message body is downloaded) and
+> compares it exactly, ignoring only the RFC 5322 angle brackets and
+> surrounding whitespace (`SentCopyMatch::{Exact, Unconfirmed, None}`). A
+> server that exposes no `messageId` stays conservative (`Unconfirmed`) — a
+> duplicate Sent copy is worse than none. Pinned by
+> `sent_copy_by_message_id_requires_an_exact_match`.
 
 ---
 
@@ -1605,6 +1679,22 @@ unauthenticated MAPI `401`, and a non-buffered MAPI `NotificationWait` (fails
 on a 524); under `RUN_MUTATION_PROBE=1` it adds EAS `Settings` OOF
 set/get/disable and EWS `CreateItem`+`SendItem`. The companion
 `tests/OUTLOOK_CLOUDFLARE_SMOKE.md` lists the coverage.
+
+> **Follow-up: the probes now prove what they claim.** (a) The
+> `NotificationWait` probe was a false negative: a wait without a session
+> answers immediately, so "PROCESSING arrived" passed without streaming. The
+> script now opens a real MAPI session (`RopLogon` as a `Connect` request),
+> takes the `MapiContext` cookie, and asserts the poll is still running after
+> 3 s AND has already written a `PROCESSING` chunk — which is only possible
+> for a chunked, non-buffered response. (b) The OOF probe sent a wire shape no
+> client sends (nested `AppliesToInternal>BodyType>Body`); it now sends
+> `[MS-ASCMD] §2.2.1.14.2` (`AppliesToInternal`/`Enabled`/`ReplyMessage`/
+> `BodyType`), reads the settings back and requires the reply text and
+> `OofState`, and restores the operator's pre-run OOF settings through an
+> `EXIT` trap (also on failure). (c) Section statuses are matched with a
+> whitespace-tolerant `<Section><Status>N</Status>` helper instead of a bare
+> `<Status>1</Status>`, and the `Fetch` probe additionally requires
+> `<Properties>`.
 
 ## 38. `README.md` contradicts the compose on `GATEWAY_SMTP_HOST`
 

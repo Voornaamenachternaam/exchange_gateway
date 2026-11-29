@@ -76,31 +76,37 @@ pub const PR_NATIVE_BODY: u16 = 0x1016;
 /// to RTF-only rendering, potentially losing the HTML content entirely).
 pub const PR_RTF_COMPRESSED: u16 = 0x1009;
 
-/// PidTagAttachDataBinary — 3702 (Binary). The raw attachment payload fetched
-/// via JMAP `/download/{accountId}/{blobId}`.
-pub const PR_ATTACH_DATA_BIN: u16 = 0x3702;
-/// PidTagAttachDataObj — 3701 (Object). OLE attachments; unsupported (treated
-/// as a typed NULL). Exported so the stream codec can identify it.
+/// PidTagAttachDataBinary — 3701 (Binary, PT_BINARY 0x0102). The raw
+/// attachment payload fetched via JMAP `/download/{accountId}/{blobId}`
+/// ([MS-OXPROPS] §2.589).
+pub const PR_ATTACH_DATA_BIN: u16 = 0x3701;
+/// PidTagAttachDataObject — 3701 (Object, PT_OBJECT 0x000D). OLE attachments;
+/// unsupported (treated as a typed NULL). [MS-OXPROPS] §2.590 gives it the
+/// SAME property ID as PidTagAttachDataBinary, so the two are distinguished by
+/// property TYPE: a match on the id alone must also check the type.
 pub const PR_ATTACH_DATA_OBJ: u16 = 0x3701;
-/// PidTagAttachEncoding — 3703 (Binary). MIME encoding hints; passed through.
-pub const PR_ATTACH_ENCODING: u16 = 0x3703;
-/// PidTagAttachExtension — 370B (String8). The attachment file extension.
-pub const PR_ATTACH_EXTENSION: u16 = 0x370B;
+/// PidTagAttachEncoding — 3702 (Binary). MIME encoding hints; passed through
+/// ([MS-OXPROPS] §2.591).
+pub const PR_ATTACH_ENCODING: u16 = 0x3702;
+/// PidTagAttachExtension — 3703 (String). The attachment file extension
+/// ([MS-OXPROPS] §2.592).
+pub const PR_ATTACH_EXTENSION: u16 = 0x3703;
 /// PidTagAttachFilename — 3704 (String8). The short (8.3) attachment file name.
 pub const PR_ATTACH_FILENAME: u16 = 0x3704;
 /// PidTagAttachLongFilename — 3707 (String). The long attachment file name.
 pub const PR_ATTACH_LONG_FILENAME: u16 = 0x3707;
-/// PidTagAttachMimeTag — 3712 (String). The attachment MIME content type.
-pub const PR_ATTACH_MIME_TAG: u16 = 0x3712;
+/// PidTagAttachMimeTag — 370E (String). The attachment MIME content type
+/// ([MS-OXPROPS] §2.604).
+pub const PR_ATTACH_MIME_TAG: u16 = 0x370E;
 /// PidTagAttachMethod — 3705 (Integer32). 0=by value, 1=by reference, 6=OLE.
 pub const PR_ATTACH_METHOD: u16 = 0x3705;
 /// PidTagAttachNumber — 0E21 (Integer32). Sequential attachment index.
 pub const PR_ATTACH_NUM: u16 = 0x0E21;
 /// PidTagAttachSize — 0E20 (Integer32). Attachment size incl. overhead.
 pub const PR_ATTACH_SIZE: u16 = 0x0E20;
-/// PidTagAttachFlags — 3710 (Bitmap). Flags controlling display of the
-/// attachment; passed through opaquely.
-pub const PR_ATTACH_FLAGS: u16 = 0x3710;
+/// PidTagAttachFlags — 3714 (Integer32). Flags controlling display of the
+/// attachment; passed through opaquely ([MS-OXPROPS] §2.594).
+pub const PR_ATTACH_FLAGS: u16 = 0x3714;
 /// PidTagAttachmentContactPhoto — 7FFF (Boolean). Marks the single attachment
 /// on a contact that carries the contact's photo (AUDIT.MD §28).
 pub const PR_ATTACHMENT_CONTACTPHOTO: u16 = 0x7FFF;
@@ -809,14 +815,23 @@ pub fn contact_photo_to_cells(
     for tag in column_set {
         let value = match tag.property_id {
             PR_ATTACHMENT_CONTACTPHOTO => {
-                if tag.property_type == crate::mapi::data::PropertyType::PTYP_BOOLEAN {
+                // Ask for PTYP_UNSPECIFIED must still be answered (the client
+                // is saying "whatever type you have"), exactly as the mail
+                // attachment converter does via `ttype_matches`.
+                if ttype_matches(
+                    tag.property_type,
+                    crate::mapi::data::PropertyType::PTYP_BOOLEAN,
+                ) {
                     PropertyValue::Boolean(true)
                 } else {
                     PropertyValue::Null
                 }
             }
             PR_ATTACH_METHOD => {
-                if tag.property_type == crate::mapi::data::PropertyType::PTYP_INTEGER32 {
+                if ttype_matches(
+                    tag.property_type,
+                    crate::mapi::data::PropertyType::PTYP_INTEGER32,
+                ) {
                     PropertyValue::Integer32(1) // ATTACH_BY_VALUE
                 } else {
                     PropertyValue::Null
@@ -2468,5 +2483,128 @@ mod tests {
         let tag = ttag(0xFFFF, crate::mapi::data::PropertyType::PTYP_INTEGER32);
         let cells = attachment_to_cells(&a, 0, &[tag]);
         assert!(matches!(cells[0], crate::mapi::data::PropertyValue::Null));
+    }
+
+    /// Grounds every exported attachment property constant in the in-repo
+    /// spec text ([MS-OXPROPS] v20250520). A wrong property ID is invisible
+    /// until a client asks for the tag and silently gets nothing — exactly the
+    /// class of bug this pins (PidTagAttachDataBinary is 0x3701, and it shares
+    /// that ID with PidTagAttachDataObject, distinguished by type).
+    #[test]
+    fn attachment_property_ids_and_types_match_ms_oxprops() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/exchange_protocols/[MS-OXPROPS].txt"
+        );
+        let spec = std::fs::read_to_string(path).expect("in-repo [MS-OXPROPS] spec");
+        let mut entries: std::collections::HashMap<String, (u16, u32)> =
+            std::collections::HashMap::new();
+        for chunk in spec.split("\n2.") {
+            let Some(id_pos) = chunk.find("Property ID: 0x") else {
+                continue;
+            };
+            let id = u16::from_str_radix(&chunk[id_pos + 15..id_pos + 19], 16).unwrap_or(0);
+            let Some(ty_pos) = chunk.find("Data type: Ptyp") else {
+                continue;
+            };
+            let ty_hex = &chunk[ty_pos..];
+            let Some(ty_at) = ty_hex.find(", 0x") else {
+                continue;
+            };
+            let ty = u32::from_str_radix(&ty_hex[ty_at + 4..ty_at + 8], 16).unwrap_or(0);
+            let Some(alt_pos) = chunk.find("Alternate names:") else {
+                continue;
+            };
+            for line in chunk[alt_pos + "Alternate names:".len()..].lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with("Defining reference") {
+                    break;
+                }
+                for word in trimmed.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                    if word.starts_with("PR_") {
+                        entries.entry(word.to_string()).or_insert((id, ty));
+                    }
+                }
+                if !line.starts_with(' ') {
+                    break;
+                }
+            }
+        }
+        assert!(
+            entries.len() > 500,
+            "spec parse found only {} alternate names",
+            entries.len()
+        );
+        // (constant, expected id, expected [MS-OXPROPS] data type)
+        let expected: &[(&str, u16, u32)] = &[
+            ("PR_ATTACH_DATA_BIN", PR_ATTACH_DATA_BIN, 0x0102),
+            ("PR_ATTACH_DATA_OBJ", PR_ATTACH_DATA_OBJ, 0x000D),
+            ("PR_ATTACH_ENCODING", PR_ATTACH_ENCODING, 0x0102),
+            ("PR_ATTACH_EXTENSION", PR_ATTACH_EXTENSION, 0x001F),
+            ("PR_ATTACH_FILENAME", PR_ATTACH_FILENAME, 0x001F),
+            ("PR_ATTACH_LONG_FILENAME", PR_ATTACH_LONG_FILENAME, 0x001F),
+            ("PR_ATTACH_MIME_TAG", PR_ATTACH_MIME_TAG, 0x001F),
+            ("PR_ATTACH_METHOD", PR_ATTACH_METHOD, 0x0003),
+            ("PR_ATTACH_NUM", PR_ATTACH_NUM, 0x0003),
+            ("PR_ATTACH_SIZE", PR_ATTACH_SIZE, 0x0003),
+            ("PR_ATTACH_FLAGS", PR_ATTACH_FLAGS, 0x0003),
+            (
+                "PR_ATTACHMENT_CONTACTPHOTO",
+                PR_ATTACHMENT_CONTACTPHOTO,
+                0x000B,
+            ),
+        ];
+        for (name, id, ty) in expected {
+            let (spec_id, spec_ty) = entries
+                .get(*name)
+                .unwrap_or_else(|| panic!("{name} missing from [MS-OXPROPS]"));
+            assert_eq!(
+                *id, *spec_id,
+                "{name} constant 0x{id:04X} != [MS-OXPROPS] 0x{spec_id:04X}"
+            );
+            assert_eq!(
+                *ty, *spec_ty,
+                "{name} is 0x{ty:04X} in [MS-OXPROPS], not 0x{spec_ty:04X}"
+            );
+        }
+    }
+
+    /// A client may ask for the photo cells with PTYP_UNSPECIFIED ("whatever
+    /// type you have"); the mail attachment converter answers that, so the
+    /// contact-photo converter must too.
+    #[test]
+    fn contact_photo_to_cells_answers_unspecified_types() {
+        let cp = crate::mapi::session::ContactPhotoAttachment {
+            bytes: std::sync::Arc::new(vec![1, 2, 3]),
+            mime: "image/png".to_string(),
+            name: "ContactPicture.png".to_string(),
+        };
+        let cols = [
+            ttag(
+                PR_ATTACHMENT_CONTACTPHOTO,
+                crate::mapi::data::PropertyType::PTYP_UNSPECIFIED,
+            ),
+            ttag(
+                PR_ATTACH_METHOD,
+                crate::mapi::data::PropertyType::PTYP_UNSPECIFIED,
+            ),
+            ttag(
+                PR_ATTACH_SIZE,
+                crate::mapi::data::PropertyType::PTYP_UNSPECIFIED,
+            ),
+        ];
+        let cells = contact_photo_to_cells(&cp, 0, &cols);
+        assert!(matches!(
+            cells[0],
+            crate::mapi::data::PropertyValue::Boolean(true)
+        ));
+        assert!(matches!(
+            cells[1],
+            crate::mapi::data::PropertyValue::Integer32(1)
+        ));
+        assert!(matches!(
+            cells[2],
+            crate::mapi::data::PropertyValue::Integer32(3)
+        ));
     }
 }

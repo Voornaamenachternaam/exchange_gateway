@@ -18,7 +18,22 @@ case "${GATEWAY_BASE_URL,,}" in
 esac
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+
+# The mutation probe toggles the user's out-of-office settings. Whatever they
+# were before the run is captured here and written back on exit (including on
+# failure), so a smoke run never leaves a real mailbox with a smoke reply.
+oof_restore_payload=""
+restore_oof_on_exit() {
+  if [ -n "${oof_restore_payload}" ]; then
+    log "Restoring the pre-run OOF settings"
+    curl -fsS "${auth[@]}" \
+      -H 'Content-Type: application/xml; charset=utf-8' \
+      --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Settings xmlns=\"Settings:\"><Oof><Set>${oof_restore_payload}</Set></Oof></Settings>" \
+      "${base}/Microsoft-Server-ActiveSync?Cmd=Settings&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >/dev/null \
+      || echo "WARNING: could not restore the pre-run OOF settings; check the mailbox" >&2
+  fi
+}
+trap 'restore_oof_on_exit; rm -rf "$TMP_DIR"' EXIT
 
 auth=(-u "${GATEWAY_USER}:${GATEWAY_PASS}")
 base="${GATEWAY_BASE_URL%/}"
@@ -52,6 +67,29 @@ require_contains() {
     cat "$file" >&2
     exit 1
   fi
+}
+
+# Assert an EAS response carries a specific `<Section><Status>N</Status>`
+# (whitespace-tolerant) instead of a bare `<Status>1</Status>` that could
+# belong to any other section of the same document.
+require_eas_status() {
+  local file="$1"
+  local section="$2"
+  local want="$3"
+  python3 - "$file" "$section" "$want" <<'PY'
+import re
+import sys
+
+data = open(sys.argv[1]).read()
+pattern = r"<%s>\s*<Status>(\d+)</Status>" % re.escape(sys.argv[2])
+match = re.search(pattern, data)
+if not match:
+    sys.exit(f"no <{sys.argv[2]}><Status> in {sys.argv[1]}")
+if match.group(1) != sys.argv[3]:
+    sys.exit(
+        f"<{sys.argv[2]}> reported Status {match.group(1)}, expected {sys.argv[3]}"
+    )
+PY
 }
 
 extract_item_id_and_change_key() {
@@ -511,8 +549,10 @@ if [ -n "${fetch_id}" ]; then
     -H 'Content-Type: application/xml; charset=utf-8' \
     --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><ItemOperations xmlns=\"ItemOperations:\"><Fetch><Store><Name>Calendar</Name><CollectionId>1</CollectionId><ServerId>${fetch_id}</ServerId></Store></Fetch></ItemOperations>" \
     "${base}/Microsoft-Server-ActiveSync?Cmd=ItemOperations&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/itemoperations.xml"
-  require_contains "${TMP_DIR}/itemoperations.xml" "<Fetch>"
-  require_contains "${TMP_DIR}/itemoperations.xml" "<Status>"
+  # A Fetch only succeeded when its Status is 1 AND the item body was
+  # rendered; an error Status with no <Properties> must not pass.
+  require_eas_status "${TMP_DIR}/itemoperations.xml" "Fetch" "1"
+  require_contains "${TMP_DIR}/itemoperations.xml" "<Properties>"
 else
   log "Skipping ItemOperations Fetch: the calendar Sync delivered no ServerId"
 fi
@@ -542,44 +582,150 @@ status="$(curl -sS -o "${TMP_DIR}/mapi-401.txt" -w '%{http_code}' \
   "${base}/mapi/emsmdb/")"
 [ "${status}" = "401" ] || { echo "FAIL: unauthenticated MAPI Connect returned HTTP ${status}, expected 401" >&2; cat "${TMP_DIR}/mapi-401.txt" >&2; exit 1; }
 
+log "Checking MAPI/HTTP Connect (session for the streaming probe)"
+# A NotificationWait without a session answers immediately, so the streaming
+# check below needs a real session: RopLogon (MS-OXCROPS §2.2.3.1.1) as a
+# Connect request, whose response carries the MapiContext cookie.
+mapi_dn="/o=${GATEWAY_MAPI_ORG:-ExampleOrg}/cn=Recipients/cn=${GATEWAY_USER%%@*}"
+python3 - "$mapi_dn" >"${TMP_DIR}/mapi-connect.bin" <<'PY'
+import struct
+import sys
+
+dn = sys.argv[1].encode() + b"\0"
+# RopId(0xFE) LogonId OutputHandleIndex LogonFlags | OpenFlags | StoreState | EssdnSize | Essdn
+body = bytes([0xFE, 0x00, 0x00, 0x00])
+body += struct.pack("<I", 0)
+body += struct.pack("<I", 0)
+body += struct.pack("<H", len(dn))
+body += dn
+sys.stdout.buffer.write(body)
+PY
+status="$(curl -sS -o "${TMP_DIR}/mapi-connect.out" -D "${TMP_DIR}/mapi-connect.headers" \
+  -w '%{http_code}' \
+  "${auth[@]}" \
+  -X POST \
+  -H 'Content-Type: application/mapi-http' \
+  -H 'X-RequestType: Connect' \
+  -H 'X-RequestId: {5C3F7B2A-0000-4000-8000-000000000001}:1' \
+  -H 'X-ClientInfo: {}' \
+  --data-binary "@${TMP_DIR}/mapi-connect.bin" \
+  "${base}/mapi/emsmdb/")"
+[ "${status}" = "200" ] || {
+  echo "FAIL: MAPI Connect returned HTTP ${status} (is GATEWAY_MAPI_ENABLED=1?)" >&2
+  cat "${TMP_DIR}/mapi-connect.out" >&2
+  exit 1
+}
+mapi_cookie="$(python3 - "${TMP_DIR}/mapi-connect.headers" <<'PY'
+import sys
+
+for line in open(sys.argv[1]):
+    name, _, value = line.partition(":")
+    if name.strip().lower() == "set-cookie" and "MapiContext=" in value:
+        cookie = value.split("MapiContext=", 1)[1].split(";", 1)[0].strip()
+        if cookie:
+            print(cookie)
+            break
+PY
+)"
+[ -n "${mapi_cookie}" ] || {
+  echo "FAIL: MAPI Connect returned no MapiContext cookie" >&2
+  cat "${TMP_DIR}/mapi-connect.headers" >&2
+  exit 1
+}
+
 log "Checking MAPI/HTTP NotificationWait streams (no Cloudflare 524 buffering)"
 # A buffered response would deliver nothing until the poll completes, so on a
 # 15 s cutoff the capture would be EMPTY; a chunked response writes PROCESSING
 # immediately. Cloudflare answers a buffered poll with 524 after ~100 s.
-status="$(curl -sS --max-time 15 -o "${TMP_DIR}/mapi-wait.txt" -w '%{http_code}' \
+# The session long-polls for GATEWAY_MAPI_NOTIFICATION_WAIT_SECS (300 s), so
+# the curl is expected to still be running when the check ends.
+curl -sS --max-time 15 -o "${TMP_DIR}/mapi-wait.txt" -D "${TMP_DIR}/mapi-wait.headers" \
+  -w '%{http_code}' \
   "${auth[@]}" \
   -X POST \
   -H 'Content-Type: application/mapi-http' \
   -H 'X-RequestType: NotificationWait' \
-  -H 'X-RequestId: 1' \
+  -H 'X-RequestId: {5C3F7B2A-0000-4000-8000-000000000001}:2' \
   -H 'X-ClientInfo: {}' \
   -H 'X-ClientApplication: smoke' \
+  -H "Cookie: MapiContext=${mapi_cookie}" \
   --data-binary 'MAPI' \
-  "${base}/mapi/emsmdb/" || true)"
-[ "${status}" != "524" ] || { echo "FAIL: NotificationWait was buffered to a Cloudflare 524" >&2; exit 1; }
-grep -q 'PROCESSING' "${TMP_DIR}/mapi-wait.txt" || {
-  echo "FAIL: NotificationWait did not stream a PROCESSING chunk (status ${status})" >&2
+  "${base}/mapi/emsmdb/" >"${TMP_DIR}/mapi-wait.code" 2>"${TMP_DIR}/mapi-wait.err" &
+wait_pid=$!
+sleep 3
+if ! kill -0 "${wait_pid}" 2>/dev/null; then
+  echo "FAIL: NotificationWait returned before the 15 s cutoff (no long-poll)" >&2
+  cat "${TMP_DIR}/mapi-wait.txt" >&2
+  cat "${TMP_DIR}/mapi-wait.err" >&2
+  exit 1
+fi
+if ! grep -q 'PROCESSING' "${TMP_DIR}/mapi-wait.txt"; then
+  echo "FAIL: NotificationWait did not stream a PROCESSING chunk while pending" >&2
   cat "${TMP_DIR}/mapi-wait.txt" >&2
   exit 1
-}
+fi
+if grep -qi '^HTTP/[0-9.]* 524' "${TMP_DIR}/mapi-wait.headers"; then
+  echo "FAIL: NotificationWait was buffered to a Cloudflare 524" >&2
+  exit 1
+fi
+kill "${wait_pid}" 2>/dev/null || true
+wait "${wait_pid}" 2>/dev/null || true
 
 if [[ "${RUN_MUTATION_PROBE:-0}" == "1" ]]; then
   log "Checking EAS Settings OOF set/get/disable"
+  # Capture the user's current OOF state first; the EXIT trap writes it back.
+  # A Get that does not answer Status 1 leaves the restore payload empty, so a
+  # mailbox we cannot read is never written to.
   curl -fsS "${auth[@]}" \
     -H 'Content-Type: application/xml; charset=utf-8' \
-    --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Settings xmlns=\"Settings:\"><Oof><Set><OofState>1</OofState><StartTime>2020-01-01T00:00:00.000Z</StartTime><EndTime>2030-01-01T00:00:00.000Z</EndTime><OofMessage><AppliesToInternal><BodyType>1</BodyType><Body>gateway smoke OOF</Body></AppliesToInternal></OofMessage></Set></Oof></Settings>" \
+    --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Settings xmlns=\"Settings:\"><Oof><Get/></Oof></Settings>" \
+    "${base}/Microsoft-Server-ActiveSync?Cmd=Settings&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/oof-original.xml"
+  require_eas_status "${TMP_DIR}/oof-original.xml" "Oof" "1"
+  oof_restore_payload="$(python3 - "${TMP_DIR}/oof-original.xml" <<'PY'
+import re
+import sys
+
+data = open(sys.argv[1]).read()
+match = re.search(r"<Get>(.*?)</Get>", data, re.S)
+print(match.group(1).strip() if match else "")
+PY
+)"
+  [ -n "${oof_restore_payload}" ] || {
+    echo "FAIL: the OOF Get returned no <Get> payload to restore from" >&2
+    cat "${TMP_DIR}/oof-original.xml" >&2
+    exit 1
+  }
+  # The wire shape is [MS-ASCMD] §2.2.1.14.2: one OofMessage per audience, the
+  # audience expressed by the AppliesToInternal / AppliesToExternalKnown /
+  # AppliesToExternalUnknown EMPTY elements, with Enabled, ReplyMessage and
+  # BodyType as siblings inside each OofMessage. The old shape nested
+  # BodyType/Body inside AppliesToInternal, which no client sends and the
+  # gateway does not read.
+  curl -fsS "${auth[@]}" \
+    -H 'Content-Type: application/xml; charset=utf-8' \
+    --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Settings xmlns=\"Settings:\"><Oof><Set><OofState>1</OofState><OofMessage><AppliesToInternal/><Enabled>1</Enabled><ReplyMessage>gateway smoke OOF</ReplyMessage><BodyType>1</BodyType></OofMessage></Set></Oof></Settings>" \
     "${base}/Microsoft-Server-ActiveSync?Cmd=Settings&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/oof-set.xml"
-  require_contains "${TMP_DIR}/oof-set.xml" "<Status>1</Status>"
+  require_eas_status "${TMP_DIR}/oof-set.xml" "Oof" "1"
+  # A Set answers a bare Status; the settings are read back separately.
+  if grep -q '<Get>' "${TMP_DIR}/oof-set.xml"; then
+    echo "FAIL: an OOF Set must answer a bare <Oof><Status> block, not a Get" >&2
+    cat "${TMP_DIR}/oof-set.xml" >&2
+    exit 1
+  fi
   curl -fsS "${auth[@]}" \
     -H 'Content-Type: application/xml; charset=utf-8' \
     --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Settings xmlns=\"Settings:\"><Oof><Get/></Oof></Settings>" \
     "${base}/Microsoft-Server-ActiveSync?Cmd=Settings&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/oof-get.xml"
-  require_contains "${TMP_DIR}/oof-get.xml" "<Status>1</Status>"
+  require_eas_status "${TMP_DIR}/oof-get.xml" "Oof" "1"
+  # A Status 1 with the old reply still stored would mean the Set was silently
+  # ignored, so check the round trip, not just the status.
+  require_contains "${TMP_DIR}/oof-get.xml" "gateway smoke OOF"
+  require_contains "${TMP_DIR}/oof-get.xml" "<OofState>1</OofState>"
   curl -fsS "${auth[@]}" \
     -H 'Content-Type: application/xml; charset=utf-8' \
     --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Settings xmlns=\"Settings:\"><Oof><Set><OofState>0</OofState></Set></Oof></Settings>" \
     "${base}/Microsoft-Server-ActiveSync?Cmd=Settings&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/oof-disable.xml"
-  require_contains "${TMP_DIR}/oof-disable.xml" "<Status>1</Status>"
+  require_eas_status "${TMP_DIR}/oof-disable.xml" "Oof" "1"
 
   log "Checking EAS SendMail (to self)"
   eas_mime_b64="$(python3 - <<'PY'

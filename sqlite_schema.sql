@@ -600,6 +600,21 @@ CREATE TABLE IF NOT EXISTS contact_map (
 CREATE INDEX IF NOT EXISTS idx_contact_map_owner ON contact_map(owner);
 CREATE INDEX IF NOT EXISTS idx_contact_map_href ON contact_map(owner, carddav_href);
 
+-- Durable cleanup queue for a JMAP ContactCard whose create was rolled back
+-- but whose `ContactCard/set destroy` also failed (the backend went away
+-- between the create and the rollback). Without this the card id is lost and
+-- a client retry creates a second contact (AUDIT.MD §29). The next contact
+-- create/update for the owner drains the queue.
+CREATE TABLE IF NOT EXISTS contact_cleanup (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner TEXT NOT NULL,
+    card_id TEXT NOT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(owner, card_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_contact_cleanup_owner ON contact_cleanup(owner);
+
 
 -- Tasks: mirror cache for EAS Tasks. Stalwart is the system of record: each
 -- task is a CalDAV VTODO (RFC 5545 §3.6.2) in the user's Tasks collection

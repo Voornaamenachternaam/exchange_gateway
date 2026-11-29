@@ -923,7 +923,8 @@ mod tests {
                 sub_object: 0,
                 tag: tag(0x0E21, 0x0003),
                 child: Box::new(SRestriction::Exist {
-                    tag: tag(0x3702, 0x0102),
+                    // PidTagAttachDataBinary (PR_ATTACH_DATA_BIN).
+                    tag: tag(0x3701, 0x0102),
                 }),
             },
             SRestriction::Comment {
