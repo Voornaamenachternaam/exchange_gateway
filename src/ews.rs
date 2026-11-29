@@ -12195,17 +12195,7 @@ async fn handle_get_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: 
         .unwrap_or_default();
     let _size_requested = extract_first_tag_text(body, b"SizeRequested").unwrap_or_default();
     if !is_valid_smtp_address(&email) {
-        let inner = format!(
-            r#"<m:GetUserPhotoResponse xmlns:m="{}" xmlns:t="{}">
-<m:ResponseMessages>
-<m:GetUserPhotoResponseMessage ResponseClass="Error">
-<m:ResponseCode>ErrorInvalidSmtpAddress</m:ResponseCode>
-</m:GetUserPhotoResponseMessage>
-</m:ResponseMessages>
-</m:GetUserPhotoResponse>"#,
-            EWS_MSG_NS, EWS_TYPE_NS
-        );
-        return soap_ok(inner);
+        return user_photo_error_response("GetUserPhoto", "ErrorInvalidSmtpAddress");
     }
 
     // Normalize exactly as every other owner-keyed store does, so a photo saved
@@ -12214,12 +12204,12 @@ async fn handle_get_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: 
     let requester = crate::util::normalize_email(&auth.username);
     let photo = state.storage.get_user_photo(&owner).await;
 
-    let (has_changed, picture_data) = match photo {
+    let (has_changed, picture_data, content_type) = match photo {
         // A tombstone row (empty blob) records an EXPLICIT clear: the user
         // removed the photo, so the lazy contact-photo seed below must not
         // resurrect it.
-        Ok(Some(row)) if row.data.is_empty() => (false, String::new()),
-        Ok(Some(row)) => (true, STANDARD.encode(&row.data)),
+        Ok(Some(row)) if row.data.is_empty() => (false, String::new(), String::new()),
+        Ok(Some(row)) => (true, STANDARD.encode(&row.data), row.content_type.clone()),
         Ok(None) => {
             // AUDIT.MD §28: lazily populate the store from the contact the
             // address belongs to, so a contact photo surfaces here without a
@@ -12252,9 +12242,9 @@ async fn handle_get_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: 
                             "caching a contact-derived user photo failed"
                         );
                     }
-                    (true, STANDARD.encode(&bytes))
+                    (true, STANDARD.encode(&bytes), mime.clone())
                 }
-                Ok(None) => (false, String::new()),
+                Ok(None) => (false, String::new(), String::new()),
                 // A backend outage must not be reported as "no photo": the
                 // client caches that answer. `ErrorServerBusy` is the
                 // retryable EWS operation error ([MS-OXWSCORE] §2.2.5.1).
@@ -12273,24 +12263,22 @@ async fn handle_get_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: 
             // A storage failure must not surface a sensitive internal error;
             // degrade to the "no photo" shape (Outlook falls back to initials).
             tracing::warn!(target: "ews", owner = %owner, error = %e, "GetUserPhoto storage lookup failed");
-            (false, String::new())
+            (false, String::new(), String::new())
         }
     };
 
     let inner = format!(
-        r#"<m:GetUserPhotoResponse xmlns:m="{}" xmlns:t="{}">
-<m:ResponseMessages>
-<m:GetUserPhotoResponseMessage ResponseClass="Success">
+        r#"<m:GetUserPhotoResponse xmlns:m="{}" xmlns:t="{}" ResponseClass="Success">
 <m:ResponseCode>NoError</m:ResponseCode>
 <m:HasChanged>{}</m:HasChanged>
 <m:PictureData>{}</m:PictureData>
-</m:GetUserPhotoResponseMessage>
-</m:ResponseMessages>
+<m:ContentType>{}</m:ContentType>
 </m:GetUserPhotoResponse>"#,
         EWS_MSG_NS,
         EWS_TYPE_NS,
         if has_changed { "true" } else { "false" },
-        picture_data
+        picture_data,
+        xml_escape(&content_type)
     );
     soap_ok(inner)
 }
@@ -12345,8 +12333,13 @@ async fn handle_set_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: 
     if bytes.len() > MAX_USER_PHOTO_BYTES {
         return user_photo_error_response("SetUserPhoto", "ErrorInvalidRequest");
     }
-    let mime = crate::contacts::sniff_image_mime(&bytes);
-    if let Err(e) = state.storage.set_user_photo(&owner, &bytes, &mime).await {
+    // `GetUserPhoto` reports this stored type back to the client, so a
+    // non-image payload must not be stored: sniffing would label arbitrary
+    // bytes `image/jpeg` and the client would try to render them.
+    let Some(mime) = crate::contacts::detect_image_mime(&bytes) else {
+        return user_photo_error_response("SetUserPhoto", "ErrorInvalidRequest");
+    };
+    if let Err(e) = state.storage.set_user_photo(&owner, &bytes, mime).await {
         tracing::warn!(target: "ews", owner = %owner, error = %e, "SetUserPhoto storage write failed");
         return user_photo_error_response("SetUserPhoto", "ErrorInternalServerError");
     }
@@ -12357,12 +12350,8 @@ async fn handle_set_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: 
 /// `ResponseClass="Success"` message, no payload.
 fn set_user_photo_ok() -> Response {
     let inner = format!(
-        r#"<m:SetUserPhotoResponse xmlns:m="{}" xmlns:t="{}">
-<m:ResponseMessages>
-<m:SetUserPhotoResponseMessage ResponseClass="Success">
+        r#"<m:SetUserPhotoResponse xmlns:m="{}" xmlns:t="{}" ResponseClass="Success">
 <m:ResponseCode>NoError</m:ResponseCode>
-</m:SetUserPhotoResponseMessage>
-</m:ResponseMessages>
 </m:SetUserPhotoResponse>"#,
         EWS_MSG_NS, EWS_TYPE_NS
     );
@@ -12389,14 +12378,16 @@ fn decode_photo_payload(content: &str) -> Option<Vec<u8>> {
 
 /// EWS operation-error response for the photo operations (`GetUserPhoto` and
 /// `SetUserPhoto` share this shape).
+///
+/// `[MS-OXWSCONT] §3.1.4.7.2.2`/`§3.1.4.8.2.2`: the SOAP body carries the
+/// `<GetUserPhotoResponse>`/`<SetUserPhotoResponse>` element DIRECTLY (it IS the
+/// response message type, an `m:BaseResponseMessageType`); there is no
+/// `<ResponseMessages>` wrapper. The previous nested shape is not in the
+/// schema, so a strict client could not read the error code.
 fn user_photo_error_response(action: &str, code: &str) -> Response {
     let inner = format!(
-        r#"<m:{action}Response xmlns:m="{msg_ns}" xmlns:t="{type_ns}">
-<m:ResponseMessages>
-<m:{action}ResponseMessage ResponseClass="Error">
+        r#"<m:{action}Response xmlns:m="{msg_ns}" xmlns:t="{type_ns}" ResponseClass="Error">
 <m:ResponseCode>{code}</m:ResponseCode>
-</m:{action}ResponseMessage>
-</m:ResponseMessages>
 </m:{action}Response>"#,
         action = action,
         msg_ns = EWS_MSG_NS,
@@ -20184,8 +20175,9 @@ mod tests {
             .unwrap();
         let text = String::from_utf8_lossy(&bytes);
         assert!(
-            text.contains(r#"SetUserPhotoResponseMessage ResponseClass="Success""#),
-            "{text}"
+            text.contains("<m:SetUserPhotoResponse xmlns:m=")
+                && text.contains(r#"ResponseClass="Success""#),
+            "the response element IS the response message type (no wrapper): {text}"
         );
 
         let get_body = "<m:GetUserPhoto><m:Email>user@example.com</m:Email><m:SizeRequested>HR48x48</m:SizeRequested></m:GetUserPhoto>";
@@ -20194,6 +20186,12 @@ mod tests {
             .await
             .unwrap();
         let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.contains("<m:GetUserPhotoResponse xmlns:m=")
+                && text.contains(r#"ResponseClass="Success""#)
+                && text.contains("<m:ContentType>image/png</m:ContentType>"),
+            "the response element IS the response message type (no wrapper): {text}"
+        );
         assert!(text.contains("<m:HasChanged>true</m:HasChanged>"), "{text}");
         assert!(
             text.contains(&format!("<m:PictureData>{png}</m:PictureData>")),
@@ -20383,6 +20381,113 @@ mod tests {
             .unwrap();
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.contains("ErrorInvalidRequest"), "{text}");
+    }
+
+    /// A payload that is not an image must be rejected, not stored: sniffing
+    /// would label arbitrary bytes `image/jpeg` and replace a usable photo
+    /// with data the client cannot render.
+    #[tokio::test]
+    async fn set_user_photo_rejects_non_image_content() {
+        use base64::Engine as _;
+        let state = meeting_test_state().await;
+        let auth = meeting_auth();
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let set = |content: &str| {
+            format!(
+                "<m:SetUserPhoto><m:Email>user@example.com</m:Email><m:Content>{content}</m:Content></m:SetUserPhoto>"
+            )
+        };
+        let resp = handle_set_user_photo(&state, &auth, &set(png)).await;
+        let text = String::from_utf8_lossy(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .to_string();
+        assert!(text.contains(r#"ResponseClass="Success""#), "{text}");
+
+        let garbage = base64::engine::general_purpose::STANDARD.encode(b"hello");
+        let resp = handle_set_user_photo(&state, &auth, &set(&garbage)).await;
+        let text = String::from_utf8_lossy(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .to_string();
+        assert!(
+            text.contains("ErrorInvalidRequest"),
+            "a non-image payload must be rejected: {text}"
+        );
+
+        // The previously stored photo survives the rejected write.
+        let resp = handle_get_user_photo(
+            &state,
+            &auth,
+            "<m:GetUserPhoto><m:Email>user@example.com</m:Email><m:SizeRequested>HR48x48</m:SizeRequested></m:GetUserPhoto>",
+        )
+        .await;
+        let text = String::from_utf8_lossy(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .to_string();
+        assert!(
+            text.contains(&format!("<m:PictureData>{png}</m:PictureData>")),
+            "the rejected write must not replace the stored photo: {text}"
+        );
+    }
+
+    /// `[MS-OXWSCONT]` types `SetUserPhotoResponse`/`GetUserPhotoResponse` as
+    /// response message types directly: `ResponseClass` on the ROOT element and
+    /// `ResponseCode` beneath it, with no `ResponseMessages` wrapper.
+    #[tokio::test]
+    async fn photo_responses_use_the_direct_schema_shape() {
+        let state = meeting_test_state().await;
+        let auth = meeting_auth();
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+        let resp = handle_set_user_photo(
+            &state,
+            &auth,
+            &format!(
+                "<m:SetUserPhoto><m:Email>user@example.com</m:Email><m:Content>{png}</m:Content></m:SetUserPhoto>"
+            ),
+        )
+        .await;
+        let ok = String::from_utf8_lossy(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .to_string();
+        assert!(
+            ok.contains("<m:SetUserPhotoResponse")
+                && ok.contains(r#"ResponseClass="Success""#)
+                && !ok.contains("ResponseMessages"),
+            "{ok}"
+        );
+
+        // The error path uses the same direct shape.
+        let resp = handle_set_user_photo(
+            &state,
+            &auth,
+            "<m:SetUserPhoto><m:Email>user@example.com</m:Email><m:Content>!!!not-base64!!!</m:Content></m:SetUserPhoto>",
+        )
+        .await;
+        let err = String::from_utf8_lossy(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .to_string();
+        assert!(
+            err.contains(r#"<m:SetUserPhotoResponse"#)
+                && err.contains(r#"ResponseClass="Error""#)
+                && err.contains("<m:ResponseCode>ErrorInvalidRequest</m:ResponseCode>")
+                && !err.contains("ResponseMessages"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

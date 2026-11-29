@@ -1865,7 +1865,21 @@ pub async fn reconcile_sent_copy(
     let found = jmap
         .sent_copy_by_message_id(&account_id, sent_id, message_id, username, password)
         .await?;
-    Ok(found != crate::jmap::SentCopyMatch::None)
+    match found {
+        // No evidence of an earlier delivery: a resend is safe.
+        crate::jmap::SentCopyMatch::None => Ok(false),
+        // `Unconfirmed` = a candidate matched but exposed no Message-ID;
+        // treating it as delivered is the documented conservative choice (a
+        // duplicate Sent copy is worse than a missing duplicate).
+        crate::jmap::SentCopyMatch::Exact(_) | crate::jmap::SentCopyMatch::Unconfirmed => Ok(true),
+        // Cap exhaustion is NOT evidence of delivery: every readable candidate
+        // carried a different Message-ID. Return an error so the ClientId stays
+        // pending instead of telling the client the message was already sent.
+        crate::jmap::SentCopyMatch::Capped => Err(anyhow!(
+            "Sent-copy Message-ID scan hit its page cap without an exact match; \
+             the earlier attempt is unconfirmed"
+        )),
+    }
 }
 
 /// Copy an email to another folder by re-importing its raw blob through JMAP
@@ -3388,7 +3402,11 @@ pub async fn send_eas_mime_message(
                         );
                         return Ok(None);
                     }
-                    Ok(crate::jmap::SentCopyMatch::None) => {}
+                    // `None` = no copy; `Capped` = the scan cap was hit with no
+                    // exact match, which is also "no copy found" — import so a
+                    // delivered message never loses its Sent copy.
+                    Ok(crate::jmap::SentCopyMatch::None)
+                    | Ok(crate::jmap::SentCopyMatch::Capped) => {}
                     // A failed dedup probe must not lose the Sent copy; import
                     // anyway and let the next retry's probe dedupe.
                     Err(e) => tracing::warn!(

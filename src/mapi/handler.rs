@@ -1753,8 +1753,7 @@ async fn execute_one_rop(
                         // + the per-column PropertyValue bytes (no tag prefix
                         // ŌĆö the column order echoes the SetColumns request).
                         buf.push(0u8);
-                        let cells = r.cells.clone();
-                        for (tag, cell) in cs.iter().zip(cells) {
+                        for (tag, cell) in cs.iter().zip(r.cells.iter()) {
                             encode_cell_for_row(&mut buf, tag, cell, r);
                         }
                     }
@@ -1811,7 +1810,7 @@ async fn execute_one_rop(
             // store::email_to_cells / mailbox_to_cells emit exactly one value
             // per requested tag (typed Null for unknown/unsupported columns),
             // so zip covers the whole column set without need for backfill.
-            for (tag, cell) in req.property_tags.iter().zip(cells) {
+            for (tag, cell) in req.property_tags.iter().zip(cells.iter()) {
                 encode_cell_for_row(&mut buf, tag, cell, &row);
             }
             crate::mapi::rops::RopGetPropertiesSuccess {
@@ -1831,8 +1830,20 @@ async fn execute_one_rop(
             // `RopGetPropertiesSpecific` (which returns an untagged
             // StandardPropertyRow), this ROP returns `PropertyValueCount` +
             // `TaggedPropertyValue` entries because the client did not supply
-            // the tag list.
-            let tags = store::all_message_tags();
+            // the tag list. An attachment handle gets the ATTACHMENT tag set:
+            // the message tag list answers every attachment column with a
+            // typed NULL, hiding PR_ATTACH_NUM/PR_ATTACH_METHOD and the
+            // PR_ATTACHMENT_CONTACTPHOTO flag Outlook needs to render a
+            // contact picture.
+            let tags = sessions
+                .with_handle(session_id, input_handle_index, |h| {
+                    if matches!(h, crate::mapi::session::Handle::Attachment { .. }) {
+                        store::all_attachment_tags()
+                    } else {
+                        store::all_message_tags()
+                    }
+                })
+                .unwrap_or_default();
             let (cells, row_id) =
                 match materialize_handle_properties(ctx, input_handle_index, &tags).await {
                     Ok(v) => v,
@@ -8879,7 +8890,7 @@ fn permission_row_cells(
 fn encode_cell_for_row(
     out: &mut Vec<u8>,
     tag: &crate::mapi::data::PropertyTag,
-    cell: crate::mapi::data::PropertyValue,
+    cell: &crate::mapi::data::PropertyValue,
     row: &crate::mapi::session::TableRow,
 ) {
     use crate::mapi::data::PropertyValue;
@@ -8988,12 +8999,20 @@ fn matcher_cells(
                 Vec::new()
             }
         };
-    let cells = if !row.cells.is_empty() {
+    // `column_set` here is the UNION of the table's fixed set and every tag the
+    // restriction references, so the cached `cells` are only usable when the
+    // union added NOTHING: the cache is built from the table's set (and cleared
+    // by `RopSetColumns`), and the union starts as that set, so an equal length
+    // means every restriction tag is already in it. Otherwise the cache would
+    // mislabel cells (first N tags paired with cells of other tags) and drop
+    // the restriction's own column — a photo-only filter would exclude the
+    // photo — so the row re-materialises from its retained source.
+    let cells = if !row.cells.is_empty() && row.cells.len() == column_set.len() {
         row.cells.clone()
     } else if let Some(src) = row.source.as_ref() {
         materialise(src)
     } else {
-        Vec::new()
+        row.cells.clone()
     };
     column_set
         .iter()
@@ -9060,13 +9079,17 @@ fn sort_rows(
         .iter()
         .map(|r| matcher_cells(r, column_set, kind, mailbox_id))
         .collect();
-    let mut idx: Vec<usize> = (0..rows.len()).collect();
-    idx.sort_by(|&a, &b| {
+    // Sort `(original index, row)` pairs and MOVE the rows back: sorting bare
+    // indices and then cloning each row in the new order deep-copied every
+    // row's cells (strings included) on every `RopQueryRows`.
+    let mut keyed: Vec<(usize, crate::mapi::session::TableRow)> =
+        rows.drain(..).enumerate().collect();
+    keyed.sort_by(|(a, _), (b, _)| {
         for so in sort_orders {
-            let ca = per_row[a]
+            let ca = per_row[*a]
                 .iter()
                 .find(|c| c.tag.property_id == so.tag.property_id);
-            let cb = per_row[b]
+            let cb = per_row[*b]
                 .iter()
                 .find(|c| c.tag.property_id == so.tag.property_id);
             let ord = match (ca, cb) {
@@ -9086,9 +9109,7 @@ fn sort_rows(
         }
         std::cmp::Ordering::Equal
     });
-    let owned: Vec<crate::mapi::session::TableRow> = idx.iter().map(|&i| rows[i].clone()).collect();
-    rows.clear();
-    rows.extend(owned);
+    rows.extend(keyed.into_iter().map(|(_, row)| row));
 }
 
 /// Order two scalar property values for sort. Falls back to Equal when the
@@ -10290,6 +10311,53 @@ async fn rop_copy_folder(
 
 #[cfg(test)]
 mod tests {
+    /// `matcher_cells` must materialise over the UNION column set (the table's
+    /// columns plus every tag the restriction references), not over the row's
+    /// cached cells: zipping the larger tag list against the shorter cached
+    /// vector mislabels cells and drops the restriction's own column, so a
+    /// photo-only filter would exclude the photo.
+    #[test]
+    fn matcher_cells_materialises_union_column_set_not_cached_cells() {
+        use crate::mapi::data::{PropertyTag, PropertyType, PropertyValue};
+        let mailbox = crate::jmap::JmapMailbox {
+            id: Some("mb1".to_string()),
+            name: Some("Inbox".to_string()),
+            parent_id: None,
+            role: None,
+            sort_order: None,
+            total_emails: Some(3),
+            unread_emails: None,
+            total_threads: None,
+            unread_threads: None,
+            is_subscribed: None,
+            share_with: None,
+        };
+        let name_tag = PropertyTag::new(
+            PropertyType::PTYP_STRING,
+            crate::mapi::store::PR_DISPLAY_NAME,
+        );
+        let count_tag = PropertyTag::new(
+            PropertyType::PTYP_INTEGER32,
+            crate::mapi::store::PR_CONTENT_COUNT,
+        );
+        // The cache was built for the table's single column.
+        let cached = crate::mapi::store::mailbox_to_cells(&mailbox, &[name_tag]);
+        let row = crate::mapi::session::TableRow {
+            row_id: 7,
+            cells: cached,
+            source: Some(std::sync::Arc::new(mailbox)),
+        };
+        let cells = matcher_cells(&row, &[name_tag, count_tag], FolderKind::Mail, "");
+        assert_eq!(cells.len(), 2);
+        assert_eq!(cells[0].tag, name_tag);
+        assert_eq!(cells[1].tag, count_tag);
+        assert!(
+            matches!(cells[1].value, PropertyValue::Integer32(_)),
+            "the restriction column must be materialised, got {:?}",
+            cells[1].value
+        );
+    }
+
     /// `RopCopyFolder` recreates a source subtree, so the copies must be written
     /// PARENT-first (a child cannot be created under a parent that does not exist
     /// yet) — the exact reverse of the deepest-first walk the delete ROPs use.

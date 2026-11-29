@@ -4390,6 +4390,40 @@ impl Storage {
         Ok(())
     }
 
+    /// Move a still-pending cleanup id to the BACK of the queue.
+    ///
+    /// The sweep processes the oldest `SWEEP_LIMIT` ids; without rotation a
+    /// permanently REFUSED record that sits in that window would be re-selected
+    /// on every sweep and starve every later record. Delete+insert in one
+    /// transaction gives the row a fresh (higher) `id` without losing it, so
+    /// the next sweep starts with the never-attempted rows.
+    pub async fn rotate_contact_cleanup(&self, owner: &str, card_id: &str) -> Result<()> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| GatewayError::Storage(format!("DB transaction begin error: {}", e)))?;
+        sqlx::query("DELETE FROM contact_cleanup WHERE owner = ?1 AND card_id = ?2")
+            .bind(owner)
+            .bind(card_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| GatewayError::Storage(format!("Query error: {}", e)))?;
+        sqlx::query(
+            "INSERT INTO contact_cleanup (owner, card_id) VALUES (?1, ?2) \
+             ON CONFLICT(owner, card_id) DO NOTHING",
+        )
+        .bind(owner)
+        .bind(card_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| GatewayError::Storage(format!("Query error: {}", e)))?;
+        tx.commit()
+            .await
+            .map_err(|e| GatewayError::Storage(format!("DB transaction commit error: {}", e)))?;
+        Ok(())
+    }
+
     /// Fetch a contact by server_id.
     pub async fn get_contact(&self, owner: &str, server_id: &str) -> Result<Option<ContactRow>> {
         let row = sqlx::query_as::<_, ContactRow>(
@@ -9102,6 +9136,43 @@ mod tests {
                 .await
                 .unwrap(),
             vec!["card-c".to_string()]
+        );
+    }
+
+    /// A refused cleanup must not starve the queue: rotating it moves it behind
+    /// every never-attempted row (the sweep re-selects the oldest `limit` ids).
+    #[tokio::test]
+    async fn rotate_contact_cleanup_moves_a_refused_id_to_the_back() {
+        let storage = mem_storage().await;
+        for id in ["a", "b", "c"] {
+            storage
+                .enqueue_contact_cleanup("u@example.com", id)
+                .await
+                .unwrap();
+        }
+        storage
+            .rotate_contact_cleanup("u@example.com", "a")
+            .await
+            .unwrap();
+        assert_eq!(
+            storage
+                .pending_contact_cleanup("u@example.com", 10)
+                .await
+                .unwrap(),
+            vec!["b".to_string(), "c".to_string(), "a".to_string()],
+            "a refused id goes to the back without being lost"
+        );
+        // Rotation is idempotent in effect and never duplicates the row.
+        storage
+            .rotate_contact_cleanup("u@example.com", "a")
+            .await
+            .unwrap();
+        assert_eq!(
+            storage
+                .pending_contact_cleanup("u@example.com", 10)
+                .await
+                .unwrap(),
+            vec!["b".to_string(), "c".to_string(), "a".to_string()]
         );
     }
 }

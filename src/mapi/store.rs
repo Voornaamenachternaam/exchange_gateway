@@ -723,6 +723,23 @@ pub fn attachment_to_cells(
     out
 }
 
+/// Emit a string-valued cell in the wire type the client ASKED for.
+///
+/// `ttype_matches` accepts `PtypString` and `PtypString8` interchangeably, so
+/// answering a `PtypString` request with a `String8` cell (or vice versa) would
+/// pass the gate but make the encoder write a different type than the client's
+/// column descriptor. `PtypUnspecified` gets the property's natural
+/// `PtypString` ([MS-OXPROPS] types every PidTagAttach* string as 0x001F).
+/// The value is borrowed so a non-string request allocates nothing.
+fn string_cell(value: &str, want: PropertyType) -> PropertyValue {
+    use crate::mapi::data::PropertyType as T;
+    match want {
+        T::PTYP_STRING | T::PTYP_UNSPECIFIED => PropertyValue::String(value.to_string()),
+        T::PTYP_STRING8 => PropertyValue::String8(value.to_string()),
+        _ => PropertyValue::Null,
+    }
+}
+
 fn cell_for_attachment(
     att: &crate::jmap::JmapAttachment,
     attach_num: u32,
@@ -741,20 +758,14 @@ fn cell_for_attachment(
     }
     match id {
         PR_ATTACH_NUM => PropertyValue::Integer32(or_null!(attach_num as i32, T::PTYP_INTEGER32)),
-        PR_ATTACH_LONG_FILENAME => PropertyValue::String(or_null!(
-            att.name.clone().unwrap_or_default(),
-            T::PTYP_STRING
-        )),
-        PR_ATTACH_FILENAME => PropertyValue::String8(or_null!(
-            att.name.clone().unwrap_or_default(),
-            T::PTYP_STRING8
-        )),
-        PR_ATTACH_MIME_TAG => PropertyValue::String(or_null!(
+        PR_ATTACH_LONG_FILENAME => string_cell(att.name.as_deref().unwrap_or(""), want),
+        PR_ATTACH_FILENAME => string_cell(att.name.as_deref().unwrap_or(""), want),
+        PR_ATTACH_MIME_TAG => string_cell(
             att.content_type
-                .clone()
-                .unwrap_or_else(|| "application/octet-stream".to_string()),
-            T::PTYP_STRING
-        )),
+                .as_deref()
+                .unwrap_or("application/octet-stream"),
+            want,
+        ),
         PR_ATTACH_EXTENSION => {
             // MS-OXPROPS PidTagAttachExtension: the file-name extension
             // INCLUDING the leading period (e.g. ".txt"); an empty string
@@ -764,10 +775,9 @@ fn cell_for_attachment(
             let ext = att
                 .name
                 .as_deref()
-                .and_then(|n| n.rfind('.'))
-                .map(|i| att.name.as_deref().unwrap_or("")[i..].to_string())
-                .unwrap_or_default();
-            PropertyValue::String8(or_null!(ext, T::PTYP_STRING8))
+                .and_then(|n| n.rfind('.').map(|i| &n[i..]))
+                .unwrap_or("");
+            string_cell(ext, want)
         }
         PR_ATTACH_SIZE => {
             // PR_ATTACH_SIZE is PtypInteger32; an attachment ≥ 2 GiB would
@@ -779,9 +789,10 @@ fn cell_for_attachment(
             PropertyValue::Integer32(or_null!(size, T::PTYP_INTEGER32))
         }
         PR_ATTACH_METHOD => {
-            // 0 = attByValue (file). JMAP attachments are by-value; reference
-            // (1) and OLE (6) are not modelled by JMAP.
-            PropertyValue::Integer32(or_null!(0i32, T::PTYP_INTEGER32))
+            // [MS-OXCMSG] §2.2.2.9: afByValue = 1 — the attachment data is in
+            // PidTagAttachDataBinary. JMAP attachments are by-value; reference
+            // (2) and storage (6) are not modelled by JMAP.
+            PropertyValue::Integer32(or_null!(1i32, T::PTYP_INTEGER32))
         }
         PR_ATTACH_FLAGS => PropertyValue::Integer32(or_null!(0i32, T::PTYP_INTEGER32)),
         PR_ATTACH_ENCODING => PropertyValue::Binary(or_null!(Vec::new(), T::PTYP_BINARY)),
@@ -1728,6 +1739,31 @@ pub fn all_message_tags() -> Vec<PropertyTag> {
     ]
 }
 
+/// Canonical attachment property set for `RopGetPropertiesAll` on an
+/// attachment handle.
+///
+/// The message tag list answers every attachment column with a typed NULL, so
+/// the client never learns the attachment number, the attach method, or (for a
+/// contact photo) `PR_ATTACHMENT_CONTACTPHOTO` — the flag classic Outlook uses
+/// to render a contact picture. Data-bearing properties are omitted on
+/// purpose: `PR_ATTACH_DATA_BIN` is streamed, never returned in a table.
+pub fn all_attachment_tags() -> Vec<PropertyTag> {
+    use crate::mapi::data::PropertyType as T;
+    let t = |ty: T, id: u16| PropertyTag::new(ty, id);
+    vec![
+        t(T::PTYP_INTEGER32, PR_ATTACH_NUM),
+        t(T::PTYP_INTEGER32, PR_ATTACH_METHOD),
+        t(T::PTYP_BOOLEAN, PR_ATTACHMENT_CONTACTPHOTO),
+        t(T::PTYP_STRING, PR_ATTACH_LONG_FILENAME),
+        t(T::PTYP_STRING, PR_ATTACH_FILENAME),
+        t(T::PTYP_STRING, PR_ATTACH_MIME_TAG),
+        t(T::PTYP_STRING, PR_ATTACH_EXTENSION),
+        t(T::PTYP_INTEGER32, PR_ATTACH_SIZE),
+        t(T::PTYP_INTEGER32, PR_ATTACH_FLAGS),
+        t(T::PTYP_BINARY, PR_ATTACH_ENCODING),
+    ]
+}
+
 pub fn typed_null_cells(column_set: &[PropertyTag]) -> Vec<PropertyValue> {
     column_set.iter().map(typed_null_for_tag).collect()
 }
@@ -2368,7 +2404,50 @@ mod tests {
         let crate::mapi::data::PropertyValue::Integer32(method) = &cells[4] else {
             panic!("method");
         };
-        assert_eq!(*method, 0); // attByValue
+        assert_eq!(*method, 1); // afByValue ([MS-OXCMSG] §2.2.2.9)
+    }
+
+    /// `ttype_matches` accepts `PtypString` and `PtypString8` interchangeably,
+    /// so the cell must follow the type the CLIENT asked for: a `String8` cell
+    /// answering a `PtypString` column makes the encoder write a different type
+    /// than the client's column descriptor.
+    #[test]
+    fn attachment_string_cells_follow_the_requested_wire_type() {
+        use crate::mapi::data::PropertyType as T;
+        use crate::mapi::data::PropertyValue;
+        let a = att(Some("report.pdf"), Some("application/pdf"), Some(4096));
+        let cols = [
+            ttag(PR_ATTACH_LONG_FILENAME, T::PTYP_STRING8),
+            ttag(PR_ATTACH_FILENAME, T::PTYP_STRING),
+            ttag(PR_ATTACH_EXTENSION, T::PTYP_STRING8),
+            ttag(PR_ATTACH_MIME_TAG, T::PTYP_STRING),
+        ];
+        let cells = attachment_to_cells(&a, 0, &cols);
+        assert!(matches!(cells[0], PropertyValue::String8(ref v) if v == "report.pdf"));
+        assert!(matches!(cells[1], PropertyValue::String(ref v) if v == "report.pdf"));
+        assert!(matches!(cells[2], PropertyValue::String8(ref v) if v == ".pdf"));
+        assert!(matches!(cells[3], PropertyValue::String(ref v) if v == "application/pdf"));
+        // A non-string request still yields a typed NULL.
+        let null = attachment_to_cells(&a, 0, &[ttag(PR_ATTACH_LONG_FILENAME, T::PTYP_INTEGER32)]);
+        assert!(matches!(null[0], PropertyValue::Null));
+    }
+
+    /// `RopGetPropertiesAll` on an attachment handle must return the ATTACHMENT
+    /// tag set: the message list answers every attachment column with a typed
+    /// NULL, hiding the attach number/method and the contact-photo flag Outlook
+    /// needs to render a picture.
+    #[test]
+    fn all_attachment_tags_exposes_attachment_identity() {
+        let tags = all_attachment_tags();
+        let has = |id: u16| tags.iter().any(|t| t.property_id == id);
+        assert!(has(PR_ATTACH_NUM));
+        assert!(has(PR_ATTACH_METHOD));
+        assert!(has(PR_ATTACHMENT_CONTACTPHOTO));
+        assert!(has(PR_ATTACH_LONG_FILENAME));
+        assert!(
+            !has(PR_ATTACH_DATA_BIN),
+            "the data property is streamed, never returned in a table"
+        );
     }
 
     #[test]

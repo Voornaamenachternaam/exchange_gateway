@@ -1407,6 +1407,19 @@ photo (`contact_photo_to_cells`, `ContactPhotoAttachment`). Tests:
 > so the lazy contact-photo seed cannot resurrect it on the next
 > `GetUserPhoto`; an explicit upload replaces the tombstone (all three steps
 > pinned by `set_user_photo_clears_on_empty_content`).
+> (f) Both photo responses use the `[MS-OXWSCONT]` DIRECT schema shape — the
+> response element IS the response message type, with `ResponseClass` on the
+> root and `ResponseCode` directly beneath it, no `ResponseMessages` wrapper
+> (a strict client could not read the old nested error code):
+> `photo_responses_use_the_direct_schema_shape`.
+> (g) `SetUserPhoto` rejects a payload that is not a raster image instead of
+> storing it under a sniffed `image/jpeg` label (`contacts::detect_image_mime`
+> recognises PNG/JPEG/GIF/WebP/BMP/TIFF/HEIC/AVIF magic bytes and returns
+> `None` otherwise); the previously stored photo survives the rejected write
+> (`set_user_photo_rejects_non_image_content`). The JMAP photo lookup is also
+> gated on the advertised RFC 9610 contacts capability, so a server without it
+> no longer fails every lookup with "No primary contacts account" and CardDAV
+> still answers (`jmap_contact_photo`).
 
 ---
 
@@ -1463,6 +1476,19 @@ path reports the failure instead of mirroring a card the server did not store.
 > (RFC 8620 §5.3), which the sweep treats as COMPLETED and keeps walking —
 > stopping there would strand every later queued id
 > (`sweep_contact_cleanup_drops_already_gone_cards_and_continues`).
+> (e) A REFUSED destroy stays queued but is rotated to the back
+> (`storage::rotate_contact_cleanup`), so a permanently refused record cannot
+> monopolise the oldest-`SWEEP_LIMIT` window and starve every later one
+> (`rotate_contact_cleanup_moves_a_refused_id_to_the_back`).
+> (f) The name comparison is kind-AWARE: each sent non-empty component must
+> come back with the same `kind` AND `value`, so a server that swaps given and
+> surname (same value set, different roles) fails the guard
+> (`contact_round_trip_guard_detects_dropped_fields_only`).
+> (g) The backend is chosen BEFORE the write: a JMAP write or read-back
+> verification failure now fails the mutation (Status 6) instead of falling
+> back to CardDAV, which would create the contact under a different identity
+> than the JMAP-backed read path reports (and could leave a second card behind
+> when the JMAP rollback also failed).
 
 ---
 
@@ -1491,9 +1517,12 @@ collection; complete it → `STATUS:COMPLETED` + `COMPLETED:` set.
 ITS OWN CLASS — a Tasks sync creates only `/Tasks/`), the operator is asked to
 confirm each collection after that class's first sync, and the degraded mode is
 stated precisely: reads serve the last mirrored state with Sync Status 1, a
-WRITE to an already-synced item (one with a CalDAV href) is REJECTED with
-Status 6 and must be retried after the backend returns, and only items that
-were never pushed stay local for the next reconcile.
+NEW Add is REJECTED with Status 6 (recording it locally would diverge and a
+client retry after recovery would duplicate it), a WRITE to an already-synced
+item (one with a CalDAV href) is REJECTED with Status 6 too, and both must be
+retried after the backend returns; only a pre-backend (legacy) row that already
+exists in the local store with no CalDAV href stays local for the next
+reconcile.
 
 ---
 
@@ -1629,6 +1658,26 @@ unconfirmed", so a retry cannot deliver or store the message twice.
 > server that exposes no `messageId` stays conservative (`Unconfirmed`) — a
 > duplicate Sent copy is worse than none. Pinned by
 > `sent_copy_by_message_id_requires_an_exact_match`.
+>
+> **Scan bounds and accounting (follow-up).** `limit` bounds a PAGE, not the
+> result set, so the scan walks pages (`position`) up to
+> `SENT_CANDIDATE_MAX_PAGES`; exhausting that cap is a DISTINCT answer,
+> `SentCopyMatch::Capped` — every readable candidate carried a different
+> `Message-ID`, so there is no evidence of delivery: the SMTP-import path
+> treats it as "no copy" (import, never lose the copy) while
+> `reconcile_sent_copy` returns an error so the ClientId stays pending
+> (`sent_copy_by_message_id_reports_capped_after_max_pages`). The page size is
+> `min(SENT_CANDIDATE_PAGE, session_max_objects_in_get)` so the back-referenced
+> `Email/get` cannot exceed the server's advertised cap
+> (`sent_copy_by_message_id_bounds_the_page_by_max_objects_in_get`), the
+> end-of-set test uses the limit the server ACTUALLY applied (RFC 8620 §5.5
+> `limit` in the response) so a clamped page is not mistaken for the last one
+> (`sent_copy_by_message_id_honours_the_effective_limit`), and every queried
+> id must be hydrated or `notFound` before an absence is reported — a missing
+> `Email/get` or an unaccounted id fails the probe instead of reading as "not
+> delivered"
+> (`sent_copy_by_message_id_fails_without_a_get_response`,
+> `sent_copy_by_message_id_fails_when_a_queried_id_is_unaccounted`).
 
 ---
 

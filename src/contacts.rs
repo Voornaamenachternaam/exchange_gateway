@@ -1532,7 +1532,18 @@ pub async fn sweep_contact_cleanup(
                     "Queued ContactCard destroy was refused; will retry later"
                 );
                 // A refusal is per-id (the backend answered), so keep walking:
-                // the remaining ids are independent.
+                // the remaining ids are independent. Rotate the refused id to
+                // the back of the queue so a permanently-refused record cannot
+                // monopolise the oldest-`SWEEP_LIMIT` window and starve every
+                // later record.
+                if let Err(e) = state.storage.rotate_contact_cleanup(username, &id).await {
+                    tracing::warn!(
+                        target: "contacts",
+                        card_id = %id,
+                        error = %e,
+                        "Failed to rotate a refused ContactCard cleanup record"
+                    );
+                }
             }
             Err(e) => {
                 tracing::debug!(
@@ -1833,12 +1844,18 @@ pub async fn apply_contacts_mutations(
         let result = if jmap_available {
             match apply_mutation_jmap(state, username, password, &mutation).await {
                 Ok(r) => r,
+                // The backend was chosen BEFORE the write began. Falling back
+                // to CardDAV after a JMAP write/verification failure would
+                // create the contact under a different identity than the
+                // JMAP-backed read path reports (and could leave a second
+                // card behind if the JMAP rollback also failed). Fail closed
+                // so the client retries against the selected backend.
                 Err(e) => {
                     tracing::warn!(
                         error = %e,
-                        "JMAP contact mutation failed; falling back to CardDAV"
+                        "JMAP contact mutation failed; not falling back to CardDAV"
                     );
-                    apply_mutation_carddav(state, username, password, &mutation).await
+                    mutation_failure(&mutation, "6")
                 }
             }
         } else {
@@ -2203,14 +2220,36 @@ fn jscard_emails(card: &serde_json::Value) -> Vec<String> {
 
 /// Best-effort MIME sniff for a contact photo blob.
 pub(crate) fn sniff_image_mime(bytes: &[u8]) -> String {
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-        "image/png".to_string()
+    detect_image_mime(bytes).unwrap_or("image/jpeg").to_string()
+}
+
+/// Recognise a raster image from its magic bytes.
+///
+/// Unlike [`sniff_image_mime`] this never guesses: a write path that replaces
+/// a stored photo must not treat arbitrary client bytes as a JPEG.
+pub(crate) fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("image/png")
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        "image/jpeg".to_string()
-    } else if bytes.starts_with(b"GIF8") {
-        "image/gif".to_string()
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(b"BM") {
+        Some("image/bmp")
+    } else if bytes.starts_with(&[0x49, 0x49, 0x2A, 0x00])
+        || bytes.starts_with(&[0x4D, 0x4D, 0x00, 0x2A])
+    {
+        Some("image/tiff")
+    } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        match &bytes[8..12] {
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" => Some("image/heic"),
+            b"avif" | b"avis" => Some("image/avif"),
+            _ => None,
+        }
     } else {
-        "image/jpeg".to_string()
+        None
     }
 }
 
@@ -2247,39 +2286,11 @@ pub async fn resolve_contact_photo(
     let mut failure: Option<anyhow::Error> = None;
 
     if let Some(jmap) = state.jmap_client.as_ref() {
-        match jmap.get_contacts_account_id(username, &secret).await {
-            Ok(account_id) => match jmap.list_contact_cards(username, &secret).await {
-                Ok((cards, _)) => {
-                    for card in cards {
-                        if !jscard_emails(&card.card).iter().any(|a| a == &target) {
-                            continue;
-                        }
-                        let Some(blob) = photo_blob_id(&card.card) else {
-                            continue;
-                        };
-                        match jmap
-                            .download_blob_capped(&account_id, &blob, username, &secret, cap)
-                            .await
-                        {
-                            Ok((bytes, _declared)) if !bytes.is_empty() => {
-                                let mime = sniff_image_mime(&bytes);
-                                return Ok(Some((bytes, mime)));
-                            }
-                            Ok(_) => {}
-                            Err(e) => {
-                                tracing::warn!(target: "contacts", error = %e, "contact photo blob download failed");
-                                failure = Some(e);
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(target: "contacts", error = %e, "JMAP contact list for photo lookup failed");
-                    failure = Some(e);
-                }
-            },
+        match jmap_contact_photo(jmap, username, &secret, &target, cap).await {
+            Ok(Some(photo)) => return Ok(Some(photo)),
+            Ok(None) => {}
             Err(e) => {
-                tracing::warn!(target: "contacts", error = %e, "JMAP contacts account lookup for photo lookup failed");
+                tracing::warn!(target: "contacts", error = %e, "JMAP contact photo lookup failed");
                 failure = Some(e);
             }
         }
@@ -2326,6 +2337,56 @@ pub async fn resolve_contact_photo(
         }
     }
 
+    match failure {
+        Some(e) => Err(e),
+        None => Ok(None),
+    }
+}
+
+/// The JMAP half of [`resolve_contact_photo`]: `Ok(None)` means the server
+/// advertises no contacts capability or no matching card holds a photo;
+/// `Err` means the lookup itself failed (an outage must not read as "no
+/// photo", because the client caches that answer).
+async fn jmap_contact_photo(
+    jmap: &crate::jmap::JmapClient,
+    username: &str,
+    secret: &secrecy::SecretString,
+    target: &str,
+    cap: usize,
+) -> anyhow::Result<Option<(Vec<u8>, String)>> {
+    // Gate on the advertised capability exactly as `jmap_contacts_backend`
+    // does: a server without RFC 9610 has no contacts account, and asking for
+    // one would fail every lookup even when CardDAV holds the photo.
+    if !jmap.contacts_capability(username, secret).await? {
+        return Ok(None);
+    }
+    let account_id = jmap.get_contacts_account_id(username, secret).await?;
+    let (cards, _) = jmap.list_contact_cards(username, secret).await?;
+    let mut failure = None;
+    for card in cards {
+        if !jscard_emails(&card.card).iter().any(|a| a == target) {
+            continue;
+        }
+        let Some(blob) = photo_blob_id(&card.card) else {
+            continue;
+        };
+        match jmap
+            .download_blob_capped(&account_id, &blob, username, secret, cap)
+            .await
+        {
+            Ok((bytes, _declared)) if !bytes.is_empty() => {
+                let mime = sniff_image_mime(&bytes);
+                return Ok(Some((bytes, mime)));
+            }
+            Ok(_) => {}
+            // Keep scanning the remaining matching cards, but remember the
+            // failure so a partial outage is not reported as "no photo".
+            Err(e) => {
+                tracing::warn!(target: "contacts", error = %e, "contact photo blob download failed");
+                failure = Some(e);
+            }
+        }
+    }
     match failure {
         Some(e) => Err(e),
         None => Ok(None),
@@ -2397,7 +2458,6 @@ fn verify_contact_round_trip(
     let checks: &[(&str, &[&str], LeafNorm)] = &[
         ("emails", &["address"], LeafNorm::Lower),
         ("phones", &["number"], LeafNorm::Digits),
-        ("name", &["value"], LeafNorm::Exact),
         (
             "addresses",
             &["locality", "region", "postCode", "country", "value"],
@@ -2450,7 +2510,53 @@ fn verify_contact_round_trip(
             }
         }
     }
+
+    // Structured name: a component's `kind` is part of its identity, so a
+    // backend that swaps `given`/`surname` still round-trips every *value*
+    // and a value-only check would pass a name whose roles changed.
+    if let Some(sent_name) = sent.get("name") {
+        let got = contact_name_components(stored.get("name").unwrap_or(&serde_json::Value::Null));
+        if sent_name.is_null() {
+            if !got.is_empty() {
+                anyhow::bail!(
+                    "JMAP ContactCard write kept name component(s) {got:?} after a null-out"
+                );
+            }
+        } else {
+            let want = contact_name_components(sent_name);
+            for w in &want {
+                if !got.contains(w) {
+                    anyhow::bail!(
+                        "JMAP ContactCard write dropped name component {w:?} (stored {got:?}); \
+                         the backend silently discards or rewrites unknown properties"
+                    );
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+/// `(kind, value)` pairs of a JSContact `name.components` array, trimmed,
+/// order-independent and map-key-independent. Extra stored components are
+/// allowed (a backend may add, e.g., a `credential` the client did not send).
+fn contact_name_components(v: &serde_json::Value) -> Vec<(String, String)> {
+    let empty = Vec::new();
+    let comps = v
+        .get("components")
+        .and_then(|c| c.as_array())
+        .unwrap_or(&empty);
+    comps
+        .iter()
+        .filter_map(|comp| {
+            let value = comp.get("value")?.as_str()?.trim();
+            if value.is_empty() {
+                return None;
+            }
+            let kind = comp.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+            Some((kind.to_string(), value.to_string()))
+        })
+        .collect()
 }
 
 fn contact_leaves(v: &serde_json::Value, keys: &[&str], mode: LeafNorm) -> Vec<String> {
@@ -2591,6 +2697,16 @@ mod tests {
         dropped_unit["organizations"]["0"]["units"] = serde_json::json!([]);
         let err = verify_contact_round_trip(&sent, &dropped_unit).unwrap_err();
         assert!(err.to_string().contains("organizations"), "{err}");
+
+        // A name whose COMPONENT KINDS are swapped keeps every value but
+        // changes each one's role, so a value-only check would pass it.
+        let mut swapped = stored.clone();
+        swapped["name"]["components"] = serde_json::json!([
+            { "@type": "NameComponent", "kind": "given", "value": "Doe" },
+            { "@type": "NameComponent", "kind": "surname", "value": "Jane" }
+        ]);
+        let err = verify_contact_round_trip(&sent, &swapped).unwrap_err();
+        assert!(err.to_string().contains("name component"), "{err}");
     }
 
     /// The round-trip guard must cover the `onlineServices` and `personalInfo`

@@ -171,8 +171,13 @@ Reads and writes behave differently during such an outage, by design:
   REJECTED with Sync Status 6. The edit is not kept locally and is not
   acknowledged as accepted; the client must retry after the backend returns.
   Failing closed keeps the client and Stalwart from diverging.
-- **Writes to an item that was never pushed** (no CalDAV href yet) are kept in
-  the local store and uploaded by the next successful reconcile.
+- **New Task/Note Adds** are REJECTED with Sync Status 6 too: with the backend
+  configured but unreachable, recording the add locally would diverge and a
+  client retry after recovery would create a duplicate. The client must retry
+  once the backend returns.
+- **Writes to an item that was never pushed** — only possible for a pre-backend
+  (legacy) row that already exists in the local store with no CalDAV href — are
+  kept locally and uploaded by the next successful reconcile.
 
 ### PolicyKey enforcement (optional)
 

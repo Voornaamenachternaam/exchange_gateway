@@ -280,7 +280,7 @@ fn message_id_eq(a: &str, b: &str) -> bool {
 const SENT_CANDIDATE_PAGE: usize = 50;
 
 /// Hard page cap for one Sent-copy reconciliation (500 candidates). Past it the
-/// answer degrades to `Unconfirmed` rather than walking an unbounded result set.
+/// answer degrades to `Capped` rather than walking an unbounded result set.
 const SENT_CANDIDATE_MAX_PAGES: usize = 10;
 
 /// Outcome of the Sent-copy `Message-ID` reconciliation
@@ -299,6 +299,11 @@ pub enum SentCopyMatch {
     Unconfirmed,
     /// No candidate matched at all.
     None,
+    /// The page cap was reached without an exact match. This is NOT
+    /// `Unconfirmed`: every readable candidate carried a DIFFERENT
+    /// `Message-ID`, so no evidence of the earlier attempt exists. Callers
+    /// that must decide whether to resend treat it as "unknown", not "sent".
+    Capped,
 }
 
 /// JMAP session object (RFC 8621 §2.1)
@@ -2898,11 +2903,10 @@ impl JmapClient {
     /// attempt's outcome was lost, without fetching any message body.
     ///
     /// The `header` filter is a SUBSTRING match, so the exact candidate can sit
-    /// behind up to `SENT_CANDIDATE_PAGE - 1` false positives; `limit` bounds a
-    /// PAGE, not the result set, so the scan walks pages until it either finds
-    /// an exact match, exhausts the result, or hits `SENT_CANDIDATE_MAX_PAGES`
-    /// (then the answer is `Unconfirmed`: a duplicate Sent copy is worse than a
-    /// missing duplicate, and an unbounded walk would cost O(Sent) requests).
+    /// behind false positives; `limit` bounds a PAGE, not the result set, so
+    /// the scan walks pages until it either finds an exact match, exhausts the
+    /// result, or hits `SENT_CANDIDATE_MAX_PAGES` (then the answer is
+    /// `Capped`: an unbounded walk would cost O(Sent) requests).
     pub async fn sent_copy_by_message_id(
         &self,
         account_id: &str,
@@ -2912,6 +2916,10 @@ impl JmapClient {
         password: &SecretString,
     ) -> Result<SentCopyMatch> {
         let session = self.get_session(username, password).await?;
+        // The back-referenced `Email/get` resolves as many ids as the query
+        // returned, so the page must also respect the server's
+        // `maxObjectsInGet` or a large page is rejected with `requestTooLarge`.
+        let page_limit = SENT_CANDIDATE_PAGE.min(session_max_objects_in_get(&session));
         let mut unconfirmed = false;
         let mut position = 0usize;
         for _ in 0..SENT_CANDIDATE_MAX_PAGES {
@@ -2925,7 +2933,7 @@ impl JmapClient {
                             json!({
                                 "accountId": account_id,
                                 "filter": { "inMailbox": mailbox_id, "header": ["Message-ID", message_id] },
-                                "limit": SENT_CANDIDATE_PAGE,
+                                "limit": page_limit,
                                 "position": position,
                             }),
                             "q0",
@@ -2948,7 +2956,14 @@ impl JmapClient {
                     password,
                 )
                 .await?;
-            let mut page = 0usize;
+            let mut query_ids: Option<Vec<String>> = None;
+            let mut hydrated: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut not_found: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut saw_get = false;
+            // RFC 8621 §5.5: the server reports the limit it ACTUALLY applied
+            // when it differs from the request. A page shorter than the
+            // requested limit may therefore be a clamped page, not the end.
+            let mut effective_limit = page_limit;
             for (method, data, _) in response.method_responses {
                 match method.as_str() {
                     "error" => return Err(anyhow!("Sent-copy Message-ID probe failed: {}", data)),
@@ -2959,7 +2974,14 @@ impl JmapClient {
                                 data
                             ));
                         };
-                        page = ids.len();
+                        query_ids = Some(
+                            ids.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect(),
+                        );
+                        if let Some(limit) = data.get("limit").and_then(|v| v.as_u64()) {
+                            effective_limit = (limit as usize).max(1);
+                        }
                     }
                     "Email/get" => {
                         let Some(list) = data.get("list").and_then(|v| v.as_array()) else {
@@ -2968,8 +2990,12 @@ impl JmapClient {
                                 data
                             ));
                         };
+                        saw_get = true;
                         for email in list {
-                            let id = email.get("id").and_then(|v| v.as_str());
+                            let Some(id) = email.get("id").and_then(|v| v.as_str()) else {
+                                continue;
+                            };
+                            hydrated.insert(id.to_string());
                             match email.get("messageId") {
                                 Some(Value::Array(values)) => {
                                     if values
@@ -2977,16 +3003,12 @@ impl JmapClient {
                                         .filter_map(|v| v.as_str())
                                         .any(|value| message_id_eq(value, message_id))
                                     {
-                                        return Ok(SentCopyMatch::Exact(
-                                            id.unwrap_or_default().to_string(),
-                                        ));
+                                        return Ok(SentCopyMatch::Exact(id.to_string()));
                                     }
                                 }
                                 Some(Value::String(value)) => {
                                     if message_id_eq(value, message_id) {
-                                        return Ok(SentCopyMatch::Exact(
-                                            id.unwrap_or_default().to_string(),
-                                        ));
+                                        return Ok(SentCopyMatch::Exact(id.to_string()));
                                     }
                                 }
                                 // A server that omits `messageId` cannot confirm
@@ -2994,21 +3016,55 @@ impl JmapClient {
                                 _ => unconfirmed = true,
                             }
                         }
+                        if let Some(nf) = data.get("notFound").and_then(|v| v.as_array()) {
+                            not_found
+                                .extend(nf.iter().filter_map(|v| v.as_str().map(str::to_string)));
+                        }
                     }
                     _ => {}
                 }
             }
-            // A short page is the last page: the result set is exhausted.
-            if page < SENT_CANDIDATE_PAGE {
+            // A missing `Email/query` response leaves the page size unknown;
+            // guessing "0" would report a false absence and let the caller
+            // resend a delivered message.
+            let Some(ids) = query_ids else {
+                return Err(anyhow!(
+                    "Sent-copy Message-ID probe returned no Email/query response"
+                ));
+            };
+            if !ids.is_empty() {
+                // Every queried id must be accounted for: hydrated by
+                // `Email/get` or explicitly `notFound`. A missing/truncated get
+                // would otherwise look like "the candidate is absent".
+                if !saw_get {
+                    return Err(anyhow!(
+                        "Sent-copy Message-ID probe returned no Email/get response for {} queried id(s)",
+                        ids.len()
+                    ));
+                }
+                if let Some(id) = ids
+                    .iter()
+                    .find(|id| !hydrated.contains(*id) && !not_found.contains(*id))
+                {
+                    return Err(anyhow!(
+                        "Email/get did not account for queried id {id} ({} queried, {} hydrated, {} notFound); retrying",
+                        ids.len(),
+                        hydrated.len(),
+                        not_found.len()
+                    ));
+                }
+            }
+            // A page shorter than the effective limit is the last page.
+            if ids.len() < effective_limit {
                 return Ok(if unconfirmed {
                     SentCopyMatch::Unconfirmed
                 } else {
                     SentCopyMatch::None
                 });
             }
-            position += page;
+            position += ids.len();
         }
-        Ok(SentCopyMatch::Unconfirmed)
+        Ok(SentCopyMatch::Capped)
     }
 
     /// Query only the message ids in a mailbox (no `Email/get`).
@@ -5657,11 +5713,14 @@ impl JmapClient {
     ) -> Result<()> {
         let mut patch = serde_json::to_value(settings)?;
         if let Some(obj) = patch.as_object_mut() {
-            // Clearing the schedule must remove the properties, not null them.
+            // RFC 8621 §8.1: an OMITTED property is left UNCHANGED. The caller
+            // passes the COMPLETE desired state, so an absent optional field
+            // means "clear it" and must travel as an explicit null — Stalwart's
+            // VacationResponse/set removes the stored value on null. Dropping
+            // the key (the previous behaviour) kept a stale reply or schedule
+            // alive after the client cleared it.
             for key in ["fromDate", "toDate", "subject", "textBody", "htmlBody"] {
-                if obj.get(key).is_some_and(|v| v.is_null()) {
-                    obj.remove(key);
-                }
+                obj.entry(key).or_insert(serde_json::Value::Null);
             }
         }
         let resp = self
@@ -11371,6 +11430,74 @@ mod tests {
             .to_string()
     }
 
+    /// RFC 8621 §8.1: an OMITTED property is left UNCHANGED. The caller passes
+    /// the COMPLETE desired state, so an absent optional field must travel as
+    /// an explicit null — dropping the key (the previous behaviour) kept a
+    /// stale reply or schedule alive after the client cleared it.
+    #[tokio::test]
+    async fn set_vacation_response_clears_omitted_fields_with_explicit_null() {
+        let ok = json!({ "methodResponses": [
+            ["VacationResponse/set", { "accountId": "acct", "updated": { "singleton": null } }, "s0"]
+        ]});
+        let (base, recorded) = spawn_recording_stub(vec![ok]).await;
+        let client = JmapClient::new(&base).unwrap();
+        let pw = SecretString::from("pw");
+        let vr = VacationResponse {
+            is_enabled: false,
+            from_date: None,
+            to_date: None,
+            subject: None,
+            text_body: None,
+            html_body: None,
+        };
+        client
+            .set_vacation_response("acct", &vr, "u", &pw)
+            .await
+            .expect("set");
+        let rec = recorded.lock().unwrap().clone();
+        assert_eq!(rec[0]["methodCalls"][0][0], json!("VacationResponse/set"));
+        let args = &rec[0]["methodCalls"][0][1]["update"]["singleton"];
+        for key in ["fromDate", "toDate", "subject", "textBody", "htmlBody"] {
+            assert!(
+                args.get(key).is_some_and(serde_json::Value::is_null),
+                "{key} must be an explicit null to clear it: {args}"
+            );
+        }
+        assert_eq!(args["isEnabled"], json!(false));
+    }
+
+    /// A value the caller DOES provide must survive as-is, and only the absent
+    /// optional fields become nulls.
+    #[tokio::test]
+    async fn set_vacation_response_keeps_provided_values() {
+        let ok = json!({ "methodResponses": [
+            ["VacationResponse/set", { "accountId": "acct", "updated": { "singleton": null } }, "s0"]
+        ]});
+        let (base, recorded) = spawn_recording_stub(vec![ok]).await;
+        let client = JmapClient::new(&base).unwrap();
+        let pw = SecretString::from("pw");
+        let vr = VacationResponse {
+            is_enabled: true,
+            from_date: Some("2026-01-01T00:00:00Z".to_string()),
+            to_date: Some("2026-01-05T00:00:00Z".to_string()),
+            subject: None,
+            text_body: Some("away".to_string()),
+            html_body: None,
+        };
+        client
+            .set_vacation_response("acct", &vr, "u", &pw)
+            .await
+            .expect("set");
+        let rec = recorded.lock().unwrap().clone();
+        let args = &rec[0]["methodCalls"][0][1]["update"]["singleton"];
+        assert_eq!(args["isEnabled"], json!(true));
+        assert_eq!(args["fromDate"], json!("2026-01-01T00:00:00Z"));
+        assert_eq!(args["toDate"], json!("2026-01-05T00:00:00Z"));
+        assert_eq!(args["textBody"], json!("away"));
+        assert!(args.get("subject").is_some_and(serde_json::Value::is_null));
+        assert!(args.get("htmlBody").is_some_and(serde_json::Value::is_null));
+    }
+
     /// A create whose read-back is missing AND whose orphan cannot be removed
     /// is an UNKNOWN outcome: the event may exist, so the caller must refuse
     /// the CalDAV fallback (a second create would duplicate it) rather than
@@ -13189,6 +13316,181 @@ mod tests {
         let calls = recorded[1]["methodCalls"].as_array().expect("methodCalls");
         assert_eq!(calls[0][0], "Email/query");
         assert_eq!(calls[0][1]["position"], json!(page));
+    }
+
+    /// Exhausting the page cap without an exact match is NOT "no copy": the
+    /// scan never read the rest of the result set, so the answer is `Capped`
+    /// and a retrying SendMail must not treat it as either "delivered" or
+    /// "absent".
+    #[tokio::test]
+    async fn sent_copy_by_message_id_reports_capped_after_max_pages() {
+        let pw = SecretString::from("pw");
+        let page = SENT_CANDIDATE_PAGE;
+        let ids: Vec<String> = (0..page).map(|i| format!("f{i}")).collect();
+        let list: Vec<Value> = (0..page)
+            .map(|i| json!({ "id": format!("f{i}"), "messageId": format!("<other{i}@example.com>") }))
+            .collect();
+        let full_page = json!({ "methodResponses": [
+            ["Email/query", { "ids": ids }, "q0"],
+            ["Email/get", { "list": list }, "g0"]
+        ]});
+        // The stub repeats its last response, so every page is full.
+        let (base, recorded) = spawn_recording_stub(vec![full_page]).await;
+        let client = JmapClient::new(&base).unwrap();
+        let got = client
+            .sent_copy_by_message_id("acct", "sent", "<abc@example.com>", "u", &pw)
+            .await
+            .expect("probe");
+        assert_eq!(got, SentCopyMatch::Capped);
+        assert_eq!(
+            recorded.lock().unwrap().len(),
+            SENT_CANDIDATE_MAX_PAGES,
+            "the walk must stop at the page cap"
+        );
+    }
+
+    /// RFC 8620 §5.5: a server reports the limit it ACTUALLY applied. A page
+    /// shorter than the REQUESTED limit can therefore be a clamped page, not
+    /// the end of the result set — stopping there would miss an exact match
+    /// sitting on the next page and let a delivered message be resent.
+    #[tokio::test]
+    async fn sent_copy_by_message_id_honours_the_effective_limit() {
+        let pw = SecretString::from("pw");
+        let clamped: Vec<String> = (0..10).map(|i| format!("f{i}")).collect();
+        let clamped_list: Vec<Value> = (0..10)
+            .map(|i| json!({ "id": format!("f{i}"), "messageId": format!("<other{i}@example.com>") }))
+            .collect();
+        let first = json!({ "methodResponses": [
+            ["Email/query", { "ids": clamped, "limit": 10 }, "q0"],
+            ["Email/get", { "list": clamped_list }, "g0"]
+        ]});
+        let second = json!({ "methodResponses": [
+            ["Email/query", { "ids": ["m9"] }, "q0"],
+            ["Email/get", { "list": [ { "id": "m9", "messageId": "<abc@example.com>" } ] }, "g0"]
+        ]});
+        let (base, recorded) = spawn_recording_stub(vec![first, second]).await;
+        let client = JmapClient::new(&base).unwrap();
+        let got = client
+            .sent_copy_by_message_id("acct", "sent", "<abc@example.com>", "u", &pw)
+            .await
+            .expect("probe");
+        assert_eq!(got, SentCopyMatch::Exact("m9".into()));
+        let rec = recorded.lock().unwrap();
+        assert_eq!(rec.len(), 2, "a clamped page is not the last page");
+        assert_eq!(rec[1]["methodCalls"][0][1]["position"], json!(10));
+    }
+
+    /// A queried id that the `Email/get` response neither hydrated nor listed
+    /// in `notFound` is UNKNOWN, not absent: reporting `None` would let a
+    /// retrying SendMail resend an already-delivered message.
+    #[tokio::test]
+    async fn sent_copy_by_message_id_fails_when_a_queried_id_is_unaccounted() {
+        let pw = SecretString::from("pw");
+        let response = json!({ "methodResponses": [
+            ["Email/query", { "ids": ["e1", "e2"] }, "q0"],
+            ["Email/get", { "list": [ { "id": "e1", "messageId": "<other@example.com>" } ] }, "g0"]
+        ]});
+        let (base, _recorded) = spawn_recording_stub(vec![response]).await;
+        let client = JmapClient::new(&base).unwrap();
+        let err = client
+            .sent_copy_by_message_id("acct", "sent", "<abc@example.com>", "u", &pw)
+            .await
+            .expect_err("an unaccounted queried id must fail the probe");
+        assert!(err.to_string().contains("did not account"), "{err}");
+    }
+
+    /// A missing `Email/get` response leaves every candidate unknown; guessing
+    /// "absent" would report a false absence.
+    #[tokio::test]
+    async fn sent_copy_by_message_id_fails_without_a_get_response() {
+        let pw = SecretString::from("pw");
+        let response = json!({ "methodResponses": [
+            ["Email/query", { "ids": ["e1"] }, "q0"]
+        ]});
+        let (base, _recorded) = spawn_recording_stub(vec![response]).await;
+        let client = JmapClient::new(&base).unwrap();
+        let err = client
+            .sent_copy_by_message_id("acct", "sent", "<abc@example.com>", "u", &pw)
+            .await
+            .expect_err("a missing get response must fail the probe");
+        assert!(err.to_string().contains("no Email/get response"), "{err}");
+    }
+
+    /// The `Email/get` back-reference resolves every queried id, so the page
+    /// must respect the server's advertised `maxObjectsInGet` — an over-cap
+    /// batch is answered with `requestTooLarge` and would block a pending
+    /// SendMail on every retry.
+    #[tokio::test]
+    async fn sent_copy_by_message_id_bounds_the_page_by_max_objects_in_get() {
+        use axum::routing::{get, post};
+
+        #[derive(Clone)]
+        struct CapStub {
+            recorded: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+        }
+
+        async fn session(axum::Extension(base): axum::Extension<String>) -> axum::Json<Value> {
+            let mut s = session_json(&base);
+            s["capabilities"] = json!({ JMAP_CORE_CAPABILITY: { "maxObjectsInGet": 3 } });
+            axum::Json(s)
+        }
+
+        async fn api(
+            axum::Extension(ctl): axum::Extension<CapStub>,
+            axum::Json(body): axum::Json<Value>,
+        ) -> axum::Json<Value> {
+            ctl.recorded.lock().unwrap().push(body.clone());
+            let query = &body["methodCalls"][0];
+            let limit = query[1]["limit"].as_u64().unwrap_or(0) as usize;
+            let position = query[1]["position"].as_u64().unwrap_or(0) as usize;
+            let ids: Vec<Value> = (0..limit)
+                .map(|i| json!(format!("p{position}-{i}")))
+                .collect();
+            let list: Vec<Value> = (0..limit)
+                .map(|i| {
+                    json!({
+                        "id": format!("p{position}-{i}"),
+                        "messageId": format!("<other{position}-{i}@example.com>")
+                    })
+                })
+                .collect();
+            axum::Json(json!({ "methodResponses": [
+                ["Email/query", { "ids": ids, "limit": limit }, "q0"],
+                ["Email/get", { "list": list }, "g0"]
+            ]}))
+        }
+
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let app = axum::Router::new()
+            .route("/session", get(session))
+            .route("/", post(api))
+            .layer(axum::Extension(CapStub {
+                recorded: recorded.clone(),
+            }))
+            .layer(axum::Extension(base.clone()));
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = JmapClient::new(&base).unwrap();
+        let pw = SecretString::from("pw");
+        let got = client
+            .sent_copy_by_message_id("acct", "sent", "<abc@example.com>", "u", &pw)
+            .await
+            .expect("probe");
+        assert_eq!(got, SentCopyMatch::Capped);
+        let rec = recorded.lock().unwrap();
+        assert_eq!(rec.len(), SENT_CANDIDATE_MAX_PAGES);
+        for body in rec.iter() {
+            assert_eq!(
+                body["methodCalls"][0][1]["limit"],
+                json!(3),
+                "the query page must not exceed maxObjectsInGet"
+            );
+        }
     }
 
     /// A `ContactCard/set` destroy must classify an already-absent card

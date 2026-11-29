@@ -34,7 +34,9 @@ restore_oof_on_exit() {
   # was OFF carries <Enabled>0</Enabled> and the gateway's Set parser would
   # DROP that OofMessage (and its reply text). Force the flag on so the
   # captured replies survive the replay; OofState still decides whether OOF is
-  # actually enabled.
+  # actually enabled. A mailbox that had NO reply replays an empty ReplyMessage,
+  # which the gateway now writes as an explicit null so the smoke text is
+  # cleared rather than left behind in the backend.
   local restore_payload="${oof_restore_payload//<Enabled>0<\/Enabled>/<Enabled>1<\/Enabled>}"
   local attempt body
   for attempt in 1 2 3; do
@@ -53,9 +55,143 @@ restore_oof_on_exit() {
 
 auth=(-u "${GATEWAY_USER}:${GATEWAY_PASS}")
 base="${GATEWAY_BASE_URL%/}"
+
+# Stalwart keeps exactly ONE active Sieve script. The OOF probe below toggles
+# the managed vacation script, and Stalwart v1.1.0 does NOT remember the
+# previously active script: enabling OOF deactivates the user's rules script
+# and disabling OOF clears the active id outright. Capture the active script
+# before the probe and restore it afterwards, or a smoke run would leave the
+# user's inbox rules silently disabled. Both halves need direct JMAP access, so
+# they run only when STALWART_JMAP_URL is set.
+sieve_capture_done=0
+sieve_active_id=""
+
+sieve_jmap_ready() {
+  [[ -n "${STALWART_JMAP_URL:-}" ]]
+}
+
+# Print the id of the currently active Sieve script (nothing when none is
+# active or the server does not advertise RFC 9661).
+capture_active_sieve_script() {
+  sieve_jmap_ready || return 0
+  local jmap_base="${STALWART_JMAP_URL%/}"
+  local user="${STALWART_USER:-${GATEWAY_USER}}"
+  local pass="${STALWART_PASS:-${GATEWAY_PASS}}"
+  curl -fsS -u "${user}:${pass}" "${jmap_base}/session" \
+    >"${TMP_DIR}/sieve-session.json" || return 0
+  sieve_active_id="$(
+    SMOKE_JMAP_USER="${user}" SMOKE_JMAP_PASS="${pass}" \
+      python3 - "${jmap_base}" "${TMP_DIR}/sieve-session.json" <<'PY'
+import base64, json, os, sys, urllib.request
+
+jmap_base, session_file = sys.argv[1:3]
+session = json.load(open(session_file))
+cap = "urn:ietf:params:jmap:sieve"
+account = session.get("primaryAccounts", {}).get(cap)
+if cap not in session.get("capabilities", {}) or not account:
+    raise SystemExit(0)
+api = session["apiUrl"]
+if not api.startswith(("http://", "https://")):
+    api = jmap_base.rsplit("/", 1)[0] + api
+auth = base64.b64encode(
+    f'{os.environ["SMOKE_JMAP_USER"]}:{os.environ["SMOKE_JMAP_PASS"]}'.encode()
+).decode()
+request = urllib.request.Request(
+    api,
+    data=json.dumps({
+        "using": ["urn:ietf:params:jmap:core", cap],
+        "methodCalls": [[
+            "SieveScript/get",
+            {"accountId": account, "properties": ["id", "name", "isActive"]},
+            "g",
+        ]],
+    }).encode(),
+    headers={"Authorization": f"Basic {auth}", "Content-Type": "application/json"},
+)
+with urllib.request.urlopen(request) as response:
+    body = json.load(response)
+for name, args, _ in body.get("methodResponses", []):
+    if name != "SieveScript/get":
+        continue
+    for script in args.get("list", []):
+        if script.get("isActive"):
+            print(script["id"])
+PY
+  )" || sieve_active_id=""
+  sieve_capture_done=1
+}
+
+restore_active_sieve_script_on_exit() {
+  [[ "${sieve_capture_done}" == "1" ]] || return 0
+  sieve_jmap_ready || return 0
+  log "Restoring the pre-run active Sieve script (${sieve_active_id:-none})"
+  local jmap_base="${STALWART_JMAP_URL%/}"
+  local user="${STALWART_USER:-${GATEWAY_USER}}"
+  local pass="${STALWART_PASS:-${GATEWAY_PASS}}"
+  local attempt
+  for attempt in 1 2 3; do
+    if SMOKE_JMAP_USER="${user}" SMOKE_JMAP_PASS="${pass}" \
+      SMOKE_SIEVE_ACTIVE_ID="${sieve_active_id}" \
+      python3 - "${jmap_base}" <<'PY'
+import base64, json, os, sys, urllib.request
+
+jmap_base = sys.argv[1]
+cap = "urn:ietf:params:jmap:sieve"
+auth = base64.b64encode(
+    f'{os.environ["SMOKE_JMAP_USER"]}:{os.environ["SMOKE_JMAP_PASS"]}'.encode()
+).decode()
+
+def call(session, method_calls):
+    api = session["apiUrl"]
+    if not api.startswith(("http://", "https://")):
+        api = jmap_base.rsplit("/", 1)[0] + api
+    request = urllib.request.Request(
+        api,
+        data=json.dumps({"using": ["urn:ietf:params:jmap:core", cap], "methodCalls": method_calls}).encode(),
+        headers={"Authorization": f"Basic {auth}", "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request) as response:
+        return json.load(response)
+
+with urllib.request.urlopen(
+    urllib.request.Request(
+        f"{jmap_base}/session",
+        headers={"Authorization": f"Basic {auth}"},
+    )
+) as response:
+    session = json.load(response)
+account = session.get("primaryAccounts", {}).get(cap)
+if cap not in session.get("capabilities", {}) or not account:
+    raise SystemExit(0)
+active = os.environ.get("SMOKE_SIEVE_ACTIVE_ID", "")
+arguments = {"accountId": account}
+if active:
+    arguments["onSuccessActivateScript"] = active
+else:
+    # Stalwart extension: no script was active before the probe.
+    arguments["onSuccessDeactivateScript"] = True
+body = call(session, [["SieveScript/set", arguments, "s"]])
+for name, args, _ in body.get("methodResponses", []):
+    if name == "error":
+        raise SystemExit(f"SieveScript/set rejected: {args}")
+    if name == "SieveScript/set":
+        for key in ("notCreated", "notUpdated", "notDestroyed"):
+            entry = args.get(key)
+            if entry:
+                raise SystemExit(f"SieveScript/set failed ({key}): {entry}")
+PY
+    then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "WARNING: could not restore the pre-run active Sieve script after 3 attempts; inbox rules may be left deactivated" >&2
+  return 0
+}
+
 # The EXIT trap references `auth`/`base`, so it is installed only once both are
 # bound (`set -u` would otherwise abort the trap on an early failure).
-trap 'restore_oof_on_exit; rm -rf "$TMP_DIR"' EXIT
+trap 'restore_oof_on_exit; restore_active_sieve_script_on_exit; rm -rf "$TMP_DIR"' EXIT
 created_item_id=""
 created_change_key=""
 
@@ -746,6 +882,13 @@ wait "${wait_pid}" 2>/dev/null || true
 
 if [[ "${RUN_MUTATION_PROBE:-0}" == "1" ]]; then
   log "Checking EAS Settings OOF set/get/disable"
+  # The probe toggles the ACTIVE Sieve script (see the note at the top): save
+  # the current one so the EXIT trap can put it back.
+  capture_active_sieve_script
+  if [[ "${sieve_capture_done}" != "1" ]]; then
+    log "Warning: STALWART_JMAP_URL is unset (or the session lacks the Sieve capability);"
+    log "         the OOF probe will leave the previously active Sieve script deactivated."
+  fi
   # Capture the user's current OOF state first; the EXIT trap writes it back.
   # A Get that does not answer Status 1 leaves the restore payload empty, so a
   # mailbox we cannot read is never written to.

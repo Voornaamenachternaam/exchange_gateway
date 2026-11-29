@@ -51,6 +51,23 @@ export RUN_MUTATION_PROBE=1
 bash tests/outlook_cloudflare_smoke.sh
 ```
 
+### Sieve script restore (optional but recommended)
+
+Stalwart keeps exactly ONE active Sieve script, and the OOF probe toggles the
+managed vacation script: enabling OOF deactivates the user's rules script and
+disabling OOF clears the active id. The script therefore captures the active
+script before the probe and restores it from its `EXIT` trap. That capture and
+restore need direct JMAP access, so set the backend URL and credentials:
+
+```bash
+export STALWART_JMAP_URL="http://127.0.0.1:8080"   # the gateway's JMAP base
+export STALWART_USER="user@example.com"            # defaults to GATEWAY_USER
+export STALWART_PASS="password"                    # defaults to GATEWAY_PASS
+```
+
+Without `STALWART_JMAP_URL` the probe still runs, but it warns that the
+previously active Sieve script (inbox rules) will be left deactivated.
+
 ## What the mutation probe verifies
 
 When `RUN_MUTATION_PROBE=1`, the script:
@@ -58,9 +75,11 @@ When `RUN_MUTATION_PROBE=1`, the script:
 1. creates a calendar item through EWS `CreateItem`,
 2. updates that same item through EWS `UpdateItem`,
 3. deletes it through EWS `DeleteItem`,
-4. captures the current OOF settings, toggles EAS OOF on, reads it back
-   through `Settings` (requiring the reply text and `OofState`), then disables
-   it; an `EXIT` trap restores the captured settings even if the run fails,
+4. captures the current OOF settings and the active Sieve script, toggles EAS
+   OOF on, reads it back through `Settings` (requiring the reply text and
+   `OofState`), then disables it; an `EXIT` trap restores the captured settings
+   (an originally absent reply is cleared explicitly) and re-activates the
+   previously active Sieve script even if the run fails,
 5. sends a message to the authenticated user through EAS `SendMail`,
 6. creates a draft message through EWS `CreateItem` and sends it to the
    authenticated user through EWS `SendItem` (so it lands in Sent Items).
