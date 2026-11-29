@@ -1459,30 +1459,37 @@ async fn rollback_contact_create(
     secret: &secrecy::SecretString,
     id: &str,
 ) {
-    match jmap.destroy_contact_card(username, secret, id).await {
-        Ok(()) => {}
-        Err(e) => {
-            tracing::warn!(
-                target: "contacts",
-                card_id = %id,
-                error = %e,
-                "ContactCard rollback destroy failed; queueing for retry"
-            );
-            if let Err(e) = state.storage.enqueue_contact_cleanup(username, id).await {
-                tracing::error!(
-                    target: "contacts",
-                    card_id = %id,
-                    error = %e,
-                    "Failed to persist a ContactCard cleanup record; the orphaned card cannot be reaped"
-                );
-            }
-        }
+    let reason = match jmap
+        .destroy_contact_card_outcome(username, secret, id)
+        .await
+    {
+        Ok(outcome) if outcome.is_gone() => return,
+        Ok(_) => "the backend refused the destroy".to_string(),
+        Err(e) => format!("{e:#}"),
+    };
+    tracing::warn!(
+        target: "contacts",
+        card_id = %id,
+        reason = %reason,
+        "ContactCard rollback destroy did not complete; queueing for retry"
+    );
+    if let Err(e) = state.storage.enqueue_contact_cleanup(username, id).await {
+        tracing::error!(
+            target: "contacts",
+            card_id = %id,
+            error = %e,
+            "Failed to persist a ContactCard cleanup record; the orphaned card cannot be reaped"
+        );
     }
 }
 
-/// Drain the queued ContactCard cleanups for `username` (best effort): a card
-/// whose destroy succeeds is dropped from the queue, one that fails again is
-/// left in place for the next contact write.
+/// Drain the queued ContactCard cleanups for `username` (best effort).
+///
+/// A card the backend confirms gone — destroyed now OR already `notFound` (a
+/// retry after a destroy whose response was lost, RFC 8620 §5.3) — is dropped
+/// from the queue, and the walk CONTINUES: stopping on the first absent id
+/// would leave every later queued id unreachable forever. Only a refusal or a
+/// transport error (the backend is still unavailable) stops the walk.
 pub async fn sweep_contact_cleanup(
     state: &crate::models::AppState,
     username: &str,
@@ -1504,16 +1511,28 @@ pub async fn sweep_contact_cleanup(
         }
     };
     for id in pending {
-        match jmap.destroy_contact_card(username, secret, &id).await {
-            Ok(()) => {
+        match jmap
+            .destroy_contact_card_outcome(username, secret, &id)
+            .await
+        {
+            Ok(outcome) if outcome.is_gone() => {
                 if let Err(e) = state.storage.delete_contact_cleanup(username, &id).await {
                     tracing::warn!(
                         target: "contacts",
                         card_id = %id,
                         error = %e,
-                        "Destroyed a queued ContactCard but failed to drop its cleanup record"
+                        "Dropped a queued ContactCard but failed to drop its cleanup record"
                     );
                 }
+            }
+            Ok(_) => {
+                tracing::debug!(
+                    target: "contacts",
+                    card_id = %id,
+                    "Queued ContactCard destroy was refused; will retry later"
+                );
+                // A refusal is per-id (the backend answered), so keep walking:
+                // the remaining ids are independent.
             }
             Err(e) => {
                 tracing::debug!(
@@ -1522,8 +1541,9 @@ pub async fn sweep_contact_cleanup(
                     error = %e,
                     "Queued ContactCard cleanup still failing; will retry later"
                 );
-                // One failure means the backend is still unavailable; stop so
-                // a single write does not pay for the whole queue.
+                // One transport failure means the backend is still
+                // unavailable; stop so a single write does not pay for the
+                // whole queue.
                 break;
             }
         }
@@ -2198,50 +2218,69 @@ pub(crate) fn sniff_image_mime(bytes: &[u8]) -> String {
 ///
 /// EWS `GetUserPhoto` calls this on a store miss (AUDIT.MD §28) so a photo set
 /// on a contact surfaces as that address's photo in Outlook without a separate
-/// upload. The backend lookup is best-effort: a missing photo, an absent
-/// backend or a transport error all yield `None` (a missing photo is not an
-/// error).
+/// upload.
+///
+/// The result is TRI-STATE, because the caller must never answer "this address
+/// has no photo" for a backend outage (the client caches that answer):
+///
+/// * `Ok(Some(photo))` — a photo was resolved;
+/// * `Ok(None)` — no backend is configured, or every configured backend
+///   answered and none holds a photo for the address;
+/// * `Err(..)` — a lookup, transport, status or decoding failure.
+///
+/// The JMAP blob is fetched through the CAPPED streaming download so a hostile
+/// or misconfigured contact cannot make one lookup buffer an unbounded blob;
+/// CardDAV photos (inline base64 in the vCard) get the same ceiling before the
+/// base64 is decoded.
 pub async fn resolve_contact_photo(
     state: &crate::models::AppState,
     username: &str,
     password: &str,
     email: &str,
-) -> Option<(Vec<u8>, String)> {
+) -> anyhow::Result<Option<(Vec<u8>, String)>> {
     let target = crate::util::normalize_email(email).to_ascii_lowercase();
     if target.is_empty() {
-        return None;
+        return Ok(None);
     }
     let secret = secrecy::SecretString::from(password.to_string());
+    let cap = state.cfg.max_attachment_bytes();
+    let mut failure: Option<anyhow::Error> = None;
 
-    if let Some(jmap) = state.jmap_client.as_ref()
-        && let Ok(account_id) = jmap.get_contacts_account_id(username, &secret).await
-    {
-        match jmap.list_contact_cards(username, &secret).await {
-            Ok((cards, _)) => {
-                for card in cards {
-                    if !jscard_emails(&card.card).iter().any(|a| a == &target) {
-                        continue;
-                    }
-                    let Some(blob) = photo_blob_id(&card.card) else {
-                        continue;
-                    };
-                    match jmap
-                        .download_blob(&account_id, &blob, username, &secret)
-                        .await
-                    {
-                        Ok(bytes) if !bytes.is_empty() => {
-                            let mime = sniff_image_mime(&bytes);
-                            return Some((bytes, mime));
+    if let Some(jmap) = state.jmap_client.as_ref() {
+        match jmap.get_contacts_account_id(username, &secret).await {
+            Ok(account_id) => match jmap.list_contact_cards(username, &secret).await {
+                Ok((cards, _)) => {
+                    for card in cards {
+                        if !jscard_emails(&card.card).iter().any(|a| a == &target) {
+                            continue;
                         }
-                        Ok(_) => {}
-                        Err(e) => {
-                            tracing::warn!(target: "contacts", error = %e, "contact photo blob download failed")
+                        let Some(blob) = photo_blob_id(&card.card) else {
+                            continue;
+                        };
+                        match jmap
+                            .download_blob_capped(&account_id, &blob, username, &secret, cap)
+                            .await
+                        {
+                            Ok((bytes, _declared)) if !bytes.is_empty() => {
+                                let mime = sniff_image_mime(&bytes);
+                                return Ok(Some((bytes, mime)));
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                tracing::warn!(target: "contacts", error = %e, "contact photo blob download failed");
+                                failure = Some(e);
+                            }
                         }
                     }
                 }
-            }
+                Err(e) => {
+                    tracing::warn!(target: "contacts", error = %e, "JMAP contact list for photo lookup failed");
+                    failure = Some(e);
+                }
+            },
             Err(e) => {
-                tracing::warn!(target: "contacts", error = %e, "JMAP contact list for photo lookup failed")
+                tracing::warn!(target: "contacts", error = %e, "JMAP contacts account lookup for photo lookup failed");
+                failure = Some(e);
             }
         }
     }
@@ -2260,17 +2299,56 @@ pub async fn resolve_contact_photo(
                     {
                         continue;
                     }
-                    if let Some((bytes, mime)) = v.photo().and_then(decode_photo_data) {
-                        return Some((bytes, mime));
+                    if let Some(photo) = v.photo() {
+                        // An oversized inline photo is treated as ABSENT (the
+                        // same rule the MAPI photo path applies) — it is not a
+                        // backend failure. The ceiling is checked BEFORE the
+                        // base64 is decoded so the decode cannot be used to
+                        // allocate an unbounded buffer.
+                        if base64_payload_exceeds(photo, cap) {
+                            tracing::warn!(
+                                target: "contacts",
+                                cap,
+                                "CardDAV contact photo exceeds the attachment ceiling; treated as absent"
+                            );
+                            continue;
+                        }
+                        if let Some((bytes, mime)) = decode_photo_data(photo) {
+                            return Ok(Some((bytes, mime)));
+                        }
                     }
                 }
             }
             Err(e) => {
-                tracing::warn!(target: "contacts", error = %e, "CardDAV contact list for photo lookup failed")
+                tracing::warn!(target: "contacts", error = %e, "CardDAV contact list for photo lookup failed");
+                failure = Some(e);
             }
         }
     }
-    None
+
+    match failure {
+        Some(e) => Err(e),
+        None => Ok(None),
+    }
+}
+
+/// Whether the base64 payload of `raw` — an optional `data:` URI wrapper and
+/// the `=` padding excluded — decodes to MORE than `limit` bytes.
+///
+/// The estimate is the RFC 4648 §4 decoded length rounded down: `n` payload
+/// characters (a multiple of 4 once padding is counted) decode to
+/// `n / 4 * 3` bytes, so a photo whose decoded size is exactly at the ceiling
+/// is never rejected by the pre-check.
+pub(crate) fn base64_payload_exceeds(raw: &str, limit: usize) -> bool {
+    let payload = match raw.split_once(',') {
+        Some((meta, rest)) if meta.starts_with("data:") => rest,
+        _ => raw,
+    };
+    let n = payload
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace() && *b != b'=')
+        .count();
+    n / 4 * 3 + (n % 4) * 3 / 4 > limit
 }
 
 impl VcardPhotoClear for Vcard {
@@ -2415,6 +2493,15 @@ fn push_contact_strings(v: &serde_json::Value, out: &mut Vec<String>) {
                 push_contact_strings(x, out);
             }
         }
+        // A JSCalendar `PartialDate` (RFC 8984 §1.4.4) carries its value in
+        // NUMERIC year/month/day fields, so the generic object arm below would
+        // emit nothing and an anniversary the backend dropped would still
+        // verify. Render the components as one canonical key.
+        serde_json::Value::Object(o)
+            if o.get("@type").and_then(|v| v.as_str()) == Some("PartialDate") =>
+        {
+            out.push(partial_date_key(o));
+        }
         serde_json::Value::Object(o) => {
             for x in o.values() {
                 push_contact_strings(x, out);
@@ -2422,6 +2509,17 @@ fn push_contact_strings(v: &serde_json::Value, out: &mut Vec<String>) {
         }
         _ => {}
     }
+}
+
+/// Canonical comparison key for a JSCalendar `PartialDate`: one dash-separated
+/// triple with `-` for an absent component, so `1970-01-31` and `1970-01` never
+/// collapse into the same key.
+fn partial_date_key(o: &serde_json::Map<String, serde_json::Value>) -> String {
+    let part = |name: &str| match o.get(name).and_then(|v| v.as_i64()) {
+        Some(n) => n.to_string(),
+        None => "-".to_string(),
+    };
+    format!("{}-{}-{}", part("year"), part("month"), part("day"))
 }
 
 // --------------------------------------------------------------------------
@@ -2630,6 +2728,54 @@ mod tests {
         assert_eq!(merged.phones(), vec!["+111"]);
     }
 
+    /// The round-trip guard must actually verify ANNIVERSARIES: a JSCalendar
+    /// `PartialDate` keeps its value in numeric fields, so a string-only leaf
+    /// walk saw nothing and a backend that dropped the anniversary still
+    /// verified.
+    #[test]
+    fn contact_round_trip_guard_checks_partial_date_anniversaries() {
+        let sent = serde_json::json!({
+            "@type": "Card",
+            "anniversaries": {
+                "a1": {
+                    "@type": "Anniversary",
+                    "kind": "wedding",
+                    "date": { "@type": "PartialDate", "year": 2001, "month": 6, "day": 15 }
+                }
+            },
+        });
+        let kept = serde_json::json!({
+            "@type": "Card",
+            "anniversaries": {
+                "0": {
+                    "@type": "Anniversary",
+                    "kind": "wedding",
+                    "date": { "@type": "PartialDate", "year": 2001, "month": 6, "day": 15 }
+                }
+            },
+        });
+        verify_contact_round_trip(&sent, &kept).expect("an intact anniversary verifies");
+
+        let dropped = serde_json::json!({ "@type": "Card" });
+        let err = verify_contact_round_trip(&sent, &dropped)
+            .expect_err("a dropped anniversary must fail the guard");
+        assert!(format!("{err}").contains("anniversaries"), "{err}");
+
+        let different = serde_json::json!({
+            "@type": "Card",
+            "anniversaries": {
+                "0": {
+                    "@type": "Anniversary",
+                    "date": { "@type": "PartialDate", "year": 2001, "month": 6, "day": 16 }
+                }
+            },
+        });
+        assert!(
+            verify_contact_round_trip(&sent, &different).is_err(),
+            "a different date must not verify"
+        );
+    }
+
     #[test]
     fn test_legacy_vcard_passthrough() {
         let xml = "<Add><ServerId>x</ServerId><vCard>BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Y\r\nEND:VCARD\r\n</vCard></Add>";
@@ -2822,13 +2968,26 @@ pub(crate) mod contact_test_support {
     fn stub_card_destroy(store: &Store, destroy: &[serde_json::Value]) -> serde_json::Value {
         let mut store = store.lock().unwrap();
         let mut destroyed = Vec::new();
+        let mut not_destroyed = serde_json::Map::new();
         for d in destroy {
             if let Some(did) = d.as_str() {
-                store.remove(did);
-                destroyed.push(serde_json::Value::String(did.to_string()));
+                // RFC 8620 §5.3: destroying an id the server does not hold is a
+                // `notFound` SetError, not a `destroyed` entry.
+                if store.remove(did).is_some() {
+                    destroyed.push(serde_json::Value::String(did.to_string()));
+                } else {
+                    not_destroyed
+                        .insert(did.to_string(), serde_json::json!({ "type": "notFound" }));
+                }
             }
         }
-        serde_json::json!({ "accountId": "acct", "destroyed": destroyed, "created": {}, "updated": {} })
+        serde_json::json!({
+            "accountId": "acct",
+            "destroyed": destroyed,
+            "notDestroyed": not_destroyed,
+            "created": {},
+            "updated": {},
+        })
     }
 
     /// Spawn a stub JMAP contacts server backed by an in-memory card store and
@@ -3004,6 +3163,48 @@ pub(crate) mod contact_test_support {
     }
 
     // ---- Contact identity + backend selection ------------------------------
+
+    /// A retry of a queued destroy whose earlier response was LOST gets
+    /// `notFound` (RFC 8620 §5.3) — the card is gone, which is the cleanup's
+    /// goal. The sweep must drop that queue row and CONTINUE; previously the
+    /// error path `break`ed, leaving every later queued id unreachable forever.
+    #[tokio::test]
+    async fn sweep_contact_cleanup_drops_already_gone_cards_and_continues() {
+        let (base, store) = spawn_stub_contacts_server(vec![seed_card()]).await;
+        let state = state_for(&base).await;
+        state
+            .storage
+            .enqueue_contact_cleanup("u", "gone-a")
+            .await
+            .unwrap();
+        state
+            .storage
+            .enqueue_contact_cleanup("u", "c1")
+            .await
+            .unwrap();
+        state
+            .storage
+            .enqueue_contact_cleanup("u", "gone-b")
+            .await
+            .unwrap();
+
+        let secret = secrecy::SecretString::from("pw".to_string());
+        sweep_contact_cleanup(&state, "u", &secret).await;
+
+        assert!(
+            state
+                .storage
+                .pending_contact_cleanup("u", 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "an already-gone card must be dropped from the queue, not block it"
+        );
+        assert!(
+            store.lock().unwrap().is_empty(),
+            "the still-present card must have been destroyed"
+        );
+    }
 
     #[test]
     fn contact_identity_is_href_based_and_change_key_is_canonical() {

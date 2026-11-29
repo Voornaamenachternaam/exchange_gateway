@@ -157,12 +157,22 @@ key and an all-off policy document; Android then proceeds to FolderSync/Sync.
 
 Stalwart v1.1.0 has no JMAP Task or Note object type, so Tasks and Notes are
 backed by CalDAV `VTODO`/`VJOURNAL` objects in two per-user collections
-(`/{dav}/cal/{user}/Tasks/` and `.../Notes/`). The gateway creates both with
-`MKCALENDAR` on first use. After the first Tasks or Notes sync, confirm both
-collections appear in Stalwart's CalDAV listing; if the CalDAV backend is
-unreachable the gateway serves its local mirror (Sync Status 1) and reconciles
-once the backend returns. This is an accepted deviation from the JMAP-first
-design, not a defect.
+(`/{dav}/cal/{user}/Tasks/` and `.../Notes/`). Each collection is created with
+`MKCALENDAR` on the FIRST SYNC OF ITS OWN CLASS: after a Tasks sync only
+`/Tasks/` exists, and `/Notes/` appears after the first Notes sync (the reverse
+holds too). If the CalDAV backend is unreachable the gateway serves its local
+mirror (Sync Status 1) and reconciles once the backend returns. This is an
+accepted deviation from the JMAP-first design, not a defect.
+
+Reads and writes behave differently during such an outage, by design:
+
+- **Reads** serve the last mirrored state, so the client keeps working.
+- **Writes to an already-synced Task or Note** (one that has a CalDAV href) are
+  REJECTED with Sync Status 6. The edit is not kept locally and is not
+  acknowledged as accepted; the client must retry after the backend returns.
+  Failing closed keeps the client and Stalwart from diverging.
+- **Writes to an item that was never pushed** (no CalDAV href yet) are kept in
+  the local store and uploaded by the next successful reconcile.
 
 ### PolicyKey enforcement (optional)
 

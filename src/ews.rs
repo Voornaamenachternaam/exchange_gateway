@@ -599,6 +599,29 @@ fn extract_first_tag_text(xml: &str, tag: &[u8]) -> Option<String> {
     extract_tag_texts(xml, tag).into_iter().next()
 }
 
+/// Whether `xml` contains a SELF-CLOSING element (`<tag/>`, any prefix) with
+/// the given local name.
+///
+/// `extract_tag_texts` tracks Start/End pairs, so a self-closing element is
+/// invisible to it. Callers that must distinguish "absent" from "present but
+/// empty" use this instead of widening the shared extractor: returning
+/// `Some("")` for every empty element would, for example, make an empty
+/// `<m:Email/>` suppress the `EmailAddress` fallback in `GetUserPhoto`.
+fn has_empty_element(xml: &str, tag: &[u8]) -> bool {
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Empty(e)) if e.name().local_name().as_ref().as_bytes() == tag => {
+                return true;
+            }
+            Ok(Event::Eof) | Err(_) => return false,
+            _ => {}
+        }
+        buf.clear();
+    }
+}
+
 /// The raw XML of the first element whose local name is `tag`, from its
 /// opening tag through the matching close tag (nesting-aware: same-name
 /// children are included, not treated as terminators). `None` when absent.
@@ -12192,6 +12215,10 @@ async fn handle_get_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: 
     let photo = state.storage.get_user_photo(&owner).await;
 
     let (has_changed, picture_data) = match photo {
+        // A tombstone row (empty blob) records an EXPLICIT clear: the user
+        // removed the photo, so the lazy contact-photo seed below must not
+        // resurrect it.
+        Ok(Some(row)) if row.data.is_empty() => (false, String::new()),
         Ok(Some(row)) => (true, STANDARD.encode(&row.data)),
         Ok(None) => {
             // AUDIT.MD §28: lazily populate the store from the contact the
@@ -12205,7 +12232,7 @@ async fn handle_get_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: 
             )
             .await
             {
-                Some((bytes, mime)) => {
+                Ok(Some((bytes, mime))) => {
                     // Only the owner may seed the shared store: a photo
                     // resolved from the REQUESTER's address book is that
                     // user's private contact data, so persisting it under the
@@ -12227,7 +12254,19 @@ async fn handle_get_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: 
                     }
                     (true, STANDARD.encode(&bytes))
                 }
-                None => (false, String::new()),
+                Ok(None) => (false, String::new()),
+                // A backend outage must not be reported as "no photo": the
+                // client caches that answer. `ErrorServerBusy` is the
+                // retryable EWS operation error ([MS-OXWSCORE] §2.2.5.1).
+                Err(e) => {
+                    tracing::warn!(
+                        target: "ews",
+                        owner = %owner,
+                        error = %e,
+                        "GetUserPhoto contact-photo lookup failed"
+                    );
+                    return user_photo_error_response("GetUserPhoto", "ErrorServerBusy");
+                }
             }
         }
         Err(e) => {
@@ -12282,12 +12321,20 @@ async fn handle_set_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: 
     // An EXPLICIT empty `Content` clears the photo (the store is the only
     // avatar the gateway has, so removing it is the only way back to the
     // monogram). A MISSING element is a malformed request, not a removal.
-    let Some(content) = extract_first_tag_text(body, b"Content") else {
+    // `<m:Content/>` is the SELF-CLOSING spelling of the same empty element and
+    // must clear too: `extract_first_tag_text` only tracks Start/End pairs, so
+    // an `Event::Empty` element yields `None` there.
+    let content = extract_first_tag_text(body, b"Content")
+        .or_else(|| has_empty_element(body, b"Content").then(String::new));
+    let Some(content) = content else {
         return user_photo_error_response("SetUserPhoto", "ErrorInvalidRequest");
     };
     if content.trim().is_empty() {
-        if let Err(e) = state.storage.delete_user_photo(&owner).await {
-            tracing::warn!(target: "ews", owner = %owner, error = %e, "SetUserPhoto delete failed");
+        // A tombstone, not a row delete: a delete would let the next
+        // `GetUserPhoto` re-seed the photo from the owner's contact and undo
+        // the clear.
+        if let Err(e) = state.storage.clear_user_photo(&owner).await {
+            tracing::warn!(target: "ews", owner = %owner, error = %e, "SetUserPhoto clear failed");
             return user_photo_error_response("SetUserPhoto", "ErrorInternalServerError");
         }
         return set_user_photo_ok();
@@ -20353,5 +20400,158 @@ mod tests {
             .unwrap();
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.contains("ErrorAccessDenied"), "{text}");
+    }
+
+    /// `<m:Content/>` is the SELF-CLOSING spelling of the empty element the
+    /// client uses to remove its photo. It must clear (not read as a missing
+    /// element), and the clear must be a TOMBSTONE: a later `GetUserPhoto`
+    /// must not re-seed the removed photo from the owner's contact.
+    #[tokio::test]
+    async fn set_user_photo_self_closing_content_clears_and_suppresses_contact_seed() {
+        use axum::routing::any;
+
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let vcard = format!(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:b1\r\nFN:Bob\r\nEMAIL:user@example.com\r\nPHOTO;ENCODING=b;TYPE=PNG:{png}\r\nEND:VCARD\r\n"
+        );
+        let multistatus = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">
+  <d:response>
+    <d:href>/dav/card/user/contacts/self.vcf</d:href>
+    <d:propstat><d:prop>
+      <d:getetag>"e1"</d:getetag>
+      <card:address-data>{}</card:address-data>
+    </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+  </d:response>
+</d:multistatus>"#,
+            vcard
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().route(
+            "/{*path}",
+            any(move || {
+                let body = multistatus.clone();
+                async move { body }
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let storage = crate::storage::Storage::new("sqlite::memory:")
+            .await
+            .expect("in-memory storage");
+        storage.init_schema().await.expect("schema init");
+        let cfg = crate::config::Config {
+            jmap_base: "http://127.0.0.1:1".to_string(),
+            email_enabled: true,
+            mail_domain: "example.com".to_string(),
+            carddav_base: format!("http://127.0.0.1:{port}/dav/card"),
+            hmac_secret: SecretString::from("a".repeat(32)),
+            ..Default::default()
+        };
+        let state = Arc::new(crate::models::AppState::new(cfg, Arc::new(storage)));
+        let auth = AuthContext {
+            username: "user@example.com".to_string(),
+            password: SecretString::from("pw"),
+        };
+        let text_of = |resp: Response| async move {
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        let get_body = "<m:GetUserPhoto><m:Email>user@example.com</m:Email><m:SizeRequested>HR48x48</m:GetUserPhoto>";
+
+        // The contact photo resolves lazily (and seeds the store, owner path).
+        let text = text_of(handle_get_user_photo(&state, &auth, get_body).await).await;
+        assert!(text.contains("<m:HasChanged>true</m:HasChanged>"), "{text}");
+
+        // A self-closing Content element clears the photo.
+        let text = text_of(
+            handle_set_user_photo(
+                &state,
+                &auth,
+                "<m:SetUserPhoto><m:Email>user@example.com</m:Email><m:Content/></m:SetUserPhoto>",
+            )
+            .await,
+        )
+        .await;
+        assert!(text.contains(r#"ResponseClass="Success""#), "{text}");
+
+        // The clear SURVIVES: the lazy contact seed must not resurrect it.
+        let text = text_of(handle_get_user_photo(&state, &auth, get_body).await).await;
+        assert!(
+            text.contains("<m:HasChanged>false</m:HasChanged>"),
+            "a cleared photo must stay cleared, got: {text}"
+        );
+        assert!(
+            !text.contains(&format!("<m:PictureData>{png}</m:PictureData>")),
+            "{text}"
+        );
+
+        // An explicit upload replaces the tombstone.
+        let text = text_of(
+            handle_set_user_photo(
+                &state,
+                &auth,
+                &format!("<m:SetUserPhoto><m:Email>user@example.com</m:Email><m:Content>{png}</m:Content></m:SetUserPhoto>"),
+            )
+            .await,
+        )
+        .await;
+        assert!(text.contains(r#"ResponseClass="Success""#), "{text}");
+        let text = text_of(handle_get_user_photo(&state, &auth, get_body).await).await;
+        assert!(text.contains("<m:HasChanged>true</m:HasChanged>"), "{text}");
+    }
+
+    /// A backend OUTAGE during the lazy contact-photo lookup must not be
+    /// reported as "this address has no photo": the client caches that answer.
+    /// The response is the retryable `ErrorServerBusy` operation error.
+    #[tokio::test]
+    async fn get_user_photo_contact_lookup_failure_is_retryable() {
+        use axum::routing::any;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().route(
+            "/{*path}",
+            any(|| async { (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom") }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let storage = crate::storage::Storage::new("sqlite::memory:")
+            .await
+            .expect("in-memory storage");
+        storage.init_schema().await.expect("schema init");
+        let cfg = crate::config::Config {
+            jmap_base: "http://127.0.0.1:1".to_string(),
+            email_enabled: true,
+            mail_domain: "example.com".to_string(),
+            carddav_base: format!("http://127.0.0.1:{port}/dav/card"),
+            hmac_secret: SecretString::from("a".repeat(32)),
+            ..Default::default()
+        };
+        let state = Arc::new(crate::models::AppState::new(cfg, Arc::new(storage)));
+        let auth = AuthContext {
+            username: "user@example.com".to_string(),
+            password: SecretString::from("pw"),
+        };
+        let get_body = "<m:GetUserPhoto><m:Email>user@example.com</m:Email><m:SizeRequested>HR48x48</m:GetUserPhoto>";
+        let resp = handle_get_user_photo(&state, &auth, get_body).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("ErrorServerBusy"), "{text}");
+        assert!(text.contains(r#"ResponseClass="Error""#), "{text}");
+        assert!(
+            !text.contains("<m:HasChanged>false</m:HasChanged>"),
+            "{text}"
+        );
     }
 }

@@ -4787,13 +4787,24 @@ impl Storage {
         Ok(())
     }
 
-    /// Remove the gateway-local photo for `owner`, if present.
-    pub async fn delete_user_photo(&self, owner: &str) -> Result<()> {
-        sqlx::query("DELETE FROM user_photo WHERE owner = ?1")
-            .bind(owner)
-            .execute(self.pool.as_ref())
-            .await
-            .map_err(|e| GatewayError::Storage(format!("Query error: {}", e)))?;
+    /// Record an EXPLICIT photo removal for `owner` by writing a tombstone row
+    /// (empty blob, empty content type).
+    ///
+    /// Deleting the row would let the next `GetUserPhoto` store miss re-seed
+    /// the photo from the owner's contact and undo the clear; the tombstone
+    /// keeps the "the user removed it" fact so the lazy contact-photo path
+    /// stays suppressed until an explicit upload replaces the row.
+    pub async fn clear_user_photo(&self, owner: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO user_photo (owner, data, content_type, updated_at) \
+             VALUES (?1, X'', '', CURRENT_TIMESTAMP) \
+             ON CONFLICT(owner) DO UPDATE SET data = X'', content_type = '', \
+               updated_at = CURRENT_TIMESTAMP",
+        )
+        .bind(owner)
+        .execute(self.pool.as_ref())
+        .await
+        .map_err(|e| GatewayError::Storage(format!("Query error: {}", e)))?;
         Ok(())
     }
 
@@ -8968,6 +8979,59 @@ mod tests {
             .await
             .expect_err("a decode failure must fail the batch");
         assert!(format!("{err}").contains("Decode error"), "{err}");
+    }
+
+    /// AUDIT.MD §28: an explicit photo clear writes a TOMBSTONE, not a row
+    /// delete. A delete would let the next `GetUserPhoto` store miss re-seed
+    /// the removed photo from the owner's contact; the tombstone keeps the
+    /// lazy seed suppressed until an explicit upload replaces it.
+    #[tokio::test]
+    async fn clear_user_photo_tombstones_and_blocks_the_lazy_seed() {
+        let storage = mem_storage().await;
+        storage
+            .set_user_photo("user@example.com", b"photo", "image/png")
+            .await
+            .unwrap();
+
+        storage.clear_user_photo("user@example.com").await.unwrap();
+        let row = storage
+            .get_user_photo("user@example.com")
+            .await
+            .unwrap()
+            .expect("a tombstone row must remain");
+        assert!(row.data.is_empty());
+        assert!(row.content_type.is_empty());
+
+        // The lazy contact-photo seed (INSERT-if-absent) must NOT resurrect it.
+        assert!(
+            !storage
+                .set_user_photo_if_absent("user@example.com", b"from-contact", "image/png")
+                .await
+                .unwrap(),
+            "a tombstone must suppress the lazy contact seed"
+        );
+        assert!(
+            storage
+                .get_user_photo("user@example.com")
+                .await
+                .unwrap()
+                .expect("row")
+                .data
+                .is_empty()
+        );
+
+        // An explicit upload replaces the tombstone.
+        storage
+            .set_user_photo("user@example.com", b"new", "image/jpeg")
+            .await
+            .unwrap();
+        let row = storage
+            .get_user_photo("user@example.com")
+            .await
+            .unwrap()
+            .expect("row");
+        assert_eq!(row.data, b"new");
+        assert_eq!(row.content_type, "image/jpeg");
     }
 
     /// AUDIT.MD §28: the lazy contact-photo seed must never clobber a photo the

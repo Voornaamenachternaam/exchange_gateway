@@ -24,19 +24,35 @@ TMP_DIR="$(mktemp -d)"
 # failure), so a smoke run never leaves a real mailbox with a smoke reply.
 oof_restore_payload=""
 restore_oof_on_exit() {
-  if [ -n "${oof_restore_payload}" ]; then
-    log "Restoring the pre-run OOF settings"
-    curl -fsS "${auth[@]}" \
+  [ -n "${oof_restore_payload}" ] || return 0
+  log "Restoring the pre-run OOF settings"
+  # The enabled STATE lives in <OofState>; the per-audience <Enabled> flag is
+  # re-derived by the gateway on every Get, so a Get payload captured while OOF
+  # was OFF carries <Enabled>0</Enabled> and the gateway's Set parser would
+  # DROP that OofMessage (and its reply text). Force the flag on so the
+  # captured replies survive the replay; OofState still decides whether OOF is
+  # actually enabled.
+  local restore_payload="${oof_restore_payload//<Enabled>0<\/Enabled>/<Enabled>1<\/Enabled>}"
+  local attempt body
+  for attempt in 1 2 3; do
+    body="$(curl -sS "${auth[@]}" \
       -H 'Content-Type: application/xml; charset=utf-8' \
-      --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Settings xmlns=\"Settings:\"><Oof><Set>${oof_restore_payload}</Set></Oof></Settings>" \
-      "${base}/Microsoft-Server-ActiveSync?Cmd=Settings&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >/dev/null \
-      || echo "WARNING: could not restore the pre-run OOF settings; check the mailbox" >&2
-  fi
+      --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Settings xmlns=\"Settings:\"><Oof><Set>${restore_payload}</Set></Oof></Settings>" \
+      "${base}/Microsoft-Server-ActiveSync?Cmd=Settings&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" 2>/dev/null)" || body=""
+    if printf '%s' "${body}" | grep -q '<Status>1</Status>'; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "WARNING: could not restore the pre-run OOF settings after 3 attempts; the mailbox may still hold the smoke OOF reply (last response: ${body})" >&2
+  return 0
 }
-trap 'restore_oof_on_exit; rm -rf "$TMP_DIR"' EXIT
 
 auth=(-u "${GATEWAY_USER}:${GATEWAY_PASS}")
 base="${GATEWAY_BASE_URL%/}"
+# The EXIT trap references `auth`/`base`, so it is installed only once both are
+# bound (`set -u` would otherwise abort the trap on an early failure).
+trap 'restore_oof_on_exit; rm -rf "$TMP_DIR"' EXIT
 created_item_id=""
 created_change_key=""
 
@@ -633,13 +649,67 @@ PY
   exit 1
 }
 
+log "Checking MAPI/HTTP Execute (RopRegisterNotification)"
+# This must run BEFORE the NotificationWait probe: without a registered sink
+# the poll answers immediately, and the buffering check below would then pass
+# on a fully buffered response.
+# [MS-OXCMAPIHTTP] §2.2.4.2.2: an Execute response body is the meta-tag block
+# followed by the ROP response buffer; §3.2.5.2 lets a server that answers
+# immediately forgo the chunked framing, which the gateway does. The ROP is
+# RopRegisterNotification (0x29) with NotificationTypes(2)=0 and
+# WantWholeStore(1)=1 (MS-OXCROPS §2.2.14.1), which needs no folder handle.
+python3 - >"${TMP_DIR}/mapi-execute.bin" <<'PY'
+import sys
+
+# RopId(0x29) LogonId(0) InputHandleIndex(0 = logon) OutputHandleIndex(1)
+# NotificationTypes(2 LE = 0) WantWholeStore(1 = 1)
+sys.stdout.buffer.write(bytes([0x29, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01]))
+PY
+status="$(curl -sS -o "${TMP_DIR}/mapi-execute.out" -w '%{http_code}' \
+  "${auth[@]}" \
+  -X POST \
+  -H 'Content-Type: application/mapi-http' \
+  -H 'X-RequestType: Execute' \
+  -H 'X-RequestId: {5C3F7B2A-0000-4000-8000-000000000001}:3' \
+  -H 'X-ClientInfo: {}' \
+  -H 'X-ClientApplication: smoke' \
+  -H "Cookie: MapiContext=${mapi_cookie}" \
+  --data-binary "@${TMP_DIR}/mapi-execute.bin" \
+  "${base}/mapi/emsmdb/")"
+[ "${status}" = "200" ] || {
+  echo "FAIL: MAPI Execute returned HTTP ${status}" >&2
+  cat "${TMP_DIR}/mapi-execute.out" >&2
+  exit 1
+}
+python3 - "${TMP_DIR}/mapi-execute.out" <<'PY' || exit 1
+import struct
+import sys
+
+body = open(sys.argv[1], "rb").read()
+# Two empty meta-tag / additional-header lines, then the ROP response buffer.
+rop = body[4:]
+if len(rop) < 6:
+    print(f"FAIL: Execute response carried no ROP buffer ({body!r})", file=sys.stderr)
+    sys.exit(1)
+if rop[0] != 0x29:
+    print(f"FAIL: expected RopRegisterNotification (0x29), got {rop[0]:#04x}", file=sys.stderr)
+    sys.exit(1)
+if rop[1] != 0x01:
+    print(f"FAIL: expected the echoed output handle 1, got {rop[1]}", file=sys.stderr)
+    sys.exit(1)
+ret = struct.unpack("<I", rop[2:6])[0]
+if ret != 0:
+    print(f"FAIL: RopRegisterNotification returned {ret:#010x}", file=sys.stderr)
+    sys.exit(1)
+PY
+
 log "Checking MAPI/HTTP NotificationWait streams (no Cloudflare 524 buffering)"
 # A buffered response would deliver nothing until the poll completes, so on a
 # 15 s cutoff the capture would be EMPTY; a chunked response writes PROCESSING
 # immediately. Cloudflare answers a buffered poll with 524 after ~100 s.
 # The session long-polls for GATEWAY_MAPI_NOTIFICATION_WAIT_SECS (300 s), so
 # the curl is expected to still be running when the check ends.
-curl -sS --max-time 15 -o "${TMP_DIR}/mapi-wait.txt" -D "${TMP_DIR}/mapi-wait.headers" \
+curl -sS -N --max-time 15 -o "${TMP_DIR}/mapi-wait.txt" -D "${TMP_DIR}/mapi-wait.headers" \
   -w '%{http_code}' \
   "${auth[@]}" \
   -X POST \
