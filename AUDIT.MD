@@ -1355,11 +1355,11 @@ photo set through `SetUserPhoto` survives a gateway restart.
 
 **Status (delivered).** Three write paths populate photos. (a)
 `handle_get_user_photo` lazily resolves a contact photo through
-`contacts::resolve_contact_photo` (JMAP `ContactCard` media blob via
-`JmapClient::download_blob_range`, CardDAV fallback), caches it in
-`storage::user_photo`, and serves it; `SetUserPhoto` validates the SMTP
-address, decodes the base64 `Content` (size-capped), and stores it locally so
-it survives a restart. (b) `render_ews_contact` emits
+`contacts::resolve_contact_photo` (JMAP `ContactCard` media blob via the
+CAPPED `JmapClient::download_blob_capped`, CardDAV fallback with the same
+pre-decode ceiling), caches it in `storage::user_photo` (owner only), and
+serves it; `SetUserPhoto` validates the SMTP address, decodes the base64
+`Content` (size-capped), and stores it locally so it survives a restart. (b) `render_ews_contact` emits
 `<t:HasPicture>true</t:HasPicture>` for every shape and the base64 `<t:Photo>`
 for `AllProperties`. (c) MAPI exposes the photo as `PR_ATTACH_NUM 0` with
 `PR_ATTACHMENT_CONTACTPHOTO = true` and `PR_ATTACH_METHOD = 1` (attByValue):
@@ -1395,13 +1395,18 @@ photo (`contact_photo_to_cells`, `ContactPhotoAttachment`). Tests:
 > `user_photo_insert_if_absent_and_contact_cleanup_queue`).
 > (d) The MAPI photo lookup was infallible, so a backend outage read as
 > "this contact has no photo" (the client then caches an empty table);
-> `try_fetch_contact_rows`/`contact_photo_by_backend_id` are fallible and the
-> ROP answers `NetworkError` instead, and the photo is size-capped by
-> `max_attachment_bytes` before the base64 is decoded.
-> (e) `SetUserPhoto` with an explicitly EMPTY `Content` now clears the stored
-> photo (a missing element stays `ErrorInvalidRequest`), so a user can return
-> to the monogram without an operator wiping the row
-> (`set_user_photo_clears_on_empty_content`).
+> `try_fetch_contact_rows`/`contact_photo_by_backend_id` are fallible and BOTH
+> the `RopOpenStream` and `RopGetPropertiesSpecific` paths answer a retryable
+> `NetworkError` instead of a zero-length success or typed NULLs, and the
+> photo is size-capped by `max_attachment_bytes` before the base64 is decoded
+> (the pre-check estimates the payload only, so a `data:` prefix or `=`
+> padding cannot reject a photo at the cap).
+> (e) `SetUserPhoto` with an explicitly EMPTY `Content` — including the
+> self-closing `<Content/>` form — now clears the stored photo (a missing
+> element stays `ErrorInvalidRequest`), and the clear persists a TOMBSTONE row
+> so the lazy contact-photo seed cannot resurrect it on the next
+> `GetUserPhoto`; an explicit upload replaces the tombstone (all three steps
+> pinned by `set_user_photo_clears_on_empty_content`).
 
 ---
 
@@ -1450,6 +1455,14 @@ path reports the failure instead of mirroring a card the server did not store.
 > create/update, so the orphan is reclaimed after a restart instead of
 > lingering forever (`user_photo_insert_if_absent_and_contact_cleanup_queue`
 > covers the queue's idempotence, ordering and scoping).
+> (c) Anniversaries/birthdays are JSCalendar `PartialDate` objects, so a
+> string-only comparison would retain `"PartialDate"` and discard the date:
+> the guard now compares the numeric `year`/`month`/`day` components
+> (`contact_round_trip_guard_detects_dropped_fields_only`).
+> (d) A queued cleanup whose card is already gone answers `notFound`
+> (RFC 8620 §5.3), which the sweep treats as COMPLETED and keeps walking —
+> stopping there would strand every later queued id
+> (`sweep_contact_cleanup_drops_already_gone_cards_and_continues`).
 
 ---
 
@@ -1474,10 +1487,13 @@ collection; complete it → `STATUS:COMPLETED` + `COMPLETED:` set.
 
 **Status (delivered).** The accepted deviation is documented in
 `DEPLOY_RUNBOOK.md`: Tasks/Notes use CalDAV `VTODO`/`VJOURNAL` in
-`/{dav}/cal/{user}/Tasks/` and `.../Notes/` (MKCALENDAR on first use), the
-operator is asked to confirm both collections after the first sync, and the
-degraded mode (serve the local mirror with Sync Status 1, reconcile when the
-backend returns) is stated.
+`/{dav}/cal/{user}/Tasks/` and `.../Notes/` (MKCALENDAR on the FIRST SYNC OF
+ITS OWN CLASS — a Tasks sync creates only `/Tasks/`), the operator is asked to
+confirm each collection after that class's first sync, and the degraded mode is
+stated precisely: reads serve the last mirrored state with Sync Status 1, a
+WRITE to an already-synced item (one with a CalDAV href) is REJECTED with
+Status 6 and must be retried after the backend returns, and only items that
+were never pushed stay local for the next reconcile.
 
 ---
 
