@@ -35,6 +35,16 @@ impl Drop for WireGateway {
 
 impl WireGateway {
     async fn spawn() -> Self {
+        Self::spawn_with(false).await
+    }
+
+    /// Like [`spawn`] but with the MAPI/HTTP surface enabled so the routing
+    /// matrix can assert the `/mapi/...` paths reach the handler.
+    async fn spawn_mapi() -> Self {
+        Self::spawn_with(true).await
+    }
+
+    async fn spawn_with(mapi_enabled: bool) -> Self {
         let backend = MockServer::start().await;
         let backend_base = backend.uri();
         Mock::given(method("GET"))
@@ -55,16 +65,18 @@ impl WireGateway {
                 gateway_host: "gateway.example.com".to_string(),
                 hmac_secret: SecretString::from("a".repeat(32)),
                 max_ping_heartbeat_secs: Some(5),
-                mapi_enabled: false,
+                mapi_enabled,
                 ..Config::default()
             },
             storage,
         ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let app = build_router(state.clone());
+        let router = build_router(state.clone());
         let server_task = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+            super::serve_normalized(listener, router, std::future::pending())
+                .await
+                .unwrap();
         });
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
@@ -498,6 +510,142 @@ async fn eas_path_is_case_insensitive_and_trailing_slash_tolerant() {
         .await
         .expect("request");
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn ews_and_mapi_paths_tolerate_case_and_trailing_slash() {
+    // AUDIT.md §17/§19: IIS is case-insensitive and tolerates a trailing slash
+    // on the EWS and MAPI virtual directories. A routed request without
+    // credentials answers 401; an unmatched path would answer 404.
+    let gw = WireGateway::spawn_mapi().await;
+    for path in [
+        "/EWS/Exchange.asmx",
+        "/EWS/Exchange.asmx/",
+        "/ews/exchange.asmx",
+        "/ews/exchange.asmx/",
+        "/mapi/emsmdb",
+        "/mapi/emsmdb/",
+        "/MAPI/EMSMDB",
+        "/mapi/nspi",
+        "/mapi/nspi/",
+        "/MAPI/NSPI/",
+    ] {
+        let response = gw
+            .client
+            .post(format!("{}{path}", gw.base))
+            .send()
+            .await
+            .expect("request");
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "{path} must reach the handler (401 without credentials), not 404"
+        );
+    }
+    // A path outside the allow-list stays a 404 through the fallback.
+    let response = gw
+        .client
+        .post(format!("{}/EWSx/Exchange.asmx", gw.base))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn autodiscover_paths_tolerate_case_trailing_slash_and_post_json() {
+    // AUDIT.md §17: Autodiscover is probed in several spellings and the V2
+    // JSON endpoint is used with GET *and* POST.
+    let gw = WireGateway::spawn().await;
+    let outlook_request = r#"<?xml version="1.0" encoding="utf-8"?>
+<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/outlook/requestschema/2006"><Request><EMailAddress>u@example.com</EMailAddress><AcceptableResponseSchema>http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a</AcceptableResponseSchema></Request></Autodiscover>"#;
+    for path in [
+        "/autodiscover/autodiscover.xml",
+        "/autodiscover/autodiscover.xml/",
+        "/Autodiscover/Autodiscover.xml",
+        "/AUTODISCOVER/AUTODISCOVER.XML",
+    ] {
+        let response = gw
+            .client
+            .post(format!("{}{path}", gw.base))
+            .header(header::CONTENT_TYPE, "application/xml")
+            .body(outlook_request)
+            .send()
+            .await
+            .expect("request");
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let body = response.text().await.unwrap();
+        assert!(body.contains("/EWS/Exchange.asmx"), "{path}: {body}");
+    }
+
+    // V2 JSON GET with query parameters, mixed-case path.
+    let response = gw
+        .client
+        .get(format!(
+            "{}/AUTODISCOVER/AUTODISCOVER.JSON?Protocol=ActiveSync&Email=u@example.com",
+            gw.base
+        ))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await.unwrap();
+    assert!(body.contains(r#""Protocol":"ActiveSync""#), "{body}");
+    assert!(
+        body.contains("https://gateway.example.com/Microsoft-Server-ActiveSync"),
+        "{body}"
+    );
+
+    // V2 JSON POST carrying the request in the JSON body (no query params).
+    let response = gw
+        .client
+        .post(format!("{}/autodiscover/autodiscover.json", gw.base))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(r#"{"Emails":["u@example.com"],"Protocol":"ActiveSync"}"#)
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await.unwrap();
+    assert!(body.contains(r#""Protocol":"ActiveSync""#), "{body}");
+    assert!(
+        body.contains("https://gateway.example.com/Microsoft-Server-ActiveSync"),
+        "{body}"
+    );
+
+    // V2 JSON POST to the v1.0 path with the protocol in the body.
+    let response = gw
+        .client
+        .post(format!(
+            "{}/autodiscover/autodiscover.json/v1.0/u@example.com",
+            gw.base
+        ))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(r#"{"Protocol":"Ews"}"#)
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await.unwrap();
+    assert!(body.contains(r#""Protocol":"Ews""#), "{body}");
+
+    // §17: the mobilesync response must point at GATEWAY_HOST.
+    let mobilesync_request = r#"<?xml version="1.0" encoding="utf-8"?>
+<Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/mobilesync/requestschema/2006"><Request><EMailAddress>u@example.com</EMailAddress><AcceptableResponseSchema>http://schemas.microsoft.com/exchange/autodiscover/mobilesync/responseschema/2006</AcceptableResponseSchema></Request></Autodiscover>"#;
+    let response = gw
+        .client
+        .post(format!("{}/autodiscover/autodiscover.xml", gw.base))
+        .header(header::CONTENT_TYPE, "application/xml")
+        .body(mobilesync_request)
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await.unwrap();
+    assert!(
+        body.contains("<Url>https://gateway.example.com/Microsoft-Server-ActiveSync</Url>"),
+        "mobilesync must advertise GATEWAY_HOST: {body}"
+    );
 }
 
 #[tokio::test]
