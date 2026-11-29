@@ -454,4 +454,167 @@ if [[ "${RUN_MUTATION_PROBE:-0}" == "1" ]]; then
   require_contains "${TMP_DIR}/delete.xml" "NoError"
 fi
 
+# ---------------------------------------------------------------------------
+# AUDIT.MD §37: probe the surfaces the deployment actually depends on, not
+# just Autodiscover/FolderSync. Every probe below is read-only unless it sits
+# under the RUN_MUTATION_PROBE gate (which sends mail / toggles OOF).
+# ---------------------------------------------------------------------------
+
+log "Checking /health/live (process liveness)"
+status="$(curl -sS -o "${TMP_DIR}/health-live.json" -w '%{http_code}' "${base}/health/live")"
+[ "${status}" = "200" ] || { echo "FAIL: /health/live returned HTTP ${status}" >&2; exit 1; }
+
+log "Checking /health/ready (SQLite + auth backend readiness)"
+status="$(curl -sS -o "${TMP_DIR}/health-ready.json" -w '%{http_code}' "${base}/health/ready")"
+[ "${status}" = "200" ] || {
+  echo "FAIL: /health/ready returned HTTP ${status}" >&2
+  cat "${TMP_DIR}/health-ready.json" >&2
+  exit 1
+}
+
+log "Checking EAS Sync prime + delta (Calendar collection)"
+curl -fsS "${auth[@]}" \
+  -H 'Content-Type: application/xml; charset=utf-8' \
+  --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Sync xmlns=\"AirSync:\"><Collections><Collection><Class>Calendar</Class><SyncKey>0</SyncKey><CollectionId>1</CollectionId></Collection></Collections></Sync>" \
+  "${base}/Microsoft-Server-ActiveSync?Cmd=Sync&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/sync-prime.xml"
+require_contains "${TMP_DIR}/sync-prime.xml" "<Status>1</Status>"
+prime_key="$(python3 - "${TMP_DIR}/sync-prime.xml" <<'PY'
+import re, sys
+data = open(sys.argv[1]).read()
+m = re.search(r"<SyncKey>([^<]+)</SyncKey>", data)
+print(m.group(1) if m else "")
+PY
+)"
+[ -n "${prime_key}" ] || { echo "FAIL: Sync prime returned no SyncKey" >&2; cat "${TMP_DIR}/sync-prime.xml" >&2; exit 1; }
+curl -fsS "${auth[@]}" \
+  -H 'Content-Type: application/xml; charset=utf-8' \
+  --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Sync xmlns=\"AirSync:\"><Collections><Collection><Class>Calendar</Class><SyncKey>${prime_key}</SyncKey><CollectionId>1</CollectionId></Collection></Collections></Sync>" \
+  "${base}/Microsoft-Server-ActiveSync?Cmd=Sync&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/sync-delta.xml"
+require_contains "${TMP_DIR}/sync-delta.xml" "<Status>1</Status>"
+
+log "Checking EAS ItemOperations Fetch"
+# Reuse a ServerId the prime/delta delivered when one is present; an empty
+# calendar has nothing to fetch, which is reported as a skip rather than a
+# failure.
+fetch_id="$(python3 - "${TMP_DIR}/sync-prime.xml" "${TMP_DIR}/sync-delta.xml" <<'PY'
+import re, sys
+for path in sys.argv[1:]:
+    data = open(path).read()
+    m = re.search(r"<ServerId>([^<]+)</ServerId>", data)
+    if m:
+        print(m.group(1))
+        break
+PY
+)"
+if [ -n "${fetch_id}" ]; then
+  curl -fsS "${auth[@]}" \
+    -H 'Content-Type: application/xml; charset=utf-8' \
+    --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><ItemOperations xmlns=\"ItemOperations:\"><Fetch><Store><Name>Calendar</Name><CollectionId>1</CollectionId><ServerId>${fetch_id}</ServerId></Store></Fetch></ItemOperations>" \
+    "${base}/Microsoft-Server-ActiveSync?Cmd=ItemOperations&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/itemoperations.xml"
+  require_contains "${TMP_DIR}/itemoperations.xml" "<Fetch>"
+  require_contains "${TMP_DIR}/itemoperations.xml" "<Status>"
+else
+  log "Skipping ItemOperations Fetch: the calendar Sync delivered no ServerId"
+fi
+
+log "Checking EWS ResolveNames"
+request_xml \
+  "${base}/EWS/Exchange.asmx" \
+  "${TMP_DIR}/resolvenames.xml" \
+  "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><m:ResolveNames xmlns:m=\"http://schemas.microsoft.com/exchange/services/2006/messages\" xmlns:t=\"http://schemas.microsoft.com/exchange/services/2006/types\" ReturnFullContactData=\"true\"><m:UnresolvedEntry>${GATEWAY_USER}</m:UnresolvedEntry></m:ResolveNames></s:Body></s:Envelope>"
+require_contains "${TMP_DIR}/resolvenames.xml" "ResolutionSet"
+
+log "Checking EWS GetUserOofSettings"
+request_xml \
+  "${base}/EWS/Exchange.asmx" \
+  "${TMP_DIR}/getoof.xml" \
+  "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><m:GetUserOofSettingsRequest xmlns:m=\"http://schemas.microsoft.com/exchange/services/2006/messages\" xmlns:t=\"http://schemas.microsoft.com/exchange/services/2006/types\"><t:Mailbox><t:Address>${GATEWAY_USER}</t:Address></t:Mailbox></m:GetUserOofSettingsRequest></s:Body></s:Envelope>"
+require_contains "${TMP_DIR}/getoof.xml" "OofState"
+
+log "Checking MAPI/HTTP answers 401 (not a transport error) when unauthenticated"
+status="$(curl -sS -o "${TMP_DIR}/mapi-401.txt" -w '%{http_code}' \
+  -X POST \
+  -H 'Content-Type: application/mapi-http' \
+  -H 'X-RequestType: Connect' \
+  -H 'X-RequestId: 1' \
+  -H 'X-ClientInfo: {}' \
+  --data-binary 'MAPI' \
+  "${base}/mapi/emsmdb/")"
+[ "${status}" = "401" ] || { echo "FAIL: unauthenticated MAPI Connect returned HTTP ${status}, expected 401" >&2; cat "${TMP_DIR}/mapi-401.txt" >&2; exit 1; }
+
+log "Checking MAPI/HTTP NotificationWait streams (no Cloudflare 524 buffering)"
+# A buffered response would deliver nothing until the poll completes, so on a
+# 15 s cutoff the capture would be EMPTY; a chunked response writes PROCESSING
+# immediately. Cloudflare answers a buffered poll with 524 after ~100 s.
+status="$(curl -sS --max-time 15 -o "${TMP_DIR}/mapi-wait.txt" -w '%{http_code}' \
+  "${auth[@]}" \
+  -X POST \
+  -H 'Content-Type: application/mapi-http' \
+  -H 'X-RequestType: NotificationWait' \
+  -H 'X-RequestId: 1' \
+  -H 'X-ClientInfo: {}' \
+  -H 'X-ClientApplication: smoke' \
+  --data-binary 'MAPI' \
+  "${base}/mapi/emsmdb/" || true)"
+[ "${status}" != "524" ] || { echo "FAIL: NotificationWait was buffered to a Cloudflare 524" >&2; exit 1; }
+grep -q 'PROCESSING' "${TMP_DIR}/mapi-wait.txt" || {
+  echo "FAIL: NotificationWait did not stream a PROCESSING chunk (status ${status})" >&2
+  cat "${TMP_DIR}/mapi-wait.txt" >&2
+  exit 1
+}
+
+if [[ "${RUN_MUTATION_PROBE:-0}" == "1" ]]; then
+  log "Checking EAS Settings OOF set/get/disable"
+  curl -fsS "${auth[@]}" \
+    -H 'Content-Type: application/xml; charset=utf-8' \
+    --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Settings xmlns=\"Settings:\"><Oof><Set><OofState>1</OofState><StartTime>2020-01-01T00:00:00.000Z</StartTime><EndTime>2030-01-01T00:00:00.000Z</EndTime><OofMessage><AppliesToInternal><BodyType>1</BodyType><Body>gateway smoke OOF</Body></AppliesToInternal></OofMessage></Set></Oof></Settings>" \
+    "${base}/Microsoft-Server-ActiveSync?Cmd=Settings&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/oof-set.xml"
+  require_contains "${TMP_DIR}/oof-set.xml" "<Status>1</Status>"
+  curl -fsS "${auth[@]}" \
+    -H 'Content-Type: application/xml; charset=utf-8' \
+    --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Settings xmlns=\"Settings:\"><Oof><Get/></Oof></Settings>" \
+    "${base}/Microsoft-Server-ActiveSync?Cmd=Settings&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/oof-get.xml"
+  require_contains "${TMP_DIR}/oof-get.xml" "<Status>1</Status>"
+  curl -fsS "${auth[@]}" \
+    -H 'Content-Type: application/xml; charset=utf-8' \
+    --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Settings xmlns=\"Settings:\"><Oof><Set><OofState>0</OofState></Set></Oof></Settings>" \
+    "${base}/Microsoft-Server-ActiveSync?Cmd=Settings&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/oof-disable.xml"
+  require_contains "${TMP_DIR}/oof-disable.xml" "<Status>1</Status>"
+
+  log "Checking EAS SendMail (to self)"
+  eas_mime_b64="$(python3 - <<'PY'
+import base64, os
+user = os.environ["GATEWAY_USER"]
+msg = (
+    f"From: {user}\r\n"
+    f"To: {user}\r\n"
+    "Subject: gateway-smoke-eas\r\n"
+    "MIME-Version: 1.0\r\n"
+    "Content-Type: text/plain; charset=utf-8\r\n"
+    "\r\n"
+    "EAS smoke\r\n"
+)
+print(base64.b64encode(msg.encode()).decode())
+PY
+)"
+  curl -fsS "${auth[@]}" \
+    -H 'Content-Type: application/xml; charset=utf-8' \
+    --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><SendMail xmlns=\"ComposeMail:\"><ClientId>smoke-eas-${now_stamp}</ClientId><SaveInSentItems/><Mime>${eas_mime_b64}</Mime></SendMail>" \
+    "${base}/Microsoft-Server-ActiveSync?Cmd=SendMail&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/eas-sendmail.xml"
+  require_contains "${TMP_DIR}/eas-sendmail.xml" ">1</Status>"
+
+  log "Checking EWS CreateItem(Message) + SendItem (to self)"
+  request_xml \
+    "${base}/EWS/Exchange.asmx" \
+    "${TMP_DIR}/create-message.xml" \
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><m:CreateItem xmlns:m=\"http://schemas.microsoft.com/exchange/services/2006/messages\" xmlns:t=\"http://schemas.microsoft.com/exchange/services/2006/types\" MessageDisposition=\"SaveOnly\"><m:SavedItemFolderId><t:DistinguishedFolderId Id=\"drafts\"/></m:SavedItemFolderId><m:Items><t:Message><t:Subject>gateway-smoke-mail</t:Subject><t:Body BodyType=\"Text\">gateway smoke</t:Body><t:ToRecipients><t:Mailbox><t:EmailAddress>${GATEWAY_USER}</t:EmailAddress></t:Mailbox></t:ToRecipients></t:Message></m:Items></m:CreateItem></s:Body></s:Envelope>"
+  mapfile -t msg_bits < <(extract_item_id_and_change_key "${TMP_DIR}/create-message.xml")
+  [ -n "${msg_bits[0]:-}" ] || { echo "FAIL: EWS CreateItem(Message) returned no ItemId" >&2; cat "${TMP_DIR}/create-message.xml" >&2; exit 1; }
+  request_xml \
+    "${base}/EWS/Exchange.asmx" \
+    "${TMP_DIR}/send-item.xml" \
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><m:SendItem xmlns:m=\"http://schemas.microsoft.com/exchange/services/2006/messages\" xmlns:t=\"http://schemas.microsoft.com/exchange/services/2006/types\" SaveItemToFolder=\"true\"><m:ItemIds><t:ItemId Id=\"${msg_bits[0]}\" ChangeKey=\"${msg_bits[1]:-}\"/></m:ItemIds></m:SendItem></s:Body></s:Envelope>"
+  require_contains "${TMP_DIR}/send-item.xml" "NoError"
+fi
+
 log "Smoke checks completed successfully"

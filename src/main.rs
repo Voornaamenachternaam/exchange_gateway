@@ -791,7 +791,7 @@ async fn mapi_http_path(
     };
     let mut req = match exchange_gateway::mapi::transport::parse_request_with_limit(
         &headers,
-        body.to_vec(),
+        body,
         enabled,
         state.cfg.max_mapi_body_bytes(),
     ) {
@@ -2331,7 +2331,7 @@ mod tests {
             cookies: Vec::new(),
             password: None,
             username: None,
-            body: Vec::new(),
+            body: Vec::new().into(),
         };
         let resp = mapi_notification_wait_chunked(req, mapi_state);
         assert_eq!(resp.status(), StatusCode::OK);

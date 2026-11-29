@@ -101,6 +101,9 @@ pub const PR_ATTACH_SIZE: u16 = 0x0E20;
 /// PidTagAttachFlags — 3710 (Bitmap). Flags controlling display of the
 /// attachment; passed through opaquely.
 pub const PR_ATTACH_FLAGS: u16 = 0x3710;
+/// PidTagAttachmentContactPhoto — 7FFF (Boolean). Marks the single attachment
+/// on a contact that carries the contact's photo (AUDIT.MD §28).
+pub const PR_ATTACHMENT_CONTACTPHOTO: u16 = 0x7FFF;
 
 /// PidTagSenderName — 0C1A (String).
 pub const PR_SENDER_NAME: u16 = 0x0C1A;
@@ -783,6 +786,47 @@ fn cell_for_attachment(
         PR_ATTACH_DATA_BIN => PropertyValue::Null,
         _ => crate::mapi::data::PropertyValue::Null,
     }
+}
+
+/// Convert a contact-photo attachment into cells for the requested column set.
+///
+/// Mirrors [`attachment_to_cells`] but marks the row as the contact photo
+/// (`PR_ATTACHMENT_CONTACTPHOTO` = true) and reports `PR_ATTACH_METHOD` 1
+/// (attByValue), the shape Outlook expects for a contact picture.
+pub fn contact_photo_to_cells(
+    cp: &crate::mapi::session::ContactPhotoAttachment,
+    attach_num: u32,
+    column_set: &[PropertyTag],
+) -> Vec<PropertyValue> {
+    let att = crate::jmap::JmapAttachment {
+        id: None,
+        blob_id: None,
+        size: Some(cp.bytes.len() as u64),
+        content_type: Some(cp.mime.clone()),
+        name: Some(cp.name.clone()),
+    };
+    let mut out = Vec::with_capacity(column_set.len());
+    for tag in column_set {
+        let value = match tag.property_id {
+            PR_ATTACHMENT_CONTACTPHOTO => {
+                if tag.property_type == crate::mapi::data::PropertyType::PTYP_BOOLEAN {
+                    PropertyValue::Boolean(true)
+                } else {
+                    PropertyValue::Null
+                }
+            }
+            PR_ATTACH_METHOD => {
+                if tag.property_type == crate::mapi::data::PropertyType::PTYP_INTEGER32 {
+                    PropertyValue::Integer32(1) // ATTACH_BY_VALUE
+                } else {
+                    PropertyValue::Null
+                }
+            }
+            _ => cell_for_attachment(&att, attach_num, tag),
+        };
+        out.push(value);
+    }
+    out
 }
 
 /// Convert a JmapEmail into the `PropertyValue` cell set for the requested
@@ -2348,6 +2392,61 @@ mod tests {
             panic!("size");
         };
         assert_eq!(*sz, i32::MAX);
+    }
+
+    #[test]
+    fn contact_photo_to_cells_marks_contact_photo_and_by_value() {
+        // AUDIT.MD §28: the contact photo row must advertise
+        // PR_ATTACHMENT_CONTACTPHOTO = true and PR_ATTACH_METHOD = 1
+        // (attByValue) so Outlook renders it as the contact picture.
+        let cp = crate::mapi::session::ContactPhotoAttachment {
+            bytes: std::sync::Arc::new(vec![0xFF, 0xD8, 0xFF, 0x00]),
+            mime: "image/jpeg".to_string(),
+            name: "ContactPicture.jpg".to_string(),
+        };
+        let cols = [
+            ttag(
+                PR_ATTACHMENT_CONTACTPHOTO,
+                crate::mapi::data::PropertyType::PTYP_BOOLEAN,
+            ),
+            ttag(
+                PR_ATTACH_METHOD,
+                crate::mapi::data::PropertyType::PTYP_INTEGER32,
+            ),
+            ttag(
+                PR_ATTACH_SIZE,
+                crate::mapi::data::PropertyType::PTYP_INTEGER32,
+            ),
+            ttag(
+                PR_ATTACH_MIME_TAG,
+                crate::mapi::data::PropertyType::PTYP_STRING,
+            ),
+            ttag(
+                PR_ATTACH_LONG_FILENAME,
+                crate::mapi::data::PropertyType::PTYP_STRING,
+            ),
+        ];
+        let cells = contact_photo_to_cells(&cp, 0, &cols);
+        assert!(matches!(
+            cells[0],
+            crate::mapi::data::PropertyValue::Boolean(true)
+        ));
+        let crate::mapi::data::PropertyValue::Integer32(method) = &cells[1] else {
+            panic!("method");
+        };
+        assert_eq!(*method, 1);
+        let crate::mapi::data::PropertyValue::Integer32(size) = &cells[2] else {
+            panic!("size");
+        };
+        assert_eq!(*size, 4);
+        let crate::mapi::data::PropertyValue::String(mime) = &cells[3] else {
+            panic!("mime");
+        };
+        assert_eq!(mime, "image/jpeg");
+        let crate::mapi::data::PropertyValue::String(name) = &cells[4] else {
+            panic!("name");
+        };
+        assert_eq!(name, "ContactPicture.jpg");
     }
 
     #[test]

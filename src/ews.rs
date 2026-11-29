@@ -112,6 +112,7 @@ pub(crate) enum EwsAction {
     RemoveDelegate,
     UpdateDelegate,
     GetUserPhoto,
+    SetUserPhoto,
     MarkAsJunk,
     GetAppManifests,
     GetAppMarketplaceUrl,
@@ -191,6 +192,7 @@ impl EwsAction {
             EwsAction::RemoveDelegate => "RemoveDelegateResponseMessage",
             EwsAction::UpdateDelegate => "UpdateDelegateResponseMessage",
             EwsAction::GetUserPhoto => "GetUserPhotoResponseMessage",
+            EwsAction::SetUserPhoto => "SetUserPhotoResponseMessage",
             EwsAction::MarkAsJunk => "MarkAsJunkResponseMessage",
             EwsAction::GetAppManifests => "GetAppManifestsResponseMessage",
             EwsAction::GetAppMarketplaceUrl => "GetAppMarketplaceUrlResponseMessage",
@@ -405,6 +407,7 @@ pub async fn handle(
         EwsAction::RemoveDelegate => handle_remove_delegate(&state, &auth, &body).await,
         EwsAction::UpdateDelegate => handle_update_delegate(&state, &auth, &body).await,
         EwsAction::GetUserPhoto => handle_get_user_photo(&state, &auth, &body).await,
+        EwsAction::SetUserPhoto => handle_set_user_photo(&state, &auth, &body).await,
         EwsAction::MarkAsJunk => handle_mark_as_junk(&state, &auth, &body).await,
         EwsAction::GetAppManifests => handle_get_app_manifests().await,
         EwsAction::GetAppMarketplaceUrl => handle_get_app_marketplace_url().await,
@@ -544,6 +547,7 @@ pub(crate) fn detect_action(xml: &str) -> Option<EwsAction> {
                     "RemoveDelegate" => EwsAction::RemoveDelegate,
                     "UpdateDelegate" => EwsAction::UpdateDelegate,
                     "GetUserPhoto" => EwsAction::GetUserPhoto,
+                    "SetUserPhoto" => EwsAction::SetUserPhoto,
                     "MarkAsJunk" => EwsAction::MarkAsJunk,
                     "GetAppManifests" => EwsAction::GetAppManifests,
                     "GetAppMarketplaceUrl" => EwsAction::GetAppMarketplaceUrl,
@@ -3328,7 +3332,7 @@ fn render_ews_contact(
     server_id: &str,
     change_key: &str,
     vcard: &Vcard,
-    _shape: ItemShape,
+    shape: ItemShape,
 ) -> String {
     // Determine display name: use full_name if non-empty, else N property
     let display_name = vcard
@@ -3379,6 +3383,17 @@ fn render_ews_contact(
     }
     if !title.is_empty() {
         let _ = write!(xml, "<t:JobTitle>{}</t:JobTitle>", xml_escape(title));
+    }
+    // AUDIT.MD §28: expose the contact photo. `HasPicture` is cheap and lets
+    // FindItem results show an avatar; the full base64 `Photo` is only sent
+    // for an explicit AllProperties (GetItem) request to keep FindItem light.
+    if shape != ItemShape::IdOnly
+        && let Some((bytes, _mime)) = vcard.photo().and_then(crate::contacts::decode_photo_data)
+    {
+        let _ = write!(xml, "<t:HasPicture>true</t:HasPicture>");
+        if shape == ItemShape::AllProperties {
+            let _ = write!(xml, "<t:Photo>{}</t:Photo>", STANDARD.encode(&bytes));
+        }
     }
     // Add more fields as needed: Addresses, ImAddress, etc.
     xml.push_str("</t:Contact>");
@@ -12130,7 +12145,7 @@ async fn handle_update_delegate(state: &Arc<AppState>, auth: &AuthContext, body:
     soap_ok(inner)
 }
 
-async fn handle_get_user_photo(state: &Arc<AppState>, _auth: &AuthContext, body: &str) -> Response {
+async fn handle_get_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: &str) -> Response {
     // MS-OXWSPHOTO §3.1.4.1 — the client supplies the requested recipient email
     // and a `SizeRequested` (HR48x48/…/HR648x648).
     //
@@ -12177,7 +12192,32 @@ async fn handle_get_user_photo(state: &Arc<AppState>, _auth: &AuthContext, body:
 
     let (has_changed, picture_data) = match photo {
         Ok(Some(row)) => (true, STANDARD.encode(&row.data)),
-        Ok(None) => (false, String::new()),
+        Ok(None) => {
+            // AUDIT.MD §28: lazily populate the store from the contact the
+            // address belongs to, so a contact photo surfaces here without a
+            // separate upload. The first hit caches it for later requests.
+            match crate::contacts::resolve_contact_photo(
+                state,
+                &auth.username,
+                auth.password.expose_secret(),
+                &owner,
+            )
+            .await
+            {
+                Some((bytes, mime)) => {
+                    if let Err(e) = state.storage.set_user_photo(&owner, &bytes, &mime).await {
+                        tracing::warn!(
+                            target: "ews",
+                            owner = %owner,
+                            error = %e,
+                            "caching a contact-derived user photo failed"
+                        );
+                    }
+                    (true, STANDARD.encode(&bytes))
+                }
+                None => (false, String::new()),
+            }
+        }
         Err(e) => {
             // A storage failure must not surface a sensitive internal error;
             // degrade to the "no photo" shape (Outlook falls back to initials).
@@ -12200,6 +12240,91 @@ async fn handle_get_user_photo(state: &Arc<AppState>, _auth: &AuthContext, body:
         EWS_TYPE_NS,
         if has_changed { "true" } else { "false" },
         picture_data
+    );
+    soap_ok(inner)
+}
+
+/// MS-OXWSCONT §3.1.4.8 — `SetUserPhoto` adds a photo to a mailbox.
+///
+/// Stalwart has no avatar object, so the gateway persists the photo in its
+/// local `user_photo` store keyed by the normalized SMTP address — the same
+/// store `GetUserPhoto` serves (AUDIT.MD §28). `Content` is base64 (XML cannot
+/// carry raw bytes); a `data:` URL prefix is tolerated. A malformed address or
+/// empty/undecodable content is rejected with the EWS operation-error shape
+/// (HTTP 200 + `ResponseClass="Error"`), never a SOAP fault.
+async fn handle_set_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: &str) -> Response {
+    /// Largest photo accepted; a profile image far beyond this is abuse.
+    const MAX_USER_PHOTO_BYTES: usize = 5 * 1024 * 1024;
+
+    let email = extract_first_tag_text(body, b"Email").unwrap_or_default();
+    if !is_valid_smtp_address(&email) {
+        return user_photo_error_response("SetUserPhoto", "ErrorInvalidSmtpAddress");
+    }
+    // The store is keyed only by SMTP address, so restrict writes to the
+    // authenticated mailbox: an authenticated user must not be able to
+    // overwrite another address's photo.
+    let owner = crate::util::normalize_email(&email);
+    if owner != crate::util::normalize_email(&auth.username) {
+        return user_photo_error_response("SetUserPhoto", "ErrorAccessDenied");
+    }
+    let content = extract_first_tag_text(body, b"Content").unwrap_or_default();
+    let Some(bytes) = decode_photo_payload(&content) else {
+        return user_photo_error_response("SetUserPhoto", "ErrorInvalidRequest");
+    };
+    if bytes.len() > MAX_USER_PHOTO_BYTES {
+        return user_photo_error_response("SetUserPhoto", "ErrorInvalidRequest");
+    }
+    let mime = crate::contacts::sniff_image_mime(&bytes);
+    if let Err(e) = state.storage.set_user_photo(&owner, &bytes, &mime).await {
+        tracing::warn!(target: "ews", owner = %owner, error = %e, "SetUserPhoto storage write failed");
+        return user_photo_error_response("SetUserPhoto", "ErrorInternalServerError");
+    }
+    let inner = format!(
+        r#"<m:SetUserPhotoResponse xmlns:m="{}" xmlns:t="{}">
+<m:ResponseMessages>
+<m:SetUserPhotoResponseMessage ResponseClass="Success">
+<m:ResponseCode>NoError</m:ResponseCode>
+</m:SetUserPhotoResponseMessage>
+</m:ResponseMessages>
+</m:SetUserPhotoResponse>"#,
+        EWS_MSG_NS, EWS_TYPE_NS
+    );
+    soap_ok(inner)
+}
+
+/// Decode a `SetUserPhoto` `Content` value: plain base64 or a `data:` URL,
+/// with embedded whitespace tolerated.
+fn decode_photo_payload(content: &str) -> Option<Vec<u8>> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let b64 = trimmed
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(',').map(|(_, data)| data))
+        .unwrap_or(trimmed);
+    let cleaned: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+    STANDARD
+        .decode(cleaned)
+        .ok()
+        .filter(|bytes| !bytes.is_empty())
+}
+
+/// EWS operation-error response for the photo operations (`GetUserPhoto` and
+/// `SetUserPhoto` share this shape).
+fn user_photo_error_response(action: &str, code: &str) -> Response {
+    let inner = format!(
+        r#"<m:{action}Response xmlns:m="{msg_ns}" xmlns:t="{type_ns}">
+<m:ResponseMessages>
+<m:{action}ResponseMessage ResponseClass="Error">
+<m:ResponseCode>{code}</m:ResponseCode>
+</m:{action}ResponseMessage>
+</m:ResponseMessages>
+</m:{action}Response>"#,
+        action = action,
+        msg_ns = EWS_MSG_NS,
+        type_ns = EWS_TYPE_NS,
+        code = code,
     );
     soap_ok(inner)
 }
@@ -19943,5 +20068,106 @@ mod tests {
         assert!(!include_mime_content_requested(
             "<m:GetItem><m:ItemShape/></m:GetItem>"
         ));
+    }
+
+    fn contact_with_photo() -> crate::vcard::Vcard {
+        let vcard_text = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c1\r\nFN:Jane Doe\r\nEMAIL:jane@example.com\r\nPHOTO;ENCODING=b;TYPE=PNG:iVBORw0KGgo=\r\nEND:VCARD\r\n";
+        crate::vcard::parse_vcard_from_data(vcard_text).expect("vcard parses")
+    }
+
+    #[test]
+    fn render_ews_contact_exposes_picture_for_all_properties_only() {
+        let v = contact_with_photo();
+        let default = render_ews_contact("contact-1", "ck", &v, ItemShape::Default);
+        assert!(
+            default.contains("<t:HasPicture>true</t:HasPicture>"),
+            "{default}"
+        );
+        assert!(!default.contains("<t:Photo>"), "{default}");
+
+        let all = render_ews_contact("contact-1", "ck", &v, ItemShape::AllProperties);
+        assert!(all.contains("<t:HasPicture>true</t:HasPicture>"), "{all}");
+        assert!(all.contains("<t:Photo>iVBORw0KGgo=</t:Photo>"), "{all}");
+
+        let id_only = render_ews_contact("contact-1", "ck", &v, ItemShape::IdOnly);
+        assert!(!id_only.contains("HasPicture"), "{id_only}");
+    }
+
+    #[tokio::test]
+    async fn set_user_photo_round_trips_through_get_user_photo() {
+        let state = meeting_test_state().await;
+        let auth = meeting_auth();
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let set_body = format!(
+            "<m:SetUserPhoto><m:Email>user@example.com</m:Email><m:Content>{png}</m:Content></m:SetUserPhoto>"
+        );
+        let resp = handle_set_user_photo(&state, &auth, &set_body).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.contains(r#"SetUserPhotoResponseMessage ResponseClass="Success""#),
+            "{text}"
+        );
+
+        let get_body = "<m:GetUserPhoto><m:Email>user@example.com</m:Email><m:SizeRequested>HR48x48</m:SizeRequested></m:GetUserPhoto>";
+        let resp = handle_get_user_photo(&state, &auth, get_body).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("<m:HasChanged>true</m:HasChanged>"), "{text}");
+        assert!(
+            text.contains(&format!("<m:PictureData>{png}</m:PictureData>")),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_user_photo_rejects_malformed_input() {
+        let state = meeting_test_state().await;
+        let auth = meeting_auth();
+
+        let resp = handle_set_user_photo(
+            &state,
+            &auth,
+            "<m:SetUserPhoto><m:Email>not-an-email</m:Email><m:Content>iVBORw0KGgo=</m:Content></m:SetUserPhoto>",
+        )
+        .await;
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("ErrorInvalidSmtpAddress"), "{text}");
+
+        let resp = handle_set_user_photo(
+            &state,
+            &auth,
+            "<m:SetUserPhoto><m:Email>user@example.com</m:Email><m:Content>!!!not-base64!!!</m:Content></m:SetUserPhoto>",
+        )
+        .await;
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("ErrorInvalidRequest"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn set_user_photo_rejects_another_users_address() {
+        let state = meeting_test_state().await;
+        let auth = meeting_auth();
+        let resp = handle_set_user_photo(
+            &state,
+            &auth,
+            "<m:SetUserPhoto><m:Email>someone-else@example.com</m:Email><m:Content>iVBORw0KGgo=</m:Content></m:SetUserPhoto>",
+        )
+        .await;
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("ErrorAccessDenied"), "{text}");
     }
 }

@@ -3358,27 +3358,64 @@ pub async fn send_eas_mime_message(
         // The message is already delivered; failing the command here would
         // make the client retry and send duplicates, so import errors are
         // logged and not propagated.
+        //
+        // AUDIT.MD §35: deduplicate by `Message-ID` before importing. A retry
+        // whose earlier attempt DID deliver and import (but whose response was
+        // lost) must not append a second Sent copy; the existing copy is the
+        // evidence that the earlier attempt completed.
         let import_result = async {
             let account_id = jmap.get_account_id(username, password).await?;
             let sent_ids = jmap
                 .get_mailbox_ids_for_role(&account_id, "sent", username, password)
                 .await?;
+            if let (Some(sent_id), Some(message_id)) = (sent_ids.first(), mime_message_id(raw_mime))
+            {
+                match jmap
+                    .email_ids_matching_message_id(
+                        &account_id,
+                        sent_id,
+                        &message_id,
+                        username,
+                        password,
+                    )
+                    .await
+                {
+                    Ok(existing) if !existing.is_empty() => {
+                        info!(
+                            target: "email",
+                            message_id = %message_id,
+                            "Sent copy already present for this Message-ID; skipping import"
+                        );
+                        return Ok(None);
+                    }
+                    Ok(_) => {}
+                    // A failed dedup probe must not lose the Sent copy; import
+                    // anyway and let the next retry's probe dedupe.
+                    Err(e) => tracing::warn!(
+                        target: "email",
+                        error = %e,
+                        "Sent-copy Message-ID dedup probe failed; importing the copy"
+                    ),
+                }
+            }
             let blob_id = jmap
                 .upload_blob(&account_id, raw_mime, None, username, password)
                 .await?;
             jmap.import_email(&account_id, &blob_id, &sent_ids, username, password)
                 .await
+                .map(Some)
         }
         .await;
 
         match import_result {
-            Ok(email_id) => {
+            Ok(Some(email_id)) => {
                 info!(
                     target: "email",
                     email_id = %email_id,
                     "Sent copy imported into Sent mailbox via JMAP Email/import"
                 );
             }
+            Ok(None) => {}
             Err(e) => {
                 tracing::error!(
                     error = %e,

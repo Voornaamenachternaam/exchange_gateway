@@ -3346,6 +3346,8 @@ async fn handle_settings(
     let has_oof = xml_body.contains("<Oof>") || xml_body.contains("<Oof/>");
     let has_device_password =
         xml_body.contains("<DevicePassword>") || xml_body.contains("<DevicePassword/>");
+    let has_device_information =
+        xml_body.contains("<DeviceInformation>") || xml_body.contains("<DeviceInformation/>");
     // [MS-ASCMD] §2.2.3.122: an Oof GET renders the OofState/OofMessage block,
     // a SET answers a bare `<Oof><Status>…</Status></Oof>`. Decide from the
     // closest enclosing section marker rather than answering Get to both.
@@ -3422,7 +3424,15 @@ async fn handle_settings(
         });
     }
 
-    if has_user_info || (!has_oof && !has_device_password) {
+    if has_device_information {
+        // [MS-ASCMD] §2.2.3.45: the Settings response echoes the
+        // DeviceInformation container with a Status child (device
+        // information is write-only, so there is no Get form). The section is
+        // accepted and acknowledged; leaving it out made a client that
+        // requires the echo loop on Settings.
+        sections.push_str("<DeviceInformation><Status>1</Status></DeviceInformation>");
+    }
+    if has_user_info || (!has_oof && !has_device_password && !has_device_information) {
         // [MS-ASCMD] §2.2.3.192/§2.2.3.5: for 16.1 clients the addresses are
         // returned under UserInformation/Get/Accounts/Account, with a single
         // EmailAddresses container holding one SMTPAddress per address plus
@@ -18615,6 +18625,66 @@ mod tests {
             .expect("initial Provision response must encode without unknown tags");
     }
 
+    /// [MS-ASPROV] §2.2.2.1.1 / [MS-ASCMD] §2.2.3.46: the advertised policy
+    /// must impose NO device-password / encryption friction. Both target
+    /// clients (New Outlook for Windows and Outlook Android) consume this same
+    /// EASProvisionDoc, so decode the real WBXML Provision response and pin the
+    /// all-off matrix — a future edit that flips a bit would make Android or
+    /// Outlook enforce (or refuse over) a local PIN.
+    #[test]
+    fn provision_policy_document_imposes_no_device_password_friction() {
+        let response = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<Provision xmlns="Provision:" xmlns:Settings="Settings:">
+  <Settings:DeviceInformation>
+    <Settings:Status>1</Settings:Status>
+  </Settings:DeviceInformation>
+  <Status>1</Status>
+  <Policies>
+    <Policy>
+      <PolicyType>MS-EAS-Provisioning-WBXML</PolicyType>
+      <Status>1</Status>
+      <PolicyKey>0</PolicyKey>
+      <Data>
+        {doc}
+      </Data>
+    </Policy>
+  </Policies>
+</Provision>"#,
+            doc = eas_provision_doc_xml()
+        );
+        let wbxml = Wbxml::new()
+            .encode(&response)
+            .expect("Provision response must encode");
+        let decoded = Wbxml::new()
+            .decode(&wbxml)
+            .expect("Provision response must decode");
+
+        for (tag, want) in [
+            ("DevicePasswordEnabled", "0"),
+            ("AlphanumericDevicePasswordRequired", "0"),
+            ("PasswordRecoveryEnabled", "0"),
+            ("RequireStorageCardEncryption", "0"),
+            ("RequireDeviceEncryption", "0"),
+            ("DevicePasswordHistory", "0"),
+            ("RequireSignedSMIMEMessages", "0"),
+            ("RequireEncryptedSMIMEMessages", "0"),
+        ] {
+            assert_eq!(
+                extract_first_tag_text(&decoded, tag.as_bytes()).as_deref(),
+                Some(want),
+                "policy {tag} must be {want}: {decoded}"
+            );
+        }
+        // Empty MinDevicePasswordLength means "no minimum"; any value would let
+        // the client enforce a PIN length locally.
+        let min_len = extract_first_tag_text(&decoded, b"MinDevicePasswordLength");
+        assert!(
+            min_len.as_deref().is_none_or(str::is_empty),
+            "MinDevicePasswordLength must be empty, got {min_len:?}: {decoded}"
+        );
+    }
+
     /// [MS-ASCMD] §2.2.3.125.4: an ItemOperations Fetch without its own
     /// `<Options>` reuses the sticky block the previous Sync established
     /// for that collection. Sync persists under the device-scoped key
@@ -19567,6 +19637,62 @@ mod tests {
         assert_eq!(wire.external_body_type, 1, "unknown values degrade to text");
         assert_eq!(wire.internal_reply.as_deref(), Some("<b>away</b>"));
         assert_eq!(wire.external_audience, crate::oof::ExternalAudience::All);
+    }
+
+    /// [MS-ASCMD] §2.2.3.45 / §2.2.3.46: Settings echoes a `Status` for BOTH
+    /// the `DeviceInformation` and `DevicePassword` sections, and a
+    /// DeviceInformation-only request must not be answered with an unsolicited
+    /// `UserInformation` block. No `WWW-Authenticate` challenge and no global
+    /// `Status` 142 is ever emitted for the no-op policy.
+    #[tokio::test]
+    async fn settings_echoes_device_information_and_device_password_status_one() {
+        let state = test_ping_state().await;
+        let request = r#"<?xml version="1.0" encoding="utf-8"?>
+<Settings xmlns="Settings:">
+  <DeviceInformation>
+    <Set>
+      <FriendlyName>Phone</FriendlyName>
+      <Model>Pixel</Model>
+      <OS>Android</OS>
+    </Set>
+  </DeviceInformation>
+  <DevicePassword>
+    <Set>
+      <Password>secret</Password>
+    </Set>
+  </DevicePassword>
+</Settings>"#;
+        let response = handle_settings(
+            &state,
+            "user@example.com",
+            &SecretString::from("pw"),
+            &Wbxml::new(),
+            false,
+            "rid",
+            request,
+        )
+        .await;
+        assert!(
+            response.headers().get("www-authenticate").is_none(),
+            "Settings must never challenge for a no-op policy"
+        );
+        let text = response_text(response).await;
+        assert!(
+            text.contains("<DeviceInformation><Status>1</Status></DeviceInformation>"),
+            "DeviceInformation must be echoed with Status 1: {text}"
+        );
+        assert!(
+            text.contains("<DevicePassword><Status>1</Status></DevicePassword>"),
+            "DevicePassword must answer Status 1: {text}"
+        );
+        assert!(
+            !text.contains("<UserInformation>"),
+            "a DeviceInformation-only request must not gain a UserInformation block: {text}"
+        );
+        assert!(
+            !text.contains(">142<"),
+            "no global 142 for a no-op policy: {text}"
+        );
     }
 
     /// [MS-ASCMD] §2.2.1.11 / §6.25: a MeetingResponse with no `<Request>`

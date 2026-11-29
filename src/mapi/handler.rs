@@ -1721,6 +1721,11 @@ async fn execute_one_rop(
                                 // PR_ATTACH_NUM (a u32 reinterpreted as u64).
                                 let num = u32::try_from(r.row_id).unwrap_or(0);
                                 r.cells = store::attachment_to_cells(a, num, &cs);
+                            } else if let Some(cp) =
+                                src.downcast_ref::<crate::mapi::session::ContactPhotoAttachment>()
+                            {
+                                let num = u32::try_from(r.row_id).unwrap_or(0);
+                                r.cells = store::contact_photo_to_cells(cp, num, &cs);
                             } else if let Some(c) =
                                 src.downcast_ref::<crate::calendar::CalendarItem>()
                             {
@@ -1853,6 +1858,53 @@ async fn execute_one_rop(
                     _ => (String::new(), FolderKind::Root),
                 })
                 .unwrap_or((String::new(), FolderKind::Root));
+            // Contacts: expose the contact's photo as the single attachment
+            // (PR_ATTACH_NUM 0, PR_ATTACHMENT_CONTACTPHOTO = true) so classic
+            // Outlook renders the contact picture (AUDIT.MD §28). An absent
+            // photo yields an empty table, not an error.
+            if kind == FolderKind::Contacts && !email_id.is_empty() {
+                let rows = match password {
+                    Some(pw) => {
+                        match contact_photo_by_backend_id(
+                            cfg, jmap, carddav, username, pw, &email_id,
+                        )
+                        .await
+                        {
+                            Some(cp) => vec![crate::mapi::session::TableRow {
+                                row_id: 0,
+                                cells: Vec::new(),
+                                source: Some(std::sync::Arc::new(cp)),
+                            }],
+                            None => Vec::new(),
+                        }
+                    }
+                    None => Vec::new(),
+                };
+                let total = rows.len() as u64;
+                sessions.with_session_mut(session_id, |s| {
+                    s.set_handle(
+                        req.output_handle_index,
+                        Handle::Table {
+                            kind: FolderKind::Contacts,
+                            parent_handle: req.input_handle_index as i16,
+                            parent_backend_id: email_id.clone(),
+                            column_set: Vec::new(),
+                            rows,
+                            cursor: 0,
+                            total,
+                            restriction: crate::mapi::restrict::SRestriction::default(),
+                            sort_orders: Vec::new(),
+                            next_bookmark: 0,
+                        },
+                    );
+                });
+                RopGetAttachmentTableSuccess {
+                    output_handle_index: req.output_handle_index,
+                    return_value: RopErrorCode::Success,
+                }
+                .encode(out);
+                return Ok(());
+            }
             if kind != FolderKind::Mail || email_id.is_empty() {
                 RopErrorResponse {
                     rop_id,
@@ -1986,6 +2038,49 @@ async fn execute_one_rop(
                     _ => (String::new(), String::new(), FolderKind::Root),
                 })
                 .unwrap_or((String::new(), String::new(), FolderKind::Root));
+            // Contacts: PR_ATTACH_NUM 0 is the contact photo. Capture its
+            // metadata on the handle so the attachment table / stream paths
+            // can serve it (AUDIT.MD §28).
+            if kind == FolderKind::Contacts && !email_id.is_empty() {
+                let photo = match password {
+                    Some(pw) => {
+                        contact_photo_by_backend_id(cfg, jmap, carddav, username, pw, &email_id)
+                            .await
+                    }
+                    None => None,
+                };
+                let Some(cp) = photo.filter(|_| req.attachment_id == 0) else {
+                    RopErrorResponse {
+                        rop_id,
+                        output_handle_index: h4.output_handle_index,
+                        return_value: RopErrorCode::NotFound,
+                    }
+                    .encode(out);
+                    return Ok(());
+                };
+                sessions.with_session_mut(session_id, |s| {
+                    s.set_handle(
+                        h4.output_handle_index,
+                        Handle::Attachment {
+                            email_id: email_id.clone(),
+                            mailbox_id: mailbox_id.clone(),
+                            kind: FolderKind::Contacts,
+                            attach_num: 0,
+                            blob_id: String::new(),
+                            name: cp.name,
+                            content_type: cp.mime,
+                            size: Some(cp.bytes.len() as u64),
+                            is_new: false,
+                        },
+                    );
+                });
+                RopOpenAttachmentSuccess {
+                    output_handle_index: h4.output_handle_index,
+                    return_value: RopErrorCode::Success,
+                }
+                .encode(out);
+                return Ok(());
+            }
             if kind != FolderKind::Mail || email_id.is_empty() {
                 RopOpenAttachmentSuccess {
                     output_handle_index: h4.output_handle_index,
@@ -3658,6 +3753,59 @@ async fn execute_one_rop(
                     _ => StreamOwner::Other,
                 })
                 .unwrap_or(StreamOwner::Other);
+            // Contacts: stream the contact photo bytes directly. The photo is
+            // resolved from the contact vCard (no JMAP blob), so the bytes are
+            // materialised here and carried on the read-only Stream handle.
+            if let StreamOwner::Attachment(email_id, _mailbox_id, kind, _blob_id, _size) = &owner
+                && *kind == FolderKind::Contacts
+                && req.property_tag.property_id == store::PR_ATTACH_DATA_BIN
+                && req.property_tag.property_type == crate::mapi::data::PropertyType::PTYP_BINARY
+            {
+                let bytes = match password {
+                    Some(pw) => {
+                        contact_photo_by_backend_id(cfg, jmap, carddav, username, pw, email_id)
+                            .await
+                    }
+                    None => None,
+                }
+                .map(|cp| (*cp.bytes).clone())
+                .unwrap_or_default();
+                let cap = cfg.max_attachment_bytes();
+                if cap > 0 && bytes.len() > cap {
+                    RopErrorResponse {
+                        rop_id,
+                        output_handle_index: req.output_handle_index,
+                        return_value: RopErrorCode::NotEnoughMemory,
+                    }
+                    .encode(out);
+                    return Ok(());
+                }
+                let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                sessions.with_session_mut(session_id, |s| {
+                    s.set_handle(
+                        req.output_handle_index,
+                        Handle::Stream {
+                            source_handle_index: req.input_handle_index,
+                            kind: FolderKind::Contacts,
+                            backend_id: email_id.clone(),
+                            mailbox_id: String::new(),
+                            property_tag: req.property_tag,
+                            data: Some(bytes),
+                            known_len: Some(u64::from(len)),
+                            cursor: 0,
+                            is_dirty: false,
+                            read_only: true,
+                        },
+                    );
+                });
+                RopOpenStreamSuccess {
+                    output_handle_index: req.output_handle_index,
+                    return_value: RopErrorCode::Success,
+                    stream_size: len,
+                }
+                .encode(out);
+                return Ok(());
+            }
             // Fast path: an Attachment handle streaming PR_ATTACH_DATA_BIN (the
             // usual New Outlook "download this attachment" flow). The handle
             // already carries the JMAP blob id (Stalwart-assigned, captured at
@@ -7780,6 +7928,14 @@ async fn materialize_handle_properties(
                 Err(_) => store::typed_null_cells(tags),
             }
         }
+        (HandleShape::Attachment, _jmap, Some(pw))
+            if kind == FolderKind::Contacts && !backend_id.is_empty() =>
+        {
+            match contact_photo_by_backend_id(cfg, jmap, carddav, username, pw, &backend_id).await {
+                Some(cp) => store::contact_photo_to_cells(&cp, attach_num, tags),
+                None => store::typed_null_cells(tags),
+            }
+        }
         (HandleShape::Attachment, Some(jc), Some(pw))
             if kind == FolderKind::Mail && !backend_id.is_empty() =>
         {
@@ -8282,6 +8438,72 @@ async fn fetch_contact_rows(
         .collect()
 }
 
+/// Resolve the contact vCard behind a MAPI Contacts message handle. Such a
+/// handle's `backend_id` is the hex form of the row id (see
+/// `resolve_open_message_backend`), so the row is recovered by re-listing the
+/// address book and matching `row_id`.
+async fn contact_vcard_by_backend_id(
+    cfg: &Config,
+    jmap: Option<&crate::jmap::JmapClient>,
+    carddav: Option<&crate::carddav::CarddavClient>,
+    username: &str,
+    password: &secrecy::SecretString,
+    backend_id: &str,
+) -> Option<String> {
+    let target = u64::from_str_radix(backend_id, 16)
+        .unwrap_or_else(|_| store::folder_id_from_backend(backend_id));
+    fetch_contact_rows(
+        cfg,
+        jmap,
+        carddav,
+        username,
+        password,
+        store::CONTACTS_BACKEND_ID,
+    )
+    .await
+    .into_iter()
+    .find_map(|r| {
+        if r.row_id == target
+            && let Some(src) = r.source
+            && let Some(v) = src.downcast_ref::<String>()
+        {
+            Some(v.clone())
+        } else {
+            None
+        }
+    })
+}
+
+/// The contact photo (if any) behind a MAPI Contacts message handle, decoded
+/// into the attachment payload Outlook reads (AUDIT.MD §28).
+async fn contact_photo_by_backend_id(
+    cfg: &Config,
+    jmap: Option<&crate::jmap::JmapClient>,
+    carddav: Option<&crate::carddav::CarddavClient>,
+    username: &str,
+    password: &secrecy::SecretString,
+    backend_id: &str,
+) -> Option<crate::mapi::session::ContactPhotoAttachment> {
+    let vcard =
+        contact_vcard_by_backend_id(cfg, jmap, carddav, username, password, backend_id).await?;
+    let parsed = crate::vcard::parse_vcard_from_data(&vcard).ok()?;
+    let (bytes, mime) = parsed
+        .photo()
+        .and_then(crate::contacts::decode_photo_data)?;
+    let ext = if mime.contains("png") {
+        "png"
+    } else if mime.contains("gif") {
+        "gif"
+    } else {
+        "jpg"
+    };
+    Some(crate::mapi::session::ContactPhotoAttachment {
+        bytes: std::sync::Arc::new(bytes),
+        mime,
+        name: format!("ContactPicture.{ext}"),
+    })
+}
+
 /// Build one of the gateway-owned virtual folder rows (Calendar / Contacts)
 /// for the hierarchy table. A synthetic `JmapMailbox` carries the folder id,
 /// display name, and the `__calendar__`/`__contacts__` role so
@@ -8537,6 +8759,11 @@ fn matcher_cells(
             } else if let Some(a) = src.downcast_ref::<crate::jmap::JmapAttachment>() {
                 let num = u32::try_from(row.row_id).unwrap_or(0);
                 store::attachment_to_cells(a, num, column_set)
+            } else if let Some(cp) =
+                src.downcast_ref::<crate::mapi::session::ContactPhotoAttachment>()
+            {
+                let num = u32::try_from(row.row_id).unwrap_or(0);
+                store::contact_photo_to_cells(cp, num, column_set)
             } else if let Some(c) = src.downcast_ref::<crate::calendar::CalendarItem>() {
                 crate::mapi::converters::calendar_to_cells(c, column_set, mailbox_id)
             } else if let Some(rr) = src.downcast_ref::<RuleRowSource>() {
@@ -9921,7 +10148,7 @@ mod tests {
             username: None,
             password: None,
             cookies: Vec::new(),
-            body: Vec::new(),
+            body: Vec::new().into(),
         };
         // The handler short-circuits before parsing because mapi_enabled is
         // false; the transport layer normally rejects at parse_request first.
@@ -9945,7 +10172,7 @@ mod tests {
             username: None,
             password: None,
             cookies: Vec::new(),
-            body: Vec::new(),
+            body: Vec::new().into(),
         };
         let resp = handle(req, &state).await;
         assert_eq!(resp.code, ResponseCode::Success);
@@ -9967,7 +10194,7 @@ mod tests {
             username: None,
             password: None,
             cookies: Vec::new(),
-            body: Vec::new(),
+            body: Vec::new().into(),
         };
         let resp = handle(req, &state).await;
         assert_eq!(resp.code, ResponseCode::InvalidRequestBody);
@@ -9992,7 +10219,7 @@ mod tests {
             username: None,
             password: None,
             cookies: Vec::new(),
-            body: vec![0xFF, 7],
+            body: vec![0xFF, 7].into(),
         };
         let resp = handle(req, &state).await;
         assert_eq!(resp.code, ResponseCode::InvalidRequestBody);
@@ -10020,7 +10247,7 @@ mod tests {
             username: None,
             password: None,
             cookies: Vec::new(),
-            body,
+            body: body.into(),
         };
         let resp = handle(req, &state).await;
         assert_eq!(resp.code, ResponseCode::Success);
@@ -10068,7 +10295,7 @@ mod tests {
             username: None,
             password: None,
             cookies: Vec::new(),
-            body,
+            body: body.into(),
         };
         let resp = handle(req, &state).await;
         assert_eq!(resp.code, ResponseCode::Success);
@@ -10140,9 +10367,9 @@ mod tests {
             cookies: vec![("MapiContext".into(), sid.to_string())],
             body: {
                 let mut b = Vec::new();
-                b.extend_from_slice(&0u32.to_le_bytes()); // Flags
-                b.extend_from_slice(&0u32.to_le_bytes()); // AuxBufSize
-                b
+                b.extend_from_slice(&0u32.to_le_bytes());
+                b.extend_from_slice(&0u32.to_le_bytes());
+                b.into()
             },
         };
         let wait_resp = handle(wait_req, &state).await;
@@ -10170,7 +10397,7 @@ mod tests {
             username: None,
             password: None,
             cookies: vec![("MapiContext".into(), sid.to_string())],
-            body: Vec::new(),
+            body: Vec::new().into(),
         };
         let exec_resp = handle(exec_req, &state).await;
         assert_eq!(exec_resp.code, ResponseCode::Success);
@@ -10201,7 +10428,7 @@ mod tests {
             username: None,
             password: None,
             cookies: vec![("MapiContext".into(), sid.to_string())],
-            body: Vec::new(),
+            body: Vec::new().into(),
         };
         let exec_resp2 = handle(exec_req2, &state).await;
         assert_eq!(exec_resp2.code, ResponseCode::Success);
@@ -10269,7 +10496,7 @@ mod tests {
                 let mut b = Vec::new();
                 b.extend_from_slice(&0u32.to_le_bytes());
                 b.extend_from_slice(&0u32.to_le_bytes());
-                b
+                b.into()
             },
         };
         let wait_resp = handle(wait_req, &state).await;
@@ -10291,7 +10518,7 @@ mod tests {
             username: None,
             password: None,
             cookies: vec![("MapiContext".into(), sid.to_string())],
-            body: Vec::new(),
+            body: Vec::new().into(),
         };
         let exec_resp = handle(exec_req, &state).await;
         let (_s, _h, _ct, exec_body) = exec_resp.render();
@@ -10355,7 +10582,7 @@ mod tests {
             username: None,
             password: None,
             cookies: Vec::new(), // no session cookie
-            body: Vec::new(),
+            body: Vec::new().into(),
         };
         let resp = handle(wait_req, &state).await;
         assert_eq!(resp.code, ResponseCode::Success);
@@ -10403,7 +10630,7 @@ mod tests {
             username: None,
             password: None,
             cookies: vec![("MapiContext".into(), sid.to_string())],
-            body: Vec::new(),
+            body: Vec::new().into(),
         };
         let started = std::time::Instant::now();
         let resp = handle(wait_req, &state).await;
@@ -10933,7 +11160,7 @@ mod tests {
             username: None,
             password: None,
             cookies: Vec::new(),
-            body,
+            body: body.into(),
         };
         let resp = handle(req, &state).await;
         assert_eq!(resp.code, ResponseCode::Success);
@@ -11008,7 +11235,7 @@ mod tests {
             username: None,
             password: Some("pw".into()),
             cookies: Vec::new(),
-            body,
+            body: body.into(),
         };
         let resp = handle(req, &state).await;
         assert_eq!(resp.code, ResponseCode::Success);
@@ -11083,7 +11310,7 @@ mod tests {
             username: None,
             password: Some("pw".into()),
             cookies: Vec::new(),
-            body,
+            body: body.into(),
         };
         let resp = handle(req, &state).await;
         assert_eq!(resp.code, ResponseCode::Success);
@@ -11129,7 +11356,7 @@ mod tests {
             username: None,
             password: Some("pw".into()),
             cookies: Vec::new(),
-            body,
+            body: body.into(),
         };
         let resp = handle(req, &state).await;
         let (_status, _h, _ct, body_out) = resp.render();
@@ -11184,7 +11411,7 @@ mod tests {
             username: None,
             password: Some("pw".into()),
             cookies: Vec::new(),
-            body,
+            body: body.into(),
         };
         let resp = handle(req, &state).await;
         assert_eq!(resp.code, ResponseCode::Success);
@@ -11241,7 +11468,7 @@ mod tests {
             username: None,
             password: Some("pw".into()),
             cookies: Vec::new(),
-            body,
+            body: body.into(),
         };
         let resp = handle(req, &state).await;
         assert_eq!(resp.code, ResponseCode::Success);
@@ -11298,7 +11525,7 @@ mod tests {
             username: None,
             password: Some("pw".into()),
             cookies: Vec::new(),
-            body,
+            body: body.into(),
         };
         let resp = handle(req, &state).await;
         assert_eq!(resp.code, ResponseCode::Success);
@@ -11402,7 +11629,7 @@ mod tests {
             username: None,
             password: Some("pw".into()),
             cookies: Vec::new(),
-            body,
+            body: body.into(),
         };
         let resp = handle(req, &state).await;
         assert_eq!(resp.code, ResponseCode::Success);
@@ -11693,7 +11920,7 @@ mod tests {
                 username: None,
                 password: None,
                 cookies: Vec::new(),
-                body: full,
+                body: full.into(),
             };
             let resp = handle(req, &state).await;
             assert_eq!(
@@ -13120,7 +13347,7 @@ mod tests {
             username: None,
             password: Some("pw".into()),
             cookies: Vec::new(),
-            body,
+            body: body.into(),
         };
         let resp = handle(req, &state).await;
         assert_eq!(resp.code, ResponseCode::Success, "Execute must succeed");
@@ -13657,7 +13884,7 @@ mod tests {
             username: None,
             password: Some("pw".into()),
             cookies: Vec::new(),
-            body,
+            body: body.into(),
         };
         let resp = handle(req, &state).await;
         assert_eq!(resp.code, ResponseCode::Success, "Execute must succeed");
@@ -13848,7 +14075,7 @@ mod tests {
                 username: None,
                 password: Some("pw".into()),
                 cookies: vec![("MapiContext".to_string(), sid.to_string())],
-                body: body.clone(),
+                body: body.clone().into(),
             };
             let resp = handle_execute(req, &state).await;
             assert_eq!(resp.code, ResponseCode::Success, "Execute {request_id}");

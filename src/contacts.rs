@@ -1487,16 +1487,30 @@ pub async fn create_contact_jmap(
     let book = jmap.get_default_address_book_id(username, &secret).await?;
     card["addressBookIds"] = serde_json::json!({ book: true });
 
-    let (id, etag) = jmap.create_contact_card(username, &secret, &card).await?;
+    let (id, _etag) = jmap.create_contact_card(username, &secret, &card).await?;
     let href = format!("jmap://contacts/{id}");
-    // Persist the same ETag the read path (`list_contacts_jmap`) reports for
-    // this card, so a later list yields an identical ChangeKey.
-    let stored_etag = match jmap.get_contact_card(username, &secret, &id).await {
-        Ok(Some(stored_card)) => {
-            jmap_contact_etag(&stored_card, native_card_etag(&stored_card).as_deref())
+    // AUDIT.MD §29: read the card back and verify every field survived the
+    // write; Stalwart silently drops unknown properties, so a "successful"
+    // create with missing fields must be reported as a failure (and the
+    // orphaned card removed) rather than mirrored locally.
+    let stored_card = match jmap.get_contact_card(username, &secret, &id).await {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            let _ = jmap.destroy_contact_card(username, &secret, &id).await;
+            anyhow::bail!("JMAP contact {id} not found after create");
         }
-        _ => jmap_contact_etag(&card, etag.as_deref()),
+        Err(e) => {
+            let _ = jmap.destroy_contact_card(username, &secret, &id).await;
+            return Err(e.context(format!("JMAP contact {id} read-back failed after create")));
+        }
     };
+    if let Err(e) = verify_contact_round_trip(&card, &stored_card) {
+        let _ = jmap.destroy_contact_card(username, &secret, &id).await;
+        return Err(e.context(format!(
+            "JMAP ContactCard create {id} round-trip check failed"
+        )));
+    }
+    let stored_etag = jmap_contact_etag(&stored_card, native_card_etag(&stored_card).as_deref());
     let stored = v.with_photo_cleared();
     let server_id = contact_server_id(&href);
     if let Err(e) = state
@@ -1614,6 +1628,15 @@ pub async fn update_contact_jmap(
     let etag = jmap
         .update_contact_card(username, &secret, &id, &card)
         .await?;
+    // AUDIT.MD §29: verify the update round-tripped before reporting success,
+    // so a silently dropped property fails the operation instead of leaving
+    // the client and the backend disagreeing.
+    let stored_card = jmap
+        .get_contact_card(username, &secret, &id)
+        .await?
+        .ok_or_else(|| anyhow!("JMAP contact {id} not found after update"))?;
+    verify_contact_round_trip(&card, &stored_card)
+        .with_context(|| format!("JMAP ContactCard update {id} round-trip check failed"))?;
     let stored = merged.with_photo_cleared();
     if let Err(e) = state
         .storage
@@ -2038,7 +2061,7 @@ fn photo_blob_id(card: &serde_json::Value) -> Option<String> {
 
 /// Decode a photo value ("data:image/...;base64,..." or raw base64) into
 /// raw bytes plus a best-guess MIME type.
-fn decode_photo_data(photo: &str) -> Option<(Vec<u8>, String)> {
+pub(crate) fn decode_photo_data(photo: &str) -> Option<(Vec<u8>, String)> {
     if let Some(rest) = photo.strip_prefix("data:") {
         let (meta, b64) = rest.split_once(',')?;
         let mimes: Vec<&str> = meta.split(';').collect();
@@ -2060,11 +2083,243 @@ trait VcardPhotoClear {
     fn with_photo_cleared(&self) -> String;
 }
 
+/// The SMTP addresses a JSCard advertises (lower-cased).
+fn jscard_emails(card: &serde_json::Value) -> Vec<String> {
+    card.get("emails")
+        .and_then(|e| e.as_object())
+        .map(|m| {
+            m.values()
+                .filter_map(|e| e.get("address").and_then(|a| a.as_str()))
+                .map(|a| a.trim().to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Best-effort MIME sniff for a contact photo blob.
+pub(crate) fn sniff_image_mime(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "image/png".to_string()
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg".to_string()
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif".to_string()
+    } else {
+        "image/jpeg".to_string()
+    }
+}
+
+/// Resolve a contact photo for `email` from the configured contacts backend.
+///
+/// EWS `GetUserPhoto` calls this on a store miss (AUDIT.MD §28) so a photo set
+/// on a contact surfaces as that address's photo in Outlook without a separate
+/// upload. The backend lookup is best-effort: a missing photo, an absent
+/// backend or a transport error all yield `None` (a missing photo is not an
+/// error).
+pub async fn resolve_contact_photo(
+    state: &crate::models::AppState,
+    username: &str,
+    password: &str,
+    email: &str,
+) -> Option<(Vec<u8>, String)> {
+    let target = crate::util::normalize_email(email).to_ascii_lowercase();
+    if target.is_empty() {
+        return None;
+    }
+    let secret = secrecy::SecretString::from(password.to_string());
+
+    if let Some(jmap) = state.jmap_client.as_ref()
+        && let Ok(account_id) = jmap.get_contacts_account_id(username, &secret).await
+    {
+        match jmap.list_contact_cards(username, &secret).await {
+            Ok((cards, _)) => {
+                for card in cards {
+                    if !jscard_emails(&card.card).iter().any(|a| a == &target) {
+                        continue;
+                    }
+                    let Some(blob) = photo_blob_id(&card.card) else {
+                        continue;
+                    };
+                    match jmap
+                        .download_blob(&account_id, &blob, username, &secret)
+                        .await
+                    {
+                        Ok(bytes) if !bytes.is_empty() => {
+                            let mime = sniff_image_mime(&bytes);
+                            return Some((bytes, mime));
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::warn!(target: "contacts", error = %e, "contact photo blob download failed")
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(target: "contacts", error = %e, "JMAP contact list for photo lookup failed")
+            }
+        }
+    }
+
+    if let Some(carddav) = state.carddav_client.as_ref() {
+        match carddav.list_contacts(username, password, None).await {
+            Ok((contacts, _)) => {
+                for c in contacts {
+                    let Ok(v) = crate::vcard::parse_vcard_from_data(&c.vcard) else {
+                        continue;
+                    };
+                    if !v
+                        .emails()
+                        .iter()
+                        .any(|e| crate::util::normalize_email(e).eq_ignore_ascii_case(&target))
+                    {
+                        continue;
+                    }
+                    if let Some((bytes, mime)) = v.photo().and_then(decode_photo_data) {
+                        return Some((bytes, mime));
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(target: "contacts", error = %e, "CardDAV contact list for photo lookup failed")
+            }
+        }
+    }
+    None
+}
+
 impl VcardPhotoClear for Vcard {
     fn with_photo_cleared(&self) -> String {
         let mut v = self.clone();
         v.properties.retain(|p| !matches!(p, Property::Photo(_)));
         v.to_string()
+    }
+}
+
+/// Normalisation applied to a semantic leaf before round-trip comparison.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeafNorm {
+    Exact,
+    Lower,
+    Digits,
+}
+
+/// Fail-closed round-trip check for a JMAP `ContactCard/set` write.
+///
+/// Stalwart (RFC 9610 is newer than its implementation) silently DROPS any
+/// property it does not recognise, so a create/update can answer success while
+/// the stored card is missing fields the client sent (AUDIT.MD §29). Re-read
+/// the stored card and require every semantic value the gateway sent to be
+/// present; structural re-keying / array reordering is tolerated, a dropped
+/// value is not.
+fn verify_contact_round_trip(
+    sent: &serde_json::Value,
+    stored: &serde_json::Value,
+) -> anyhow::Result<()> {
+    // Scalar properties: compare the whole value.
+    for key in ["fullName", "note"] {
+        let Some(serde_json::Value::String(want)) = sent.get(key) else {
+            continue;
+        };
+        if want.trim().is_empty() {
+            continue;
+        }
+        let got = stored.get(key).and_then(|v| v.as_str()).unwrap_or("");
+        if got.trim() != want.trim() {
+            anyhow::bail!("JMAP ContactCard write dropped `{key}`: sent {want:?}, stored {got:?}");
+        }
+    }
+
+    // Container properties: (property, leaf key(s), normalisation).
+    let checks: &[(&str, &[&str], LeafNorm)] = &[
+        ("emails", &["address"], LeafNorm::Lower),
+        ("phones", &["number"], LeafNorm::Digits),
+        ("name", &["value"], LeafNorm::Exact),
+        (
+            "addresses",
+            &["locality", "region", "postCode", "country", "value"],
+            LeafNorm::Exact,
+        ),
+        ("organizations", &["name", "units"], LeafNorm::Exact),
+        ("titles", &["name"], LeafNorm::Exact),
+        ("nicknames", &["name"], LeafNorm::Exact),
+        ("anniversaries", &["date"], LeafNorm::Exact),
+        ("media", &["blobId"], LeafNorm::Exact),
+    ];
+    for (prop, keys, mode) in checks {
+        let Some(want_val) = sent.get(*prop) else {
+            continue;
+        };
+        if want_val.is_null() {
+            continue;
+        }
+        let want = contact_leaves(want_val, keys, *mode);
+        if want.is_empty() {
+            continue;
+        }
+        let got = contact_leaves(
+            stored.get(*prop).unwrap_or(&serde_json::Value::Null),
+            keys,
+            *mode,
+        );
+        for w in &want {
+            if !got.iter().any(|g| g == w) {
+                anyhow::bail!(
+                    "JMAP ContactCard write dropped `{prop}` value {w:?} (stored {got:?}); \
+                     the backend silently discards unknown properties"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn contact_leaves(v: &serde_json::Value, keys: &[&str], mode: LeafNorm) -> Vec<String> {
+    let mut raw = Vec::new();
+    collect_contact_leaves(v, keys, &mut raw);
+    raw.into_iter()
+        .map(|s| match mode {
+            LeafNorm::Exact => s.trim().to_string(),
+            LeafNorm::Lower => s.trim().to_ascii_lowercase(),
+            LeafNorm::Digits => s.chars().filter(char::is_ascii_digit).collect(),
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn collect_contact_leaves(v: &serde_json::Value, keys: &[&str], out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::Object(o) => {
+            for (k, val) in o {
+                if keys.contains(&k.as_str()) {
+                    push_contact_strings(val, out);
+                }
+                collect_contact_leaves(val, keys, out);
+            }
+        }
+        serde_json::Value::Array(a) => {
+            for x in a {
+                collect_contact_leaves(x, keys, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push_contact_strings(v: &serde_json::Value, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::String(s) => out.push(s.clone()),
+        serde_json::Value::Array(a) => {
+            for x in a {
+                push_contact_strings(x, out);
+            }
+        }
+        serde_json::Value::Object(o) => {
+            for x in o.values() {
+                push_contact_strings(x, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2084,6 +2339,60 @@ fn xml_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AUDIT.MD §29: the round-trip guard must tolerate the structural
+    /// reshaping Stalwart performs (map re-keying, array reordering, phone
+    /// formatting) but fail when a sent field is silently dropped.
+    #[test]
+    fn contact_round_trip_guard_detects_dropped_fields_only() {
+        let sent = serde_json::json!({
+            "@type": "Card",
+            "fullName": "Jane Doe",
+            "name": { "@type": "Name", "components": [
+                { "@type": "NameComponent", "kind": "given", "value": "Jane" },
+                { "@type": "NameComponent", "kind": "surname", "value": "Doe" }
+            ], "isOrdered": true },
+            "emails": { "e0": { "@type": "EmailAddress", "address": "Jane@Example.com" } },
+            "phones": { "p0": { "@type": "Phone", "number": "+1 (555) 010-2000" } },
+            "note": "met at conference",
+            "organizations": { "o0": { "@type": "Organization", "name": "Acme", "units": ["R&D"] } },
+            "addresses": { "a0": { "@type": "Address", "locality": "Springfield" } },
+        });
+        // The server re-keys the maps, reorders the name components and
+        // reformats the phone number, but keeps every value.
+        let stored = serde_json::json!({
+            "@type": "Card",
+            "fullName": "Jane Doe",
+            "name": { "@type": "Name", "components": [
+                { "@type": "NameComponent", "kind": "surname", "value": "Doe" },
+                { "@type": "NameComponent", "kind": "given", "value": "Jane" }
+            ] },
+            "emails": { "0": { "@type": "EmailAddress", "address": "jane@example.com" } },
+            "phones": { "0": { "@type": "Phone", "number": "+15550102000" } },
+            "note": "met at conference",
+            "organizations": { "0": { "@type": "Organization", "name": "Acme", "units": ["R&D"] } },
+            "addresses": { "0": { "@type": "Address", "locality": "Springfield" } },
+        });
+        verify_contact_round_trip(&sent, &stored).expect("reshaped-but-complete card must pass");
+
+        // A dropped email address fails the operation.
+        let mut dropped = stored.clone();
+        dropped["emails"] = serde_json::json!({});
+        let err = verify_contact_round_trip(&sent, &dropped).unwrap_err();
+        assert!(err.to_string().contains("emails"), "{err}");
+
+        // A dropped scalar fails too.
+        let mut dropped_note = stored.clone();
+        dropped_note["note"] = serde_json::Value::Null;
+        let err = verify_contact_round_trip(&sent, &dropped_note).unwrap_err();
+        assert!(err.to_string().contains("note"), "{err}");
+
+        // A dropped organization unit fails.
+        let mut dropped_unit = stored.clone();
+        dropped_unit["organizations"]["0"]["units"] = serde_json::json!([]);
+        let err = verify_contact_round_trip(&sent, &dropped_unit).unwrap_err();
+        assert!(err.to_string().contains("organizations"), "{err}");
+    }
 
     fn sample_carddav(vcard_body: &str) -> CarddavContact {
         CarddavContact {

@@ -1281,6 +1281,14 @@ compose keys (no env file), consistent with the deployment rules.
 **Verify** — the container starts, `/health/ready` is 200, a send + sync works,
 and `docker inspect` shows `ReadonlyRootfs: true`.
 
+**Status (delivered).** `docker-compose.yml` sets `user: "10001:10001"`,
+`read_only: true`, `security_opt: ["no-new-privileges:true"]`,
+`cap_drop: ["ALL"]`, `tmpfs: ["/tmp"]`, and a `logging:` block
+(`max-size: "10m"`, `max-file: "3"`). No env file is used; every key is inline.
+The Compose healthcheck is `/health/ready`, which stays reachable on the
+read-only rootfs because the gateway writes only to the
+`exchange-gateway-data` volume.
+
 ---
 
 ## 27. Compose volume comment references a non-existent `user:` field
@@ -1293,6 +1301,11 @@ incomplete (or adds `user: 10001:10001`, which is harmless but redundant).
 
 **Fix** — reword to "the image sets `USER gateway` (UID 10001); `chown 10001`
 the host directory", or add the explicit `user: "10001:10001"` key.
+
+**Status (delivered).** The volume comment now states that the image sets
+`USER gateway` (UID 10001) and that the host directory must be
+`chown 10001:10001`; the service also pins `user: "10001:10001"` explicitly, so
+the referenced key exists.
 
 ---
 
@@ -1326,6 +1339,24 @@ the same bytes as `PR_ATTACHMENT_CONTACTPHOTO` for MAPI.
 **Verify** — a contact with a photo shows it in both clients after a sync; a
 photo set through `SetUserPhoto` survives a gateway restart.
 
+**Status (delivered).** Three write paths populate photos. (a)
+`handle_get_user_photo` lazily resolves a contact photo through
+`contacts::resolve_contact_photo` (JMAP `ContactCard` media blob via
+`JmapClient::download_blob_range`, CardDAV fallback), caches it in
+`storage::user_photo`, and serves it; `SetUserPhoto` validates the SMTP
+address, decodes the base64 `Content` (size-capped), and stores it locally so
+it survives a restart. (b) `render_ews_contact` emits
+`<t:HasPicture>true</t:HasPicture>` for every shape and the base64 `<t:Photo>`
+for `AllProperties`. (c) MAPI exposes the photo as `PR_ATTACH_NUM 0` with
+`PR_ATTACHMENT_CONTACTPHOTO = true` and `PR_ATTACH_METHOD = 1` (attByValue):
+`RopGetAttachmentTable`, `RopOpenAttachment`, and
+`RopOpenStream(PR_ATTACH_DATA_BIN)` on a Contacts message resolve the vCard
+photo (`contact_photo_to_cells`, `ContactPhotoAttachment`). Tests:
+`render_ews_contact_exposes_picture_for_all_properties_only`,
+`set_user_photo_round_trips_through_get_user_photo`,
+`set_user_photo_rejects_malformed_input`,
+`contact_photo_to_cells_marks_contact_photo_and_by_value`.
+
 ---
 
 ## 29. `ContactCard` writes must read back and reject silently dropped fields
@@ -1353,6 +1384,13 @@ server's map.
 **Verify** — create a contact with name/emails/phones/address/notes/birthday →
 read back → every field present.
 
+**Status (delivered).** `verify_contact_round_trip` re-reads every
+`ContactCard/set` create and update and compares the semantic leaves of the
+sent card with the stored card; a divergence fails the operation. The create
+path destroys the half-written card before returning the error, and the update
+path reports the failure instead of mirroring a card the server did not store.
+`addressBookIds` is preserved from the server's map, never rewritten.
+
 ---
 
 ## 30. Tasks/Notes are CalDAV-only — document as accepted deviation, verify collections
@@ -1374,6 +1412,13 @@ should confirm both collections appear in Stalwart's CalDAV listing.
 **Verify** — create a task in Outlook Android → a VTODO appears in the `Tasks`
 collection; complete it → `STATUS:COMPLETED` + `COMPLETED:` set.
 
+**Status (delivered).** The accepted deviation is documented in
+`DEPLOY_RUNBOOK.md`: Tasks/Notes use CalDAV `VTODO`/`VJOURNAL` in
+`/{dav}/cal/{user}/Tasks/` and `.../Notes/` (MKCALENDAR on first use), the
+operator is asked to confirm both collections after the first sync, and the
+degraded mode (serve the local mirror with Sync Status 1, reconcile when the
+backend returns) is stated.
+
 ---
 
 
@@ -1394,6 +1439,11 @@ behaviour change.
 **Verify** — `benches/` shows no regression and the copy disappears from the
 profile.
 
+**Status (delivered).** `mapi::transport::parse_request` takes
+`impl Into<bytes::Bytes>` and `parse_request_with_limit` slices that buffer; the
+`MAX_MAPI_BODY_BYTES` check runs on the borrowed bytes. `main.rs` passes the
+axum `Bytes` straight through, so the full-body `to_vec()` copy is gone.
+
 ---
 
 ## 32. MAPI body cap (128 MiB) exceeds the Cloudflare 100 MB request limit
@@ -1406,6 +1456,11 @@ transport failure.
 
 **Fix** — clamp to ≤ 90 MB (configurable), and document the edge limit in the
 compose next to `GATEWAY_MAX_ATTACHMENT_BYTES`.
+
+**Status (delivered).** `MAX_MAPI_BODY_BYTES` is 90 MiB (below Cloudflare's
+100 MB), `Config::max_mapi_body_bytes` clamps `GATEWAY_MAPI_MAX_BODY_BYTES` to
+the 90 MiB ceiling at startup, and `docker-compose.yml` documents the knob next
+to `GATEWAY_MAX_ATTACHMENT_BYTES`.
 
 ---
 
@@ -1428,6 +1483,13 @@ when the request carried a `Set`, and assert in a test that both sections answer
 `Status 1` and that no `WWW-Authenticate`/142 is emitted
 (`GATEWAY_EAS_REQUIRE_POLICY_KEY=0`).
 
+**Status (delivered).** `handle_settings` echoes
+`<DeviceInformation><Status>1</Status></DeviceInformation>` when the request
+carried `DeviceInformation`, and keeps `DevicePassword` at Status 1. The
+`settings_echoes_device_information_and_device_password_status_one` test
+asserts both sections answer Status 1 and that no 142/`WWW-Authenticate` is
+emitted.
+
 ---
 
 ## 34. Provisioning policy document must not impose device-password friction
@@ -1444,6 +1506,11 @@ device-level evidence that neither client enforces anything.
 **Fix** — keep every `DevicePasswordEnabled`/`AlphanumericDevicePasswordRequired`/
 `RequireStorageCardEncryption` bit at 0 and pin it with a test that decodes the
 WBXML `Provision` response and asserts the all-off matrix for both clients.
+
+**Status (delivered).** `provision_policy_document_imposes_no_device_password_friction`
+decodes the WBXML `Provision` response and asserts the all-off matrix
+(`DevicePasswordEnabled`, `AlphanumericDevicePasswordRequired`,
+`RequireStorageCardEncryption`, and the rest) for the advertised policy.
 
 ---
 
@@ -1465,6 +1532,13 @@ not confirmed" case explicitly.
 
 **Verify** — a forced SMTP fallback after a confirmed JMAP submission produces
 exactly one Sent copy and one delivery.
+
+**Status (delivered).** The SMTP fallback's Sent import probes the Sent
+mailbox for the outbound `Message-ID`
+(`JmapClient::email_ids_matching_message_id`) and skips the import when a copy
+already exists; a failed probe imports anyway so the copy is not lost. The
+`SubmissionUnconfirmed` guard now covers "Email/set created but submission
+unconfirmed", so a retry cannot deliver or store the message twice.
 
 ---
 
@@ -1493,6 +1567,11 @@ API) before rule 4.
 its heartbeat completes with no worker starvation, and the process creates
 exactly one Tokio runtime.
 
+**Status (delivered).** `OofManager` is an `async_trait` trait;
+`get_oof_settings`/`set_oof_settings` await the `JmapClient` calls directly and
+the private `Runtime::new()`/`block_on` bridge is gone, so no EAS/EWS handler
+parks a Tokio worker on an OOF/rules round trip.
+
 ---
 
 ## Tier D (P3) — polish and documentation
@@ -1519,6 +1598,14 @@ recipient), `Settings` OOF set/get/disable, `ItemOperations` Fetch, EWS
 and `/health/ready`, MAPI `Connect` (expect 401 then 200 once finding 5 lands),
 and a `NotificationWait` chunked read (finding 6).
 
+**Status (delivered).** `tests/outlook_cloudflare_smoke.sh` now also probes
+`/health/live`, `/health/ready`, EAS `Sync` prime + delta, EAS
+`ItemOperations` `Fetch`, EWS `ResolveNames`, EWS `GetUserOofSettings`,
+unauthenticated MAPI `401`, and a non-buffered MAPI `NotificationWait` (fails
+on a 524); under `RUN_MUTATION_PROBE=1` it adds EAS `Settings` OOF
+set/get/disable and EWS `CreateItem`+`SendItem`. The companion
+`tests/OUTLOOK_CLOUDFLARE_SMOKE.md` lists the coverage.
+
 ## 38. `README.md` contradicts the compose on `GATEWAY_SMTP_HOST`
 
 **Where** — `README.md:35`–`39` vs `docker-compose.yml:141`.
@@ -1530,6 +1617,11 @@ TLS) — both are wrong today (finding 2).
 **Fix** — after finding 2 lands, document the final contract in both places:
 "connect to `stalwart:465`, verify as `GATEWAY_SMTP_TLS_SERVER_NAME`
 (default `GATEWAY_MAIL_HOST`)".
+
+**Status (delivered).** `README.md` documents the final SMTP contract:
+connect to the bridge service `stalwart:465` and verify TLS as
+`GATEWAY_SMTP_TLS_SERVER_NAME` (default `GATEWAY_MAIL_HOST`); setting
+`GATEWAY_SMTP_HOST` to the public MX name breaks the bridge path.
 
 ---
 

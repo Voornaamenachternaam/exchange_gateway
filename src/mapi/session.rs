@@ -341,6 +341,16 @@ pub struct TableRow {
     pub source: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
+/// A contact's photo surfaced as a MAPI attachment
+/// (`PR_ATTACHMENT_CONTACTPHOTO`). Carries the decoded bytes so the attachment
+/// table and stream serve it without a second backend read (AUDIT.MD §28).
+#[derive(Clone)]
+pub struct ContactPhotoAttachment {
+    pub bytes: std::sync::Arc<Vec<u8>>,
+    pub mime: String,
+    pub name: String,
+}
+
 impl std::fmt::Debug for TableRow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TableRow")
