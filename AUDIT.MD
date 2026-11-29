@@ -952,6 +952,24 @@ client asked). Base64-encode per the EWS `xs:base64Binary` contract.
 
 ## 17. Autodiscover and path-shape robustness for the two target clients
 
+> **Status (delivered).** `normalize_protocol_path` — a `tower` middleware
+> applied ahead of routing in `serve_plain` — rewrites case-insensitive and
+> trailing-slash variants of the known protocol literals to their canonical
+> spelling: `/Microsoft-Server-ActiveSync`, `/EWS/Exchange.asmx`,
+> `/mapi/emsmdb`, `/mapi/nspi`, and `/autodiscover/autodiscover.{xml,svc,json}`
+> (plus the `/autodiscover/autodiscover.json/v1.0/<email>` prefix, whose email
+> tail is preserved verbatim). `/OAB/{guid}/{file}` and EWS sub-resources such
+> as `/EWS/Services.wsdl` are case-sensitive by contract and pass through
+> untouched. Trailing-slash routes for EWS and MAPI are also registered
+> explicitly. The V2 JSON endpoint now answers GET **and** POST; a POST body
+> `{"Emails":[...],"Protocol":"..."}` (or `{"Email":"..."}`) is merged under
+> the query string, which stays authoritative. The mobilesync response already
+> advertises `https://<GATEWAY_HOST>/Microsoft-Server-ActiveSync` (now pinned
+> by a wire test). Covered by
+> `protocol_path_rewrite_rewrites_known_variants_only`,
+> `ews_and_mapi_paths_tolerate_case_and_trailing_slash`, and
+> `autodiscover_paths_tolerate_case_trailing_slash_and_post_json`.
+
 **Where**
 * `src/main.rs:898`–`970` — routes are registered only in the exact case and
   without trailing slashes: `/Microsoft-Server-ActiveSync`,
@@ -1046,6 +1064,16 @@ clear "backend upload limit" status, never an edge HTML error).
 ## Tier C (P2) — medium; correctness/robustness gaps that surface in daily use
 
 ## 19. MAPI endpoint paths lack IIS trailing-slash tolerance
+
+> **Status (delivered).** `/mapi/emsmdb/` and `/mapi/nspi/` are registered
+> alongside the canonical no-slash routes (both dispatch with the canonical
+> endpoint label, so the RPC-family guard is unaffected), and the pre-routing
+> `normalize_protocol_path` middleware also folds any casing or trailing-slash
+> variant onto the canonical path. The advertised `<ExternalUrl>`/`<InternalUrl>`
+> keep the no-slash form. Pinned by
+> `ews_and_mapi_paths_tolerate_case_and_trailing_slash` (both spellings answer
+> 401 without credentials, never 404) and
+> `protocol_path_rewrite_rewrites_known_variants_only`.
 
 **Where** — `src/autodiscover.rs:779` advertises
 `<ExternalUrl>https://<host>/mapi/emsmdb?MailboxId=<email></ExternalUrl>` (no

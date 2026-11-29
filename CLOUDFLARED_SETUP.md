@@ -161,7 +161,10 @@ Autodiscover renders every service URL from the single `GATEWAY_HOST`
 EWS, MAPI, OAB and ECP endpoints all live on **Hostname A**
 (`GATEWAY_HOST`; `calendar.example.com` in the examples is a placeholder
 for `calendar.` + your real domain) - no additional tunnel route is needed
-for any of them. The two existing Zero-Trust routes
+for any of them. The tunnel forwards the full request path unchanged, so
+path shape (casing, trailing slash) is normalised inside the gateway's axum
+router — there is no per-path tunnel rule to add (AUDIT.md §17/§19/§20). The
+two existing Zero-Trust routes
 (`calendar.example.com` and `autodiscover.example.com` to port 8134;
 placeholders for `calendar.` + your real domain and `autodiscover.` +
 your real domain) are therefore sufficient **provided the client is

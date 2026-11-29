@@ -22,6 +22,7 @@ use exchange_gateway::{
 use prometheus::{Encoder, TextEncoder};
 use tokio::net::TcpListener;
 use tokio::signal;
+use tower::Layer;
 use tower_http::{
     compression::CompressionLayer, limit::RequestBodyLimitLayer,
     sensitive_headers::SetSensitiveRequestHeadersLayer, set_header::SetResponseHeaderLayer,
@@ -155,9 +156,101 @@ impl<B> tower_http::trace::MakeSpan<B> for RedactedRequestSpan {
     }
 }
 
+/// If `path` is a non-canonical spelling (different casing or a trailing slash)
+/// of a known protocol endpoint, return the canonical path to rewrite it to.
+/// Returns `None` when the path is already canonical or is not a protocol
+/// endpoint, so the middleware never rewrites (or allocates) on the hot path.
+///
+/// IIS — the real Exchange front end — matches these paths case-insensitively
+/// and tolerates a trailing slash, and the target clients/proxies probe
+/// several spellings (AUDIT.md §17/§19/§20). Only the exact protocol literals
+/// are rewritten; `/OAB/{guid}/{file}` and EWS sub-resources such as
+/// `/EWS/Services.wsdl` are case-sensitive by contract and pass through
+/// untouched. The V2-JSON email tail is preserved verbatim (only the fixed
+/// prefix is canonicalised).
+fn protocol_path_rewrite(path: &str) -> Option<String> {
+    let trimmed = path.trim_end_matches('/');
+    const EXACT: &[&str] = &[
+        "/Microsoft-Server-ActiveSync",
+        "/EWS/Exchange.asmx",
+        "/mapi/emsmdb",
+        "/mapi/nspi",
+        "/autodiscover/autodiscover.xml",
+        "/autodiscover/autodiscover.svc",
+        "/autodiscover/autodiscover.json",
+    ];
+    for canonical in EXACT {
+        if trimmed == *canonical {
+            // Already canonical: rewrite only to strip a trailing slash.
+            return (trimmed.len() != path.len()).then(|| (*canonical).to_string());
+        }
+        if trimmed.eq_ignore_ascii_case(canonical) {
+            return Some((*canonical).to_string());
+        }
+    }
+    const V2_PREFIX: &str = "/autodiscover/autodiscover.json/v1.0/";
+    if let Some(head) = trimmed.get(..V2_PREFIX.len())
+        && head.eq_ignore_ascii_case(V2_PREFIX)
+    {
+        let email = &trimmed[V2_PREFIX.len()..];
+        if email.is_empty() {
+            return None;
+        }
+        if head == V2_PREFIX && trimmed.len() == path.len() {
+            return None; // canonical prefix, no trailing slash: nothing to do
+        }
+        return Some(format!("{V2_PREFIX}{email}"));
+    }
+    None
+}
+
+/// Pre-routing middleware that applies [`protocol_path_rewrite`] so every
+/// registered protocol route sees the canonical spelling. Wrapping the router
+/// (not a per-route layer) is required: axum matches the path before route
+/// layers run, so a rewrite has to happen before dispatch.
+async fn normalize_protocol_path(mut request: Request, next: Next) -> Response {
+    if let Some(canonical) = protocol_path_rewrite(request.uri().path()) {
+        let path_and_query = match request.uri().query() {
+            Some(query) => format!("{canonical}?{query}"),
+            None => canonical,
+        };
+        if let Ok(pq) = path_and_query.parse::<http::uri::PathAndQuery>() {
+            let mut parts = request.uri().clone().into_parts();
+            parts.path_and_query = Some(pq);
+            if let Ok(uri) = Uri::from_parts(parts) {
+                *request.uri_mut() = uri;
+            }
+        }
+    }
+    next.run(request).await
+}
+
+/// Serve `router` with [`normalize_protocol_path`] applied ahead of routing.
+/// Shared by the production listener and the HTTP test harnesses so the wire
+/// tests exercise the same path handling clients hit.
+async fn serve_normalized<F>(
+    listener: TcpListener,
+    router: Router,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let service = middleware::from_fn(normalize_protocol_path).layer(router);
+    axum::serve(
+        listener,
+        axum::ServiceExt::<Request>::into_make_service(service),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
+}
+
 /// AUDIT.md §20 — IIS matches the EAS path case-insensitively and tolerates a
 /// trailing slash. Canonical spellings are registered as routes; every other
-/// casing lands here and is dispatched to the same handler.
+/// casing lands here and is dispatched to the same handler. This fallback is a
+/// safety net for a router served without [`normalize_protocol_path`] (e.g. a
+/// unit test that mounts `build_router` directly); the production listener
+/// normalises the path before dispatch.
 async fn eas_path_fallback(State(state): State<Arc<AppState>>, request: Request) -> Response {
     if !request
         .uri()
@@ -431,27 +524,59 @@ async fn autodiscover_soap(State(state): State<Arc<AppState>>, body: String) -> 
     build_response(status, &hdrs, body_out)
 }
 
+/// Autodiscover V2 JSON request body. AutoDetect clients that POST the V2
+/// request send `{"Emails":["user@example.com"],"Protocol":"ActiveSync"}`; an
+/// `Email` string is also accepted.
+#[derive(Debug, serde::Deserialize)]
+struct AutodiscoverJsonBody {
+    #[serde(rename = "Protocol", alias = "protocol")]
+    protocol: Option<String>,
+    #[serde(rename = "Emails", alias = "emails")]
+    emails: Option<Vec<String>>,
+    #[serde(rename = "Email", alias = "email")]
+    email: Option<String>,
+}
+
+/// Merge the V2 JSON query parameters with a POST body (if any). The query
+/// string is authoritative; the body only fills the gaps.
+fn autodiscover_json_inputs(
+    params: &autodiscover::AutodiscoverJsonParams,
+    body: &[u8],
+) -> (Option<String>, Option<String>) {
+    let mut protocol = params.protocol.clone();
+    let mut email = params.email.clone();
+    if !body.is_empty()
+        && let Ok(parsed) = serde_json::from_slice::<AutodiscoverJsonBody>(body)
+    {
+        protocol = protocol.or(parsed.protocol);
+        email = email
+            .or(parsed.email)
+            .or_else(|| parsed.emails.and_then(|emails| emails.into_iter().next()));
+    }
+    (protocol, email)
+}
+
 async fn autodiscover_json(
     State(state): State<Arc<AppState>>,
+    method: axum::http::Method,
     Query(params): Query<autodiscover::AutodiscoverJsonParams>,
+    body: axum::body::Bytes,
 ) -> Response {
     let start = std::time::Instant::now();
     let host = &state.cfg.gateway_host;
+    let (protocol, email) = autodiscover_json_inputs(&params, &body);
 
     debug!(
         target: "http",
-        method = "GET",
+        method = %method,
         path = "/autodiscover/autodiscover.json",
-        protocol = ?params.protocol,
-        email = ?params.email.as_deref().map(util::redact_email),
+        protocol = ?protocol,
+        email = ?email.as_deref().map(util::redact_email),
         "Autodiscover JSON request received"
     );
 
-    let (status, hdrs, body_out) = autodiscover::handle_autodiscover_json(
-        host,
-        params.protocol.as_deref(),
-        params.email.as_deref(),
-    );
+    let (status, hdrs, body_out) =
+        autodiscover::handle_autodiscover_json(host, protocol.as_deref(), email.as_deref());
 
     let elapsed_ms = start.elapsed().as_millis();
     let success = status.is_success();
@@ -459,22 +584,22 @@ async fn autodiscover_json(
     if success {
         info!(
             target: "http",
-            method = "GET",
+            method = %method,
             path = "/autodiscover/autodiscover.json",
             status = status.as_u16(),
             elapsed_ms = elapsed_ms,
             response_len = body_out.len(),
-            protocol = ?params.protocol,
+            protocol = ?protocol,
             "Autodiscover JSON completed"
         );
     } else {
         warn!(
             target: "http",
-            method = "GET",
+            method = %method,
             path = "/autodiscover/autodiscover.json",
             status = status.as_u16(),
             elapsed_ms = elapsed_ms,
-            protocol = ?params.protocol,
+            protocol = ?protocol,
             "Autodiscover JSON failed"
         );
     }
@@ -490,26 +615,26 @@ async fn autodiscover_json(
 /// query parameters, then delegates to the standard JSON handler.
 async fn autodiscover_json_v1(
     State(state): State<Arc<AppState>>,
+    method: axum::http::Method,
     Path(email): Path<String>,
     Query(params): Query<autodiscover::AutodiscoverJsonParams>,
+    body: axum::body::Bytes,
 ) -> Response {
     let start = std::time::Instant::now();
     let host = &state.cfg.gateway_host;
+    let (protocol, _) = autodiscover_json_inputs(&params, &body);
 
     debug!(
         target: "http",
-        method = "GET",
+        method = %method,
         path = "/autodiscover/autodiscover.json/v1.0/{email}",
-        protocol = ?params.protocol,
+        protocol = ?protocol,
         email = %util::redact_email(&email),
         "Autodiscover JSON V2 path request received"
     );
 
-    let (status, hdrs, body_out) = autodiscover::handle_autodiscover_json(
-        host,
-        params.protocol.as_deref(),
-        Some(email.as_str()),
-    );
+    let (status, hdrs, body_out) =
+        autodiscover::handle_autodiscover_json(host, protocol.as_deref(), Some(email.as_str()));
 
     let elapsed_ms = start.elapsed().as_millis();
     let success = status.is_success();
@@ -517,22 +642,22 @@ async fn autodiscover_json_v1(
     if success {
         info!(
             target: "http",
-            method = "GET",
+            method = %method,
             path = "/autodiscover/autodiscover.json/v1.0/{email}",
             status = status.as_u16(),
             elapsed_ms = elapsed_ms,
             response_len = body_out.len(),
-            protocol = ?params.protocol,
+            protocol = ?protocol,
             "Autodiscover JSON V2 path completed"
         );
     } else {
         warn!(
             target: "http",
-            method = "GET",
+            method = %method,
             path = "/autodiscover/autodiscover.json/v1.0/{email}",
             status = status.as_u16(),
             elapsed_ms = elapsed_ms,
-            protocol = ?params.protocol,
+            protocol = ?protocol,
             "Autodiscover JSON V2 path failed"
         );
     }
@@ -1179,6 +1304,12 @@ fn build_router(app_state: Arc<AppState>) -> Router {
             "/EWS/Exchange.asmx",
             post(ews::handle).layer(RequestBodyLimitLayer::new(max_body_bytes)),
         )
+        // AUDIT.md §17: IIS tolerates a trailing slash on the EWS virtual
+        // directory; other casings are normalised ahead of routing.
+        .route(
+            "/EWS/Exchange.asmx/",
+            post(ews::handle).layer(RequestBodyLimitLayer::new(max_body_bytes)),
+        )
         .route(
             "/EWS/{*path}",
             post(ews::handle).layer(RequestBodyLimitLayer::new(max_body_bytes)),
@@ -1202,8 +1333,23 @@ fn build_router(app_state: Arc<AppState>) -> Router {
             post(|st, h, b| mapi_http_path("/mapi/emsmdb", st, h, b))
                 .layer(RequestBodyLimitLayer::new(max_mapi_body_bytes)),
         )
+        // AUDIT.md §17/§19: [MS-OXCMAPIHTTP] §2.2.1.1 prints the example URL
+        // with a trailing slash; register both spellings so a client (or a
+        // proxy) that appends `/` does not get a 404 and abandon MAPI/HTTP.
+        // The endpoint label stays canonical so the RPC-family guard is
+        // unaffected. The advertised form keeps no slash.
+        .route(
+            "/mapi/emsmdb/",
+            post(|st, h, b| mapi_http_path("/mapi/emsmdb", st, h, b))
+                .layer(RequestBodyLimitLayer::new(max_mapi_body_bytes)),
+        )
         .route(
             "/mapi/nspi",
+            post(|st, h, b| mapi_http_path("/mapi/nspi", st, h, b))
+                .layer(RequestBodyLimitLayer::new(max_mapi_body_bytes)),
+        )
+        .route(
+            "/mapi/nspi/",
             post(|st, h, b| mapi_http_path("/mapi/nspi", st, h, b))
                 .layer(RequestBodyLimitLayer::new(max_mapi_body_bytes)),
         )
@@ -1223,15 +1369,24 @@ fn build_router(app_state: Arc<AppState>) -> Router {
             "/Autodiscover/Autodiscover.svc",
             post(autodiscover_soap).layer(RequestBodyLimitLayer::new(max_body_bytes)),
         )
-        .route("/autodiscover/autodiscover.json", get(autodiscover_json))
-        .route("/Autodiscover/autodiscover.json", get(autodiscover_json))
+        // AUDIT.md §17: the V2 JSON endpoint is probed with GET *and* POST
+        // (some AutoDetect clients POST the JSON request); both methods reach
+        // the same handler, which reads Protocol/Email from the query or body.
+        .route(
+            "/autodiscover/autodiscover.json",
+            get(autodiscover_json).post(autodiscover_json),
+        )
+        .route(
+            "/Autodiscover/autodiscover.json",
+            get(autodiscover_json).post(autodiscover_json),
+        )
         .route(
             "/autodiscover/autodiscover.json/v1.0/{email}",
-            get(autodiscover_json_v1),
+            get(autodiscover_json_v1).post(autodiscover_json_v1),
         )
         .route(
             "/Autodiscover/autodiscover.json/v1.0/{email}",
-            get(autodiscover_json_v1),
+            get(autodiscover_json_v1).post(autodiscover_json_v1),
         )
         // Offline Address Book (MS-OXOAB / MS-OXWOAB) download endpoint.
         // Serves the OAB virtual directory advertised by Autodiscover under
@@ -1334,9 +1489,10 @@ async fn serve_plain(addr: SocketAddr, app: Router) -> anyhow::Result<()> {
     };
     let bound = listener.local_addr().unwrap_or(addr);
     tracing::info!("Listening on {} (HTTP)", bound);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    // AUDIT.md §17/§19/§20: normalise known protocol paths to their canonical
+    // spelling before routing so a trailing slash or a different casing never
+    // 404s the client.
+    serve_normalized(listener, app, shutdown_signal()).await?;
     Ok(())
 }
 
@@ -2253,6 +2409,72 @@ mod tests {
         assert_eq!(map.get("DeviceId").map(String::as_str), Some("A+b C"));
         assert!(map.contains_key("Empty"));
         assert!(query_map("").is_empty());
+    }
+
+    /// AUDIT.md §17/§19/§20: the pre-routing normaliser rewrites only
+    /// non-canonical spellings of the known protocol literals (case-insensitive,
+    /// trailing-slash tolerant). Already-canonical paths and case-sensitive
+    /// resources return `None` so the middleware is a no-op (and allocation-free)
+    /// on the hot path.
+    #[test]
+    fn protocol_path_rewrite_rewrites_known_variants_only() {
+        for (input, expected) in [
+            (
+                "/microsoft-server-activesync/",
+                "/Microsoft-Server-ActiveSync",
+            ),
+            (
+                "/Microsoft-Server-ActiveSync/",
+                "/Microsoft-Server-ActiveSync",
+            ),
+            ("/ews/exchange.asmx/", "/EWS/Exchange.asmx"),
+            ("/EWS/exchange.asmx", "/EWS/Exchange.asmx"),
+            ("/MAPI/EMSMDB/", "/mapi/emsmdb"),
+            ("/mapi/nspi/", "/mapi/nspi"),
+            (
+                "/Autodiscover/Autodiscover.xml/",
+                "/autodiscover/autodiscover.xml",
+            ),
+            (
+                "/AUTODISCOVER/AUTODISCOVER.JSON",
+                "/autodiscover/autodiscover.json",
+            ),
+            (
+                "/AUTODISCOVER/AUTODISCOVER.JSON/V1.0/User@Example.com",
+                "/autodiscover/autodiscover.json/v1.0/User@Example.com",
+            ),
+            (
+                "/autodiscover/autodiscover.json/v1.0/User@Example.com/",
+                "/autodiscover/autodiscover.json/v1.0/User@Example.com",
+            ),
+        ] {
+            assert_eq!(
+                protocol_path_rewrite(input).as_deref(),
+                Some(expected),
+                "{input}"
+            );
+        }
+        // Canonical spellings (no rewrite needed), `/OAB/{guid}/{file}`, EWS
+        // sub-resources (case-sensitive by contract), unrelated paths and an
+        // empty v1.0 tail all stay unchanged.
+        for unchanged in [
+            "/Microsoft-Server-ActiveSync",
+            "/EWS/Exchange.asmx",
+            "/mapi/emsmdb",
+            "/mapi/nspi",
+            "/autodiscover/autodiscover.xml",
+            "/autodiscover/autodiscover.svc",
+            "/autodiscover/autodiscover.json",
+            "/autodiscover/autodiscover.json/v1.0/User@Example.com",
+            "/OAB/abc/def.lzx",
+            "/EWS/Services.wsdl",
+            "/health/live",
+            "/ecp/",
+            "/autodiscover/autodiscover.json/v1.0/",
+            "/",
+        ] {
+            assert_eq!(protocol_path_rewrite(unchanged), None, "{unchanged}");
+        }
     }
 
     #[test]

@@ -32,6 +32,7 @@ percent-encoding = "^2.3.2"
 base64 = "^0.23.1"
 url = "^2.5.8"
 tower-http = { version = "^0.7.1", features = ["trace", "cors", "limit", "timeout", "request-id", "sensitive-headers", "decompression-full", "compression-full", "set-header", "metrics"] }
+tower = { version = "^0.5.3", default-features = false }
 parking_lot = { version = "^0.13.0", features = ["send_guard"] }
 futures-util = "^0.3.34"
 headers = "^0.4.2"
