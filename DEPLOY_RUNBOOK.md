@@ -76,7 +76,12 @@ against.
 | Name | Type | Content |
 |---|---|---|
 | `calendar` | CNAME | `<tunnel-uuid>.cfargotunnel.com` (proxied) |
-| `autodiscover` | CNAME | `<tunnel-uuid>.cfargotunnel.com` (proxied) |
+| `autodiscover` | CNAME or A/AAAA | `<tunnel-uuid>.cfargotunnel.com` (proxied) |
+
+Both records must be **Proxied**. A tunnel only routes hostnames that exist
+in DNS; `autodiscover` in particular needs the record even though the
+dashboard public hostname is configured — otherwise the Android wizard's
+first probe resolves nowhere.
 
 > **Do not create a record or tunnel route for the bare root domain**
 > (`example.com` = your real root domain). It already has A/AAAA records
@@ -92,13 +97,21 @@ optional.
 
 ---
 
-## 2. cloudflared ingress
+## 2. cloudflared ingress (dashboard-managed)
 
-Render `cloudflared/config.yml` with the tunnel UUID and both hostnames
-(there is no `.env` — read `GATEWAY_HOST` and `GATEWAY_MAIL_DOMAIN` from
-`docker-compose.yml`). Both hostnames forward to
-`http://localhost:8134`. Verify the rendered file has **no** leftover
-`example.com` placeholders before starting the tunnel.
+The tunnel is configured in the Cloudflare Zero Trust dashboard and the
+connector runs with its **token** (`cloudflared tunnel run --token …`).
+Under **Networks → Tunnels → your tunnel → Public Hostname**, exactly two
+entries point at `http://localhost:8134`:
+
+| Public hostname | Service |
+|---|---|
+| `calendar.<your domain>` (`GATEWAY_HOST`) | `http://localhost:8134` |
+| `autodiscover.<your domain>` | `http://localhost:8134` |
+
+`cloudflared/config.yml` in this repository is an **optional reference for a
+locally-managed tunnel** and is ignored by a token-managed connector — do
+not render or deploy it for this use case. No root-domain route is created.
 
 ---
 

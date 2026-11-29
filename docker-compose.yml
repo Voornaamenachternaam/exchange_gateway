@@ -110,9 +110,39 @@ services:
       # --- Storage --------------------------------------------------------
       - GATEWAY_DATABASE_PATH=/var/lib/exchange-gateway/gateway.db
       # 25 MiB (AUDIT4 item 30): Outlook's 25 MB send cap. The code cap is
-      # 50 MiB; 25 MiB attachments yield ~35 MiB of base64 MIMEData inside
-      # SendMail. Raise to 50 MiB if the operator needs to send larger.
+      # 50 MiB. This is the SINGLE source of truth: every request-body
+      # ceiling is derived from it (25 MiB * 4/3 base64 + 1 MiB envelope
+      # ≈ 34.3 MiB), so a 25 MiB attachment SendMail is admitted end-to-end.
+      # Raise to 50 MiB only if your Stalwart maxSizeUpload also allows it;
+      # a rejected oversize send is reported as a typed backend error, never
+      # a silent truncation.
       - GATEWAY_MAX_ATTACHMENT_BYTES=26214400
+
+      # --- Request body handling (AUDIT.MD §13) --------------------------
+      # Body reads are bounded per command, not by one global gate:
+      # control commands (Sync, GetItemEstimate, FolderSync, EWS Find/
+      # Get/Update) get 60 s; MIME-carrying commands (EAS SendMail/
+      # SmartReply/SmartForward, EWS CreateItem/SendItem/UpdateItem, MAPI
+      # Execute) get 300 s so a slow upload on a home/mobile link is not cut
+      # before the body arrives. Raise the large budget on very slow links.
+      - GATEWAY_BODY_TIMEOUT_SECS=60
+      - GATEWAY_BODY_TIMEOUT_LARGE_SECS=300
+
+      # --- Reverse-proxy trust (AUDIT.MD §15) ----------------------------
+      # The public surface is TLS-terminated by Cloudflare; the gateway
+      # trusts the scheme in this header. Set REQUIRE to 0 only when clients
+      # reach the container directly over plain HTTP (never in this
+      # deployment). TRUSTED_PROXY_HEADER may be changed if another proxy
+      # sets a different header.
+      - GATEWAY_REQUIRE_HTTPS_HEADER=1
+      - GATEWAY_TRUSTED_PROXY_HEADER=X-Forwarded-Proto
+
+      # --- Log hygiene (AUDIT.MD §24) -------------------------------------
+      # EAS puts the mailbox address (`User=`) and device id in the query
+      # string. With this on (default) request spans log the PATH only, so
+      # no mailbox address reaches INFO/DEBUG logs. Set to 0 only for
+      # short-lived protocol debugging.
+      - GATEWAY_LOG_REDACT_QUERY=1
 
       # --- EAS Ping vs. Cloudflare edge timeout (audit P0) ----------------
       # Cloudflare cuts an unanswered request at the 125s Proxy Read Timeout
@@ -141,12 +171,12 @@ services:
       - GATEWAY_AUTH_BACKEND_FAILURE_THRESHOLD=5
       - GATEWAY_AUTH_BACKEND_MAX_BACKOFF_SECS=60
 
-      # --- Mail plumbing (SMTP/IMAP on Stalwart) --------------------------
-      # *_HOST/*_PORT are the backend the gateway talks to over the bridge
-      # network; keep them on the Docker service name. The SMTP/IMAP
-      # connection host stays `stalwart` (the bridge service name), while
-      # the advertised host (`GATEWAY_MAIL_HOST` + the Autodiscover
-      # IMAP/SMTP <Protocol> blocks) is the public MX hostname. Setting
+      # --- Mail plumbing (SMTP submission on Stalwart) -------------------
+      # SMTP_HOST/PORT are the backend the gateway talks to over the bridge
+      # network; keep them on the Docker service name. The SMTP submission
+      # host stays `stalwart` (the bridge service name), while the
+      # advertised host (`GATEWAY_MAIL_HOST` + the Autodiscover IMAP/SMTP
+      # <Protocol> blocks) is the public MX hostname. Setting
       # GATEWAY_SMTP_HOST to the public MX name would break the bridge
       # connection (hairpin NAT); do not do that.
       - GATEWAY_SMTP_HOST=stalwart
@@ -159,8 +189,6 @@ services:
       # PLACEHOLDER: `mail.example.com` = your real MX host (same value as
       # GATEWAY_MAIL_HOST).
       - GATEWAY_SMTP_TLS_SERVER_NAME=mail.example.com
-      - GATEWAY_IMAP_HOST=stalwart
-      - GATEWAY_IMAP_PORT=993
       # GATEWAY_MAIL_HOST is ADVERTISED to clients inside Autodiscover's
       # IMAP/SMTP <Protocol> blocks. It must be a PUBLICLY RESOLVABLE name
       # (the MX host), NOT the internal container name — otherwise an
@@ -219,6 +247,10 @@ services:
       # only consulted when MAPI is enabled.
       # - GATEWAY_MAPI_CONTENTS_PAGE_SIZE=256
       # - GATEWAY_MAPI_MAX_CONTENTS_ROWS=100000
+      # MAPI/HTTP request-body ceiling (90 MiB default). Do NOT raise above
+      # 94371840: Cloudflare rejects request bodies above 100 MB before they
+      # reach the gateway. Startup validation fails closed above the cap.
+      # - GATEWAY_MAPI_MAX_BODY_BYTES=94371840
       # AUDIT §6: NotificationWait long-poll is streamed as a chunked
       # PROCESSING/PENDING/DONE response so it can exceed the Cloudflare
       # 100 s edge timeout. Both knobs have spec-sane defaults; lower the

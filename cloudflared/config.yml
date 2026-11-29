@@ -1,16 +1,17 @@
 # cloudflared Tunnel Ingress Configuration
 #
-# This file configures Cloudflare Tunnel ingress rules for the Exchange Gateway.
-# cloudflared runs natively on Ubuntu Server 24.04 LTS (not in a container).
+# OPTIONAL REFERENCE — this file is IGNORED by a token-managed tunnel.
 #
-# Deploy this file to: ~/.cloudflared/config.yml or /etc/cloudflared/config.yml
-#
-# Usage:
-#   cloudflared tunnel run --config ~/.cloudflared/config.yml <tunnel-name>
-#   cloudflared tunnel run --config /etc/cloudflared/config.yml <tunnel-name>
-#
-# Or use the token approach (recommended for systemd service):
+# The target deployment uses a DASHBOARD-MANAGED tunnel: public hostnames are
+# configured under Zero Trust -> Networks -> Tunnels -> Public Hostname, and
+# the connector runs as:
 #   cloudflared tunnel run --token <YOUR_TUNNEL_TOKEN>
+# In that mode cloudflared reads NOTHING from this file.
+#
+# This template documents the required ingress shape for a LOCALLY-managed
+# tunnel only (cloudflared run with --config). Deploy it to
+# ~/.cloudflared/config.yml or /etc/cloudflared/config.yml, and run:
+#   cloudflared tunnel run --config ~/.cloudflared/config.yml <tunnel-name>
 #
 # For more information, see: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/configure-tunnels/
 #

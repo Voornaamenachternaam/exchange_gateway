@@ -22,10 +22,12 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 /// Maximum number of bytes we accept in a single MAPI/HTTP request body.
 ///
 /// MAPI/HTTP `Execute` requests can carry large FXICS streams, but they are
-/// paginated by the client. 128 MiB is the upper bound an Outlook client is
-/// permitted to post in practice; exceeding it is treated as code 9 (Too
-/// Large) per MS-OXCMAPIHTTP §2.2.3.3.3.
-pub const MAX_MAPI_BODY_BYTES: usize = 128 * 1024 * 1024;
+/// paginated by the client. Cloudflare rejects request bodies above 100 MB,
+/// so the gateway's ceiling stays below that at 90 MiB (AUDIT.md §18);
+/// exceeding it is treated as code 9 (Too Large) per MS-OXCMAPIHTTP
+/// §2.2.3.3.3. Deployments override the effective value with
+/// `GATEWAY_MAPI_MAX_BODY_BYTES`.
+pub const MAX_MAPI_BODY_BYTES: usize = 90 * 1024 * 1024;
 
 /// The MIME media type identifying a MAPI/HTTP request/response body.
 pub const MAPI_HTTP_CONTENT_TYPE: &str = "application/mapi-http";
@@ -342,10 +344,21 @@ pub fn parse_request(
     body: Vec<u8>,
     endpoint_enabled: bool,
 ) -> Result<MapiRequest, HeaderError> {
+    parse_request_with_limit(headers, body, endpoint_enabled, MAX_MAPI_BODY_BYTES)
+}
+
+/// [`parse_request`] with the deployment's effective body ceiling
+/// (`GATEWAY_MAPI_MAX_BODY_BYTES`, validated ≤ 90 MiB at startup).
+pub fn parse_request_with_limit(
+    headers: &HeaderMap,
+    body: Vec<u8>,
+    endpoint_enabled: bool,
+    max_body_bytes: usize,
+) -> Result<MapiRequest, HeaderError> {
     if !endpoint_enabled {
         return Err(HeaderError::Disabled);
     }
-    if body.len() > MAX_MAPI_BODY_BYTES {
+    if body.len() > max_body_bytes {
         return Err(HeaderError::TooLarge);
     }
 
@@ -802,6 +815,18 @@ mod tests {
         let h = headers_with("application/mapi-http", "Connect", "{GUID}:1");
         let big = vec![0u8; MAX_MAPI_BODY_BYTES + 1];
         let err = parse_request(&h, big, true).unwrap_err();
+        assert_eq!(err.to_response_code(), ResponseCode::TooLarge);
+    }
+
+    #[test]
+    fn parse_request_with_limit_honours_the_deployment_ceiling() {
+        let h = headers_with("application/mapi-http", "Connect", "{GUID}:1");
+        // A body that fits the configured ceiling is not rejected for size
+        // (it may parse, or fail later on framing — never `TooLarge`).
+        if let Err(err) = parse_request_with_limit(&h, vec![0u8; 32], true, 32) {
+            assert_ne!(err.to_response_code(), ResponseCode::TooLarge);
+        }
+        let err = parse_request_with_limit(&h, vec![0u8; 32], true, 31).unwrap_err();
         assert_eq!(err.to_response_code(), ResponseCode::TooLarge);
     }
 

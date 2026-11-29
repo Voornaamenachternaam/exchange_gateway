@@ -782,6 +782,20 @@ only use SRV.
 
 ## 13. 60 s request-body timeout vs 25 MiB SendMail uploads from mobile
 
+> **Status (delivered).** Body reads are bounded per command by a total
+> deadline, not one global 60 s gate: `GATEWAY_BODY_TIMEOUT_SECS` (default
+> 60) for control commands and `GATEWAY_BODY_TIMEOUT_LARGE_SECS` (default
+> 300) for the MIME-carrying routes. `main.rs::wants_large_body_budget`
+> selects the budget from the EAS `Cmd` query parameter (SendMail,
+> SmartReply, SmartForward), the EWS `SOAPAction` (CreateItem, SendItem,
+> UpdateItem; a missing action is conservative = large), or the `/mapi/`
+> prefix. The wrapper is tower-http's `DeadlineBody`: one wall-clock timer
+> starts when the request enters the middleware, so a slow-but-steady
+> upload cannot extend the window by trickling bytes (the resetting
+> `TimeoutBody` would). Both knobs are documented in `docker-compose.yml`
+> and the env reference. The 1 MiB non-MIME command ceiling is unchanged
+> (§18).
+
 **Where**
 * `src/main.rs:38`–`39`, `:989`–`:991` — `RequestBodyTimeoutLayer(60 s)` applies to every
   route, including EAS `SendMail`/`SmartReply`/`SmartForward` (40 MiB ceiling,
@@ -811,6 +825,19 @@ Throttle a client to 2 Mbit/s and send a 20 MiB attachment: it completes.
 ---
 
 ## 14. OOF fidelity: `BodyType` always 1, no HTML, `OofState=2` scheduling unverified
+
+> **Status (delivered).** `OofSettings` now carries `internal_body_type` and
+> `external_body_type` ([MS-ASCMD] §2.2.3.123), parsed per `OofMessage` and
+> rendered per audience in the EAS `Settings` Get response; unknown values
+> degrade to 1 (text). The JMAP `VacationResponse` path stores an HTML reply
+> in `htmlBody` AND a tag-stripped `textBody` fallback (RFC 8621 §8) and
+> reads `htmlBody` back as `BodyType` 2, so Outlook renders the rich reply.
+> EWS `ReplyBody` stays plain text ([MS-OXWOOF] §2.2.3.2). A scheduled
+> window continues to use `fromDate`/`toDate`, so `OofState=2` is
+> represented by the backend itself rather than a Sieve `currentdate`
+> wrapper. Single-body backend limit: Stalwart has one text/HTML pair, so
+> per-audience *different* reply texts cannot be stored; both audiences
+> return the same representation.
 
 **Where**
 * `src/eas.rs:3408`, `:3449`–`3453` — every `OofMessage` is rendered with
@@ -849,6 +876,13 @@ with the HTML part; schedule a window → replies start/stop at the boundaries.
 
 ## 15. `X-Forwarded-Proto` is a hard 400 gate with no override
 
+> **Status (delivered).** The scheme gate is configurable:
+> `GATEWAY_REQUIRE_HTTPS_HEADER` (default `1`, the secure shipped posture)
+> and `GATEWAY_TRUSTED_PROXY_HEADER` (default `X-Forwarded-Proto`).
+> `Config::forwarded_https_ok` is the single arbiter; startup validation
+> rejects an empty header name while enforcement is on. Both knobs are in
+> the compose and env reference.
+
 **Where**
 * `src/eas.rs:10463` — `if !forwarded_https_enforced(&headers) { return
   bad_request_response(...) }`.
@@ -878,6 +912,16 @@ with 1 it is rejected exactly as today.
 ---
 
 ## 16. `IncludeMimeContent` ignored (MS-OXWSMSG) — breaks "forward as attachment" and save-as
+
+> **Status (delivered).** `GetItem` and `FindItem/FindItemResponse` accept
+> the `IncludeMimeContent` ItemShape child (xs:boolean `true`/`1`) and fetch
+> the raw RFC 5322 source from `Email/get` `blobId` via the existing
+> `JmapClient::download_blob_range`; it is emitted as a base64
+> `<t:MimeContent>` as the FIRST child of MessageType ([MS-OXWSMSG]
+> §2.2.4.1 ordering). A partial read or backend failure answers
+> `ErrorServerBusy` (503) rather than a truncated `.eml`.
+> `SyncFolderItems` deliberately ignores the element: [MS-OXWSCDATA] note
+> 53 says Exchange 2013+ ignores it for that operation.
 
 **Where**
 * `src/ews.rs:239`–`245` — "`IncludeMimeContent` is allowed but will be
@@ -951,6 +995,18 @@ absent.
 
 ## 18. Attachment/body limits are incoherent across gateway, compose and Stalwart
 
+> **Status (delivered).** One knob drives every request ceiling:
+> `GATEWAY_MAX_ATTACHMENT_BYTES` → `Config::finalize` computes
+> `max_body_bytes = ceil(attachment * 4 / 3) + 1 MiB`
+> (`derived_max_body_bytes`) and `max_mime_data_bytes = max_body_bytes`. The
+> compose value 25 MiB therefore admits a fully base64-inflated 25 MiB
+> attachment (~34.3 MiB body) instead of silently contradicting the code.
+> The MAPI ceiling is `GATEWAY_MAPI_MAX_BODY_BYTES` (default 90 MiB) and is
+> validated against `MAX_MAPI_BODY_BYTES_CEILING` (90 MiB), below
+> Cloudflare's 100 MB request limit. Startup logs the effective ceilings and
+> compares `max_attachment_bytes` with the backend's declared
+> `maxSizeUpload` when the admin session warms, WARNing on a mismatch.
+
 **Where**
 * `src/eas.rs:52` `MAX_BODY_SIZE` = 1 MiB (non-MIME commands),
   `:58` `MAX_MIMEDATA_BODY_SIZE` = 40 MiB; `src/main.rs:38`
@@ -1011,6 +1067,14 @@ matches what the gateway serves).
 
 ## 20. EAS path case and trailing-slash parity
 
+> **Status (delivered).** `eas_path_fallback` (registered before
+> `.with_state`, so the handler can extract `State<Arc<AppState>>`) matches
+> the path `/microsoft-server-activesync` case-insensitively after trimming
+> trailing slashes, decodes its query like the canonical routes and reuses
+> the same EAS handler; `/OAB/{guid}/{file}` and every other resource keep
+> their exact paths. Covered by a wire test over mixed case and trailing-slash
+> spellings plus a 404 control case.
+
 **Where** — `src/main.rs:906` — only `/Microsoft-Server-ActiveSync`.
 
 **Evidence** — IIS paths are case-insensitive; some clients/proxies normalise
@@ -1026,6 +1090,13 @@ against a fixed allow-list, then rewriting to the canonical form).
 ---
 
 ## 21. `GATEWAY_IMAP_HOST` / `GATEWAY_IMAP_PORT` are dead configuration
+
+> **Status (delivered).** Both variables were phantom: `Config` has no IMAP
+> fields, no code reads them, and no IMAP client exists (mail is JMAP +
+> SMTP submission). They are removed from `docker-compose.yml`,
+> `CLOUDFLARED_SETUP.md`; `.dockerignore` no longer
+> re-includes a `.env.example` (the repository ships no env file: the
+> compose-inline variables are the only configuration surface).
 
 **Where** — `src/config.rs:139`–`141`, `:957`–`964` define and parse them;
 nothing else in the crate reads them (`grep imap_host` shows only config).
@@ -1045,6 +1116,14 @@ the compose has no unused variable.
 ---
 
 ## 22. Version drift across docs, compose and health endpoints
+
+> **Status (delivered).** `/health/smoke` reports the build identity in one
+> place: `status`, `version` (`CARGO_PKG_VERSION`, embedded at compile
+> time), `git` (`GATEWAY_GIT_SHA`, read from `build.rs`; Docker passes the
+> real SHA, a plain local build falls back to `git rev-parse`) and
+> `protocol` (`16.1`). It is unauthenticated and `Cache-Control: no-store`
+> so a stale build tag is never observed. `/health/live` and `/health/ready` keep their distinct
+> §20 contract, and the compose/env reference point at the same defaults.
 
 **Where** — `AGENTS.md`, `docker-compose.yml`, `README.md`,
 `DEPLOY_RUNBOOK.md` and `tests/jmap_calendar_deploy.rs` each stated a different
@@ -1067,6 +1146,17 @@ returns nothing (excluding `Cargo.lock`, which versions unrelated crates).
 ---
 
 ## 23. Tunnel docs describe local `config.yml` ingress, but the deployment uses a dashboard-managed tunnel
+
+> **Status (delivered).** The deployment model is stated as
+> dashboard-managed: public hostnames are entered in Zero Trust → Networks →
+> Tunnels → Public Hostname and the connector runs with `--token`;
+> `cloudflared/config.yml` is labelled an OPTIONAL locally-managed reference
+> that a token-managed connector ignores. `CLOUDFLARED_SETUP.md` and
+> `DEPLOY_RUNBOOK.md` no longer instruct rendering the file for this
+> deployment, still document exactly two public hostnames
+> (`<GATEWAY_HOST>` and `autodiscover.<domain>`), and require the
+> `autodiscover` DNS record to be proxied while explicitly forbidding a
+> root-domain route.
 
 **Where** — `cloudflared/config.yml` (full ingress file),
 `CLOUDFLARED_SETUP.md` ("run `cloudflared tunnel run --config …`"),
@@ -1099,6 +1189,13 @@ tunnel yields a working EAS `OPTIONS` without editing any local file.
 
 ## 24. Log hygiene: request URIs can carry mailbox addresses
 
+> **Status (delivered).** The `TraceLayer` span uses `RedactedRequestSpan`:
+> with `GATEWAY_LOG_REDACT_QUERY` (default `true`) the span logs the request
+> PATH only, so EAS `User=` / `DeviceId=` (mailbox addresses and device ids)
+> never reach INFO/DEBUG logs. Set `0` only for protocol debugging. Pinned by
+> a unit test on the span fields. No `RUST_LOG` is baked into the image
+> (which would override `GATEWAY_LOG_LEVEL`); startup logs are non-PII.
+
 **Where** — `src/main.rs:988` — `TraceLayer::new_for_http()`;
 `SetSensitiveRequestHeadersLayer([AUTHORIZATION])` (`:984`–`:986`) redacts only
 the `Authorization` header.
@@ -1121,6 +1218,14 @@ the log.
 
 
 ## 25. `/health/smoke` leaks a stale build tag
+
+> **Status (delivered).** `build.rs` embeds `GATEWAY_GIT_SHA` (Dockerfile
+> `ARG GATEWAY_GIT_SHA` → `ENV`; fallback `git rev-parse --short=12 HEAD`;
+> final fallback the literal `unknown`, never a stale hard-coded tag), and
+> `/health/smoke` returns it. The endpoint is unauthenticated by design for
+> deployment verification and is answered with `Cache-Control: no-store`;
+> it is unmetered (exact-path `is_unmetered_path`) like the other health
+> endpoints.
 
 **Where** — `src/main.rs:888`–`896`.
 

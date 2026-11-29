@@ -18,7 +18,14 @@ const DEFAULT_AUTH_BACKEND_FAILURE_THRESHOLD: u32 = 5;
 /// Default circuit-breaker backoff cap (seconds).
 const DEFAULT_AUTH_BACKEND_MAX_BACKOFF_SECS: u64 = 60;
 const DEFAULT_SMTP_PORT: u16 = 465;
-const DEFAULT_IMAP_PORT: u16 = 993;
+/// AUDIT.md §13 — body-read budget for control commands.
+const DEFAULT_BODY_TIMEOUT_SECS: u64 = 60;
+/// AUDIT.md §13 — body-read budget for MIME-carrying routes.
+const DEFAULT_BODY_TIMEOUT_LARGE_SECS: u64 = 300;
+/// AUDIT.md §18 — Cloudflare rejects request bodies above 100 MB, so the
+/// gateway's MAPI ceiling stays below that at 90 MiB.
+const DEFAULT_MAPI_MAX_BODY_BYTES: usize = 90 * 1024 * 1024;
+const MAX_MAPI_BODY_BYTES_CEILING: usize = 90 * 1024 * 1024;
 
 const ENV_BIND: &str = "GATEWAY_BIND";
 const ENV_CALDAV_BASE: &str = "GATEWAY_CALDAV_BASE";
@@ -48,8 +55,21 @@ const ENV_SMTP_PORT: &str = "GATEWAY_SMTP_PORT";
 /// never for the Docker bridge service name, so `GATEWAY_SMTP_HOST=stalwart`
 /// would fail certificate name verification. Defaults to `GATEWAY_MAIL_HOST`.
 const ENV_SMTP_TLS_SERVER_NAME: &str = "GATEWAY_SMTP_TLS_SERVER_NAME";
-const ENV_IMAP_HOST: &str = "GATEWAY_IMAP_HOST";
-const ENV_IMAP_PORT: &str = "GATEWAY_IMAP_PORT";
+/// AUDIT.md §13 — per-route body-read timeout for control commands, seconds.
+const ENV_BODY_TIMEOUT_SECS: &str = "GATEWAY_BODY_TIMEOUT_SECS";
+/// AUDIT.md §13 — per-route body-read timeout for MIME-carrying commands,
+/// seconds (EAS SendMail/SmartReply/SmartForward, EWS CreateItem/SendItem/
+/// UpdateItem, MAPI Execute).
+const ENV_BODY_TIMEOUT_LARGE_SECS: &str = "GATEWAY_BODY_TIMEOUT_LARGE_SECS";
+/// AUDIT.md §15 — enforce a TLS-terminating-proxy scheme header (default 1).
+const ENV_REQUIRE_HTTPS_HEADER: &str = "GATEWAY_REQUIRE_HTTPS_HEADER";
+/// AUDIT.md §15 — header holding the client-visible scheme.
+const ENV_TRUSTED_PROXY_HEADER: &str = "GATEWAY_TRUSTED_PROXY_HEADER";
+/// AUDIT.md §24 — keep query strings (EAS carries `User=`/`DeviceId=`) out of
+/// the request span (default 1).
+const ENV_LOG_REDACT_QUERY: &str = "GATEWAY_LOG_REDACT_QUERY";
+/// AUDIT.md §18 — MAPI/HTTP request body ceiling, bytes (max 90 MiB).
+const ENV_MAPI_MAX_BODY_BYTES: &str = "GATEWAY_MAPI_MAX_BODY_BYTES";
 const ENV_JMAP_BASE: &str = "GATEWAY_JMAP_BASE";
 const ENV_CARDDAV_BASE: &str = "GATEWAY_CARDDAV_BASE";
 const ENV_EMAIL_ENABLED: &str = "GATEWAY_EMAIL_ENABLED";
@@ -129,6 +149,29 @@ pub struct Config {
     pub max_attachment_bytes: usize,
     #[serde(default = "default_max_body_bytes")]
     pub max_body_bytes: usize,
+    /// AUDIT.md §13 — body-read budget for control commands, seconds. Applied
+    /// to EAS commands other than SendMail/SmartReply/SmartForward, EWS
+    /// operations other than CreateItem/SendItem/UpdateItem, and every
+    /// non-MIME route (Autodiscover, OAB, ECP, health). Configurable via
+    /// `GATEWAY_BODY_TIMEOUT_SECS`.
+    #[serde(default = "default_body_timeout_secs")]
+    pub body_timeout_secs: u64,
+    /// AUDIT.md §13 — body-read budget for MIME-carrying commands, seconds.
+    /// Configurable via `GATEWAY_BODY_TIMEOUT_LARGE_SECS`.
+    #[serde(default = "default_body_timeout_large_secs")]
+    pub body_timeout_large_secs: u64,
+    /// AUDIT.md §15 — require the trusted-proxy scheme header to say `https`.
+    /// Disable (0) only when the gateway is NOT behind a TLS-terminating
+    /// proxy; the secure default keeps the shipped posture unchanged.
+    #[serde(default = "default_require_https_header")]
+    pub require_https_header: bool,
+    /// AUDIT.md §15 — the header carrying the client-visible scheme.
+    #[serde(default = "default_trusted_proxy_header")]
+    pub trusted_proxy_header: String,
+    /// AUDIT.md §24 — omit the request query string from the trace span so
+    /// EAS `User=<email>`/`DeviceId=` never reach DEBUG/TRACE logs.
+    #[serde(default = "default_log_redact_query")]
+    pub log_redact_query: bool,
     #[serde(default = "default_room_booking_enabled")]
     pub room_booking_enabled: bool,
     #[serde(default = "default_auth_cache_ttl_secs")]
@@ -169,11 +212,6 @@ pub struct Config {
     /// required for the handshake to verify. Empty means "use `mail_host`".
     #[serde(default)]
     pub smtp_tls_server_name: String,
-    // IMAP for legacy clients (informational — JMAP is preferred)
-    #[serde(default)]
-    pub imap_host: String,
-    #[serde(default = "default_imap_port")]
-    pub imap_port: u16,
     // JMAP base URL for email read/sync via Stalwart
     #[serde(default)]
     pub jmap_base: String,
@@ -324,6 +362,13 @@ pub struct Config {
     /// `GATEWAY_MAPI_PENDING_PERIOD_MS`.
     #[serde(default = "default_mapi_pending_period_ms")]
     pub mapi_pending_period_ms: u64,
+    /// MAPI/HTTP request body ceiling in bytes (AUDIT.md §18). Cloudflare
+    /// refuses request bodies above 100 MB, so the ceiling is capped at
+    /// 90 MiB; configuring more is a startup error rather than a limit the
+    /// edge silently overrides with an HTML error page. Configurable via
+    /// `GATEWAY_MAPI_MAX_BODY_BYTES`.
+    #[serde(default = "default_mapi_max_body_bytes")]
+    pub mapi_max_body_bytes: usize,
     /// Exchange server version string ("Major.Minor.Build.Revision", e.g.
     /// "15.2.2562.45") advertised across all protocol surfaces. Defaults to
     /// the latest stable on-premises build the gateway emulates —
@@ -383,15 +428,41 @@ fn default_max_attachment_bytes() -> usize {
 }
 
 fn default_max_body_bytes() -> usize {
-    // Route-level body ceiling (EAS/EWS/Autodiscover/OPTIONS). EAS SendMail
-    // carries base64 MIMEData: a 25 MiB attachment yields ~33.3 MiB of
-    // base64 (25 MiB * 4/3) before WBXML/SOAP envelope margin. This default
-    // is the route layer; the EAS handler additionally enforces a 1 MiB
-    // admission ceiling for non-MIMEData commands and applies the same
-    // value to the MIMEData commands (SendMail/SmartReply/SmartForward),
-    // whose per-item attachment budget is capped separately by
-    // `max_attachment_bytes`.
-    4 * 1024 * 1024 + 36 * 1024 * 1024
+    derived_max_body_bytes(DEFAULT_MAX_ATTACHMENT_BYTES)
+}
+
+/// AUDIT.md §18 — the single source of truth for every request-body ceiling:
+/// a base64-encoded attachment inflates by 4/3, plus a 1 MiB envelope margin
+/// for the WBXML/SOAP/ROP wrapper.
+fn derived_max_body_bytes(max_attachment_bytes: usize) -> usize {
+    max_attachment_bytes
+        .div_ceil(3)
+        .saturating_mul(4)
+        .saturating_add(1024 * 1024)
+}
+
+fn default_body_timeout_secs() -> u64 {
+    DEFAULT_BODY_TIMEOUT_SECS
+}
+
+fn default_body_timeout_large_secs() -> u64 {
+    DEFAULT_BODY_TIMEOUT_LARGE_SECS
+}
+
+fn default_require_https_header() -> bool {
+    true
+}
+
+fn default_trusted_proxy_header() -> String {
+    "X-Forwarded-Proto".to_string()
+}
+
+fn default_log_redact_query() -> bool {
+    true
+}
+
+fn default_mapi_max_body_bytes() -> usize {
+    DEFAULT_MAPI_MAX_BODY_BYTES
 }
 
 fn default_rate_limit_enabled() -> bool {
@@ -440,10 +511,6 @@ fn default_auth_backend_max_backoff_secs() -> u64 {
 
 fn default_smtp_port() -> u16 {
     DEFAULT_SMTP_PORT
-}
-
-fn default_imap_port() -> u16 {
-    DEFAULT_IMAP_PORT
 }
 
 fn default_email_enabled() -> bool {
@@ -536,6 +603,7 @@ impl Config {
         };
 
         apply_environment_overrides(&mut cfg);
+        cfg.finalize();
 
         if cfg.gateway_host.is_empty() {
             if let Some(host) = extract_host_from_caldav(&cfg.caldav_base) {
@@ -617,6 +685,35 @@ impl Config {
 
     pub fn max_attachment_bytes(&self) -> usize {
         self.max_attachment_bytes.max(1024)
+    }
+
+    /// AUDIT.md §18 — recompute every derived ceiling from the single
+    /// `max_attachment_bytes` knob. Called by [`Config::load`] after all
+    /// overrides so the route body limit, the EAS `MIMEData` limit and the
+    /// attachment budget can never disagree.
+    pub fn finalize(&mut self) {
+        self.max_body_bytes = derived_max_body_bytes(self.max_attachment_bytes());
+    }
+
+    /// Effective ceiling for a body carrying base64 `MIMEData`
+    /// (EAS `SendMail`/`SmartReply`/`SmartForward`).
+    pub fn max_mime_data_bytes(&self) -> usize {
+        self.max_body_bytes
+    }
+
+    /// Effective MAPI/HTTP request-body ceiling.
+    pub fn max_mapi_body_bytes(&self) -> usize {
+        self.mapi_max_body_bytes
+    }
+
+    /// AUDIT.md §15 — whether the request arrived over a scheme the operator
+    /// considers secure. When enforcement is disabled every request passes.
+    pub fn forwarded_https_ok(&self, headers: &axum::http::HeaderMap) -> bool {
+        crate::util::forwarded_https_enforced_with(
+            headers,
+            self.require_https_header,
+            self.trusted_proxy_header.trim(),
+        )
     }
 
     /// Build the validated `ServerVersion` advertised across every protocol
@@ -705,6 +802,47 @@ impl Config {
         if self.max_attachment_bytes > 50 * 1024 * 1024 {
             return Err(anyhow::anyhow!(
                 "Config: 'max_attachment_bytes' must not exceed 50MB"
+            ));
+        }
+        // AUDIT.md §18 — Cloudflare rejects request bodies above 100 MB, so a
+        // MAPI ceiling above 90 MiB could never be reached (the edge would
+        // answer first with an HTML error) and a zero ceiling would reject
+        // every Execute. Fail closed at startup.
+        if self.mapi_max_body_bytes == 0 {
+            return Err(anyhow::anyhow!(
+                "Config: 'mapi_max_body_bytes' must be > 0 (set via {} or config)",
+                ENV_MAPI_MAX_BODY_BYTES
+            ));
+        }
+        if self.mapi_max_body_bytes > MAX_MAPI_BODY_BYTES_CEILING {
+            return Err(anyhow::anyhow!(
+                "Config: 'mapi_max_body_bytes' ({}) must not exceed 90 MiB ({}): Cloudflare rejects request bodies above 100 MB",
+                self.mapi_max_body_bytes,
+                MAX_MAPI_BODY_BYTES_CEILING
+            ));
+        }
+        // AUDIT.md §13 — a zero body-read budget would cut every request
+        // immediately; the MIME budget must at least cover the control budget.
+        if self.body_timeout_secs == 0 || self.body_timeout_large_secs == 0 {
+            return Err(anyhow::anyhow!(
+                "Config: 'body_timeout_secs' and 'body_timeout_large_secs' must be > 0 (set via {} / {})",
+                ENV_BODY_TIMEOUT_SECS,
+                ENV_BODY_TIMEOUT_LARGE_SECS
+            ));
+        }
+        if self.body_timeout_large_secs < self.body_timeout_secs {
+            return Err(anyhow::anyhow!(
+                "Config: 'body_timeout_large_secs' ({}) must be >= 'body_timeout_secs' ({})",
+                self.body_timeout_large_secs,
+                self.body_timeout_secs
+            ));
+        }
+        // AUDIT.md §15 — an empty trusted-proxy header name cannot be looked
+        // up; when enforcement is on, require a usable header name.
+        if self.require_https_header && self.trusted_proxy_header.trim().is_empty() {
+            return Err(anyhow::anyhow!(
+                "Config: 'trusted_proxy_header' must not be empty when HTTPS enforcement is enabled (set via {})",
+                ENV_TRUSTED_PROXY_HEADER
             ));
         }
         // Validate SMTP port is a well-known submission port.
@@ -1080,26 +1218,6 @@ fn apply_environment_overrides(cfg: &mut Config) {
         }
     }
 
-    apply_env_string(cfg, get_env_with_fallback(ENV_IMAP_HOST, None), |c, v| {
-        c.imap_host = v;
-    });
-
-    if let Some(val) = env::var(ENV_IMAP_PORT).ok().filter(|v| !v.is_empty()) {
-        match val.parse::<u16>() {
-            Ok(parsed) => {
-                tracing::debug!("Applying {} from environment", ENV_IMAP_PORT);
-                cfg.imap_port = parsed;
-            }
-            Err(_) => {
-                tracing::warn!(
-                    "Invalid value for {}: '{}', using default",
-                    ENV_IMAP_PORT,
-                    val
-                );
-            }
-        }
-    }
-
     apply_env_string(cfg, get_env_with_fallback(ENV_JMAP_BASE, None), |c, v| {
         c.jmap_base = v;
     });
@@ -1369,6 +1487,63 @@ fn apply_environment_overrides(cfg: &mut Config) {
             c.server_exchange_version = v;
         },
     );
+
+    // AUDIT.md §13 — per-route body-read budgets.
+    if let Some(val) = env::var(ENV_BODY_TIMEOUT_SECS)
+        .ok()
+        .filter(|v| !v.is_empty())
+    {
+        match val.parse::<u64>() {
+            Ok(parsed) => {
+                tracing::debug!("Applying {} from environment", ENV_BODY_TIMEOUT_SECS);
+                cfg.body_timeout_secs = parsed;
+            }
+            Err(_) => tracing::warn!(
+                "Invalid value for {}: '{}', using default",
+                ENV_BODY_TIMEOUT_SECS,
+                val
+            ),
+        }
+    }
+    if let Some(val) = env::var(ENV_BODY_TIMEOUT_LARGE_SECS)
+        .ok()
+        .filter(|v| !v.is_empty())
+    {
+        match val.parse::<u64>() {
+            Ok(parsed) => {
+                tracing::debug!("Applying {} from environment", ENV_BODY_TIMEOUT_LARGE_SECS);
+                cfg.body_timeout_large_secs = parsed;
+            }
+            Err(_) => tracing::warn!(
+                "Invalid value for {}: '{}', using default",
+                ENV_BODY_TIMEOUT_LARGE_SECS,
+                val
+            ),
+        }
+    }
+
+    // AUDIT.md §15 — trusted-proxy scheme enforcement.
+    if let Some(val) = get_env_with_fallback(ENV_REQUIRE_HTTPS_HEADER, None) {
+        let lower = val.to_lowercase();
+        cfg.require_https_header =
+            !matches!(lower.as_str(), "0" | "false" | "no" | "off" | "disabled");
+    }
+    apply_env_string(
+        cfg,
+        get_env_with_fallback(ENV_TRUSTED_PROXY_HEADER, None),
+        |c, v| c.trusted_proxy_header = v,
+    );
+
+    // AUDIT.md §24 — request-span query redaction.
+    if let Some(val) = get_env_with_fallback(ENV_LOG_REDACT_QUERY, None) {
+        let lower = val.to_lowercase();
+        cfg.log_redact_query = !matches!(lower.as_str(), "0" | "false" | "no" | "off" | "disabled");
+    }
+
+    // AUDIT.md §18 — MAPI request-body ceiling (≤ 90 MiB; validated).
+    apply_env_usize(cfg, ENV_MAPI_MAX_BODY_BYTES, |c, v| {
+        c.mapi_max_body_bytes = v;
+    });
 }
 
 fn extract_host_from_caldav(url_str: &str) -> Option<String> {
@@ -1579,6 +1754,11 @@ impl Default for Config {
             hmac_secret: SecretString::from(String::new()),
             max_attachment_bytes: DEFAULT_MAX_ATTACHMENT_BYTES,
             max_body_bytes: default_max_body_bytes(),
+            body_timeout_secs: DEFAULT_BODY_TIMEOUT_SECS,
+            body_timeout_large_secs: DEFAULT_BODY_TIMEOUT_LARGE_SECS,
+            require_https_header: true,
+            trusted_proxy_header: default_trusted_proxy_header(),
+            log_redact_query: true,
             room_booking_enabled: true,
             auth_cache_ttl_secs: DEFAULT_AUTH_CACHE_TTL_SECS,
             auth_cache_negative_ttl_secs: DEFAULT_AUTH_CACHE_NEGATIVE_TTL_SECS,
@@ -1590,8 +1770,6 @@ impl Default for Config {
             smtp_host: String::new(),
             smtp_port: DEFAULT_SMTP_PORT,
             smtp_tls_server_name: String::new(),
-            imap_host: String::new(),
-            imap_port: DEFAULT_IMAP_PORT,
             jmap_base: String::new(),
             email_enabled: true,
             mail_host: String::new(),
@@ -1616,6 +1794,7 @@ impl Default for Config {
             mapi_contents_page_size: DEFAULT_MAPI_CONTENTS_PAGE_SIZE,
             mapi_notification_wait_secs: DEFAULT_MAPI_NOTIFICATION_WAIT_SECS,
             mapi_pending_period_ms: DEFAULT_MAPI_PENDING_PERIOD_MS,
+            mapi_max_body_bytes: DEFAULT_MAPI_MAX_BODY_BYTES,
             server_version: default_server_version(),
             server_exchange_version: default_server_exchange_version(),
             smime_cert_store_dir: String::new(),
@@ -2163,5 +2342,88 @@ mod tests {
             };
             assert!(cfg.validate().is_err(), "scheme {bad} must be rejected");
         }
+    }
+
+    fn minimal_valid_config() -> Config {
+        Config {
+            bind: "0.0.0.0:8134".to_string(),
+            mail_domain: "example.com".to_string(),
+            jmap_base: "http://127.0.0.1:8080".to_string(),
+            allow_insecure_http: true,
+            hmac_secret: SecretString::from("a".repeat(32)),
+            database_path: "/tmp/gateway-test.db".to_string(),
+            gateway_host: "calendar.example.com".to_string(),
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn body_ceiling_derives_from_the_single_attachment_knob() {
+        let mut cfg = minimal_valid_config();
+        assert_eq!(
+            cfg.max_body_bytes,
+            derived_max_body_bytes(DEFAULT_MAX_ATTACHMENT_BYTES)
+        );
+        // A 25 MiB attachment inflates to ~33.3 MiB base64; the derived limit
+        // must admit that plus the envelope margin.
+        assert!(cfg.max_body_bytes > 25 * 1024 * 1024 * 4 / 3);
+
+        cfg.max_attachment_bytes = 50 * 1024 * 1024;
+        cfg.max_body_bytes = 1; // stale/derived field must be overwritten
+        cfg.finalize();
+        assert_eq!(cfg.max_body_bytes, derived_max_body_bytes(50 * 1024 * 1024));
+        assert!(cfg.max_body_bytes >= 50 * 1024 * 1024 * 4 / 3);
+    }
+
+    #[test]
+    fn validate_rejects_a_mapi_ceiling_above_the_cloudflare_limit() {
+        let mut cfg = minimal_valid_config();
+        cfg.mapi_max_body_bytes = MAX_MAPI_BODY_BYTES_CEILING + 1;
+        let err = cfg.validate().expect_err("oversize MAPI ceiling must fail");
+        assert!(err.to_string().contains("90 MiB"), "{err}");
+        cfg.mapi_max_body_bytes = 0;
+        let err = cfg.validate().expect_err("zero MAPI ceiling must fail");
+        assert!(err.to_string().contains("mapi_max_body_bytes"), "{err}");
+    }
+
+    #[test]
+    fn validate_rejects_zero_or_inverted_body_budgets() {
+        let mut cfg = minimal_valid_config();
+        cfg.body_timeout_secs = 0;
+        assert!(cfg.validate().is_err());
+        cfg.body_timeout_secs = 60;
+        cfg.body_timeout_large_secs = 59;
+        let err = cfg.validate().expect_err("inverted budgets must fail");
+        assert!(err.to_string().contains("body_timeout_large_secs"), "{err}");
+    }
+
+    #[test]
+    fn validate_rejects_empty_trusted_proxy_header_when_enforced() {
+        let mut cfg = minimal_valid_config();
+        cfg.trusted_proxy_header = "  ".to_string();
+        assert!(cfg.validate().is_err());
+        cfg.require_https_header = false;
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn body_timeout_and_proxy_env_overrides_apply() {
+        with_var(ENV_BODY_TIMEOUT_SECS, Some("45"), || {
+            with_var(ENV_BODY_TIMEOUT_LARGE_SECS, Some("450"), || {
+                with_var(ENV_REQUIRE_HTTPS_HEADER, Some("0"), || {
+                    with_var(ENV_TRUSTED_PROXY_HEADER, Some("X-Forwarded-Ssl"), || {
+                        with_var(ENV_LOG_REDACT_QUERY, Some("false"), || {
+                            let mut cfg = Config::default();
+                            apply_environment_overrides(&mut cfg);
+                            assert_eq!(cfg.body_timeout_secs, 45);
+                            assert_eq!(cfg.body_timeout_large_secs, 450);
+                            assert!(!cfg.require_https_header);
+                            assert_eq!(cfg.trusted_proxy_header, "X-Forwarded-Ssl");
+                            assert!(!cfg.log_redact_query);
+                        });
+                    });
+                });
+            });
+        });
     }
 }

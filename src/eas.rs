@@ -7,10 +7,7 @@ use crate::jmap::{JmapClient, QueryCalendarEventsParams};
 use crate::models::AppState;
 use crate::permission::{PermissionContext, PermissionEnforcement};
 use crate::sync::{self, SyncOptions, filter_type_to_start};
-use crate::util::{
-    canonicalize_username, forwarded_https_enforced, normalize_username, resolve_xml_reference,
-    xml_escape,
-};
+use crate::util::{canonicalize_username, normalize_username, resolve_xml_reference, xml_escape};
 use crate::wbxml::Wbxml;
 use crate::xml_fields::RequestFields;
 use anyhow::Context;
@@ -50,12 +47,6 @@ const MAX_FREEBUSY_DAYS: i64 = 30;
 /// at this layer independently of `Config::max_body_bytes`; the handler
 /// decodes base64 MIMEData for the simple-message and relay paths.
 const MAX_BODY_SIZE: usize = 1_048_576;
-/// Bounded ceiling for the MIMEData-carrying commands (SendMail /
-/// SmartReply / SmartForward), whose request bodies embed a base64
-/// message. 40 MiB covers a 25 MiB attachment (~33.3 MiB base64) plus
-/// envelope margin; anything larger is rejected with the same
-/// bad-request response as the 1 MiB ceiling.
-const MAX_MIMEDATA_BODY_SIZE: usize = 40 * 1024 * 1024;
 
 /// `Retry-After` advertised with the 503 returned when the authentication
 /// backend is unreachable (AUDIT.md §17). Kept short so a client whose Ping
@@ -3100,11 +3091,31 @@ async fn handle_ping(
 /// so the audience tags are matched by OPEN-tag prefix: that covers `<Tag>`,
 /// `<Tag/>`, and attribute-carrying forms alike, while `</Tag>` can never
 /// match (the `/` precedes the name in a close tag).
-fn oof_audience_from_oof_messages(
-    oof_inner: &str,
-) -> (Option<String>, Option<String>, crate::oof::ExternalAudience) {
+struct OofWireMessages {
+    internal_reply: Option<String>,
+    external_reply: Option<String>,
+    external_audience: crate::oof::ExternalAudience,
+    internal_body_type: u8,
+    external_body_type: u8,
+}
+
+/// [MS-ASCMD] §2.2.3.123: `BodyType` is 1 (plain text) or 2 (HTML); anything
+/// else is treated as text so an unknown value never corrupts the reply.
+fn oof_body_type(block: &str) -> u8 {
+    match extract_first_tag_text(block, b"BodyType")
+        .as_deref()
+        .map(str::trim)
+    {
+        Some("2") => 2,
+        _ => 1,
+    }
+}
+
+fn oof_audience_from_oof_messages(oof_inner: &str) -> OofWireMessages {
     let mut internal_reply = extract_first_tag_text(oof_inner, b"InternalReply");
     let mut external_reply = extract_first_tag_text(oof_inner, b"ExternalReply");
+    let mut internal_body_type = 1;
+    let mut external_body_type = 1;
     let mut has_known = false;
     let mut has_unknown = false;
     for block in extract_all_tag_blocks(oof_inner, b"OofMessage") {
@@ -3113,15 +3124,19 @@ fn oof_audience_from_oof_messages(
             continue;
         }
         let reply = extract_first_tag_text(&block, b"ReplyMessage");
+        let body_type = oof_body_type(&block);
         if block.contains("<AppliesToInternal") {
             internal_reply = reply.clone();
+            internal_body_type = body_type;
         }
         if block.contains("<AppliesToExternalKnown") {
             has_known = true;
+            external_body_type = body_type;
             external_reply = reply.clone().or(external_reply);
         }
         if block.contains("<AppliesToExternalUnknown") {
             has_unknown = true;
+            external_body_type = body_type;
             external_reply = reply.or(external_reply);
         }
     }
@@ -3133,7 +3148,13 @@ fn oof_audience_from_oof_messages(
         // replies, which is not the same as "all external senders".
         (false, false) => crate::oof::ExternalAudience::None,
     };
-    (internal_reply, external_reply, external_audience)
+    OofWireMessages {
+        internal_reply,
+        external_reply,
+        external_audience,
+        internal_body_type,
+        external_body_type,
+    }
 }
 
 /// Handle the EAS `MeetingResponse` command ([MS-ASCMD] §2.2.1.11).
@@ -3373,14 +3394,15 @@ async fn handle_settings(
         // Audience-specific messages arrive as OofMessage nodes, each naming
         // its audience with exactly one of the AppliesTo* elements
         // ([MS-ASCMD] §2.2.3.123).
-        let (internal_reply, external_reply, external_audience) =
-            oof_audience_from_oof_messages(oof_inner);
+        let wire = oof_audience_from_oof_messages(oof_inner);
 
         let settings = crate::oof::OofSettings {
             enabled,
-            external_audience,
-            internal_reply,
-            external_reply,
+            external_audience: wire.external_audience,
+            internal_reply: wire.internal_reply,
+            external_reply: wire.external_reply,
+            internal_body_type: wire.internal_body_type,
+            external_body_type: wire.external_body_type,
             start_time: if time_based { start_time } else { None },
             end_time: if time_based { end_time } else { None },
         };
@@ -3477,12 +3499,13 @@ async fn handle_settings(
                         crate::oof::ExternalAudience::External => (false, true),
                         crate::oof::ExternalAudience::None => (false, false),
                     };
-                    let oof_message = |audience: &str, on: bool, reply: &str| {
+                    let oof_message = |audience: &str, on: bool, reply: &str, body_type: u8| {
                         format!(
-                            "<OofMessage><{}/><Enabled>{}</Enabled><ReplyMessage>{}</ReplyMessage><BodyType>1</BodyType></OofMessage>",
+                            "<OofMessage><{}/><Enabled>{}</Enabled><ReplyMessage>{}</ReplyMessage><BodyType>{}</BodyType></OofMessage>",
                             audience,
                             enabled_flag(on),
-                            reply
+                            reply,
+                            body_type
                         )
                     };
                     format!(
@@ -3496,9 +3519,19 @@ async fn handle_settings(
   </Oof>"#,
                         state_val,
                         duration,
-                        oof_message("AppliesToInternal", settings.enabled, &internal_reply),
+                        oof_message(
+                            "AppliesToInternal",
+                            settings.enabled,
+                            &internal_reply,
+                            settings.internal_body_type
+                        ),
                         if external_known {
-                            oof_message("AppliesToExternalKnown", settings.enabled, &external_reply)
+                            oof_message(
+                                "AppliesToExternalKnown",
+                                settings.enabled,
+                                &external_reply,
+                                settings.external_body_type,
+                            )
                         } else {
                             String::new()
                         },
@@ -3507,6 +3540,7 @@ async fn handle_settings(
                                 "AppliesToExternalUnknown",
                                 settings.enabled,
                                 &external_reply,
+                                settings.external_body_type,
                             )
                         } else {
                             String::new()
@@ -10928,24 +10962,28 @@ pub async fn handle(
     body: Bytes,
 ) -> Response {
     let request_id = make_request_id();
-    if !forwarded_https_enforced(&headers) {
-        return bad_request_response(&request_id, "x-forwarded-proto must be https");
+    if !state.cfg.forwarded_https_ok(&headers) {
+        return bad_request_response(
+            &request_id,
+            &format!("{} must be https", state.cfg.trusted_proxy_header),
+        );
     }
     if method == Method::OPTIONS {
         return options_response(&request_id);
     }
     if body.len() > MAX_BODY_SIZE {
         // Keep the 1 MiB ceiling for every command except the
-        // MIMEData-carrying sends, which are admitted under the larger
-        // bounded ceiling above (up to 40 MiB). The command is resolved
-        // from the query/header without decoding the whole body again;
-        // the full `parse_request` runs later and remains authoritative.
+        // MIMEData-carrying sends, which are admitted under the derived
+        // ceiling (`max_attachment_bytes` * 4/3 + 1 MiB envelope, AUDIT.md
+        // §18). The command is resolved from the query/header without
+        // decoding the whole body again; the full `parse_request` runs later
+        // and remains authoritative.
         let mime_command = value_from_query(&query, "Cmd")
             .map(|c| c.to_ascii_lowercase())
             .map(|c| matches!(c.as_str(), "sendmail" | "smartreply" | "smartforward"))
             .unwrap_or(false);
         let ceiling = if mime_command {
-            MAX_MIMEDATA_BODY_SIZE
+            state.cfg.max_mime_data_bytes()
         } else {
             MAX_BODY_SIZE
         };
@@ -11542,7 +11580,7 @@ mod tests {
     fn test_forwarded_https_enforced_absent_header_passes() {
         let headers = HeaderMap::new();
         assert!(
-            forwarded_https_enforced(&headers),
+            crate::util::forwarded_https_enforced_with(&headers, true, "X-Forwarded-Proto"),
             "Missing x-forwarded-proto must pass (direct HTTP access)"
         );
     }
@@ -11552,7 +11590,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
         assert!(
-            forwarded_https_enforced(&headers),
+            crate::util::forwarded_https_enforced_with(&headers, true, "X-Forwarded-Proto"),
             "x-forwarded-proto: https must pass"
         );
     }
@@ -11562,7 +11600,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("x-forwarded-proto", HeaderValue::from_static("http"));
         assert!(
-            !forwarded_https_enforced(&headers),
+            !crate::util::forwarded_https_enforced_with(&headers, true, "X-Forwarded-Proto"),
             "x-forwarded-proto: http must fail"
         );
     }
@@ -11575,7 +11613,7 @@ mod tests {
             HeaderValue::from_static(r#"{"scheme":"https"}"#),
         );
         assert!(
-            forwarded_https_enforced(&headers),
+            crate::util::forwarded_https_enforced_with(&headers, true, "X-Forwarded-Proto"),
             "cf-visitor https must pass"
         );
     }
@@ -11588,7 +11626,7 @@ mod tests {
             HeaderValue::from_static(r#"{"scheme":"http"}"#),
         );
         assert!(
-            !forwarded_https_enforced(&headers),
+            !crate::util::forwarded_https_enforced_with(&headers, true, "X-Forwarded-Proto"),
             "cf-visitor http must fail"
         );
     }
@@ -11598,7 +11636,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("cf-visitor", HeaderValue::from_static("not-json"));
         assert!(
-            !forwarded_https_enforced(&headers),
+            !crate::util::forwarded_https_enforced_with(&headers, true, "X-Forwarded-Proto"),
             "malformed cf-visitor must fail"
         );
     }
@@ -11611,7 +11649,7 @@ mod tests {
             HeaderValue::from_str("  https  ").expect("valid header"),
         );
         assert!(
-            forwarded_https_enforced(&headers),
+            crate::util::forwarded_https_enforced_with(&headers, true, "X-Forwarded-Proto"),
             "x-forwarded-proto with surrounding whitespace must pass"
         );
     }
@@ -19458,7 +19496,12 @@ mod tests {
             "decoder must render valueless tags as Start+End pairs, got: {oof_inner}"
         );
 
-        let (internal_reply, external_reply, audience) = oof_audience_from_oof_messages(oof_inner);
+        let wire = oof_audience_from_oof_messages(oof_inner);
+        let (internal_reply, external_reply, audience) = (
+            wire.internal_reply,
+            wire.external_reply,
+            wire.external_audience,
+        );
         assert_eq!(internal_reply.as_deref(), Some("I am away (internal)"));
         assert_eq!(
             external_reply.as_deref(),
@@ -19482,7 +19525,8 @@ mod tests {
                     .map(|end| &decoded[start..start + end])
             })
             .expect("Oof block");
-        let (_, external_reply, audience) = oof_audience_from_oof_messages(oof_inner);
+        let wire = oof_audience_from_oof_messages(oof_inner);
+        let (external_reply, audience) = (wire.external_reply, wire.external_audience);
         assert_eq!(external_reply.as_deref(), Some("away known"));
         assert_eq!(audience, ExternalAudience::KnownExternal);
 
@@ -19490,16 +19534,39 @@ mod tests {
         // internal-only reply means NO external auto-reply — `None`, not
         // `All` ([MS-ASCMD] §2.2.3.127/§2.2.3.128/§2.2.3.129).
         let plain = "<Set><OofState>1</OofState><OofMessage><AppliesToInternal/><Enabled>1</Enabled><ReplyMessage>plain internal</ReplyMessage></OofMessage></Set>";
-        let (internal_reply, _, audience) = oof_audience_from_oof_messages(plain);
+        let wire = oof_audience_from_oof_messages(plain);
+        let (internal_reply, audience) = (wire.internal_reply, wire.external_audience);
         assert_eq!(internal_reply.as_deref(), Some("plain internal"));
         assert_eq!(audience, ExternalAudience::None);
 
         // Disabled OofMessage nodes are skipped entirely.
         let disabled = "<Set><OofState>1</OofState><OofMessage><AppliesToExternalUnknown/><Enabled>0</Enabled><ReplyMessage>ignored</ReplyMessage></OofMessage></Set>";
-        let (internal_reply, external_reply, audience) = oof_audience_from_oof_messages(disabled);
+        let wire = oof_audience_from_oof_messages(disabled);
+        let (internal_reply, external_reply, audience) = (
+            wire.internal_reply,
+            wire.external_reply,
+            wire.external_audience,
+        );
         assert_eq!(internal_reply, None);
         assert_eq!(external_reply, None);
         assert_eq!(audience, ExternalAudience::None);
+    }
+
+    /// [MS-ASCMD] §2.2.3.123: a rich-text auto-reply keeps `BodyType` 2 per
+    /// audience through the parse, and an unknown value degrades to text.
+    #[test]
+    fn oof_message_body_type_is_captured_per_audience() {
+        let inner = "<Set><OofState>1</OofState>\
+             <OofMessage><AppliesToInternal/><Enabled>1</Enabled>\
+             <ReplyMessage>&lt;b&gt;away&lt;/b&gt;</ReplyMessage><BodyType>2</BodyType></OofMessage>\
+             <OofMessage><AppliesToExternalKnown/><AppliesToExternalUnknown/>\
+             <Enabled>1</Enabled><ReplyMessage>away</ReplyMessage><BodyType>9</BodyType></OofMessage>\
+             </Set>";
+        let wire = oof_audience_from_oof_messages(inner);
+        assert_eq!(wire.internal_body_type, 2);
+        assert_eq!(wire.external_body_type, 1, "unknown values degrade to text");
+        assert_eq!(wire.internal_reply.as_deref(), Some("<b>away</b>"));
+        assert_eq!(wire.external_audience, crate::oof::ExternalAudience::All);
     }
 
     /// [MS-ASCMD] §2.2.1.11 / §6.25: a MeetingResponse with no `<Request>`

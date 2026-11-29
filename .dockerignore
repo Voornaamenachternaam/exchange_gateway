@@ -17,7 +17,11 @@ AUDIT2.md
 # Local/dev artifacts
 .env
 .env.*
-!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
 docker-compose.yml
 docker-compose*.yml
 cloudflared/

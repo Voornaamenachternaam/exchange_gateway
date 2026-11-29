@@ -20,8 +20,15 @@ COPY src/lib.rs ./src/lib.rs
 RUN cargo fetch --locked
 
 # Copy remaining source files
+COPY build.rs ./
 COPY src/ ./src/
 COPY sqlite_schema.sql ./
+
+# AUDIT.md §25: embed the commit in `/health/smoke`. `.git` is excluded from
+# the build context, so the registry build passes the SHA explicitly; a build
+# without it reports "unknown" rather than a stale literal.
+ARG GATEWAY_GIT_SHA=unknown
+ENV GATEWAY_GIT_SHA=$GATEWAY_GIT_SHA
 
 # Build the application. `--locked` pins the dependency graph to Cargo.lock so
 # the published image is byte-reproducible and a supply-chain swap in a
