@@ -526,7 +526,11 @@ impl SRestriction {
     /// → false, Property/Content/BitMask/Size → false, CompareProperties →
     /// false): the gateway returns no rows for a restriction over a property
     /// the backend cannot serve, mirroring MAPI's "no value ⇒ match false"
-    /// semantics. The matcher is total: it never panics on a novel
+    /// semantics. A materialised `PropertyValue::Null` cell IS that marker:
+    /// the row builder emits one per tag the converter could not answer, so
+    /// `Exist` must test the VALUE, not merely the tag's presence in the
+    /// column set (a restriction applied over a union column set always
+    /// carries its own tag). The matcher is total: it never panics on a novel
     /// `PropertyValue::Opaque` payload — opaque bytes are compared by length
     /// only for the relational arms.
     pub fn matches(&self, row: &[CellForMatcher]) -> bool {
@@ -534,7 +538,9 @@ impl SRestriction {
             Self::And(children) => children.iter().all(|c| c.matches(row)),
             Self::Or(children) => children.iter().any(|c| c.matches(row)),
             Self::Not(child) => !child.matches(row),
-            Self::Exist { tag } => row.iter().any(|c| c.tag.equivalent(tag)),
+            Self::Exist { tag } => row
+                .iter()
+                .any(|c| c.tag.equivalent(tag) && !matches!(c.value, PropertyValue::Null)),
             Self::Property { relop, tag, value } => row
                 .iter()
                 .find(|c| c.tag.equivalent(tag))
@@ -1010,6 +1016,14 @@ mod tests {
         // PR_SUBJECT absent (cell for another tag only) -> false.
         let row2: Vec<CellForMatcher> = vec![cell(0x0E07, 0x0003, PropertyValue::Integer32(0))];
         assert!(!r.matches(&row2));
+        // A materialised typed NULL is the row builder's ABSENT marker: the
+        // union column set always carries the restriction's own tag, so the
+        // tag alone must not satisfy Exist.
+        let row3: Vec<CellForMatcher> = vec![cell(0x0037, 0x001F, PropertyValue::Null)];
+        assert!(
+            !r.matches(&row3),
+            "a typed-NULL cell means the property is absent"
+        );
     }
 
     #[test]

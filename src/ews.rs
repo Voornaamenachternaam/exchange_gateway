@@ -2171,6 +2171,15 @@ fn requested_item_shape(body: &str) -> ItemShape {
     }
 }
 
+/// Whether the request names the contact photo EXPLICITLY through
+/// `<t:AdditionalProperties><t:FieldURI FieldURI="contacts:Photo"/>`, which
+/// [MS-OXWSXPROP] allows in ADDITION to any base shape: a `BaseShape=IdOnly`
+/// or `Default` GetItem can still ask for the photo, and answering without it
+/// makes the client show a blank avatar.
+fn requested_contact_photo(body: &str) -> bool {
+    body.contains("contacts:Photo")
+}
+
 async fn load_current_calendar_items(
     state: &Arc<AppState>,
     owner: &str,
@@ -3225,7 +3234,13 @@ async fn handle_find_contacts_item(
         });
 
         // Build Contact XML per EWS schema
-        let contact_xml = render_ews_contact(&server_id, &change_key, &vcard, shape);
+        let contact_xml = render_ews_contact(
+            &server_id,
+            &change_key,
+            &vcard,
+            shape,
+            requested_contact_photo(body),
+        );
         items_xml.push_str(&contact_xml);
         actual_count += 1;
     }
@@ -3285,10 +3300,13 @@ async fn handle_get_contact_item(
     }
 
     let shape = requested_item_shape(body);
+    let photo_requested = requested_contact_photo(body);
     let mut items_xml = String::new();
 
     for server_id in item_ids {
-        if let Some(contact_xml) = contact_get_item_xml(state, auth, &server_id, shape).await {
+        if let Some(contact_xml) =
+            contact_get_item_xml(state, auth, &server_id, shape, photo_requested).await
+        {
             items_xml.push_str(&contact_xml);
         }
     }
@@ -3316,6 +3334,7 @@ async fn contact_get_item_xml(
     auth: &AuthContext,
     server_id: &str,
     shape: ItemShape,
+    photo_requested: bool,
 ) -> Option<String> {
     let row = match state.storage.get_contact(&auth.username, server_id).await {
         Ok(Some(row)) => row,
@@ -3347,6 +3366,7 @@ async fn contact_get_item_xml(
         &change_key,
         &vcard,
         shape,
+        photo_requested,
     ))
 }
 
@@ -3356,6 +3376,7 @@ fn render_ews_contact(
     change_key: &str,
     vcard: &Vcard,
     shape: ItemShape,
+    photo_requested: bool,
 ) -> String {
     // Determine display name: use full_name if non-empty, else N property
     let display_name = vcard
@@ -3409,12 +3430,13 @@ fn render_ews_contact(
     }
     // AUDIT.MD §28: expose the contact photo. `HasPicture` is cheap and lets
     // FindItem results show an avatar; the full base64 `Photo` is only sent
-    // for an explicit AllProperties (GetItem) request to keep FindItem light.
-    if shape != ItemShape::IdOnly
+    // for an explicit AllProperties (GetItem) request — or when the client
+    // asked for `contacts:Photo` by FieldURI — to keep FindItem light.
+    if (shape != ItemShape::IdOnly || photo_requested)
         && let Some((bytes, _mime)) = vcard.photo().and_then(crate::contacts::decode_photo_data)
     {
         let _ = write!(xml, "<t:HasPicture>true</t:HasPicture>");
-        if shape == ItemShape::AllProperties {
+        if shape == ItemShape::AllProperties || photo_requested {
             let _ = write!(xml, "<t:Photo>{}</t:Photo>", STANDARD.encode(&bytes));
         }
     }
@@ -6416,7 +6438,13 @@ async fn handle_sync_contacts_folder_items(
         let _ = write!(
             changes_xml,
             "<t:{tag}>{}</t:{tag}>",
-            render_ews_contact(&entry.server_id, &entry.change_key, &vcard_parsed, shape)
+            render_ews_contact(
+                &entry.server_id,
+                &entry.change_key,
+                &vcard_parsed,
+                shape,
+                false,
+            )
         );
         next_state.push((entry.server_id.clone(), entry.change_key.clone()));
         emitted += 1;
@@ -20146,19 +20174,45 @@ mod tests {
     #[test]
     fn render_ews_contact_exposes_picture_for_all_properties_only() {
         let v = contact_with_photo();
-        let default = render_ews_contact("contact-1", "ck", &v, ItemShape::Default);
+        let default = render_ews_contact("contact-1", "ck", &v, ItemShape::Default, false);
         assert!(
             default.contains("<t:HasPicture>true</t:HasPicture>"),
             "{default}"
         );
         assert!(!default.contains("<t:Photo>"), "{default}");
 
-        let all = render_ews_contact("contact-1", "ck", &v, ItemShape::AllProperties);
+        let all = render_ews_contact("contact-1", "ck", &v, ItemShape::AllProperties, false);
         assert!(all.contains("<t:HasPicture>true</t:HasPicture>"), "{all}");
         assert!(all.contains("<t:Photo>iVBORw0KGgo=</t:Photo>"), "{all}");
 
-        let id_only = render_ews_contact("contact-1", "ck", &v, ItemShape::IdOnly);
+        let id_only = render_ews_contact("contact-1", "ck", &v, ItemShape::IdOnly, false);
         assert!(!id_only.contains("HasPicture"), "{id_only}");
+
+        // [MS-OXWSXPROP]: an explicit `contacts:Photo` FieldURI wins over the
+        // base shape, so an IdOnly/Default request still receives the photo.
+        for shape in [ItemShape::IdOnly, ItemShape::Default] {
+            let explicit = render_ews_contact("contact-1", "ck", &v, shape, true);
+            assert!(
+                explicit.contains("<t:Photo>iVBORw0KGgo=</t:Photo>"),
+                "{explicit}"
+            );
+            assert!(
+                explicit.contains("<t:HasPicture>true</t:HasPicture>"),
+                "{explicit}"
+            );
+        }
+    }
+
+    /// The explicit-field probe must match only a `contacts:Photo` FieldURI.
+    #[test]
+    fn requested_contact_photo_matches_the_field_uri() {
+        let body = r#"<t:AdditionalProperties><t:FieldURI FieldURI="contacts:Photo"/></t:AdditionalProperties>"#;
+        assert!(requested_contact_photo(body));
+        let other = r#"<t:AdditionalProperties><t:FieldURI FieldURI="contacts:DisplayName"/></t:AdditionalProperties>"#;
+        assert!(!requested_contact_photo(other));
+        assert!(!requested_contact_photo(
+            "<t:BaseShape>Default</t:BaseShape>"
+        ));
     }
 
     #[tokio::test]

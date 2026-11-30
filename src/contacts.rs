@@ -2171,7 +2171,7 @@ pub fn render_contacts_mutation_responses(results: &[ContactsMutationResult]) ->
 }
 
 /// Return the blob id of a photo media entry from a JSCard object.
-fn photo_blob_id(card: &serde_json::Value) -> Option<String> {
+pub(crate) fn photo_blob_id(card: &serde_json::Value) -> Option<String> {
     card.get("media")
         .and_then(|m| m.as_object())?
         .values()
@@ -2284,6 +2284,11 @@ pub async fn resolve_contact_photo(
     let secret = secrecy::SecretString::from(password.to_string());
     let cap = state.cfg.max_attachment_bytes();
     let mut failure: Option<anyhow::Error> = None;
+    // Malformed inline data is a backend DATA error, not a cacheable "no
+    // photo" (the caller must not answer HasChanged=false for it): remember
+    // it, keep scanning (another matching contact may hold a valid photo) and
+    // surface it when nothing valid is found.
+    let mut decode_failure: Option<anyhow::Error> = None;
 
     if let Some(jmap) = state.jmap_client.as_ref() {
         match jmap_contact_photo(jmap, username, &secret, &target, cap).await {
@@ -2311,21 +2316,16 @@ pub async fn resolve_contact_photo(
                         continue;
                     }
                     if let Some(photo) = v.photo() {
-                        // An oversized inline photo is treated as ABSENT (the
-                        // same rule the MAPI photo path applies) — it is not a
-                        // backend failure. The ceiling is checked BEFORE the
-                        // base64 is decoded so the decode cannot be used to
-                        // allocate an unbounded buffer.
-                        if base64_payload_exceeds(photo, cap) {
-                            tracing::warn!(
-                                target: "contacts",
-                                cap,
-                                "CardDAV contact photo exceeds the attachment ceiling; treated as absent"
-                            );
-                            continue;
-                        }
-                        if let Some((bytes, mime)) = decode_photo_data(photo) {
-                            return Ok(Some((bytes, mime)));
+                        match classify_carddav_photo(photo, cap) {
+                            CarddavPhoto::Found(bytes, mime) => return Ok(Some((bytes, mime))),
+                            CarddavPhoto::Skip(reason) => {
+                                tracing::warn!(target: "contacts", cap, "{reason}");
+                            }
+                            CarddavPhoto::Malformed => {
+                                decode_failure.get_or_insert_with(|| {
+                                    anyhow!("CardDAV contact photo for {target} is not decodable")
+                                });
+                            }
                         }
                     }
                 }
@@ -2337,7 +2337,7 @@ pub async fn resolve_contact_photo(
         }
     }
 
-    match failure {
+    match failure.or(decode_failure) {
         Some(e) => Err(e),
         None => Ok(None),
     }
@@ -2390,6 +2390,40 @@ async fn jmap_contact_photo(
     match failure {
         Some(e) => Err(e),
         None => Ok(None),
+    }
+}
+
+/// Outcome of classifying one CardDAV inline photo value.
+pub(crate) enum CarddavPhoto {
+    /// A decodable photo within the size ceiling.
+    Found(Vec<u8>, String),
+    /// Intentionally not served (oversized, or a remote reference): the caller
+    /// treats the address as having no photo.
+    Skip(&'static str),
+    /// Inline data that claims to be a photo but does not decode: a backend
+    /// DATA error the caller must not cache as "no photo".
+    Malformed,
+}
+
+/// Classify one CardDAV photo value against the attachment ceiling.
+///
+/// The ceiling is checked BEFORE the base64 is decoded so a hostile value
+/// cannot allocate an unbounded buffer. A remote-photo REFERENCE is
+/// intentionally unsupported (RFC 6352 allows a URI) and stays a skip.
+pub(crate) fn classify_carddav_photo(photo: &str, cap: usize) -> CarddavPhoto {
+    if base64_payload_exceeds(photo, cap) {
+        return CarddavPhoto::Skip(
+            "CardDAV contact photo exceeds the attachment ceiling; treated as absent",
+        );
+    }
+    if photo.starts_with("http://") || photo.starts_with("https://") {
+        return CarddavPhoto::Skip(
+            "CardDAV contact photo is a remote reference; treated as absent",
+        );
+    }
+    match decode_photo_data(photo) {
+        Some((bytes, mime)) => CarddavPhoto::Found(bytes, mime),
+        None => CarddavPhoto::Malformed,
     }
 }
 
@@ -2466,7 +2500,6 @@ fn verify_contact_round_trip(
         ("organizations", &["name", "units"], LeafNorm::Exact),
         ("titles", &["name"], LeafNorm::Exact),
         ("nicknames", &["name"], LeafNorm::Exact),
-        ("anniversaries", &["date"], LeafNorm::Exact),
         ("media", &["blobId"], LeafNorm::Exact),
         ("onlineServices", &["uri"], LeafNorm::Exact),
         ("personalInfo", &["value"], LeafNorm::Exact),
@@ -2507,6 +2540,36 @@ fn verify_contact_round_trip(
                     "JMAP ContactCard write dropped `{prop}` value {w:?} (stored {got:?}); \
                      the backend silently discards unknown properties"
                 );
+            }
+        }
+    }
+
+    // Anniversaries: the `kind` (birth/wedding/...) is part of the entry's
+    // identity, so a backend that exchanges two dates still round-trips every
+    // *value* and a date-only check would pass a card whose birthday became
+    // the wedding date.
+    if let Some(sent_ann) = sent.get("anniversaries") {
+        let got = contact_anniversary_pairs(
+            stored
+                .get("anniversaries")
+                .unwrap_or(&serde_json::Value::Null),
+        );
+        if sent_ann.is_null() {
+            if !got.is_empty() {
+                anyhow::bail!(
+                    "JMAP ContactCard write kept `anniversaries` entry {got:?} after a null-out"
+                );
+            }
+        } else {
+            let want = contact_anniversary_pairs(sent_ann);
+            for w in &want {
+                if !got.contains(w) {
+                    anyhow::bail!(
+                        "JMAP ContactCard write dropped `anniversaries` entry {w:?} \
+                         (stored {got:?}); the backend silently discards or rewrites \
+                         unknown properties"
+                    );
+                }
             }
         }
     }
@@ -2559,6 +2622,34 @@ fn contact_name_components(v: &serde_json::Value) -> Vec<(String, String)> {
         .collect()
 }
 
+/// `(kind, date)` pairs of a JSContact `anniversaries` map (RFC 9555: a map
+/// keyed by an arbitrary id, each entry carrying its own `kind`), trimmed,
+/// order-independent and map-key-independent. An array form is tolerated.
+/// Extra stored entries are allowed (a backend may add one the client did not
+/// send).
+fn contact_anniversary_pairs(v: &serde_json::Value) -> Vec<(String, String)> {
+    let entry = |item: &serde_json::Value| -> Option<(String, String)> {
+        let date = match item.get("date")? {
+            serde_json::Value::Object(o)
+                if o.get("@type").and_then(|t| t.as_str()) == Some("PartialDate") =>
+            {
+                partial_date_key(o)
+            }
+            other => other.as_str()?.trim().to_string(),
+        };
+        if date.is_empty() {
+            return None;
+        }
+        let kind = item.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+        Some((kind.to_string(), date))
+    };
+    match v {
+        serde_json::Value::Object(map) => map.values().filter_map(entry).collect(),
+        serde_json::Value::Array(items) => items.iter().filter_map(entry).collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn contact_leaves(v: &serde_json::Value, keys: &[&str], mode: LeafNorm) -> Vec<String> {
     let mut raw = Vec::new();
     collect_contact_leaves(v, keys, &mut raw);
@@ -2566,7 +2657,21 @@ fn contact_leaves(v: &serde_json::Value, keys: &[&str], mode: LeafNorm) -> Vec<S
         .map(|s| match mode {
             LeafNorm::Exact => s.trim().to_string(),
             LeafNorm::Lower => s.trim().to_ascii_lowercase(),
-            LeafNorm::Digits => s.chars().filter(char::is_ascii_digit).collect(),
+            // Digits-only would make `+15550102000` compare equal to
+            // `15550102000`, accepting a backend that dropped the
+            // international prefix: keep a SIGNIFICANT leading `+` while
+            // dropping every formatting character.
+            LeafNorm::Digits => {
+                let mut out = String::with_capacity(s.len());
+                for ch in s.trim().chars() {
+                    if ch.is_ascii_digit() {
+                        out.push(ch);
+                    } else if ch == '+' && out.is_empty() {
+                        out.push('+');
+                    }
+                }
+                out
+            }
         })
         .filter(|s| !s.is_empty())
         .collect()
@@ -2889,6 +2994,104 @@ mod tests {
         assert!(
             verify_contact_round_trip(&sent, &different).is_err(),
             "a different date must not verify"
+        );
+
+        // Exchanging the two ROLES keeps the date set identical; only a
+        // kind-aware comparison catches it.
+        let sent_pair = serde_json::json!({
+            "@type": "Card",
+            "anniversaries": {
+                "birth": {
+                    "@type": "Anniversary",
+                    "kind": "birth",
+                    "date": { "@type": "PartialDate", "year": 1980, "month": 1, "day": 2 }
+                },
+                "wedding": {
+                    "@type": "Anniversary",
+                    "kind": "wedding",
+                    "date": { "@type": "PartialDate", "year": 2001, "month": 6, "day": 15 }
+                }
+            },
+        });
+        let swapped = serde_json::json!({
+            "@type": "Card",
+            "anniversaries": {
+                "birth": {
+                    "@type": "Anniversary",
+                    "kind": "birth",
+                    "date": { "@type": "PartialDate", "year": 2001, "month": 6, "day": 15 }
+                },
+                "wedding": {
+                    "@type": "Anniversary",
+                    "kind": "wedding",
+                    "date": { "@type": "PartialDate", "year": 1980, "month": 1, "day": 2 }
+                }
+            },
+        });
+        verify_contact_round_trip(&sent_pair, &sent_pair.clone())
+            .expect("an intact anniversary pair verifies");
+        assert!(
+            verify_contact_round_trip(&sent_pair, &swapped).is_err(),
+            "swapping the birth and wedding dates must fail the guard"
+        );
+    }
+
+    /// `LeafNorm::Digits` must keep a SIGNIFICANT leading `+`: dropping it
+    /// would accept a backend that removed the international prefix.
+    #[test]
+    fn contact_round_trip_guard_keeps_a_leading_plus_in_phone_numbers() {
+        let sent = serde_json::json!({
+            "@type": "Card",
+            "phones": { "p1": { "@type": "Phone", "number": "+1 (555) 010-2000" } },
+        });
+        let same = serde_json::json!({
+            "@type": "Card",
+            "phones": { "p1": { "@type": "Phone", "number": "+15550102000" } },
+        });
+        verify_contact_round_trip(&sent, &same).expect("formatting differences alone must verify");
+
+        let stripped = serde_json::json!({
+            "@type": "Card",
+            "phones": { "p1": { "@type": "Phone", "number": "15550102000" } },
+        });
+        assert!(
+            verify_contact_round_trip(&sent, &stripped).is_err(),
+            "a dropped international prefix must fail the guard"
+        );
+    }
+
+    /// The CardDAV photo classifier separates a decodable photo, an
+    /// intentionally unsupported value and MALFORMED inline data (a backend
+    /// error the caller must not cache as "no photo").
+    #[test]
+    fn classify_carddav_photo_matrix() {
+        let png = base64::engine::general_purpose::STANDARD
+            .encode([0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        let data_uri = format!("data:image/png;base64,{png}");
+        match classify_carddav_photo(&data_uri, 1024) {
+            CarddavPhoto::Found(bytes, mime) => {
+                assert_eq!(mime, "image/png");
+                assert_eq!(bytes.len(), 8);
+            }
+            _ => panic!("a valid data: URI must decode"),
+        }
+        assert!(
+            matches!(
+                classify_carddav_photo("http://example.com/p.png", 1024),
+                CarddavPhoto::Skip(_)
+            ),
+            "a remote reference is intentionally unsupported, not malformed"
+        );
+        assert!(
+            matches!(classify_carddav_photo(&data_uri, 4), CarddavPhoto::Skip(_)),
+            "an oversized photo is absent, not malformed"
+        );
+        assert!(
+            matches!(
+                classify_carddav_photo("data:image/png;base64,%%%", 1024),
+                CarddavPhoto::Malformed
+            ),
+            "undecodable inline data is a backend error"
         );
     }
 

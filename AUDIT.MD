@@ -1420,6 +1420,26 @@ photo (`contact_photo_to_cells`, `ContactPhotoAttachment`). Tests:
 > gated on the advertised RFC 9610 contacts capability, so a server without it
 > no longer fails every lookup with "No primary contacts account" and CardDAV
 > still answers (`jmap_contact_photo`).
+> (h) The MAPI photo read was O(N²): `contact_photo_by_backend_id` re-listed
+> the whole address book per read, and the JMAP listing downloads EVERY
+> contact's photo blob, so a folder view that materialises N avatars
+> transferred O(N²) data. `targeted_contact_photo` now lists only the
+> identity of every card (JMAP `ContactCard/get` without the photo blobs;
+> CardDAV `list_contact_hrefs`, an `addressbook-query` carrying just
+> `getetag`) and fetches the single match whose href hash IS the MAPI row id;
+> a backend failure still propagates (never "no photo"), a missing backend
+> answer falls back to the full listing, and a CardDAV server without REPORT
+> support (`list_contact_hrefs` → `None`) does the same
+> (`contact_photo_by_backend_id_targets_one_contact` — the counting stub
+> asserts exactly one REPORT plus one GET). `CarddavClient::get_contact`
+> resolves its href through `Url::join`, so a REPORT that answers an absolute
+> path (RFC 4918 §9.1 allows both forms) no longer doubles the path.
+> (i) `render_ews_contact` now honours an explicit
+> `<t:AdditionalProperties><t:FieldURI FieldURI="contacts:Photo"/>` for ANY
+> base shape ([MS-OXWSXPROP] allows additional properties beside `IdOnly` or
+> `Default`), while a plain `IdOnly` response stays photo-free
+> (`render_ews_contact_exposes_picture_for_all_properties_only`,
+> `requested_contact_photo_matches_the_field_uri`).
 
 ---
 
@@ -1760,6 +1780,33 @@ set/get/disable and EWS `CreateItem`+`SendItem`. The companion
 > whitespace-tolerant `<Section><Status>N</Status>` helper instead of a bare
 > `<Status>1</Status>`, and the `Fetch` probe additionally requires
 > `<Properties>`.
+
+> **Follow-up: the mutation probe cannot leave the mailbox changed.** (a) The
+> Sieve snapshot now distinguishes "no script is active" from "the lookup
+> failed": `SieveScript/get` must answer for the intended account (a method
+> error, an empty `list` or a missing response is a FAILED snapshot), and only
+> a confirmed empty result restores to "nothing active". (b) The restore
+> reads `isActive` back and compares it with the snapshot — Stalwart drops an
+> activation target that no longer exists without a method error — and a
+> mismatch is a restoration failure. (c) A failed restore now FAILS the run
+> (exit status 1) instead of warning, and the snapshot directory is kept so
+> the restore can be retried; an earlier probe failure is preserved. (d) The
+> EAS `Settings` Get cannot express `subject`/`textBody`/`htmlBody`/
+> `fromDate`/`toDate`, so replaying it left the smoke text (or a cleared
+> schedule) behind: the script snapshots the COMPLETE JMAP
+> `VacationResponse` and restores it with explicit nulls for the optional
+> fields (RFC 8621 §8.1), and the mutation probe is SKIPPED unless BOTH the
+> Sieve and the vacation snapshots are available. (e) Runs are serialized per
+> mailbox with a `flock` lock file held until the trap finishes, so two
+> overlapping runs cannot capture each other's smoke reply. (f) The
+> `NotificationWait` check is skipped when
+> `GATEWAY_MAPI_NOTIFICATION_WAIT_SECS` is shorter than its observation
+> window (a short budget ends the poll on its own), the session is closed with
+> an explicit `Disconnect`, the `Fetch` request uses the client wire shape
+> (`<Store>Mailbox</Store>` plus sibling `AirSync:CollectionId`/
+> `AirSync:ServerId`, [MS-ASCMD] §2.2.3.67.1), `ResolveNames` must actually
+> resolve the address (an empty `ResolutionSet` is reported as skipped), and
+> `STALWART_JMAP_URL` accepts a bare origin or the `/jmap` base.
 
 ## 38. `README.md` contradicts the compose on `GATEWAY_SMTP_HOST`
 

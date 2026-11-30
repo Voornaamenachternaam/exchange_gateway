@@ -48,8 +48,15 @@ services:
       - ALL
     tmpfs:
       - /tmp
-    # Bound Portainer/journald log growth so a noisy or attack-driven request
-    # stream cannot fill the host disk.
+    # Bound log growth so a noisy or attack-driven request stream cannot fill
+    # the host disk. This PINS the `json-file` driver: when the Docker daemon
+    # defaults to `journald`, the override means gateway output lands in the
+    # container's JSON log instead of the host journal, so `docker logs` (and
+    # Portainer's log view) keeps working but `journalctl` will NOT show it.
+    # To collect it through journald instead, change `driver: journald` and
+    # drop the `max-size`/`max-file` options (journald applies its own
+    # SystemMaxUse/rate limits); keep only ONE of the two drivers so the
+    # stream is not written twice.
     logging:
       driver: json-file
       options:

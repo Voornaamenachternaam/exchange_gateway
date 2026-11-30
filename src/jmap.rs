@@ -2921,6 +2921,7 @@ impl JmapClient {
         // `maxObjectsInGet` or a large page is rejected with `requestTooLarge`.
         let page_limit = SENT_CANDIDATE_PAGE.min(session_max_objects_in_get(&session));
         let mut unconfirmed = false;
+        let mut first_query_state: Option<String> = None;
         let mut position = 0usize;
         for _ in 0..SENT_CANDIDATE_MAX_PAGES {
             let response = self
@@ -2957,6 +2958,13 @@ impl JmapClient {
                 )
                 .await?;
             let mut query_ids: Option<Vec<String>> = None;
+            // RFC 8620 §5.5: `position` is an OFFSET into the result set, so a
+            // mailbox that changes between pages shifts every later page and a
+            // short page would then look like the end of the set ("no copy",
+            // which lets the caller resend a delivered message). `queryState`
+            // pins the snapshot; a different value means the scan cannot
+            // conclude absence.
+            let mut query_state: Option<String> = None;
             let mut hydrated: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut not_found: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut saw_get = false;
@@ -2982,6 +2990,10 @@ impl JmapClient {
                         if let Some(limit) = data.get("limit").and_then(|v| v.as_u64()) {
                             effective_limit = (limit as usize).max(1);
                         }
+                        query_state = data
+                            .get("queryState")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
                     }
                     "Email/get" => {
                         let Some(list) = data.get("list").and_then(|v| v.as_array()) else {
@@ -2998,12 +3010,19 @@ impl JmapClient {
                             hydrated.insert(id.to_string());
                             match email.get("messageId") {
                                 Some(Value::Array(values)) => {
-                                    if values
-                                        .iter()
-                                        .filter_map(|v| v.as_str())
-                                        .any(|value| message_id_eq(value, message_id))
-                                    {
-                                        return Ok(SentCopyMatch::Exact(id.to_string()));
+                                    let mut any_value = false;
+                                    for value in values.iter().filter_map(|v| v.as_str()) {
+                                        any_value = true;
+                                        if message_id_eq(value, message_id) {
+                                            return Ok(SentCopyMatch::Exact(id.to_string()));
+                                        }
+                                    }
+                                    // An EMPTY (or non-string) array cannot
+                                    // rule the candidate out: treating it as a
+                                    // differing Message-ID would report a false
+                                    // absence and let the caller resend.
+                                    if !any_value {
+                                        unconfirmed = true;
                                     }
                                 }
                                 Some(Value::String(value)) => {
@@ -3054,6 +3073,16 @@ impl JmapClient {
                     ));
                 }
             }
+            match (&first_query_state, &query_state) {
+                (None, state) => first_query_state = state.clone(),
+                (Some(first), Some(state)) if first != state => {
+                    return Err(anyhow!(
+                        "Sent-copy Message-ID scan: the result set changed between pages \
+                         (queryState {first} -> {state}); the earlier attempt cannot be ruled out"
+                    ));
+                }
+                _ => {}
+            }
             // A page shorter than the effective limit is the last page.
             if ids.len() < effective_limit {
                 return Ok(if unconfirmed {
@@ -3064,7 +3093,14 @@ impl JmapClient {
             }
             position += ids.len();
         }
-        Ok(SentCopyMatch::Capped)
+        // The cap was reached, but a candidate whose `messageId` the server
+        // never exposed is still unexplained: prefer the conservative
+        // "cannot rule it out" answer over "no evidence of a copy".
+        Ok(if unconfirmed {
+            SentCopyMatch::Unconfirmed
+        } else {
+            SentCopyMatch::Capped
+        })
     }
 
     /// Query only the message ids in a mailbox (no `Email/get`).
@@ -8758,6 +8794,13 @@ impl JmapClient {
 
     /// List all contact cards for the user via ContactCard/get (RFC 9610 §4).
     ///
+    /// No `sinceState` is sent, so the server answers the WHOLE address book
+    /// and the returned token is the `state` of that full read. It is NOT a
+    /// delta cursor: the gateway derives contact changes by full diff, and a
+    /// later `sinceState` with a token obtained from an unfiltered GET would
+    /// describe a different result set. Callers use it only to tell whether
+    /// anything changed.
+    ///
     /// Returns the cards plus the server state token for change detection.
     pub async fn list_contact_cards(
         &self,
@@ -13257,6 +13300,16 @@ mod tests {
                 SentCopyMatch::Unconfirmed,
             ),
             (
+                // An EMPTY `messageId` array is not a differing id: the
+                // candidate cannot be ruled out, so the answer stays
+                // conservative.
+                json!({ "methodResponses": [
+                    ["Email/query", { "ids": ["e5"] }, "q0"],
+                    ["Email/get", { "list": [ { "id": "e5", "messageId": [] } ] }, "g0"]
+                ]}),
+                SentCopyMatch::Unconfirmed,
+            ),
+            (
                 json!({ "methodResponses": [
                     ["Email/query", { "ids": [] }, "q0"],
                     ["Email/get", { "list": [] }, "g0"]
@@ -13347,6 +13400,61 @@ mod tests {
             SENT_CANDIDATE_MAX_PAGES,
             "the walk must stop at the page cap"
         );
+    }
+
+    /// RFC 8620 §5.5: `position` is an offset, so a mailbox that changes
+    /// between pages shifts the remaining candidates. A short page then means
+    /// "the set moved", not "the set ended": reporting `None` would let a
+    /// delivered message be resent. A changed `queryState` must be an error.
+    #[tokio::test]
+    async fn sent_copy_by_message_id_rejects_a_result_set_that_changes_between_pages() {
+        let pw = SecretString::from("pw");
+        let page = SENT_CANDIDATE_PAGE;
+        let ids: Vec<String> = (0..page).map(|i| format!("f{i}")).collect();
+        let list: Vec<Value> = (0..page)
+            .map(|i| json!({ "id": format!("f{i}"), "messageId": format!("<other{i}@example.com>") }))
+            .collect();
+        let page_one = json!({ "methodResponses": [
+            ["Email/query", { "ids": ids, "queryState": "s1" }, "q0"],
+            ["Email/get", { "list": list }, "g0"]
+        ]});
+        let page_two = json!({ "methodResponses": [
+            ["Email/query", { "ids": ids, "queryState": "s2" }, "q0"],
+            ["Email/get", { "list": list }, "g0"]
+        ]});
+        let (base, _recorded) = spawn_recording_stub(vec![page_one, page_two]).await;
+        let client = JmapClient::new(&base).unwrap();
+        let err = client
+            .sent_copy_by_message_id("acct", "sent", "<abc@example.com>", "u", &pw)
+            .await
+            .expect_err("a shifting result set must not be reported as absent");
+        assert!(format!("{err}").contains("queryState"), "{err}");
+    }
+
+    /// A candidate whose `messageId` the server never exposed is still
+    /// UNEXPLAINED when the page cap is reached: the answer must be the
+    /// duplicate-avoiding `Unconfirmed`, not `Capped` ("no evidence of a copy").
+    #[tokio::test]
+    async fn sent_copy_by_message_id_reports_unconfirmed_when_capped_with_unreadable_candidate() {
+        let pw = SecretString::from("pw");
+        let page = SENT_CANDIDATE_PAGE;
+        let ids: Vec<String> = (0..page).map(|i| format!("f{i}")).collect();
+        let mut list: Vec<Value> = (0..page)
+            .map(|i| json!({ "id": format!("f{i}"), "messageId": format!("<other{i}@example.com>") }))
+            .collect();
+        // One candidate exposes no Message-ID at all.
+        list[0] = json!({ "id": "f0" });
+        let full_page = json!({ "methodResponses": [
+            ["Email/query", { "ids": ids }, "q0"],
+            ["Email/get", { "list": list }, "g0"]
+        ]});
+        let (base, _recorded) = spawn_recording_stub(vec![full_page]).await;
+        let client = JmapClient::new(&base).unwrap();
+        let got = client
+            .sent_copy_by_message_id("acct", "sent", "<abc@example.com>", "u", &pw)
+            .await
+            .expect("probe");
+        assert_eq!(got, SentCopyMatch::Unconfirmed);
     }
 
     /// RFC 8620 §5.5: a server reports the limit it ACTUALLY applied. A page

@@ -8664,6 +8664,155 @@ async fn contact_vcard_by_backend_id(
     }))
 }
 
+/// Outcome of the targeted single-contact photo lookup.
+enum TargetedPhoto {
+    /// The contact was found and its photo decoded.
+    Found(Vec<u8>, String),
+    /// The contact is absent, has no photo, or its photo is intentionally not
+    /// served (oversized / remote reference).
+    NotFound,
+    /// Neither backend could answer a targeted lookup; the caller falls back
+    /// to the full address-book listing.
+    Unavailable,
+}
+
+/// Resolve ONE contact photo by its MAPI row id, WITHOUT re-listing every
+/// contact's payload.
+///
+/// `contact_vcard_by_backend_id` re-reads the whole address book for each
+/// photo read, and the JMAP listing downloads EVERY contact's photo blob: a
+/// folder view that materialises N avatars therefore costs O(N²) transfers.
+/// The row id is a one-way hash of the backend href, so the cheapest exact
+/// lookup is to list the identity of every card (JMAP: cards without their
+/// photo blobs; CardDAV: hrefs without `<address-data>`) and fetch just the
+/// match.
+async fn targeted_contact_photo(
+    cfg: &Config,
+    jmap: Option<&crate::jmap::JmapClient>,
+    carddav: Option<&crate::carddav::CarddavClient>,
+    username: &str,
+    password: &secrecy::SecretString,
+    row_id: u64,
+) -> anyhow::Result<TargetedPhoto> {
+    let cap = cfg.max_attachment_bytes();
+    let mut jmap_error: Option<anyhow::Error> = None;
+    if cfg.prefer_jmap_contacts
+        && let Some(jmap) = jmap
+    {
+        match jmap.contacts_capability(username, password).await {
+            Ok(true) => match jmap.list_contact_cards(username, password).await {
+                Ok((cards, _state)) => {
+                    for card in cards {
+                        // The card id IS the hash input of the row id the
+                        // Contacts table publishes (`jmap://contacts/{id}`).
+                        if store::message_id_from_jmap(&format!("jmap://contacts/{}", card.id))
+                            != row_id
+                        {
+                            continue;
+                        }
+                        let Some(blob) = crate::contacts::photo_blob_id(&card.card) else {
+                            return Ok(TargetedPhoto::NotFound);
+                        };
+                        let account_id = jmap.get_contacts_account_id(username, password).await?;
+                        let (bytes, _declared) = jmap
+                            .download_blob_capped(&account_id, &blob, username, password, cap)
+                            .await?;
+                        if bytes.is_empty() {
+                            return Ok(TargetedPhoto::NotFound);
+                        }
+                        let mime = crate::contacts::sniff_image_mime(&bytes);
+                        return Ok(TargetedPhoto::Found(bytes, mime));
+                    }
+                    return Ok(TargetedPhoto::NotFound);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "mapi contacts photo: JMAP card listing failed, falling back to CardDAV: {}",
+                        e
+                    );
+                    jmap_error = Some(e);
+                }
+            },
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(
+                    "mapi contacts photo: JMAP contacts capability probe failed: {}",
+                    e
+                );
+                jmap_error = Some(e.context("JMAP contacts capability probe failed"));
+            }
+        }
+    }
+
+    if let Some(carddav) = carddav {
+        match carddav
+            .list_contact_hrefs(username, password.expose_secret())
+            .await
+        {
+            Ok(Some(hrefs)) => {
+                let Some(href) = hrefs
+                    .iter()
+                    .find(|h| store::message_id_from_jmap(h) == row_id)
+                else {
+                    return Ok(TargetedPhoto::NotFound);
+                };
+                let (vcard, _etag) = carddav
+                    .get_contact(username, password.expose_secret(), href)
+                    .await?;
+                let Ok(parsed) = crate::vcard::parse_vcard_from_data(&vcard) else {
+                    return Ok(TargetedPhoto::NotFound);
+                };
+                let Some(photo) = parsed.photo() else {
+                    return Ok(TargetedPhoto::NotFound);
+                };
+                return match crate::contacts::classify_carddav_photo(photo, cap) {
+                    crate::contacts::CarddavPhoto::Found(bytes, mime) => {
+                        Ok(TargetedPhoto::Found(bytes, mime))
+                    }
+                    crate::contacts::CarddavPhoto::Skip(_) => Ok(TargetedPhoto::NotFound),
+                    crate::contacts::CarddavPhoto::Malformed => Err(anyhow::anyhow!(
+                        "CardDAV contact photo for {href} is not decodable"
+                    )),
+                };
+            }
+            // A server without REPORT support: the caller falls back to the
+            // full listing rather than reading this as "no photo".
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!("mapi contacts photo: CardDAV href listing failed: {}", e);
+                return match jmap_error {
+                    Some(prior) => Err(prior.context(format!("CardDAV href listing failed: {e}"))),
+                    None => Err(e.context("CardDAV href listing failed")),
+                };
+            }
+        }
+    }
+
+    match jmap_error {
+        Some(e) => Err(e.context("no contact backend answered the photo lookup")),
+        None => Ok(TargetedPhoto::Unavailable),
+    }
+}
+
+/// Build the MAPI photo attachment from decoded bytes.
+fn contact_photo_attachment(
+    bytes: Vec<u8>,
+    mime: String,
+) -> crate::mapi::session::ContactPhotoAttachment {
+    let ext = if mime.contains("png") {
+        "png"
+    } else if mime.contains("gif") {
+        "gif"
+    } else {
+        "jpg"
+    };
+    crate::mapi::session::ContactPhotoAttachment {
+        bytes: std::sync::Arc::new(bytes),
+        mime,
+        name: format!("ContactPicture.{ext}"),
+    }
+}
+
 /// The contact photo (if any) behind a MAPI Contacts message handle, decoded
 /// into the attachment payload Outlook reads (AUDIT.MD §28).
 async fn contact_photo_by_backend_id(
@@ -8674,6 +8823,18 @@ async fn contact_photo_by_backend_id(
     password: &secrecy::SecretString,
     backend_id: &str,
 ) -> anyhow::Result<Option<crate::mapi::session::ContactPhotoAttachment>> {
+    // Targeted first: one cheap identity listing + one blob/GET instead of a
+    // full address-book transfer per photo read.
+    if let Ok(row_id) = u64::from_str_radix(backend_id, 16) {
+        match targeted_contact_photo(cfg, jmap, carddav, username, password, row_id).await {
+            Ok(TargetedPhoto::Found(bytes, mime)) => {
+                return Ok(Some(contact_photo_attachment(bytes, mime)));
+            }
+            Ok(TargetedPhoto::NotFound) => return Ok(None),
+            Ok(TargetedPhoto::Unavailable) => {}
+            Err(e) => return Err(e),
+        }
+    }
     let Some(vcard) =
         contact_vcard_by_backend_id(cfg, jmap, carddav, username, password, backend_id).await?
     else {
@@ -8713,18 +8874,7 @@ async fn contact_photo_by_backend_id(
         );
         return Ok(None);
     }
-    let ext = if mime.contains("png") {
-        "png"
-    } else if mime.contains("gif") {
-        "gif"
-    } else {
-        "jpg"
-    };
-    Ok(Some(crate::mapi::session::ContactPhotoAttachment {
-        bytes: std::sync::Arc::new(bytes),
-        mime,
-        name: format!("ContactPicture.{ext}"),
-    }))
+    Ok(Some(contact_photo_attachment(bytes, mime)))
 }
 
 /// Build one of the gateway-owned virtual folder rows (Calendar / Contacts)
@@ -14677,6 +14827,142 @@ mod tests {
     /// construction is still available (hand-built configs / fixtures) and
     /// opens a fresh connection per call, which is exactly the cost the shared
     /// client removes.
+    /// The contact-photo path must resolve ONE contact per request. A full
+    /// address-book listing (which transfers every vCard, inline photos
+    /// included) for each photo read is O(N²) for a folder view that
+    /// materialises N avatars, so the handler lists hrefs only and GETs the
+    /// single match.
+    #[tokio::test]
+    async fn contact_photo_by_backend_id_targets_one_contact() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+            haystack.windows(needle.len()).position(|w| w == needle)
+        }
+        fn content_length(head: &str) -> usize {
+            head.lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0)
+        }
+
+        let multistatus = concat!(
+            r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">"#,
+            // The collection itself must be skipped.
+            r#"<D:response><D:href>/dav/card/u/</D:href><D:propstat>"#,
+            r#"<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"#,
+            // A member whose own status failed must not be offered.
+            r#"<D:response><D:href>/dav/card/u/gone.vcf</D:href><D:propstat>"#,
+            r#"<D:status>HTTP/1.1 404 Not Found</D:status></D:propstat></D:response>"#,
+            r#"<D:response><D:href>/dav/card/u/a.vcf</D:href><D:propstat>"#,
+            r#"<D:prop><D:getetag>"1"</D:getetag></D:prop>"#,
+            r#"<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"#,
+            r#"</D:multistatus>"#
+        );
+        let vcard = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c1\r\nFN:Jane Doe\r\nEMAIL:jane@example.com\r\nPHOTO;ENCODING=b;TYPE=PNG:iVBORw0KGgo=\r\nEND:VCARD\r\n";
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let n = match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&chunk[..n]);
+                        while let Some(end) = find(&buf, b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                            let total = end + 4 + content_length(&head);
+                            if buf.len() < total {
+                                break;
+                            }
+                            buf.drain(..total);
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            let resp = if head.starts_with("REPORT") {
+                                format!(
+                                    "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{}",
+                                    multistatus.len(),
+                                    multistatus
+                                )
+                            } else if head.contains("/dav/card/u/a.vcf") {
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/vcard\r\nContent-Length: {}\r\n\r\n{}",
+                                    vcard.len(),
+                                    vcard
+                                )
+                            } else {
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
+                            };
+                            if sock.write_all(resp.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let shared = crate::carddav::CarddavClient::new(&Config {
+            carddav_base: format!("http://{addr}/dav/card"),
+            ..Config::default()
+        })
+        .unwrap();
+        let cfg = Config {
+            carddav_base: "http://127.0.0.1:1/dav/card".to_string(),
+            prefer_jmap_contacts: false,
+            ..Config::default()
+        };
+        let pw = secrecy::SecretString::from("pw");
+        let row_id = store::message_id_from_jmap("/dav/card/u/a.vcf");
+        let found = contact_photo_by_backend_id(
+            &cfg,
+            None,
+            Some(&shared),
+            "u",
+            &pw,
+            &format!("{row_id:x}"),
+        )
+        .await
+        .expect("photo lookup")
+        .expect("the contact photo is found");
+        assert_eq!(found.bytes.as_slice(), b"\x89PNG\r\n\x1a\n");
+        assert_eq!(found.name, "ContactPicture.png");
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            2,
+            "one href-only REPORT plus one GET of the match; a full address-book \
+             listing would transfer every vCard for each photo read"
+        );
+
+        // A handle whose contact is not in the address book is a clean miss.
+        let missing = contact_photo_by_backend_id(
+            &cfg,
+            None,
+            Some(&shared),
+            "u",
+            &pw,
+            &format!("{:x}", store::message_id_from_jmap("/dav/card/u/nope.vcf")),
+        )
+        .await
+        .expect("photo lookup");
+        assert!(missing.is_none(), "an absent contact has no photo");
+    }
+
     #[tokio::test]
     async fn fetch_contact_rows_uses_the_shared_carddav_client() {
         use std::sync::atomic::{AtomicUsize, Ordering};

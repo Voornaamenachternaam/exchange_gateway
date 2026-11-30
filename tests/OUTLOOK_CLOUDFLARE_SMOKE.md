@@ -60,13 +60,21 @@ script before the probe and restores it from its `EXIT` trap. That capture and
 restore need direct JMAP access, so set the backend URL and credentials:
 
 ```bash
-export STALWART_JMAP_URL="http://127.0.0.1:8080"   # the gateway's JMAP base
-export STALWART_USER="user@example.com"            # defaults to GATEWAY_USER
-export STALWART_PASS="password"                    # defaults to GATEWAY_PASS
+export STALWART_JMAP_URL="http://127.0.0.1:8080/jmap"   # the backend's JMAP base
+export STALWART_USER="user@example.com"                 # defaults to GATEWAY_USER
+export STALWART_PASS="password"                         # defaults to GATEWAY_PASS
 ```
 
-Without `STALWART_JMAP_URL` the probe still runs, but it warns that the
-previously active Sieve script (inbox rules) will be left deactivated.
+Stalwart v1.1.0 serves the session at `/jmap/session`, so include the `/jmap`
+suffix. A bare origin (`http://127.0.0.1:8080`) is also accepted: the script
+probes `<value>/session` and then `<value>/jmap/session` and uses whichever
+answers, so either form works.
+
+Without `STALWART_JMAP_URL` the mutation probe is SKIPPED (the run continues
+with the read-only probes): the probe toggles the vacation response and the
+active Sieve script, and both are only restorable through JMAP. Runs against
+the same mailbox are serialized by a lock file, so two smoke runs can never
+interleave their captures.
 
 ## What the mutation probe verifies
 

@@ -157,7 +157,12 @@ impl CarddavClient {
         }
     }
 
-    /// Fetch a single contact vCard by its href (relative to addressbook home).
+    /// Fetch a single contact vCard by its href.
+    ///
+    /// RFC 4918 §9.1 lets a REPORT answer a bare leaf name OR an absolute
+    /// path; `Url::join` resolves either form against the addressbook home,
+    /// where plain concatenation would double an absolute path
+    /// (`<home>/dav/card/u/x.vcf`).
     pub async fn get_contact(
         &self,
         username: &str,
@@ -165,7 +170,10 @@ impl CarddavClient {
         href: &str,
     ) -> Result<(String, Option<String>)> {
         let home = self.addressbook_home(username);
-        let url = format!("{}{}", home, href);
+        let url = reqwest::Url::parse(&home)
+            .and_then(|base| base.join(href))
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| format!("{}{}", home, href));
         let resp = self
             .client
             .get(&url)
@@ -289,6 +297,63 @@ impl CarddavClient {
             .unwrap_or("")
             .to_string();
         Ok((href, etag))
+    }
+
+    /// Hrefs of every contact in the addressbook, WITHOUT `<address-data>`.
+    ///
+    /// The MAPI contact-photo path needs exactly ONE contact per request; a
+    /// full [`Self::list_contacts`] re-transfers every vCard (inline photos
+    /// included) for each read, so a folder view that materialises N avatars
+    /// costs O(N²) transfers. This listing carries only the hrefs, whose hash
+    /// IS the MAPI row id.
+    ///
+    /// `Ok(None)` means the server did not answer the REPORT with a
+    /// multistatus (a server without CardDAV REPORT support): the caller falls
+    /// back to the full listing instead of treating the address book as empty.
+    pub async fn list_contact_hrefs(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<Option<Vec<String>>> {
+        let home = self.addressbook_home(username);
+        let query_body = r#"<?xml version="1.0"?>
+<C:addressbook-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">
+  <D:prop><D:getetag/></D:prop>
+</C:addressbook-query>"#;
+        let resp = self
+            .client
+            .request(reqwest::Method::from_bytes(b"REPORT")?, &home)
+            .basic_auth(username, Some(password))
+            .header("Depth", "1")
+            .header("Content-Type", "text/xml")
+            .body(query_body)
+            .send()
+            .await?;
+        if resp.status() != reqwest::StatusCode::MULTI_STATUS {
+            return Ok(None);
+        }
+        let xml = resp.text().await?;
+        let doc =
+            roxmltree::Document::parse(&xml).map_err(|e| anyhow!("XML parse error: {}", e))?;
+        let mut hrefs = Vec::new();
+        for resp_elem in doc.descendants().filter(|n| n.has_tag_name("response")) {
+            // A per-member status other than 2xx means its href cannot be
+            // trusted; the collection itself is skipped by the trailing slash.
+            let member_ok = resp_elem
+                .descendants()
+                .find(|n| n.has_tag_name("status"))
+                .and_then(|n| n.text())
+                .map(|s| s.contains(" 200 "))
+                .unwrap_or(true);
+            let Some(href_node) = resp_elem.descendants().find(|n| n.has_tag_name("href")) else {
+                continue;
+            };
+            let href = href_node.text().unwrap_or("").trim();
+            if member_ok && !href.is_empty() && !href.ends_with('/') {
+                hrefs.push(href.to_string());
+            }
+        }
+        Ok(Some(hrefs))
     }
 
     /// List contacts from the addressbook.

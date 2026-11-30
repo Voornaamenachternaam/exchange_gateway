@@ -19,6 +19,25 @@ esac
 
 TMP_DIR="$(mktemp -d)"
 
+# Serialize smoke runs PER MAILBOX. Two overlapping runs capture each other's
+# smoke reply (and each other's Sieve/vacation state) and can restore a stale
+# snapshot, leaving the mailbox with the smoke text. The lock is held until the
+# process exits (the kernel closes fd 9), which is AFTER the EXIT trap restores.
+if command -v flock >/dev/null 2>&1; then
+  smoke_lock_file="${TMPDIR:-/tmp}/exchange-gateway-smoke-$(printf '%s' "${GATEWAY_USER}" | sha256sum | cut -c1-16).lock"
+  if ! exec 9>"${smoke_lock_file}"; then
+    echo "FAIL: cannot open the smoke lock ${smoke_lock_file}" >&2
+    exit 2
+  fi
+  if ! flock -n 9; then
+    echo "FAIL: another smoke run for ${GATEWAY_USER} holds ${smoke_lock_file}." >&2
+    echo "      Smoke runs mutate real mailbox state, so they are serialized; retry when it finishes." >&2
+    exit 2
+  fi
+else
+  echo "WARNING: flock(1) not found; smoke runs for the same mailbox are NOT serialized" >&2
+fi
+
 # The mutation probe toggles the user's out-of-office settings. Whatever they
 # were before the run is captured here and written back on exit (including on
 # failure), so a smoke run never leaves a real mailbox with a smoke reply.
@@ -49,8 +68,8 @@ restore_oof_on_exit() {
     fi
     sleep 1
   done
-  echo "WARNING: could not restore the pre-run OOF settings after 3 attempts; the mailbox may still hold the smoke OOF reply (last response: ${body})" >&2
-  return 0
+  echo "FAIL: could not restore the pre-run OOF settings after 3 attempts; the mailbox may still hold the smoke OOF reply (last response: ${body})" >&2
+  return 1
 }
 
 auth=(-u "${GATEWAY_USER}:${GATEWAY_PASS}")
@@ -61,27 +80,59 @@ base="${GATEWAY_BASE_URL%/}"
 # previously active script: enabling OOF deactivates the user's rules script
 # and disabling OOF clears the active id outright. Capture the active script
 # before the probe and restore it afterwards, or a smoke run would leave the
-# user's inbox rules silently disabled. Both halves need direct JMAP access, so
-# they run only when STALWART_JMAP_URL is set.
+# user's inbox rules silently disabled. Both halves need direct JMAP access.
 sieve_capture_done=0
+sieve_snapshot_ok=0
 sieve_active_id=""
+
+vacation_capture_done=0
+vacation_snapshot_file=""
 
 sieve_jmap_ready() {
   [[ -n "${STALWART_JMAP_URL:-}" ]]
 }
 
-# Print the id of the currently active Sieve script (nothing when none is
-# active or the server does not advertise RFC 9661).
+# The resolved JMAP base (see `resolve_jmap_base`).
+jmap_base_url=""
+
+# Resolve the JMAP session endpoint once per run.
+#
+# Stalwart v1.1.0 serves the session at `<origin>/jmap/session`, so an operator
+# who passes the bare origin (`http://127.0.0.1:8080`) would otherwise request
+# `/session` and get a 404 before any probe runs. A value that already answers
+# (custom mount, or an explicit `/jmap` suffix) is used as given.
+resolve_jmap_base() {
+  [[ -n "${jmap_base_url}" ]] && return 0
+  local root="${STALWART_JMAP_URL%/}"
+  local candidate
+  for candidate in "${root}" "${root}/jmap"; do
+    if curl -fsS -o /dev/null -u "${STALWART_USER:-${GATEWAY_USER}}:${STALWART_PASS:-${GATEWAY_PASS}}" \
+      "${candidate}/session"; then
+      jmap_base_url="${candidate}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Print the id of the currently active Sieve script.
+#
+# Exit status — the caller MUST tell these apart, because "the lookup failed"
+# and "no script is active" need OPPOSITE handling (a failed snapshot replayed
+# as "nothing was active" would deactivate the user's rules):
+#   0  the lookup succeeded (stdout = the active id, empty when none is active)
+#   3  the session advertises no Sieve capability: nothing to snapshot
+#   *  any other status: the snapshot is NOT available
 capture_active_sieve_script() {
-  sieve_jmap_ready || return 0
-  local jmap_base="${STALWART_JMAP_URL%/}"
+  sieve_jmap_ready || return 3
+  resolve_jmap_base || return 1
+  local jmap_base="${jmap_base_url}"
   local user="${STALWART_USER:-${GATEWAY_USER}}"
   local pass="${STALWART_PASS:-${GATEWAY_PASS}}"
   curl -fsS -u "${user}:${pass}" "${jmap_base}/session" \
-    >"${TMP_DIR}/sieve-session.json" || return 0
-  sieve_active_id="$(
-    SMOKE_JMAP_USER="${user}" SMOKE_JMAP_PASS="${pass}" \
-      python3 - "${jmap_base}" "${TMP_DIR}/sieve-session.json" <<'PY'
+    >"${TMP_DIR}/sieve-session.json" || return 1
+  SMOKE_JMAP_USER="${user}" SMOKE_JMAP_PASS="${pass}" \
+    python3 - "${jmap_base}" "${TMP_DIR}/sieve-session.json" <<'PY'
 import base64, json, os, sys, urllib.request
 
 jmap_base, session_file = sys.argv[1:3]
@@ -89,7 +140,7 @@ session = json.load(open(session_file))
 cap = "urn:ietf:params:jmap:sieve"
 account = session.get("primaryAccounts", {}).get(cap)
 if cap not in session.get("capabilities", {}) or not account:
-    raise SystemExit(0)
+    raise SystemExit(3)
 api = session["apiUrl"]
 if not api.startswith(("http://", "https://")):
     api = jmap_base.rsplit("/", 1)[0] + api
@@ -110,22 +161,199 @@ request = urllib.request.Request(
 )
 with urllib.request.urlopen(request) as response:
     body = json.load(response)
+answered = False
 for name, args, _ in body.get("methodResponses", []):
+    if name == "error":
+        raise SystemExit(f"SieveScript/get rejected: {args}")
     if name != "SieveScript/get":
         continue
-    for script in args.get("list", []):
+    if "list" not in args:
+        raise SystemExit(f"SieveScript/get returned no list: {args}")
+    answered = True
+    for script in args["list"]:
         if script.get("isActive"):
             print(script["id"])
+if not answered:
+    raise SystemExit("SieveScript/get returned no method response")
 PY
-  )" || sieve_active_id=""
-  sieve_capture_done=1
+}
+
+# Capture the pre-run Sieve state. `sieve_snapshot_ok` means the state is
+# KNOWN (a restore is either pending or provably unnecessary);
+# `sieve_capture_done` means a restore is pending.
+capture_sieve_snapshot() {
+  local out="" status=0
+  out="$(capture_active_sieve_script)" || status=$?
+  case "${status}" in
+    0)
+      sieve_active_id="${out}"
+      sieve_capture_done=1
+      sieve_snapshot_ok=1
+      ;;
+    3)
+      log "Sieve: the JMAP session advertises no Sieve capability; there is no active script to snapshot"
+      sieve_capture_done=0
+      sieve_snapshot_ok=1
+      ;;
+    *)
+      echo "WARNING: could not read the active Sieve script (status ${status}); the mutation probe will be skipped" >&2
+      sieve_capture_done=0
+      sieve_snapshot_ok=0
+      ;;
+  esac
+}
+
+# Snapshot the COMPLETE vacation response (RFC 8621 §8) into a JSON file.
+#
+# The EAS `Settings` Get only exposes OofState and the per-audience replies, so
+# replaying it cannot restore `subject`, `textBody`, `htmlBody`, `fromDate` or
+# `toDate`: a run that enabled OOF would leave the smoke text (or a cleared
+# schedule) behind. Same exit-status contract as the Sieve snapshot.
+capture_vacation_response() {
+  sieve_jmap_ready || return 3
+  resolve_jmap_base || return 1
+  local jmap_base="${jmap_base_url}"
+  local user="${STALWART_USER:-${GATEWAY_USER}}"
+  local pass="${STALWART_PASS:-${GATEWAY_PASS}}"
+  curl -fsS -u "${user}:${pass}" "${jmap_base}/session" \
+    >"${TMP_DIR}/vacation-session.json" || return 1
+  SMOKE_JMAP_USER="${user}" SMOKE_JMAP_PASS="${pass}" \
+    python3 - "${jmap_base}" "${TMP_DIR}/vacation-session.json" "${TMP_DIR}/vacation-snapshot.json" <<'PY'
+import base64, json, os, sys, urllib.request
+
+jmap_base, session_file, out_file = sys.argv[1:4]
+session = json.load(open(session_file))
+cap = "urn:ietf:params:jmap:vacationresponse"
+account = session.get("primaryAccounts", {}).get(cap)
+if cap not in session.get("capabilities", {}) or not account:
+    raise SystemExit(3)
+api = session["apiUrl"]
+if not api.startswith(("http://", "https://")):
+    api = jmap_base.rsplit("/", 1)[0] + api
+auth = base64.b64encode(
+    f'{os.environ["SMOKE_JMAP_USER"]}:{os.environ["SMOKE_JMAP_PASS"]}'.encode()
+).decode()
+request = urllib.request.Request(
+    api,
+    data=json.dumps({
+        "using": ["urn:ietf:params:jmap:core", cap],
+        "methodCalls": [["VacationResponse/get", {"accountId": account, "ids": ["singleton"]}, "g"]],
+    }).encode(),
+    headers={"Authorization": f"Basic {auth}", "Content-Type": "application/json"},
+)
+with urllib.request.urlopen(request) as response:
+    body = json.load(response)
+answered = False
+for name, args, _ in body.get("methodResponses", []):
+    if name == "error":
+        raise SystemExit(f"VacationResponse/get rejected: {args}")
+    if name != "VacationResponse/get":
+        continue
+    answered = True
+    entries = args.get("list") or []
+    if not entries:
+        raise SystemExit("VacationResponse/get returned no singleton")
+    snapshot = dict(entries[0])
+    snapshot.pop("id", None)
+    with open(out_file, "w") as handle:
+        json.dump(snapshot, handle)
+if not answered:
+    raise SystemExit("VacationResponse/get returned no method response")
+PY
+}
+
+capture_vacation_snapshot() {
+  local status=0
+  vacation_snapshot_file="${TMP_DIR}/vacation-snapshot.json"
+  capture_vacation_response >/dev/null || status=$?
+  case "${status}" in
+    0) vacation_capture_done=1 ;;
+    3)
+      log "OOF: the JMAP session advertises no vacation-response capability; the mutation probe will be skipped"
+      vacation_capture_done=0
+      ;;
+    *)
+      echo "WARNING: could not snapshot the vacation response (status ${status}); the mutation probe will be skipped" >&2
+      vacation_capture_done=0
+      ;;
+  esac
+}
+
+# Restore the pre-run vacation response. Returns non-zero when the snapshot
+# could not be replayed: the run must FAIL rather than report success while the
+# mailbox still holds the smoke reply.
+restore_vacation_response_on_exit() {
+  [[ "${vacation_capture_done}" == "1" ]] || return 0
+  [[ -s "${vacation_snapshot_file}" ]] || return 0
+  log "Restoring the pre-run vacation response"
+  resolve_jmap_base || return 1
+  local jmap_base="${jmap_base_url}"
+  local user="${STALWART_USER:-${GATEWAY_USER}}"
+  local pass="${STALWART_PASS:-${GATEWAY_PASS}}"
+  local attempt
+  for attempt in 1 2 3; do
+    if SMOKE_JMAP_USER="${user}" SMOKE_JMAP_PASS="${pass}" \
+      python3 - "${jmap_base}" "${vacation_snapshot_file}" <<'PY'
+import base64, json, os, sys, urllib.request
+
+jmap_base, snapshot_file = sys.argv[1:3]
+cap = "urn:ietf:params:jmap:vacationresponse"
+auth = base64.b64encode(
+    f'{os.environ["SMOKE_JMAP_USER"]}:{os.environ["SMOKE_JMAP_PASS"]}'.encode()
+).decode()
+
+def call(session, method_calls):
+    api = session["apiUrl"]
+    if not api.startswith(("http://", "https://")):
+        api = jmap_base.rsplit("/", 1)[0] + api
+    request = urllib.request.Request(
+        api,
+        data=json.dumps({"using": ["urn:ietf:params:jmap:core", cap], "methodCalls": method_calls}).encode(),
+        headers={"Authorization": f"Basic {auth}", "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request) as response:
+        return json.load(response)
+
+with urllib.request.urlopen(
+    urllib.request.Request(
+        f"{jmap_base}/session",
+        headers={"Authorization": f"Basic {auth}"},
+    )
+) as response:
+    session = json.load(response)
+account = session.get("primaryAccounts", {}).get(cap)
+if cap not in session.get("capabilities", {}) or not account:
+    raise SystemExit(0)
+snapshot = json.load(open(snapshot_file))
+# RFC 8621 §8.1: an OMITTED property is left UNCHANGED, so an optional field the
+# user had unset must travel as an explicit null or the smoke value survives.
+for key in ("fromDate", "toDate", "subject", "textBody", "htmlBody"):
+    snapshot.setdefault(key, None)
+body = call(session, [["VacationResponse/set", {"accountId": account, "update": {"singleton": snapshot}}, "s"]])
+for name, args, _ in body.get("methodResponses", []):
+    if name == "error":
+        raise SystemExit(f"VacationResponse/set rejected: {args}")
+    if name == "VacationResponse/set":
+        entry = args.get("notUpdated")
+        if entry:
+            raise SystemExit(f"VacationResponse/set failed: {entry}")
+PY
+    then
+      vacation_capture_done=0
+      return 0
+    fi
+    sleep 1
+  done
+  echo "FAIL: could not restore the pre-run vacation response after 3 attempts; the mailbox may still hold the smoke OOF reply (snapshot kept at ${vacation_snapshot_file})" >&2
+  return 1
 }
 
 restore_active_sieve_script_on_exit() {
   [[ "${sieve_capture_done}" == "1" ]] || return 0
   sieve_jmap_ready || return 0
   log "Restoring the pre-run active Sieve script (${sieve_active_id:-none})"
-  local jmap_base="${STALWART_JMAP_URL%/}"
+  resolve_jmap_base || return 1
+  local jmap_base="${jmap_base_url}"
   local user="${STALWART_USER:-${GATEWAY_USER}}"
   local pass="${STALWART_PASS:-${GATEWAY_PASS}}"
   local attempt
@@ -179,19 +407,50 @@ for name, args, _ in body.get("methodResponses", []):
             entry = args.get(key)
             if entry:
                 raise SystemExit(f"SieveScript/set failed ({key}): {entry}")
+# Stalwart can answer success without activating anything: read the state back.
+body = call(session, [["SieveScript/get", {"accountId": account, "properties": ["id", "isActive"]}, "g"]])
+restored = ""
+for name, args, _ in body.get("methodResponses", []):
+    if name == "error":
+        raise SystemExit(f"SieveScript/get rejected: {args}")
+    if name == "SieveScript/get":
+        for script in args.get("list", []):
+            if script.get("isActive"):
+                restored = script["id"]
+if restored != active:
+    raise SystemExit(f"SieveScript restore read back active id {restored!r}, expected {active!r}")
 PY
     then
+      sieve_capture_done=0
       return 0
     fi
     sleep 1
   done
-  echo "WARNING: could not restore the pre-run active Sieve script after 3 attempts; inbox rules may be left deactivated" >&2
-  return 0
+  echo "FAIL: could not restore the pre-run active Sieve script after 3 attempts; inbox rules may be left deactivated (active id wanted: ${sieve_active_id:-none})" >&2
+  return 1
+}
+
+# EXIT handler: restore every mutation, and FAIL the run when a restore could
+# not be completed — a mailbox left holding the smoke OOF reply, or with its
+# rules script deactivated, is not a successful run. The snapshot directory is
+# kept in that case so the restore can be retried.
+on_exit() {
+  local status=$?
+  restore_oof_on_exit || status=1
+  restore_vacation_response_on_exit || status=1
+  restore_active_sieve_script_on_exit || status=1
+  if [ "${status}" -ne 0 ]; then
+    echo "FAIL: the run did not complete cleanly (status ${status}); snapshots kept in ${TMP_DIR}" >&2
+    echo "      Re-run with the same STALWART_* settings to retry the restore." >&2
+  else
+    rm -rf "${TMP_DIR}"
+  fi
+  exit "${status}"
 }
 
 # The EXIT trap references `auth`/`base`, so it is installed only once both are
 # bound (`set -u` would otherwise abort the trap on an early failure).
-trap 'restore_oof_on_exit; restore_active_sieve_script_on_exit; rm -rf "$TMP_DIR"' EXIT
+trap 'on_exit' EXIT
 created_item_id=""
 created_change_key=""
 
@@ -510,7 +769,11 @@ require_contains "${TMP_DIR}/availability.xml" "CalendarEventArray"
 if [[ -n "${STALWART_JMAP_URL:-}" ]]; then
   log "Checking Stalwart JMAP session advertises urn:ietf:params:jmap:calendars"
   stalwart_auth=(-u "${STALWART_USER:-${GATEWAY_USER}}:${STALWART_PASS:-${GATEWAY_PASS}}")
-  jmap_base="${STALWART_JMAP_URL%/}"
+  resolve_jmap_base || {
+    echo "FAIL: STALWART_JMAP_URL=${STALWART_JMAP_URL} did not answer /session (with or without /jmap)" >&2
+    exit 1
+  }
+  jmap_base="${jmap_base_url}"
   curl -fsS "${stalwart_auth[@]}" "${jmap_base}/session" >"${TMP_DIR}/jmap-session.json"
   require_contains "${TMP_DIR}/jmap-session.json" '"urn:ietf:params:jmap:calendars"'
 
@@ -700,9 +963,13 @@ for path in sys.argv[1:]:
 PY
 )"
 if [ -n "${fetch_id}" ]; then
+  # [MS-ASCMD] §2.2.3.67.1: `<Store>` is the TEXT `Mailbox` and the address
+  # elements are its SIBLINGS (airsync:CollectionId / airsync:ServerId), not a
+  # `<Store>` container. The container form only passed because the parser is
+  # tolerant; the smoke should exercise the shape real clients send.
   curl -fsS "${auth[@]}" \
     -H 'Content-Type: application/xml; charset=utf-8' \
-    --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><ItemOperations xmlns=\"ItemOperations:\"><Fetch><Store><Name>Calendar</Name><CollectionId>1</CollectionId><ServerId>${fetch_id}</ServerId></Store></Fetch></ItemOperations>" \
+    --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><ItemOperations xmlns=\"ItemOperations:\" xmlns:AirSync=\"AirSync:\"><Fetch><Store>Mailbox</Store><AirSync:CollectionId>1</AirSync:CollectionId><AirSync:ServerId>${fetch_id}</AirSync:ServerId></Fetch></ItemOperations>" \
     "${base}/Microsoft-Server-ActiveSync?Cmd=ItemOperations&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/itemoperations.xml"
   # A Fetch only succeeded when its Status is 1 AND the item body was
   # rendered; an error Status with no <Properties> must not pass.
@@ -718,6 +985,18 @@ request_xml \
   "${TMP_DIR}/resolvenames.xml" \
   "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><m:ResolveNames xmlns:m=\"http://schemas.microsoft.com/exchange/services/2006/messages\" xmlns:t=\"http://schemas.microsoft.com/exchange/services/2006/types\" ReturnFullContactData=\"true\"><m:UnresolvedEntry>${GATEWAY_USER}</m:UnresolvedEntry></m:ResolveNames></s:Body></s:Envelope>"
 require_contains "${TMP_DIR}/resolvenames.xml" "ResolutionSet"
+# A ResolutionSet that is merely PRESENT proves nothing: the gateway answers an
+# empty set for a directory miss. Require the address to resolve, and report an
+# empty set as a SKIP (directory lookup not configured) instead of a pass.
+if grep -q "${GATEWAY_USER}" "${TMP_DIR}/resolvenames.xml"; then
+  :
+elif grep -q 'TotalItemsInView="0"' "${TMP_DIR}/resolvenames.xml"; then
+  log "Skipping the ResolveNames address check: the directory resolved nothing (directory lookup unavailable?)"
+else
+  echo "FAIL: ResolveNames answered a ResolutionSet without ${GATEWAY_USER}" >&2
+  cat "${TMP_DIR}/resolvenames.xml" >&2
+  exit 1
+fi
 
 log "Checking EWS GetUserOofSettings"
 request_xml \
@@ -848,47 +1127,77 @@ log "Checking MAPI/HTTP NotificationWait streams (no Cloudflare 524 buffering)"
 # immediately. Cloudflare answers a buffered poll with 524 after ~100 s.
 # The session long-polls for GATEWAY_MAPI_NOTIFICATION_WAIT_SECS (300 s), so
 # the curl is expected to still be running when the check ends.
-curl -sS -N --max-time 15 -o "${TMP_DIR}/mapi-wait.txt" -D "${TMP_DIR}/mapi-wait.headers" \
-  -w "${HTTP_CODE_FMT}" \
-  "${auth[@]}" \
+# The poll lasts GATEWAY_MAPI_NOTIFICATION_WAIT_SECS. A budget shorter than the
+# observation window below ends the poll on its own, which is NOT a missing
+# long-poll: require a budget longer than the window instead of misreporting it.
+notification_wait_budget="${GATEWAY_MAPI_NOTIFICATION_WAIT_SECS:-300}"
+if ! [[ "${notification_wait_budget}" =~ ^[0-9]+$ ]] || [ "${notification_wait_budget}" -lt 5 ]; then
+  log "Skipping the NotificationWait streaming check: GATEWAY_MAPI_NOTIFICATION_WAIT_SECS=${notification_wait_budget} is shorter than the 5 s observation window"
+else
+  curl -sS -N --max-time 15 -o "${TMP_DIR}/mapi-wait.txt" -D "${TMP_DIR}/mapi-wait.headers" \
+    -w "${HTTP_CODE_FMT}" \
+    "${auth[@]}" \
+    -X POST \
+    -H 'Content-Type: application/mapi-http' \
+    -H 'X-RequestType: NotificationWait' \
+    -H 'X-RequestId: {5C3F7B2A-0000-4000-8000-000000000001}:2' \
+    -H 'X-ClientInfo: {}' \
+    -H 'X-ClientApplication: smoke' \
+    -H "Cookie: MapiContext=${mapi_cookie}" \
+    --data-binary 'MAPI' \
+    "${base}/mapi/emsmdb/" >"${TMP_DIR}/mapi-wait.code" 2>"${TMP_DIR}/mapi-wait.err" &
+  wait_pid=$!
+  sleep 3
+  if ! kill -0 "${wait_pid}" 2>/dev/null; then
+    echo "FAIL: NotificationWait returned before the 15 s cutoff (no long-poll)" >&2
+    cat "${TMP_DIR}/mapi-wait.txt" >&2
+    cat "${TMP_DIR}/mapi-wait.err" >&2
+    exit 1
+  fi
+  if ! grep -q 'PROCESSING' "${TMP_DIR}/mapi-wait.txt"; then
+    echo "FAIL: NotificationWait did not stream a PROCESSING chunk while pending" >&2
+    cat "${TMP_DIR}/mapi-wait.txt" >&2
+    exit 1
+  fi
+  if grep -qi '^HTTP/[0-9.]* 524' "${TMP_DIR}/mapi-wait.headers"; then
+    echo "FAIL: NotificationWait was buffered to a Cloudflare 524" >&2
+    exit 1
+  fi
+  kill "${wait_pid}" 2>/dev/null || true
+  wait "${wait_pid}" 2>/dev/null || true
+fi
+
+# Close the MAPI session explicitly. Stopping the wait request does not drop
+# the session: its notification sink and queue would linger until the idle TTL.
+curl -sS -o /dev/null "${auth[@]}" \
   -X POST \
   -H 'Content-Type: application/mapi-http' \
-  -H 'X-RequestType: NotificationWait' \
-  -H 'X-RequestId: {5C3F7B2A-0000-4000-8000-000000000001}:2' \
+  -H 'X-RequestType: Disconnect' \
+  -H 'X-RequestId: {5C3F7B2A-0000-4000-8000-000000000001}:3' \
   -H 'X-ClientInfo: {}' \
-  -H 'X-ClientApplication: smoke' \
   -H "Cookie: MapiContext=${mapi_cookie}" \
   --data-binary 'MAPI' \
-  "${base}/mapi/emsmdb/" >"${TMP_DIR}/mapi-wait.code" 2>"${TMP_DIR}/mapi-wait.err" &
-wait_pid=$!
-sleep 3
-if ! kill -0 "${wait_pid}" 2>/dev/null; then
-  echo "FAIL: NotificationWait returned before the 15 s cutoff (no long-poll)" >&2
-  cat "${TMP_DIR}/mapi-wait.txt" >&2
-  cat "${TMP_DIR}/mapi-wait.err" >&2
-  exit 1
+  "${base}/mapi/emsmdb/" || true
+
+# The mutation probe changes REAL mailbox state, so it runs only when BOTH
+# snapshots needed to undo it are available: the active Sieve script (Stalwart
+# deactivates it when OOF is enabled) and the complete vacation response (the
+# EAS Get does not expose subject/htmlBody/fromDate/toDate, so replaying it
+# alone would leave the smoke reply text behind). Otherwise the run stays
+# read-only.
+if [[ "${RUN_MUTATION_PROBE:-0}" == "1" ]]; then
+  capture_sieve_snapshot
+  capture_vacation_snapshot
+  if [[ "${sieve_snapshot_ok}" != "1" || "${vacation_capture_done}" != "1" ]]; then
+    log "SKIP: the mutation probe needs the Sieve-script AND vacation-response snapshots to undo itself."
+    log "      Set STALWART_JMAP_URL (plus STALWART_USER/STALWART_PASS when they differ) so both can be"
+    log "      captured; this run continues with the read-only probes only."
+    RUN_MUTATION_PROBE=0
+  fi
 fi
-if ! grep -q 'PROCESSING' "${TMP_DIR}/mapi-wait.txt"; then
-  echo "FAIL: NotificationWait did not stream a PROCESSING chunk while pending" >&2
-  cat "${TMP_DIR}/mapi-wait.txt" >&2
-  exit 1
-fi
-if grep -qi '^HTTP/[0-9.]* 524' "${TMP_DIR}/mapi-wait.headers"; then
-  echo "FAIL: NotificationWait was buffered to a Cloudflare 524" >&2
-  exit 1
-fi
-kill "${wait_pid}" 2>/dev/null || true
-wait "${wait_pid}" 2>/dev/null || true
 
 if [[ "${RUN_MUTATION_PROBE:-0}" == "1" ]]; then
   log "Checking EAS Settings OOF set/get/disable"
-  # The probe toggles the ACTIVE Sieve script (see the note at the top): save
-  # the current one so the EXIT trap can put it back.
-  capture_active_sieve_script
-  if [[ "${sieve_capture_done}" != "1" ]]; then
-    log "Warning: STALWART_JMAP_URL is unset (or the session lacks the Sieve capability);"
-    log "         the OOF probe will leave the previously active Sieve script deactivated."
-  fi
   # Capture the user's current OOF state first; the EXIT trap writes it back.
   # A Get that does not answer Status 1 leaves the restore payload empty, so a
   # mailbox we cannot read is never written to.
