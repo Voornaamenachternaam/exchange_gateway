@@ -796,11 +796,23 @@ fn cell_for_attachment(
         }
         PR_ATTACH_FLAGS => PropertyValue::Integer32(or_null!(0i32, T::PTYP_INTEGER32)),
         PR_ATTACH_ENCODING => PropertyValue::Binary(or_null!(Vec::new(), T::PTYP_BINARY)),
-        // PR_ATTACH_DATA_BIN is only relevant for streaming (OpenStream), not
-        // for table cells or GetProperties (it can be arbitrarily large); emit
-        // a typed NULL so a client asking for it via GetProperties gets a
-        // safe placeholder and opens a stream for the real bytes.
-        PR_ATTACH_DATA_BIN => PropertyValue::Null,
+        // PR_ATTACH_DATA_BIN is stream-only ([MS-OXCMSG] §2.2.2.9): it can be
+        // arbitrarily large and is fetched with RopOpenStream. A converter
+        // Null would encode as a ZERO-LENGTH binary with Success, which reads
+        // to the client as "the attachment is empty" instead of "stream it".
+        // Answer the documented property error for exactly this case —
+        // NotEnoughMemory (0x8007000E) tells the client to open a stream
+        // ([MS-OXCDATA] §2.4.2) — and keep every other requested property in
+        // the row.
+        PR_ATTACH_DATA_BIN => {
+            if att.size.unwrap_or(0) > 0
+                && ttype_matches(want, crate::mapi::data::PropertyType::PTYP_BINARY)
+            {
+                PropertyValue::ErrorCode(0x8007_000E)
+            } else {
+                PropertyValue::Null
+            }
+        }
         _ => crate::mapi::data::PropertyValue::Null,
     }
 }
@@ -844,6 +856,22 @@ pub fn contact_photo_to_cells(
                     crate::mapi::data::PropertyType::PTYP_INTEGER32,
                 ) {
                     PropertyValue::Integer32(1) // ATTACH_BY_VALUE
+                } else {
+                    PropertyValue::Null
+                }
+            }
+            // The photo bytes are STREAM-ONLY (they can be arbitrarily large).
+            // A converter Null would encode as a zero-length binary with
+            // Success, which reads to the client as "the attachment is empty".
+            // Return the property error [MS-OXCDATA] §2.4.2 defines for
+            // exactly this: NotEnoughMemory (0x8007000E) tells the client to
+            // open the value with RopOpenStream.
+            PR_ATTACH_DATA_BIN if !cp.bytes.is_empty() => {
+                if ttype_matches(
+                    tag.property_type,
+                    crate::mapi::data::PropertyType::PTYP_BINARY,
+                ) {
+                    PropertyValue::ErrorCode(0x8007_000E)
                 } else {
                     PropertyValue::Null
                 }
@@ -2472,6 +2500,44 @@ mod tests {
         assert_eq!(ext2, "");
     }
 
+    /// The attachment payload is STREAM-ONLY: a nonempty attachment asked for
+    /// PR_ATTACH_DATA_BIN via GetProperties must answer the documented
+    /// property error (NotEnoughMemory) so the client opens a stream instead
+    /// of reading a zero-length "success" as an empty attachment.
+    #[test]
+    fn attachment_to_cells_marks_the_stream_only_payload_with_a_property_error() {
+        use crate::mapi::data::PropertyValue;
+        let a = att(Some("report.pdf"), Some("application/pdf"), Some(4096));
+        let tag = ttag(
+            PR_ATTACH_DATA_BIN,
+            crate::mapi::data::PropertyType::PTYP_BINARY,
+        );
+        assert!(
+            matches!(
+                attachment_to_cells(&a, 0, &[tag])[0],
+                PropertyValue::ErrorCode(0x8007_000E)
+            ),
+            "a nonempty payload is stream-only"
+        );
+        // An empty attachment is genuinely empty: no error, just a null.
+        let empty = att(Some("empty.bin"), None, Some(0));
+        assert!(matches!(
+            attachment_to_cells(&empty, 0, &[tag])[0],
+            PropertyValue::Null
+        ));
+        // The other requested properties of the same row stay intact.
+        let cols = [
+            tag,
+            ttag(
+                PR_ATTACH_LONG_FILENAME,
+                crate::mapi::data::PropertyType::PTYP_STRING,
+            ),
+        ];
+        let cells = attachment_to_cells(&a, 0, &cols);
+        assert!(matches!(cells[0], PropertyValue::ErrorCode(_)));
+        assert!(matches!(&cells[1], PropertyValue::String(s) if s == "report.pdf"));
+    }
+
     #[test]
     fn attachment_to_cells_size_saturates_at_i32_max() {
         // An attachment ≥ 2 GiB must NOT wrap to a negative PR_ATTACH_SIZE;
@@ -2544,16 +2610,22 @@ mod tests {
     }
 
     #[test]
-    fn attachment_to_cells_pr_attach_data_bin_is_null_not_streamed() {
+    fn attachment_to_cells_pr_attach_data_bin_is_never_materialised() {
         // PR_ATTACH_DATA_BIN must NOT materialise via cells (it can be
         // arbitrarily large and is delivered through OpenStream+ReadStream).
+        // A typed Null would encode as a ZERO-LENGTH binary with Success —
+        // "the attachment is empty" — so the cell carries the property error
+        // that tells the client to open a stream instead.
         let a = att(Some("x.bin"), None, Some(8));
         let tag = ttag(
             PR_ATTACH_DATA_BIN,
             crate::mapi::data::PropertyType::PTYP_BINARY,
         );
         let cells = attachment_to_cells(&a, 0, &[tag]);
-        assert!(matches!(cells[0], crate::mapi::data::PropertyValue::Null));
+        assert!(matches!(
+            cells[0],
+            crate::mapi::data::PropertyValue::ErrorCode(0x8007_000E)
+        ));
     }
 
     #[test]

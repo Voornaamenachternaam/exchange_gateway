@@ -76,9 +76,14 @@ active Sieve script, and both are only restorable through JMAP. The gate runs
 BEFORE the first write, so a skipped probe leaves the mailbox untouched — the
 JMAP calendar write round-trip is gated with it. The snapshots must describe the
 mailbox the EAS probes write to, so the probe is also skipped when
-`STALWART_USER` differs from `GATEWAY_USER`. Runs against the same mailbox are
-serialized by a lock file, so two smoke runs can never interleave their
-captures.
+`STALWART_USER` differs from `GATEWAY_USER`.
+
+Runs against the same mailbox are serialized by a lock file — but only when
+BOTH conditions hold: `flock(1)` is installed (otherwise the script warns and
+continues unserialized) AND the overlapping runs share the same lock directory
+(`TMPDIR`, default `/tmp`; the lock file name is derived from `GATEWAY_USER`).
+Two runs with different `TMPDIR` values use different lock files and can
+interleave their captures, so keep `TMPDIR` identical for concurrent runs.
 
 ### Retrying a failed restore
 

@@ -175,13 +175,29 @@ impl CarddavClient {
         href: &str,
     ) -> Result<(String, Option<String>)> {
         let home = self.addressbook_home(username);
-        let url = reqwest::Url::parse(&home)
-            .and_then(|base| base.join(href))
-            .map(|u| u.to_string())
-            .unwrap_or_else(|_| format!("{}{}", home, href));
+        let base_url = reqwest::Url::parse(&home)
+            .map_err(|e| anyhow!("invalid CardDAV base URL {}: {}", home, e))?;
+        let url = base_url
+            .join(href)
+            .map_err(|e| anyhow!("invalid CardDAV href {}: {}", href, e))?;
+        // The href comes from the backend's multistatus and is joined into an
+        // absolute URL that then carries the user's Basic credentials. A
+        // relative path or a same-origin absolute reference is fine; anything
+        // else (another host/scheme/port, or embedded userinfo) must be
+        // rejected so the credentials are never sent off-origin.
+        if url.origin() != base_url.origin()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(anyhow!(
+                "refusing off-origin CardDAV href {} (configured origin {})",
+                url,
+                base_url.origin().ascii_serialization()
+            ));
+        }
         let resp = self
             .client
-            .get(&url)
+            .get(url)
             .basic_auth(username, Some(password))
             .send()
             .await?;
@@ -321,9 +337,14 @@ impl CarddavClient {
         password: &str,
     ) -> Result<Option<Vec<String>>> {
         let home = self.addressbook_home(username);
+        // RFC 6352 §8.6: `CARDDAV:filter` is REQUIRED in an addressbook-query
+        // (an empty filter matches every contact). A server that validates the
+        // REPORT body rejects a filter-less query, which would make the caller
+        // give up the targeted lookup.
         let query_body = r#"<?xml version="1.0"?>
 <C:addressbook-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">
   <D:prop><D:getetag/></D:prop>
+  <C:filter/>
 </C:addressbook-query>"#;
         let resp = self
             .client
@@ -347,15 +368,13 @@ impl CarddavClient {
                 continue;
             };
             let href = href_node.text().unwrap_or("").trim();
-            // The collection itself is not a member (trailing slash).
-            if href.is_empty() || href.ends_with('/') {
-                continue;
-            }
-            // EVERY per-member status must be 2xx: a 4xx/5xx (other than the
-            // member being GONE) means the server could not answer for it, so
-            // this listing cannot be trusted to be complete. Dropping the href
-            // would turn a backend failure into a clean "no photo"; the caller
-            // is told to use the full listing instead (fail-closed).
+            // EVERY response status must be 2xx (except a member the server
+            // reports GONE): a 4xx/5xx means the server could not answer for
+            // that href, so the listing cannot be trusted to be complete.
+            // Dropping the href would turn a backend failure into a clean
+            // "no photo". This is checked BEFORE excluding the empty/collection
+            // href: RFC 6352 §8.6.2 permits a truncated multistatus with a
+            // collection-level 507, and that href ends in '/'.
             let mut gone = false;
             for st in resp_elem.descendants().filter(|n| n.has_tag_name("status")) {
                 let Some(code) = st.text().and_then(dav_status_code) else {
@@ -371,9 +390,11 @@ impl CarddavClient {
                 member_failed = true;
                 break;
             }
-            if !gone {
-                hrefs.push(href.to_string());
+            // The collection itself is not a member (trailing slash).
+            if href.is_empty() || href.ends_with('/') || gone {
+                continue;
             }
+            hrefs.push(href.to_string());
         }
         if member_failed {
             tracing::warn!(
@@ -709,6 +730,7 @@ mod tests {
 
         // Healthy listing (with a GONE member) → the surviving hrefs.
         wiremock::Mock::given(wiremock::matchers::method("REPORT"))
+            .and(wiremock::matchers::body_string_contains("<C:filter/>"))
             .respond_with(
                 wiremock::ResponseTemplate::new(207).set_body_string(listing(&[
                     member("/dav/card/u/a.vcf", "200 OK"),
@@ -744,6 +766,29 @@ mod tests {
             None,
             "a member error must not read as a clean listing"
         );
+
+        // A COLLECTION-level error (RFC 6352 §8.6.2 truncated multistatus, the
+        // href ending in '/') must also make the listing unusable: skipping the
+        // collection href before checking its status would report the partial
+        // member list as complete.
+        server.reset().await;
+        wiremock::Mock::given(wiremock::matchers::method("REPORT"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(207).set_body_string(listing(&[
+                    member("/dav/card/u/", "507 Insufficient Storage"),
+                    member("/dav/card/u/a.vcf", "200 OK"),
+                ])),
+            )
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client
+                .list_contact_hrefs("u@example.com", "p")
+                .await
+                .unwrap(),
+            None,
+            "a collection-level error must not read as a complete listing"
+        );
     }
 
     #[test]
@@ -756,5 +801,45 @@ mod tests {
             client.addressbook_home("testuser@redacted.com"),
             "http://stalwart:8080/dav/card/testuser@redacted.com/"
         );
+    }
+
+    /// A backend-supplied href is resolved and then carries the user's Basic
+    /// credentials, so only relative paths and same-origin absolute references
+    /// may be followed; an off-origin reference (or embedded userinfo) is
+    /// rejected before any request is made.
+    #[tokio::test]
+    async fn get_contact_rejects_off_origin_hrefs() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("BEGIN:VCARD"))
+            .mount(&server)
+            .await;
+        let client = CarddavClient {
+            base: format!("{}/dav/card", server.uri()),
+            client: Client::new(),
+        };
+
+        let (body, _) = client
+            .get_contact("u@example.com", "p", "/dav/card/u/a.vcf")
+            .await
+            .expect("relative href resolves on-origin");
+        assert_eq!(body, "BEGIN:VCARD");
+
+        let absolute = format!("{}/dav/card/u/a.vcf", server.uri());
+        client
+            .get_contact("u@example.com", "p", &absolute)
+            .await
+            .expect("same-origin absolute href is allowed");
+
+        for href in [
+            "http://evil.example/dav/card/u/a.vcf",
+            "https://evil.example/dav/card/u/a.vcf",
+            "http://user:pass@evil.example/dav/card/u/a.vcf",
+        ] {
+            assert!(
+                client.get_contact("u@example.com", "p", href).await.is_err(),
+                "off-origin href {href} must be rejected"
+            );
+        }
     }
 }

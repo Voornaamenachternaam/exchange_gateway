@@ -2745,16 +2745,19 @@ pub struct RopGetPropertiesSuccess {
     pub rop_id: RopId,
     pub input_handle_index: u8,
     pub return_value: RopErrorCode,
-    /// Pre-serialized PropertyRow: a 0x00 flag byte followed by the
-    /// concatenated value bytes for the requested tags.
+    /// Pre-serialized PropertyRow ValueArray for the requested tags (a
+    /// StandardPropertyRow or FlaggedPropertyRow body, per `row_flag`).
     pub row_data: Vec<u8>,
+    /// PropertyRow flag: 0x00 for a StandardPropertyRow, 0x01 when
+    /// `row_data` is a FlaggedPropertyRow ([MS-OXCDATA] §2.8.1.2).
+    pub row_flag: u8,
 }
 impl RopGetPropertiesSuccess {
     pub fn encode(&self, out: &mut Vec<u8>) {
         out.push(self.rop_id.to_u8());
         out.push(self.input_handle_index);
         out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
-        out.push(0u8); // StandardPropertyRow Flag = 0 (all values present)
+        out.push(self.row_flag);
         out.extend_from_slice(&self.row_data);
     }
 }

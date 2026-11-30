@@ -722,9 +722,20 @@ fn contact_cell_for(
                 PropertyValue::Null
             }
         }
-        store::PR_HAS_ATTACHMENTS => PropertyValue::Boolean(or_null!(false, T::PTYP_BOOLEAN)),
+        store::PR_HAS_ATTACHMENTS => {
+            PropertyValue::Boolean(or_null!(c.has_photo, T::PTYP_BOOLEAN))
+        }
         store::PR_MESSAGE_SIZE => PropertyValue::Integer32(or_null!(0, T::PTYP_INTEGER32)),
-        store::PR_MESSAGE_FLAGS => PropertyValue::Integer32(or_null!(0, T::PTYP_INTEGER32)),
+        store::PR_MESSAGE_FLAGS => PropertyValue::Integer32(or_null!(
+            if c.has_photo {
+                // mfHasAttach (PidTagMessageFlags bit 0x00000010) tells the
+                // client to fetch the virtual photo attachment.
+                0x0000_0010
+            } else {
+                0
+            },
+            T::PTYP_INTEGER32
+        )),
         // PR_DISPLAY_NAME is handled by the bare-name arm above (same constant
         // as `store::PR_DISPLAY_NAME`, the `0x3001` PidTagDisplayName).
         _ => PropertyValue::Null,
@@ -750,6 +761,9 @@ struct ParsedVcard {
     emails: Vec<(String, Vec<String>)>, // (value, TYPE labels)
     tels: Vec<(String, Vec<String>)>,
     adrs: Vec<(Address, Vec<String>)>,
+    /// An INLINE photo (data: URI or bare base64) is present, i.e. the contact
+    /// carries the single virtual attachment `RopOpenAttachment(0)` serves.
+    has_photo: bool,
 }
 
 #[derive(Default, Clone)]
@@ -958,6 +972,14 @@ fn parse_vcard_line(line: &str, out: &mut ParsedVcard) {
         "EMAIL" => out.emails.push((unescape(value), labels)),
         "TEL" => out.tels.push((unescape(value), labels)),
         "ADR" => out.adrs.push((parse_adr(value), labels)),
+        "PHOTO" => {
+            // A remote PHOTO is a reference the attachment path does not serve,
+            // so only an inline value counts as the virtual attachment.
+            let inline = !value.trim().is_empty()
+                && !value.starts_with("http://")
+                && !value.starts_with("https://");
+            out.has_photo |= inline;
+        }
         _ => {}
     }
 }
@@ -1166,6 +1188,26 @@ mod tests {
         let cs = vec![ttag(0xFFFE, PropertyType::PTYP_STRING)];
         let cells = contact_to_cells(vcard, &cs, store::CONTACTS_BACKEND_ID);
         assert!(matches!(cells[0], PropertyValue::Null));
+    }
+
+    /// A contact with an INLINE photo must advertise the virtual attachment
+    /// (PR_HAS_ATTACHMENTS + mfHasAttach) so the client fetches it; a remote
+    /// reference must not.
+    #[test]
+    fn contact_photo_sets_has_attachments_and_flag() {
+        let with_photo = "BEGIN:VCARD\nVERSION:3.0\nFN:Jane\nPHOTO;ENCODING=b:AAAA\nEND:VCARD";
+        let cs = vec![
+            ttag(store::PR_HAS_ATTACHMENTS, PropertyType::PTYP_BOOLEAN),
+            ttag(store::PR_MESSAGE_FLAGS, PropertyType::PTYP_INTEGER32),
+        ];
+        let cells = contact_to_cells(with_photo, &cs, store::CONTACTS_BACKEND_ID);
+        assert!(matches!(cells[0], PropertyValue::Boolean(true)));
+        assert!(matches!(cells[1], PropertyValue::Integer32(0x10)));
+
+        let remote = "BEGIN:VCARD\nVERSION:3.0\nFN:Jane\nPHOTO:https://example.com/p.png\nEND:VCARD";
+        let cells = contact_to_cells(remote, &cs, store::CONTACTS_BACKEND_ID);
+        assert!(matches!(cells[0], PropertyValue::Boolean(false)));
+        assert!(matches!(cells[1], PropertyValue::Integer32(0)));
     }
 
     /// CR6: PR_CHANGE_KEY must differ when the vCard body changes, so Outlook

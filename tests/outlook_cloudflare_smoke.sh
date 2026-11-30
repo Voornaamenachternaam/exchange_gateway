@@ -17,24 +17,30 @@ case "${GATEWAY_BASE_URL,,}" in
     ;;
 esac
 
-TMP_DIR="$(mktemp -d)"
-
 # Restore-only mode (`SMOKE_RESTORE_DIR=<dir>`): replay the snapshots a FAILED
 # run kept instead of starting a new run. A fresh run cannot do that — it would
 # snapshot the mailbox the failed run may have left mutated.
+#
+# The scratch directory is allocated only AFTER the restore directory is
+# validated and the lock is acquired: those exits happen before the EXIT trap
+# is installed, so creating it earlier would leak a directory per rejected
+# invocation. Lock contention must never remove the operator's recovery
+# directory, so the two paths are kept separate.
+restore_dir=""
 if [[ -n "${SMOKE_RESTORE_DIR:-}" ]]; then
   [[ -d "${SMOKE_RESTORE_DIR}" ]] || {
     echo "FAIL: SMOKE_RESTORE_DIR (${SMOKE_RESTORE_DIR}) is not a directory." >&2
     exit 2
   }
-  rm -rf "${TMP_DIR}"
-  TMP_DIR="${SMOKE_RESTORE_DIR%/}"
+  restore_dir="${SMOKE_RESTORE_DIR%/}"
 fi
 
 # Serialize smoke runs PER MAILBOX. Two overlapping runs capture each other's
 # smoke reply (and each other's Sieve/vacation state) and can restore a stale
 # snapshot, leaving the mailbox with the smoke text. The lock is held until the
 # process exits (the kernel closes fd 9), which is AFTER the EXIT trap restores.
+# Serialization requires flock(1) AND a shared lock directory (TMPDIR): runs
+# with different TMPDIR values use different lock files.
 if command -v flock >/dev/null 2>&1; then
   smoke_lock_file="${TMPDIR:-/tmp}/exchange-gateway-smoke-$(printf '%s' "${GATEWAY_USER}" | sha256sum | cut -c1-16).lock"
   if ! exec 9>"${smoke_lock_file}"; then
@@ -48,6 +54,12 @@ if command -v flock >/dev/null 2>&1; then
   fi
 else
   echo "WARNING: flock(1) not found; smoke runs for the same mailbox are NOT serialized" >&2
+fi
+
+if [[ -n "${restore_dir}" ]]; then
+  TMP_DIR="${restore_dir}"
+else
+  TMP_DIR="$(mktemp -d)"
 fi
 
 # The mutation probe toggles the user's out-of-office settings. Whatever they
@@ -70,7 +82,11 @@ PY
 }
 
 restore_oof_on_exit() {
-  [ -n "${oof_restore_payload}" ] || return 0
+  [[ "${oof_restore_pending}" == "1" ]] || return 0
+  if [[ -z "${oof_restore_payload}" ]]; then
+    echo "FAIL: the OOF restore is pending but no pre-run payload was captured" >&2
+    return 1
+  fi
   log "Restoring the pre-run OOF settings"
   # The enabled STATE lives in <OofState>; the per-audience <Enabled> flag is
   # re-derived by the gateway on every Get, so a Get payload captured while OOF
@@ -83,11 +99,13 @@ restore_oof_on_exit() {
   local restore_payload="${oof_restore_payload//<Enabled>0<\/Enabled>/<Enabled>1<\/Enabled>}"
   local attempt body
   for attempt in 1 2 3; do
-    body="$(curl -sS "${auth[@]}" \
+    body="$(curl -sS --connect-timeout 5 --max-time 30 "${auth[@]}" \
       -H 'Content-Type: application/xml; charset=utf-8' \
       --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Settings xmlns=\"Settings:\"><Oof><Set>${restore_payload}</Set></Oof></Settings>" \
       "${base}/Microsoft-Server-ActiveSync?Cmd=Settings&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" 2>/dev/null)" || body=""
     if printf '%s' "${body}" | grep -q "${EAS_STATUS_OK}"; then
+      oof_restore_pending=0
+      mark_restored "${RESTORE_MARKER_OOF}"
       return 0
     fi
     sleep 1
@@ -105,12 +123,33 @@ base="${GATEWAY_BASE_URL%/}"
 # and disabling OOF clears the active id outright. Capture the active script
 # before the probe and restore it afterwards, or a smoke run would leave the
 # user's inbox rules silently disabled. Both halves need direct JMAP access.
+#
+# `*_capture_done` means the SNAPSHOT is known; `*_restore_pending` means a
+# restore must run. They are deliberately separate: capturing a snapshot is
+# not evidence that anything was written, so a read-only run (a probe that
+# fails before the first OOF Set) must not replay it over the live mailbox.
+# The pending flags are armed immediately before the first OOF Set.
 sieve_capture_done=0
 sieve_snapshot_ok=0
 sieve_active_id=""
+sieve_restore_pending=0
 
 vacation_capture_done=0
 vacation_snapshot_file=""
+vacation_restore_pending=0
+
+oof_restore_pending=0
+
+# Completion markers let a restore-only retry skip the restores that already
+# succeeded, so a later operator edit is never overwritten by a stale snapshot.
+RESTORE_MARKER_OOF="${TMP_DIR}/.restored-oof"
+RESTORE_MARKER_VACATION="${TMP_DIR}/.restored-vacation"
+RESTORE_MARKER_SIEVE="${TMP_DIR}/.restored-sieve"
+
+# Write the completion marker for a restore that just succeeded.
+mark_restored() {
+  : >"$1"
+}
 
 sieve_jmap_ready() {
   [[ -n "${STALWART_JMAP_URL:-}" ]]
@@ -130,7 +169,8 @@ resolve_jmap_base() {
   local root="${STALWART_JMAP_URL%/}"
   local candidate
   for candidate in "${root}" "${root}/jmap"; do
-    if curl -fsS -o /dev/null -u "${STALWART_USER:-${GATEWAY_USER}}:${STALWART_PASS:-${GATEWAY_PASS}}" \
+    if curl -fsS -o /dev/null --connect-timeout 5 --max-time 10 \
+      -u "${STALWART_USER:-${GATEWAY_USER}}:${STALWART_PASS:-${GATEWAY_PASS}}" \
       "${candidate}/session"; then
       jmap_base_url="${candidate}"
       return 0
@@ -153,8 +193,8 @@ capture_active_sieve_script() {
   local jmap_base="${jmap_base_url}"
   local user="${STALWART_USER:-${GATEWAY_USER}}"
   local pass="${STALWART_PASS:-${GATEWAY_PASS}}"
-  curl -fsS -u "${user}:${pass}" "${jmap_base}/session" \
-    >"${TMP_DIR}/sieve-session.json" || return 1
+  curl -fsS -u "${user}:${pass}" --connect-timeout 5 --max-time 15 \
+    "${jmap_base}/session" >"${TMP_DIR}/sieve-session.json" || return 1
   SMOKE_JMAP_USER="${user}" SMOKE_JMAP_PASS="${pass}" \
     python3 - "${jmap_base}" "${TMP_DIR}/sieve-session.json" <<'PY'
 import base64, json, os, sys, urllib.request
@@ -203,8 +243,8 @@ PY
 }
 
 # Capture the pre-run Sieve state. `sieve_snapshot_ok` means the state is
-# KNOWN (a restore is either pending or provably unnecessary);
-# `sieve_capture_done` means a restore is pending.
+# KNOWN; `sieve_capture_done` means the snapshot file is available to replay.
+# The restore itself is armed separately, just before the first OOF Set.
 capture_sieve_snapshot() {
   local out="" status=0
   out="$(capture_active_sieve_script)" || status=$?
@@ -241,8 +281,8 @@ capture_vacation_response() {
   local jmap_base="${jmap_base_url}"
   local user="${STALWART_USER:-${GATEWAY_USER}}"
   local pass="${STALWART_PASS:-${GATEWAY_PASS}}"
-  curl -fsS -u "${user}:${pass}" "${jmap_base}/session" \
-    >"${TMP_DIR}/vacation-session.json" || return 1
+  curl -fsS -u "${user}:${pass}" --connect-timeout 5 --max-time 15 \
+    "${jmap_base}/session" >"${TMP_DIR}/vacation-session.json" || return 1
   SMOKE_JMAP_USER="${user}" SMOKE_JMAP_PASS="${pass}" \
     python3 - "${jmap_base}" "${TMP_DIR}/vacation-session.json" "${TMP_DIR}/vacation-snapshot.json" <<'PY'
 import base64, json, os, sys, urllib.request
@@ -309,8 +349,11 @@ capture_vacation_snapshot() {
 # could not be replayed: the run must FAIL rather than report success while the
 # mailbox still holds the smoke reply.
 restore_vacation_response_on_exit() {
-  [[ "${vacation_capture_done}" == "1" ]] || return 0
-  [[ -s "${vacation_snapshot_file}" ]] || return 0
+  [[ "${vacation_restore_pending}" == "1" ]] || return 0
+  [[ -s "${vacation_snapshot_file}" ]] || {
+    echo "FAIL: the vacation restore is pending but ${vacation_snapshot_file} is missing" >&2
+    return 1
+  }
   log "Restoring the pre-run vacation response"
   resolve_jmap_base || return 1
   local jmap_base="${jmap_base_url}"
@@ -337,35 +380,48 @@ def call(session, method_calls):
         data=json.dumps({"using": ["urn:ietf:params:jmap:core", cap], "methodCalls": method_calls}).encode(),
         headers={"Authorization": f"Basic {auth}", "Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(request) as response:
+    with urllib.request.urlopen(request, timeout=30) as response:
         return json.load(response)
 
 with urllib.request.urlopen(
     urllib.request.Request(
         f"{jmap_base}/session",
         headers={"Authorization": f"Basic {auth}"},
-    )
+    ),
+    timeout=30,
 ) as response:
     session = json.load(response)
 account = session.get("primaryAccounts", {}).get(cap)
+# The restore is PENDING: a session that cannot make the request must FAIL,
+# or the caller would report success and delete the only snapshot.
 if cap not in session.get("capabilities", {}) or not account:
-    raise SystemExit(0)
+    raise SystemExit("the JMAP session advertises no vacation-response capability")
 snapshot = json.load(open(snapshot_file))
 # RFC 8621 §8.1: an OMITTED property is left UNCHANGED, so an optional field the
 # user had unset must travel as an explicit null or the smoke value survives.
 for key in ("fromDate", "toDate", "subject", "textBody", "htmlBody"):
     snapshot.setdefault(key, None)
 body = call(session, [["VacationResponse/set", {"accountId": account, "update": {"singleton": snapshot}}, "s"]])
-for name, args, _ in body.get("methodResponses", []):
+answered = False
+for name, args, call_id in body.get("methodResponses", []):
     if name == "error":
         raise SystemExit(f"VacationResponse/set rejected: {args}")
-    if name == "VacationResponse/set":
-        entry = args.get("notUpdated")
-        if entry:
-            raise SystemExit(f"VacationResponse/set failed: {entry}")
+    if name != "VacationResponse/set" or call_id != "s":
+        continue
+    answered = True
+    entry = args.get("notUpdated")
+    if entry:
+        raise SystemExit(f"VacationResponse/set failed: {entry}")
+    updated = args.get("updated")
+    if not updated or "singleton" not in updated:
+        raise SystemExit(f"VacationResponse/set did not confirm singleton: {args}")
+# A response without the matching call is NOT evidence the update ran.
+if not answered:
+    raise SystemExit("VacationResponse/set returned no matching method response")
 PY
     then
-      vacation_capture_done=0
+      vacation_restore_pending=0
+      mark_restored "${RESTORE_MARKER_VACATION}"
       return 0
     fi
     sleep 1
@@ -375,8 +431,11 @@ PY
 }
 
 restore_active_sieve_script_on_exit() {
-  [[ "${sieve_capture_done}" == "1" ]] || return 0
-  sieve_jmap_ready || return 0
+  [[ "${sieve_restore_pending}" == "1" ]] || return 0
+  if ! sieve_jmap_ready; then
+    echo "FAIL: the Sieve restore is pending but STALWART_JMAP_URL is unset" >&2
+    return 1
+  fi
   log "Restoring the pre-run active Sieve script (${sieve_active_id:-none})"
   resolve_jmap_base || return 1
   local jmap_base="${jmap_base_url}"
@@ -404,19 +463,21 @@ def call(session, method_calls):
         data=json.dumps({"using": ["urn:ietf:params:jmap:core", cap], "methodCalls": method_calls}).encode(),
         headers={"Authorization": f"Basic {auth}", "Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(request) as response:
+    with urllib.request.urlopen(request, timeout=30) as response:
         return json.load(response)
 
 with urllib.request.urlopen(
     urllib.request.Request(
         f"{jmap_base}/session",
         headers={"Authorization": f"Basic {auth}"},
-    )
+    ),
+    timeout=30,
 ) as response:
     session = json.load(response)
 account = session.get("primaryAccounts", {}).get(cap)
+# The restore is PENDING: a session that cannot make the request must FAIL.
 if cap not in session.get("capabilities", {}) or not account:
-    raise SystemExit(0)
+    raise SystemExit("the JMAP session advertises no Sieve capability")
 active = os.environ.get("SMOKE_SIEVE_ACTIVE_ID", "")
 arguments = {"accountId": account}
 if active:
@@ -447,7 +508,8 @@ if restored != active:
     raise SystemExit(f"SieveScript restore read back active id {restored!r}, expected {active!r}")
 PY
     then
-      sieve_capture_done=0
+      sieve_restore_pending=0
+      mark_restored "${RESTORE_MARKER_SIEVE}"
       return 0
     fi
     sleep 1
@@ -461,6 +523,7 @@ PY
 # EXIT trap as well, so an early failure cannot leave a session behind.
 mapi_cookie=""
 mapi_disconnected=0
+mapi_disconnect_attempts=0
 # PID of the backgrounded NotificationWait curl, so the teardown can cancel it
 # even when the streaming check exits early (its `--max-time` would otherwise
 # keep the request alive past the failure).
@@ -473,8 +536,12 @@ mapi_disconnect() {
   fi
   [ -n "${mapi_cookie}" ] || return 0
   [ "${mapi_disconnected}" = "0" ] || return 0
-  mapi_disconnected=1
-  curl -sS -o /dev/null "${auth[@]}" \
+  # One explicit attempt plus ONE bounded retry from the EXIT handler.
+  [ "${mapi_disconnect_attempts}" -lt 2 ] || return 0
+  mapi_disconnect_attempts=$((mapi_disconnect_attempts + 1))
+  # Marked complete only after the request SUCCEEDS: a Disconnect that never
+  # reached the gateway must stay eligible for the retry.
+  if curl -fsS -o /dev/null --connect-timeout 5 --max-time 15 "${auth[@]}" \
     -X POST \
     -H 'Content-Type: application/mapi-http' \
     -H 'X-RequestType: Disconnect' \
@@ -482,25 +549,33 @@ mapi_disconnect() {
     -H 'X-ClientInfo: {}' \
     -H "Cookie: MapiContext=${mapi_cookie}" \
     --data-binary 'MAPI' \
-    "${base}/mapi/emsmdb/" || true
+    "${base}/mapi/emsmdb/"; then
+    mapi_disconnected=1
+  fi
 }
 
 # EXIT handler: restore every mutation, and FAIL the run when a restore could
 # not be completed — a mailbox left holding the smoke OOF reply, or with its
 # rules script deactivated, is not a successful run. The snapshot directory is
-# kept in that case so the restore can be retried.
+# kept only while a restore is still pending, so the printed retry hint always
+# has work to do and a completed directory is not left behind.
 on_exit() {
   local status=$?
   mapi_disconnect
   restore_oof_on_exit || status=1
   restore_vacation_response_on_exit || status=1
   restore_active_sieve_script_on_exit || status=1
-  if [ "${status}" -ne 0 ]; then
+  if [ "${oof_restore_pending}" = "1" ] \
+    || [ "${vacation_restore_pending}" = "1" ] \
+    || [ "${sieve_restore_pending}" = "1" ]; then
     echo "FAIL: the run did not complete cleanly (status ${status}); snapshots kept in ${TMP_DIR}" >&2
-    echo "      Retry ONLY the restore with the same GATEWAY_*/STALWART_* settings:" >&2
+    echo "      Retry ONLY the restores still pending with the same GATEWAY_*/STALWART_* settings:" >&2
     echo "        SMOKE_RESTORE_DIR=${TMP_DIR} $(basename "$0")" >&2
     echo "      (a fresh run would snapshot the mailbox again, not replay these)" >&2
   else
+    if [ "${status}" -ne 0 ]; then
+      echo "FAIL: the run did not complete cleanly (status ${status}); all restores completed, scratch directory removed" >&2
+    fi
     rm -rf "${TMP_DIR}"
   fi
   exit "${status}"
@@ -532,32 +607,45 @@ log() {
 }
 
 # Restore-only mode: rebuild the snapshot state from the kept directory and
-# replay it. Everything below needs `auth`/`base`, so it runs after they are
-# bound and before the EXIT trap is installed (the trap must not replay twice).
+# replay ONLY the restores that are still pending (a marker is written when a
+# restore succeeds). Everything below needs `auth`/`base`, so it runs after
+# they are bound and before the EXIT trap is installed (the trap must not
+# replay twice).
 if [[ -n "${SMOKE_RESTORE_DIR:-}" ]]; then
   # This block IS the restore, and it reports its own outcome: disarm the EXIT
   # trap (installed above) so it cannot replay the same snapshots again.
   trap - EXIT
-  log "Restore-only mode: replaying the snapshots in ${TMP_DIR}"
-  if [[ -s "${TMP_DIR}/oof-original.xml" ]]; then
+  log "Restore-only mode: replaying the pending restores in ${TMP_DIR}"
+  if [[ -s "${TMP_DIR}/oof-original.xml" && ! -f "${RESTORE_MARKER_OOF}" ]]; then
     oof_restore_payload="$(oof_payload_from_response_file "${TMP_DIR}/oof-original.xml")"
+    if [[ -n "${oof_restore_payload}" ]]; then
+      oof_restore_pending=1
+    fi
   fi
-  if [[ -s "${TMP_DIR}/vacation-snapshot.json" ]]; then
-    vacation_capture_done=1
+  if [[ -s "${TMP_DIR}/vacation-snapshot.json" && ! -f "${RESTORE_MARKER_VACATION}" ]]; then
     vacation_snapshot_file="${TMP_DIR}/vacation-snapshot.json"
+    vacation_restore_pending=1
   fi
-  if [[ -f "${TMP_DIR}/sieve-active.txt" ]]; then
-    sieve_capture_done=1
+  if [[ -f "${TMP_DIR}/sieve-active.txt" && ! -f "${RESTORE_MARKER_SIEVE}" ]]; then
     sieve_active_id="$(cat "${TMP_DIR}/sieve-active.txt")"
+    sieve_restore_pending=1
   fi
-  if [[ -z "${oof_restore_payload}" && "${vacation_capture_done}" != "1" && "${sieve_capture_done}" != "1" ]]; then
-    echo "FAIL: ${TMP_DIR} holds no snapshot this script can replay" >&2
-    exit 2
+  if [ "${oof_restore_pending}" != "1" ] \
+    && [ "${vacation_restore_pending}" != "1" ] \
+    && [ "${sieve_restore_pending}" != "1" ]; then
+    log "Restore-only mode: every snapshot was already restored; removing ${TMP_DIR}"
+    rm -rf "${TMP_DIR}"
+    exit 0
   fi
   rc=0
   restore_oof_on_exit || rc=1
   restore_vacation_response_on_exit || rc=1
   restore_active_sieve_script_on_exit || rc=1
+  if [ "${oof_restore_pending}" = "1" ] \
+    || [ "${vacation_restore_pending}" = "1" ] \
+    || [ "${sieve_restore_pending}" = "1" ]; then
+    rc=1
+  fi
   if [ "${rc}" -eq 0 ]; then
     rm -rf "${TMP_DIR}"
     log "Restore complete; the snapshot directory was removed"
@@ -1318,6 +1406,12 @@ if [[ "${RUN_MUTATION_PROBE:-0}" == "1" ]]; then
     cat "${TMP_DIR}/oof-original.xml" >&2
     exit 1
   }
+  # Arm the restores NOW, immediately before the first write. A request that
+  # commits but loses its response must still be restored, while a run that
+  # never reaches this point must not replay a snapshot over a live mailbox.
+  oof_restore_pending=1
+  vacation_restore_pending="${vacation_capture_done}"
+  sieve_restore_pending="${sieve_capture_done}"
   # The wire shape is [MS-ASCMD] §2.2.1.14.2: one OofMessage per audience, the
   # audience expressed by the AppliesToInternal / AppliesToExternalKnown /
   # AppliesToExternalUnknown EMPTY elements, with Enabled, ReplyMessage and

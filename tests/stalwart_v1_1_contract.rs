@@ -220,7 +220,7 @@ async fn vacation_response_set_patches_the_singleton() {
         html_body: None,
     };
     client
-        .set_vacation_response("a", &settings, "u@example.com", &password)
+        .set_vacation_response("a", &settings, true, "u@example.com", &password)
         .await
         .expect("VacationResponse/set must succeed");
 

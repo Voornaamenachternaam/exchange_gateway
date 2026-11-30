@@ -2177,9 +2177,17 @@ fn requested_item_shape(body: &str) -> ItemShape {
 /// or `Default` GetItem can still ask for the photo, and answering without it
 /// makes the client show a blank avatar.
 fn requested_contact_photo(body: &str) -> bool {
+    requested_field_uri(body, "contacts:Photo")
+}
+
+/// Whether the request names `field` explicitly through a `<t:FieldURI
+/// FieldURI="…"/>` (any namespace prefix, entities decoded, comments
+/// ignored). [MS-OXWSXPROP] allows AdditionalProperties in ADDITION to a base
+/// shape, so `BaseShape=IdOnly` can still select one specific field.
+fn requested_field_uri(body: &str, field: &str) -> bool {
     // A substring test is wrong in BOTH directions: a comment that mentions
-    // `contacts:Photo` would leak photo bytes the client never asked for, and
-    // the entity-encoded attribute value `contacts:Ph&#111;to` names the same
+    // the field name would leak data the client never asked for, and the
+    // entity-encoded attribute value `contacts:Ph&#111;to` names the same
     // property but would not match. Parse the `FieldURI` ATTRIBUTE instead;
     // the XML reader decodes entities and never reports comment content.
     let mut reader = Reader::from_str(body);
@@ -2192,7 +2200,7 @@ fn requested_contact_photo(body: &str) -> bool {
                     for attr in e.attributes().flatten() {
                         if attr.key.local_name().as_ref() == "FieldURI"
                             && let Ok(value) = attr.normalized_value(XmlVersion::Implicit1_0)
-                            && value.trim().eq_ignore_ascii_case("contacts:Photo")
+                            && value.trim().eq_ignore_ascii_case(field)
                         {
                             return true;
                         }
@@ -3266,6 +3274,7 @@ async fn handle_find_contacts_item(
             &vcard,
             shape,
             requested_contact_photo(body),
+            requested_field_uri(body, "contacts:HasPicture"),
         );
         items_xml.push_str(&contact_xml);
         actual_count += 1;
@@ -3327,11 +3336,19 @@ async fn handle_get_contact_item(
 
     let shape = requested_item_shape(body);
     let photo_requested = requested_contact_photo(body);
+    let has_picture_requested = requested_field_uri(body, "contacts:HasPicture");
     let mut items_xml = String::new();
 
     for server_id in item_ids {
-        if let Some(contact_xml) =
-            contact_get_item_xml(state, auth, &server_id, shape, photo_requested).await
+        if let Some(contact_xml) = contact_get_item_xml(
+            state,
+            auth,
+            &server_id,
+            shape,
+            photo_requested,
+            has_picture_requested,
+        )
+        .await
         {
             items_xml.push_str(&contact_xml);
         }
@@ -3361,6 +3378,7 @@ async fn contact_get_item_xml(
     server_id: &str,
     shape: ItemShape,
     photo_requested: bool,
+    has_picture_requested: bool,
 ) -> Option<String> {
     let row = match state.storage.get_contact(&auth.username, server_id).await {
         Ok(Some(row)) => row,
@@ -3393,6 +3411,7 @@ async fn contact_get_item_xml(
         &vcard,
         shape,
         photo_requested,
+        has_picture_requested,
     ))
 }
 
@@ -3403,6 +3422,7 @@ fn render_ews_contact(
     vcard: &Vcard,
     shape: ItemShape,
     photo_requested: bool,
+    has_picture_requested: bool,
 ) -> String {
     // Determine display name: use full_name if non-empty, else N property
     let display_name = vcard
@@ -3457,8 +3477,10 @@ fn render_ews_contact(
     // AUDIT.MD §28: expose the contact photo. `HasPicture` is cheap and lets
     // FindItem results show an avatar; the full base64 `Photo` is only sent
     // for an explicit AllProperties (GetItem) request — or when the client
-    // asked for `contacts:Photo` by FieldURI — to keep FindItem light.
-    if (shape != ItemShape::IdOnly || photo_requested)
+    // asked for `contacts:Photo` by FieldURI — to keep FindItem light. An
+    // explicit `contacts:HasPicture` selection under IdOnly asks for the
+    // INDICATOR alone, never the bytes.
+    if (shape != ItemShape::IdOnly || photo_requested || has_picture_requested)
         && let Some((bytes, _mime)) = vcard.photo().and_then(crate::contacts::decode_photo_data)
     {
         let _ = write!(xml, "<t:HasPicture>true</t:HasPicture>");
@@ -6380,6 +6402,7 @@ async fn handle_sync_contacts_folder_items(
     // Create/Update, otherwise the cursor advances with the contact's current
     // ChangeKey and no later delta re-sends the photo.
     let photo_requested = requested_contact_photo(body);
+    let has_picture_requested = requested_field_uri(body, "contacts:HasPicture");
 
     let requested_state = extract_first_tag_text(body, b"SyncState");
     let previous: HashMap<String, String> = requested_state
@@ -6475,6 +6498,7 @@ async fn handle_sync_contacts_folder_items(
                 &vcard_parsed,
                 shape,
                 photo_requested,
+                has_picture_requested,
             )
         );
         next_state.push((entry.server_id.clone(), entry.change_key.clone()));
@@ -12275,12 +12299,16 @@ async fn handle_get_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: 
     let requester = crate::util::normalize_email(&auth.username);
     let photo = state.storage.get_user_photo(&owner).await;
 
-    let (has_changed, picture_data, content_type) = match photo {
+    // `GetUserPhotoResponseMessageType` permits only `HasChanged` and
+    // `PictureData` after the response-status fields ([MS-OXWSCONT] §3.1.4.7):
+    // the stored MIME type is NOT a response element, and a schema-validating
+    // client rejects one.
+    let (has_changed, picture_data) = match photo {
         // A tombstone row (empty blob) records an EXPLICIT clear: the user
         // removed the photo, so the lazy contact-photo seed below must not
         // resurrect it.
-        Ok(Some(row)) if row.data.is_empty() => (false, String::new(), String::new()),
-        Ok(Some(row)) => (true, STANDARD.encode(&row.data), row.content_type.clone()),
+        Ok(Some(row)) if row.data.is_empty() => (false, String::new()),
+        Ok(Some(row)) => (true, STANDARD.encode(&row.data)),
         Ok(None) => {
             // AUDIT.MD §28: lazily populate the store from the contact the
             // address belongs to, so a contact photo surfaces here without a
@@ -12313,9 +12341,9 @@ async fn handle_get_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: 
                             "caching a contact-derived user photo failed"
                         );
                     }
-                    (true, STANDARD.encode(&bytes), mime.clone())
+                    (true, STANDARD.encode(&bytes))
                 }
-                Ok(None) => (false, String::new(), String::new()),
+                Ok(None) => (false, String::new()),
                 // A backend outage must not be reported as "no photo": the
                 // client caches that answer. `ErrorServerBusy` is the
                 // retryable EWS operation error ([MS-OXWSCORE] §2.2.5.1).
@@ -12334,7 +12362,7 @@ async fn handle_get_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: 
             // A storage failure must not surface a sensitive internal error;
             // degrade to the "no photo" shape (Outlook falls back to initials).
             tracing::warn!(target: "ews", owner = %owner, error = %e, "GetUserPhoto storage lookup failed");
-            (false, String::new(), String::new())
+            (false, String::new())
         }
     };
 
@@ -12343,13 +12371,11 @@ async fn handle_get_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: 
 <m:ResponseCode>NoError</m:ResponseCode>
 <m:HasChanged>{}</m:HasChanged>
 <m:PictureData>{}</m:PictureData>
-<m:ContentType>{}</m:ContentType>
 </m:GetUserPhotoResponse>"#,
         EWS_MSG_NS,
         EWS_TYPE_NS,
         if has_changed { "true" } else { "false" },
-        picture_data,
-        xml_escape(&content_type)
+        picture_data
     );
     soap_ok(inner)
 }
@@ -20217,24 +20243,40 @@ mod tests {
     #[test]
     fn render_ews_contact_exposes_picture_for_all_properties_only() {
         let v = contact_with_photo();
-        let default = render_ews_contact("contact-1", "ck", &v, ItemShape::Default, false);
+        let default = render_ews_contact("contact-1", "ck", &v, ItemShape::Default, false, false);
         assert!(
             default.contains("<t:HasPicture>true</t:HasPicture>"),
             "{default}"
         );
         assert!(!default.contains("<t:Photo>"), "{default}");
 
-        let all = render_ews_contact("contact-1", "ck", &v, ItemShape::AllProperties, false);
+        let all = render_ews_contact(
+            "contact-1",
+            "ck",
+            &v,
+            ItemShape::AllProperties,
+            false,
+            false,
+        );
         assert!(all.contains("<t:HasPicture>true</t:HasPicture>"), "{all}");
         assert!(all.contains("<t:Photo>iVBORw0KGgo=</t:Photo>"), "{all}");
 
-        let id_only = render_ews_contact("contact-1", "ck", &v, ItemShape::IdOnly, false);
+        let id_only = render_ews_contact("contact-1", "ck", &v, ItemShape::IdOnly, false, false);
         assert!(!id_only.contains("HasPicture"), "{id_only}");
+
+        // An explicit `contacts:HasPicture` under IdOnly selects the
+        // INDICATOR alone — never the photo bytes.
+        let indicator = render_ews_contact("contact-1", "ck", &v, ItemShape::IdOnly, false, true);
+        assert!(
+            indicator.contains("<t:HasPicture>true</t:HasPicture>"),
+            "{indicator}"
+        );
+        assert!(!indicator.contains("<t:Photo>"), "{indicator}");
 
         // [MS-OXWSXPROP]: an explicit `contacts:Photo` FieldURI wins over the
         // base shape, so an IdOnly/Default request still receives the photo.
         for shape in [ItemShape::IdOnly, ItemShape::Default] {
-            let explicit = render_ews_contact("contact-1", "ck", &v, shape, true);
+            let explicit = render_ews_contact("contact-1", "ck", &v, shape, true, false);
             assert!(
                 explicit.contains("<t:Photo>iVBORw0KGgo=</t:Photo>"),
                 "{explicit}"
@@ -20270,6 +20312,14 @@ mod tests {
         ));
         assert!(!requested_contact_photo(
             r#"<t:FieldURI FieldURI="contacts:PhotoAlbum"/>"#
+        ));
+        // HasPicture is its own selectable field, tracked separately.
+        assert!(requested_field_uri(
+            r#"<t:FieldURI FieldURI="contacts:HasPicture"/>"#,
+            "contacts:HasPicture"
+        ));
+        assert!(!requested_contact_photo(
+            r#"<t:FieldURI FieldURI="contacts:HasPicture"/>"#
         ));
     }
 
@@ -20343,7 +20393,7 @@ mod tests {
         assert!(
             text.contains("<m:GetUserPhotoResponse xmlns:m=")
                 && text.contains(r#"ResponseClass="Success""#)
-                && text.contains("<m:ContentType>image/png</m:ContentType>"),
+                && !text.contains("<m:ContentType>"),
             "the response element IS the response message type (no wrapper): {text}"
         );
         assert!(text.contains("<m:HasChanged>true</m:HasChanged>"), "{text}");

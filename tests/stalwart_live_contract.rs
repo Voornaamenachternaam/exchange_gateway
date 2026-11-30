@@ -320,7 +320,7 @@ async fn vacation_response_roundtrip() {
         html_body: before.html_body.clone(),
     };
     client
-        .set_vacation_response(&account, &same, &user, &pass)
+        .set_vacation_response(&account, &same, true, &user, &pass)
         .await
         .expect("VacationResponse/set");
     let after = client

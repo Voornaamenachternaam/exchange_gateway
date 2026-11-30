@@ -177,7 +177,13 @@ Reads and writes behave differently during such an outage, by design:
   once the backend returns.
 - **Writes to an item that was never pushed** — only possible for a pre-backend
   (legacy) row that already exists in the local store with no CalDAV href — are
-  kept locally and uploaded by the next successful reconcile.
+  kept locally, and the next reconciliation ATTEMPTS the upload. The upload is
+  not guaranteed on the first successful reconcile: a failed PUT is logged and
+  the item stays local, so it can take another sync round before Stalwart holds
+  it.
+- **Deleting an item that was never pushed** removes its local row and uploads
+  nothing: there is no backend object to delete, so recovery does not recreate
+  it.
 
 ### PolicyKey enforcement (optional)
 

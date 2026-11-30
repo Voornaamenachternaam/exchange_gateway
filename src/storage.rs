@@ -4436,12 +4436,18 @@ impl Storage {
             .begin()
             .await
             .map_err(|e| GatewayError::Storage(format!("DB transaction begin error: {}", e)))?;
-        sqlx::query("DELETE FROM contact_cleanup WHERE owner = ?1 AND card_id = ?2")
+        let deleted = sqlx::query("DELETE FROM contact_cleanup WHERE owner = ?1 AND card_id = ?2")
             .bind(owner)
             .bind(card_id)
             .execute(&mut *tx)
             .await
             .map_err(|e| GatewayError::Storage(format!("Query error: {}", e)))?;
+        if deleted.rows_affected() == 0 {
+            // A concurrent sweep already completed this record; re-inserting
+            // would revive it and cost an extra re-read/destroy later. Dropping
+            // the transaction rolls the empty DELETE back.
+            return Ok(());
+        }
         sqlx::query(
             "INSERT INTO contact_cleanup (owner, card_id, fingerprint) VALUES (?1, ?2, ?3) \
              ON CONFLICT(owner, card_id) DO NOTHING",
@@ -9284,6 +9290,32 @@ mod tests {
                 ("c".to_string(), None),
                 ("a".to_string(), Some("etag-a".to_string())),
             ]
+        );
+    }
+
+    /// Rotating an id a concurrent sweep already completed must not revive it.
+    #[tokio::test]
+    async fn rotate_contact_cleanup_does_not_revive_a_completed_record() {
+        let storage = mem_storage().await;
+        storage
+            .enqueue_contact_cleanup("u@example.com", "a", None)
+            .await
+            .unwrap();
+        storage
+            .delete_contact_cleanup("u@example.com", "a")
+            .await
+            .unwrap();
+        storage
+            .rotate_contact_cleanup("u@example.com", "a", None)
+            .await
+            .unwrap();
+        assert!(
+            storage
+                .pending_contact_cleanup("u@example.com", 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "a row deleted by another sweep must not be re-inserted"
         );
     }
 }
