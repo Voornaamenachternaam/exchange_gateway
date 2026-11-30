@@ -798,6 +798,23 @@ impl Storage {
             .await
             .map_err(|e| GatewayError::Storage(format!("Migration error: {}", e)))?;
         }
+        // Same probe for the `fingerprint` column of `contact_cleanup`: the
+        // sweep destroys a queued card only while its backend ETag/content
+        // hash still matches, so a database created before the column existed
+        // must gain it (NULL = no fingerprint recorded, unconditional sweep).
+        let cleanup_columns = sqlx::query("PRAGMA table_info(contact_cleanup)")
+            .fetch_all(self.pool.as_ref())
+            .await
+            .map_err(|e| GatewayError::Storage(format!("Query error: {}", e)))?;
+        let has_cleanup_fingerprint = cleanup_columns
+            .iter()
+            .any(|c| c.get::<String, _>("name") == "fingerprint");
+        if !has_cleanup_fingerprint {
+            sqlx::query("ALTER TABLE contact_cleanup ADD COLUMN fingerprint TEXT")
+                .execute(self.pool.as_ref())
+                .await
+                .map_err(|e| GatewayError::Storage(format!("Migration error: {}", e)))?;
+        }
         // Same probe for the `base_seq` column of `local_sync_cursor`: it
         // anchors continuation windows to the journal head captured when
         // the initial sync started (see sqlite_schema.sql).
@@ -4353,30 +4370,41 @@ impl Storage {
     /// Record a ContactCard id whose create was rolled back unsuccessfully so
     /// a later contact write can destroy it (AUDIT.MD §29). Idempotent: the
     /// same card id enqueued twice is one row.
-    pub async fn enqueue_contact_cleanup(&self, owner: &str, card_id: &str) -> Result<()> {
+    pub async fn enqueue_contact_cleanup(
+        &self,
+        owner: &str,
+        card_id: &str,
+        fingerprint: Option<&str>,
+    ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO contact_cleanup (owner, card_id) VALUES (?1, ?2) \
+            "INSERT INTO contact_cleanup (owner, card_id, fingerprint) VALUES (?1, ?2, ?3) \
              ON CONFLICT(owner, card_id) DO NOTHING",
         )
         .bind(owner)
         .bind(card_id)
+        .bind(fingerprint)
         .execute(self.pool.as_ref())
         .await
         .map_err(|e| GatewayError::Storage(format!("Query error: {}", e)))?;
         Ok(())
     }
 
-    /// Oldest queued cleanup ids for `owner`, bounded by `limit`.
-    pub async fn pending_contact_cleanup(&self, owner: &str, limit: u32) -> Result<Vec<String>> {
-        let rows: Vec<(String,)> = sqlx::query_as(
-            "SELECT card_id FROM contact_cleanup WHERE owner = ?1 ORDER BY id ASC LIMIT ?2",
+    /// Oldest queued cleanup records for `owner`, bounded by `limit`: the card
+    /// id plus the fingerprint it carried when the create was rolled back.
+    pub async fn pending_contact_cleanup(
+        &self,
+        owner: &str,
+        limit: u32,
+    ) -> Result<Vec<(String, Option<String>)>> {
+        sqlx::query_as(
+            "SELECT card_id, fingerprint FROM contact_cleanup WHERE owner = ?1 \
+             ORDER BY id ASC LIMIT ?2",
         )
         .bind(owner)
         .bind(limit)
         .fetch_all(self.pool.as_ref())
         .await
-        .map_err(|e| GatewayError::Storage(format!("Query error: {}", e)))?;
-        Ok(rows.into_iter().map(|(id,)| id).collect())
+        .map_err(|e| GatewayError::Storage(format!("Query error: {}", e)))
     }
 
     /// Drop a queued cleanup id once its card is gone.
@@ -4397,7 +4425,12 @@ impl Storage {
     /// on every sweep and starve every later record. Delete+insert in one
     /// transaction gives the row a fresh (higher) `id` without losing it, so
     /// the next sweep starts with the never-attempted rows.
-    pub async fn rotate_contact_cleanup(&self, owner: &str, card_id: &str) -> Result<()> {
+    pub async fn rotate_contact_cleanup(
+        &self,
+        owner: &str,
+        card_id: &str,
+        fingerprint: Option<&str>,
+    ) -> Result<()> {
         let mut tx = self
             .pool
             .begin()
@@ -4410,11 +4443,12 @@ impl Storage {
             .await
             .map_err(|e| GatewayError::Storage(format!("Query error: {}", e)))?;
         sqlx::query(
-            "INSERT INTO contact_cleanup (owner, card_id) VALUES (?1, ?2) \
+            "INSERT INTO contact_cleanup (owner, card_id, fingerprint) VALUES (?1, ?2, ?3) \
              ON CONFLICT(owner, card_id) DO NOTHING",
         )
         .bind(owner)
         .bind(card_id)
+        .bind(fingerprint)
         .execute(&mut *tx)
         .await
         .map_err(|e| GatewayError::Storage(format!("Query error: {}", e)))?;
@@ -9068,6 +9102,68 @@ mod tests {
         assert_eq!(row.content_type, "image/jpeg");
     }
 
+    /// A database created before `contact_cleanup.fingerprint` existed must
+    /// gain the column (the conditional sweep reads it) without losing its
+    /// queued records, and a second init must stay safe.
+    #[tokio::test]
+    async fn init_schema_migrates_pre_fingerprint_contact_cleanup() {
+        let dir = std::env::temp_dir().join(format!(
+            "gateway-storage-cleanup-migrate-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let db = dir.join("gateway.db");
+        let url = format!("sqlite://{}?mode=rwc", db.display());
+        {
+            let pool = sqlx::SqlitePool::connect(&url).await.expect("raw pool");
+            sqlx::query(
+                "CREATE TABLE contact_cleanup (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    owner TEXT NOT NULL,
+                    card_id TEXT NOT NULL,
+                    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(owner, card_id)
+                )",
+            )
+            .execute(&pool)
+            .await
+            .expect("legacy cleanup table");
+            sqlx::query("INSERT INTO contact_cleanup (owner, card_id) VALUES ('o', 'legacy-card')")
+                .execute(&pool)
+                .await
+                .expect("legacy cleanup row");
+            pool.close().await;
+        }
+
+        let storage = Storage::new(&url).await.expect("open db");
+        storage.init_schema().await.expect("schema init migrates");
+        storage.init_schema().await.expect("re-init idempotent");
+        assert_eq!(
+            storage
+                .pending_contact_cleanup("o", 10)
+                .await
+                .expect("queue after migration"),
+            vec![("legacy-card".to_string(), None)],
+            "a pre-fingerprint record survives with no fingerprint (unconditional sweep)"
+        );
+        storage
+            .enqueue_contact_cleanup("o", "new-card", Some("etag"))
+            .await
+            .expect("enqueue on the migrated table");
+        assert_eq!(
+            storage
+                .pending_contact_cleanup("o", 10)
+                .await
+                .expect("queue"),
+            vec![
+                ("legacy-card".to_string(), None),
+                ("new-card".to_string(), Some("etag".to_string())),
+            ]
+        );
+        drop(storage);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// AUDIT.MD §28: the lazy contact-photo seed must never clobber a photo the
     /// owner uploaded explicitly, and the cleanup queue must survive a restart
     /// so a rolled-back contact create is not silently orphaned.
@@ -9098,27 +9194,34 @@ mod tests {
         assert_eq!(stored.content_type, "image/jpeg");
 
         storage
-            .enqueue_contact_cleanup("user@example.com", "card-a")
+            .enqueue_contact_cleanup("user@example.com", "card-a", Some("etag-a"))
             .await
             .unwrap();
-        // Idempotent: the same orphan enqueued twice is one row.
+        // Idempotent: the same orphan enqueued twice is one row, and the FIRST
+        // fingerprint (the one describing the abandoned object) is kept.
         storage
-            .enqueue_contact_cleanup("user@example.com", "card-a")
-            .await
-            .unwrap();
-        storage
-            .enqueue_contact_cleanup("user@example.com", "card-b")
+            .enqueue_contact_cleanup("user@example.com", "card-a", Some("etag-later"))
             .await
             .unwrap();
         storage
-            .enqueue_contact_cleanup("other@example.com", "card-c")
+            .enqueue_contact_cleanup("user@example.com", "card-b", None)
+            .await
+            .unwrap();
+        storage
+            .enqueue_contact_cleanup("other@example.com", "card-c", None)
             .await
             .unwrap();
         let pending = storage
             .pending_contact_cleanup("user@example.com", 10)
             .await
             .unwrap();
-        assert_eq!(pending, vec!["card-a".to_string(), "card-b".to_string()]);
+        assert_eq!(
+            pending,
+            vec![
+                ("card-a".to_string(), Some("etag-a".to_string())),
+                ("card-b".to_string(), None),
+            ]
+        );
 
         storage
             .delete_contact_cleanup("user@example.com", "card-a")
@@ -9128,14 +9231,14 @@ mod tests {
             .pending_contact_cleanup("user@example.com", 10)
             .await
             .unwrap();
-        assert_eq!(pending, vec!["card-b".to_string()]);
+        assert_eq!(pending, vec![("card-b".to_string(), None)]);
         // The limit is honoured oldest-first.
         assert_eq!(
             storage
                 .pending_contact_cleanup("other@example.com", 1)
                 .await
                 .unwrap(),
-            vec!["card-c".to_string()]
+            vec![("card-c".to_string(), None)]
         );
     }
 
@@ -9146,12 +9249,12 @@ mod tests {
         let storage = mem_storage().await;
         for id in ["a", "b", "c"] {
             storage
-                .enqueue_contact_cleanup("u@example.com", id)
+                .enqueue_contact_cleanup("u@example.com", id, None)
                 .await
                 .unwrap();
         }
         storage
-            .rotate_contact_cleanup("u@example.com", "a")
+            .rotate_contact_cleanup("u@example.com", "a", Some("etag-a"))
             .await
             .unwrap();
         assert_eq!(
@@ -9159,12 +9262,16 @@ mod tests {
                 .pending_contact_cleanup("u@example.com", 10)
                 .await
                 .unwrap(),
-            vec!["b".to_string(), "c".to_string(), "a".to_string()],
-            "a refused id goes to the back without being lost"
+            vec![
+                ("b".to_string(), None),
+                ("c".to_string(), None),
+                ("a".to_string(), Some("etag-a".to_string())),
+            ],
+            "a refused id goes to the back without being lost, keeping its fingerprint"
         );
         // Rotation is idempotent in effect and never duplicates the row.
         storage
-            .rotate_contact_cleanup("u@example.com", "a")
+            .rotate_contact_cleanup("u@example.com", "a", Some("etag-a"))
             .await
             .unwrap();
         assert_eq!(
@@ -9172,7 +9279,11 @@ mod tests {
                 .pending_contact_cleanup("u@example.com", 10)
                 .await
                 .unwrap(),
-            vec!["b".to_string(), "c".to_string(), "a".to_string()]
+            vec![
+                ("b".to_string(), None),
+                ("c".to_string(), None),
+                ("a".to_string(), Some("etag-a".to_string())),
+            ]
         );
     }
 }

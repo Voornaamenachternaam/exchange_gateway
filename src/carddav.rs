@@ -24,6 +24,11 @@ pub struct Contact {
     pub vcard: String,
 }
 
+/// The numeric status of a DAV `<status>` line (`HTTP/1.1 200 OK` → 200).
+fn dav_status_code(text: &str) -> Option<u16> {
+    text.split_whitespace().find_map(|t| t.parse::<u16>().ok())
+}
+
 impl CarddavClient {
     /// Construct a new CardDAV client from configuration.
     pub fn new(cfg: &Config) -> Result<Self> {
@@ -336,22 +341,46 @@ impl CarddavClient {
         let doc =
             roxmltree::Document::parse(&xml).map_err(|e| anyhow!("XML parse error: {}", e))?;
         let mut hrefs = Vec::new();
+        let mut member_failed = false;
         for resp_elem in doc.descendants().filter(|n| n.has_tag_name("response")) {
-            // A per-member status other than 2xx means its href cannot be
-            // trusted; the collection itself is skipped by the trailing slash.
-            let member_ok = resp_elem
-                .descendants()
-                .find(|n| n.has_tag_name("status"))
-                .and_then(|n| n.text())
-                .map(|s| s.contains(" 200 "))
-                .unwrap_or(true);
             let Some(href_node) = resp_elem.descendants().find(|n| n.has_tag_name("href")) else {
                 continue;
             };
             let href = href_node.text().unwrap_or("").trim();
-            if member_ok && !href.is_empty() && !href.ends_with('/') {
+            // The collection itself is not a member (trailing slash).
+            if href.is_empty() || href.ends_with('/') {
+                continue;
+            }
+            // EVERY per-member status must be 2xx: a 4xx/5xx (other than the
+            // member being GONE) means the server could not answer for it, so
+            // this listing cannot be trusted to be complete. Dropping the href
+            // would turn a backend failure into a clean "no photo"; the caller
+            // is told to use the full listing instead (fail-closed).
+            let mut gone = false;
+            for st in resp_elem.descendants().filter(|n| n.has_tag_name("status")) {
+                let Some(code) = st.text().and_then(dav_status_code) else {
+                    continue;
+                };
+                if (200..300).contains(&code) {
+                    continue;
+                }
+                if code == 404 || code == 410 {
+                    gone = true;
+                    break;
+                }
+                member_failed = true;
+                break;
+            }
+            if !gone {
                 hrefs.push(href.to_string());
             }
+        }
+        if member_failed {
+            tracing::warn!(
+                target: "carddav",
+                "addressbook-query answered a per-member error; reporting the listing as unusable"
+            );
+            return Ok(None);
         }
         Ok(Some(hrefs))
     }
@@ -654,6 +683,67 @@ mod tests {
     fn from_caldav_base_sets_dav_card_root() {
         let client = CarddavClient::from_caldav_base("http://stalwart:8080/dav/");
         assert_eq!(client.base, "http://stalwart:8080/dav/card");
+    }
+
+    /// A per-member error must NOT be reported as a clean listing (the caller
+    /// would answer "no photo"): the whole listing is unusable, while a member
+    /// the server reports GONE is legitimately dropped.
+    #[tokio::test]
+    async fn list_contact_hrefs_fails_closed_on_member_errors() {
+        let member = |href: &str, status: &str| {
+            format!(
+                "<D:response><D:href>{href}</D:href><D:propstat><D:prop><D:getetag>\"1\"</D:getetag></D:prop><D:status>HTTP/1.1 {status}</D:status></D:propstat></D:response>"
+            )
+        };
+        let listing = |members: &[String]| {
+            format!(
+                "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\">{}</D:multistatus>",
+                members.join("")
+            )
+        };
+        let server = wiremock::MockServer::start().await;
+        let client = CarddavClient {
+            base: format!("{}/dav/card", server.uri()),
+            client: Client::new(),
+        };
+
+        // Healthy listing (with a GONE member) → the surviving hrefs.
+        wiremock::Mock::given(wiremock::matchers::method("REPORT"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(207).set_body_string(listing(&[
+                    member("/dav/card/u/a.vcf", "200 OK"),
+                    member("/dav/card/u/gone.vcf", "404 Not Found"),
+                ])),
+            )
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client
+                .list_contact_hrefs("u@example.com", "p")
+                .await
+                .unwrap(),
+            Some(vec!["/dav/card/u/a.vcf".to_string()])
+        );
+
+        // A member the server could not answer makes the listing unusable.
+        server.reset().await;
+        wiremock::Mock::given(wiremock::matchers::method("REPORT"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(207).set_body_string(listing(&[
+                    member("/dav/card/u/a.vcf", "200 OK"),
+                    member("/dav/card/u/b.vcf", "503 Service Unavailable"),
+                ])),
+            )
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client
+                .list_contact_hrefs("u@example.com", "p")
+                .await
+                .unwrap(),
+            None,
+            "a member error must not read as a clean listing"
+        );
     }
 
     #[test]

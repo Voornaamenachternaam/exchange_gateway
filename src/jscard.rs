@@ -595,24 +595,34 @@ pub fn jscard_to_vcard(card: &Value, uid: &str) -> Vcard {
         }
     }
 
-    // FileAs: RFC-conformant vendor extension first; the legacy keyword
-    // encoding is accepted on read for migration.
-    if let Some(fa) = card.get(FILE_AS_EXTENSION).and_then(|v| v.as_str())
-        && !fa.is_empty()
-    {
-        v.properties.push(vcard::Property::FileAs(fa.to_string()));
-    } else if let Some(keywords) = card.get("keywords").and_then(|k| k.as_object()) {
-        for (k, enabled) in keywords {
-            if enabled.as_bool() == Some(true)
-                && let Some(fa) = k.strip_prefix(FILE_AS_KEYWORD_PREFIX)
-            {
-                v.properties.push(vcard::Property::FileAs(fa.to_string()));
-                break;
-            }
-        }
+    if let Some(fa) = jscard_file_as(card) {
+        v.properties.push(vcard::Property::FileAs(fa));
     }
 
     v
+}
+
+/// The EAS `FileAs` a JSCard carries, if any.
+///
+/// JSContact has no built-in FileAs, so the producer writes the vendor
+/// extension; the legacy keyword encoding is accepted on read for migration.
+/// Shared with the round-trip guard so a write that the backend silently drops
+/// cannot pass verification.
+pub(crate) fn jscard_file_as(card: &Value) -> Option<String> {
+    if let Some(fa) = card.get(FILE_AS_EXTENSION).and_then(|v| v.as_str())
+        && !fa.is_empty()
+    {
+        return Some(fa.to_string());
+    }
+    let keywords = card.get("keywords")?.as_object()?;
+    keywords.iter().find_map(|(k, enabled)| {
+        if enabled.as_bool() != Some(true) {
+            return None;
+        }
+        k.strip_prefix(FILE_AS_KEYWORD_PREFIX)
+            .filter(|fa| !fa.is_empty())
+            .map(str::to_string)
+    })
 }
 
 fn card_uid_prop(uid: &str) -> vcard::Property {

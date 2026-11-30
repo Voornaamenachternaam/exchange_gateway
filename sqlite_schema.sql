@@ -605,10 +605,16 @@ CREATE INDEX IF NOT EXISTS idx_contact_map_href ON contact_map(owner, carddav_hr
 -- between the create and the rollback). Without this the card id is lost and
 -- a client retry creates a second contact (AUDIT.MD §29). The next contact
 -- create/update for the owner drains the queue.
+-- `fingerprint` is the ETag (or, without a server-issued ETag, the content
+-- hash) of the abandoned card as the backend stored it when the create was
+-- rolled back. The sweep re-reads the card and destroys it ONLY while the
+-- fingerprint still matches: a card someone edited since is live data, not an
+-- abandoned orphan.
 CREATE TABLE IF NOT EXISTS contact_cleanup (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     owner TEXT NOT NULL,
     card_id TEXT NOT NULL,
+    fingerprint TEXT,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(owner, card_id)
 );

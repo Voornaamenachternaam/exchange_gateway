@@ -8696,6 +8696,10 @@ async fn targeted_contact_photo(
 ) -> anyhow::Result<TargetedPhoto> {
     let cap = cfg.max_attachment_bytes();
     let mut jmap_error: Option<anyhow::Error> = None;
+    // A JMAP identity MISS is not authoritative for a row id the Contacts table
+    // published from CardDAV (the table can have been materialised while JMAP
+    // was down): fall through to the CardDAV lookup before answering NotFound.
+    let mut jmap_identity_miss = false;
     if cfg.prefer_jmap_contacts
         && let Some(jmap) = jmap
     {
@@ -8723,7 +8727,7 @@ async fn targeted_contact_photo(
                         let mime = crate::contacts::sniff_image_mime(&bytes);
                         return Ok(TargetedPhoto::Found(bytes, mime));
                     }
-                    return Ok(TargetedPhoto::NotFound);
+                    jmap_identity_miss = true;
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -8790,6 +8794,9 @@ async fn targeted_contact_photo(
 
     match jmap_error {
         Some(e) => Err(e.context("no contact backend answered the photo lookup")),
+        // JMAP answered authoritatively (it knows every card) and this row id
+        // is not one of them, so no listing can find a photo either.
+        None if jmap_identity_miss => Ok(TargetedPhoto::NotFound),
         None => Ok(TargetedPhoto::Unavailable),
     }
 }
@@ -9164,10 +9171,26 @@ fn matcher_cells(
     } else {
         row.cells.clone()
     };
+    // An attachment row's data is REAL but never materialised: the converters
+    // emit a typed NULL for `PR_ATTACH_DATA_BIN` and `RopOpenStream` serves the
+    // bytes, so `Exist(PR_ATTACH_DATA_BIN)` must still match. The row's source
+    // is the authority (it stays attached when the cached cells are reused).
+    let streamed_data = row.source.as_ref().is_some_and(|src| {
+        src.downcast_ref::<crate::jmap::JmapAttachment>().is_some()
+            || src
+                .downcast_ref::<crate::mapi::session::ContactPhotoAttachment>()
+                .is_some()
+    });
     column_set
         .iter()
         .zip(cells)
-        .map(|(tag, value)| CellForMatcher { tag: *tag, value })
+        .map(|(tag, value)| {
+            if streamed_data && tag.property_id == store::PR_ATTACH_DATA_BIN {
+                CellForMatcher::streamed(*tag, value)
+            } else {
+                CellForMatcher::new(*tag, value)
+            }
+        })
         .collect()
 }
 
@@ -10506,6 +10529,61 @@ mod tests {
             "the restriction column must be materialised, got {:?}",
             cells[1].value
         );
+    }
+
+    /// `Exist(PR_ATTACH_DATA_BIN)` must match an attachment/photo row even
+    /// though the converter emits a typed NULL for the data (the bytes are
+    /// read with `OpenStream`, never materialised in a table cell).
+    #[test]
+    fn exist_matches_attachment_data_bin_for_a_photo_row() {
+        use crate::mapi::data::{PropertyTag, PropertyType, PropertyValue};
+        use crate::mapi::restrict::SRestriction;
+        let photo = crate::mapi::session::ContactPhotoAttachment {
+            bytes: std::sync::Arc::new(vec![0xFF, 0xD8, 0xFF, 0x00]),
+            mime: "image/jpeg".to_string(),
+            name: "ContactPicture.jpg".to_string(),
+        };
+        let data_tag = PropertyTag::new(
+            PropertyType::PTYP_BINARY,
+            crate::mapi::store::PR_ATTACH_DATA_BIN,
+        );
+        let row = crate::mapi::session::TableRow {
+            row_id: 0,
+            cells: Vec::new(),
+            source: Some(std::sync::Arc::new(photo)),
+        };
+        let cells = matcher_cells(&row, &[data_tag], FolderKind::Mail, "");
+        assert!(
+            matches!(cells[0].value, PropertyValue::Null),
+            "the data-bin cell is a placeholder, got {:?}",
+            cells[0].value
+        );
+        assert!(cells[0].present, "the placeholder means PRESENT, stream it");
+        let exist = SRestriction::Exist { tag: data_tag };
+        assert!(exist.matches(&cells));
+
+        // A message row that simply cannot answer the tag stays ABSENT.
+        let mailbox = crate::jmap::JmapMailbox {
+            id: Some("mb1".to_string()),
+            name: Some("Inbox".to_string()),
+            parent_id: None,
+            role: None,
+            sort_order: None,
+            total_emails: None,
+            unread_emails: None,
+            total_threads: None,
+            unread_threads: None,
+            is_subscribed: None,
+            share_with: None,
+        };
+        let msg_row = crate::mapi::session::TableRow {
+            row_id: 7,
+            cells: Vec::new(),
+            source: Some(std::sync::Arc::new(mailbox)),
+        };
+        let msg_cells = matcher_cells(&msg_row, &[data_tag], FolderKind::Mail, "");
+        assert!(!msg_cells[0].present);
+        assert!(!exist.matches(&msg_cells));
     }
 
     /// `RopCopyFolder` recreates a source subtree, so the copies must be written

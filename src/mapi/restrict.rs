@@ -518,6 +518,34 @@ impl SRestriction {
 pub struct CellForMatcher {
     pub tag: PropertyTag,
     pub value: PropertyValue,
+    /// `Exist` presence, which is NOT the same as "carries a non-NULL value":
+    /// `PR_ATTACH_DATA_BIN` can be arbitrarily large, so the converters put a
+    /// typed NULL placeholder in the row and the bytes are read with
+    /// `OpenStream`. That placeholder means "present, stream it", not "absent".
+    pub present: bool,
+}
+
+impl CellForMatcher {
+    /// A cell whose presence follows its value: a typed NULL is the absent
+    /// marker the row builder emits for a property the converter could not
+    /// answer.
+    pub fn new(tag: PropertyTag, value: PropertyValue) -> Self {
+        Self {
+            present: !matches!(value, PropertyValue::Null),
+            tag,
+            value,
+        }
+    }
+
+    /// A cell whose property EXISTS although its bytes are not materialised
+    /// (streamable properties such as `PR_ATTACH_DATA_BIN`).
+    pub fn streamed(tag: PropertyTag, value: PropertyValue) -> Self {
+        Self {
+            present: true,
+            tag,
+            value,
+        }
+    }
 }
 
 impl SRestriction {
@@ -528,19 +556,20 @@ impl SRestriction {
     /// the backend cannot serve, mirroring MAPI's "no value ⇒ match false"
     /// semantics. A materialised `PropertyValue::Null` cell IS that marker:
     /// the row builder emits one per tag the converter could not answer, so
-    /// `Exist` must test the VALUE, not merely the tag's presence in the
-    /// column set (a restriction applied over a union column set always
-    /// carries its own tag). The matcher is total: it never panics on a novel
-    /// `PropertyValue::Opaque` payload — opaque bytes are compared by length
-    /// only for the relational arms.
+    /// `Exist` tests [`CellForMatcher::present`], not merely the tag's
+    /// presence in the column set (a restriction applied over a union column
+    /// set always carries its own tag). Presence and value are separate for
+    /// STREAMABLE properties: `PR_ATTACH_DATA_BIN` carries a typed NULL
+    /// placeholder because the bytes are read with `OpenStream`, and
+    /// [`CellForMatcher::streamed`] marks it present. The matcher is total: it
+    /// never panics on a novel `PropertyValue::Opaque` payload — opaque bytes
+    /// are compared by length only for the relational arms.
     pub fn matches(&self, row: &[CellForMatcher]) -> bool {
         match self {
             Self::And(children) => children.iter().all(|c| c.matches(row)),
             Self::Or(children) => children.iter().any(|c| c.matches(row)),
             Self::Not(child) => !child.matches(row),
-            Self::Exist { tag } => row
-                .iter()
-                .any(|c| c.tag.equivalent(tag) && !matches!(c.value, PropertyValue::Null)),
+            Self::Exist { tag } => row.iter().any(|c| c.tag.equivalent(tag) && c.present),
             Self::Property { relop, tag, value } => row
                 .iter()
                 .find(|c| c.tag.equivalent(tag))
@@ -998,10 +1027,10 @@ mod tests {
     // ---- restriction matcher -----------------------------------------------
 
     fn cell(tag_id: u16, ty: u16, v: PropertyValue) -> CellForMatcher {
-        CellForMatcher {
-            tag: PropertyTag::new(crate::mapi::data::PropertyType::from_u16(ty), tag_id),
-            value: v,
-        }
+        CellForMatcher::new(
+            PropertyTag::new(crate::mapi::data::PropertyType::from_u16(ty), tag_id),
+            v,
+        )
     }
 
     #[test]

@@ -19,6 +19,18 @@ esac
 
 TMP_DIR="$(mktemp -d)"
 
+# Restore-only mode (`SMOKE_RESTORE_DIR=<dir>`): replay the snapshots a FAILED
+# run kept instead of starting a new run. A fresh run cannot do that — it would
+# snapshot the mailbox the failed run may have left mutated.
+if [[ -n "${SMOKE_RESTORE_DIR:-}" ]]; then
+  [[ -d "${SMOKE_RESTORE_DIR}" ]] || {
+    echo "FAIL: SMOKE_RESTORE_DIR (${SMOKE_RESTORE_DIR}) is not a directory." >&2
+    exit 2
+  }
+  rm -rf "${TMP_DIR}"
+  TMP_DIR="${SMOKE_RESTORE_DIR%/}"
+fi
+
 # Serialize smoke runs PER MAILBOX. Two overlapping runs capture each other's
 # smoke reply (and each other's Sieve/vacation state) and can restore a stale
 # snapshot, leaving the mailbox with the smoke text. The lock is held until the
@@ -45,6 +57,18 @@ oof_restore_payload=""
 # Reused literals (SonarQube S1192).
 HTTP_CODE_FMT='%{http_code}'
 EAS_STATUS_OK='<Status>1</Status>'
+# The `<Get>` payload of a captured OOF response, i.e. what the restore replays.
+oof_payload_from_response_file() {
+  python3 - "$1" <<'PY'
+import re
+import sys
+
+data = open(sys.argv[1]).read()
+match = re.search(r"<Get>(.*?)</Get>", data, re.S)
+print(match.group(1).strip() if match else "")
+PY
+}
+
 restore_oof_on_exit() {
   [ -n "${oof_restore_payload}" ] || return 0
   log "Restoring the pre-run OOF settings"
@@ -187,6 +211,8 @@ capture_sieve_snapshot() {
   case "${status}" in
     0)
       sieve_active_id="${out}"
+      # Persisted so a restore-only run can replay this half of the snapshot.
+      printf '%s' "${sieve_active_id}" >"${TMP_DIR}/sieve-active.txt"
       sieve_capture_done=1
       sieve_snapshot_ok=1
       ;;
@@ -430,18 +456,50 @@ PY
   return 1
 }
 
+# Close the MAPI session. Stopping the wait request does not drop the session:
+# its notification sink and queue would linger until the idle TTL. Runs from the
+# EXIT trap as well, so an early failure cannot leave a session behind.
+mapi_cookie=""
+mapi_disconnected=0
+# PID of the backgrounded NotificationWait curl, so the teardown can cancel it
+# even when the streaming check exits early (its `--max-time` would otherwise
+# keep the request alive past the failure).
+mapi_wait_pid=""
+mapi_disconnect() {
+  if [ -n "${mapi_wait_pid}" ]; then
+    kill "${mapi_wait_pid}" 2>/dev/null || true
+    wait "${mapi_wait_pid}" 2>/dev/null || true
+    mapi_wait_pid=""
+  fi
+  [ -n "${mapi_cookie}" ] || return 0
+  [ "${mapi_disconnected}" = "0" ] || return 0
+  mapi_disconnected=1
+  curl -sS -o /dev/null "${auth[@]}" \
+    -X POST \
+    -H 'Content-Type: application/mapi-http' \
+    -H 'X-RequestType: Disconnect' \
+    -H 'X-RequestId: {5C3F7B2A-0000-4000-8000-000000000001}:3' \
+    -H 'X-ClientInfo: {}' \
+    -H "Cookie: MapiContext=${mapi_cookie}" \
+    --data-binary 'MAPI' \
+    "${base}/mapi/emsmdb/" || true
+}
+
 # EXIT handler: restore every mutation, and FAIL the run when a restore could
 # not be completed — a mailbox left holding the smoke OOF reply, or with its
 # rules script deactivated, is not a successful run. The snapshot directory is
 # kept in that case so the restore can be retried.
 on_exit() {
   local status=$?
+  mapi_disconnect
   restore_oof_on_exit || status=1
   restore_vacation_response_on_exit || status=1
   restore_active_sieve_script_on_exit || status=1
   if [ "${status}" -ne 0 ]; then
     echo "FAIL: the run did not complete cleanly (status ${status}); snapshots kept in ${TMP_DIR}" >&2
-    echo "      Re-run with the same STALWART_* settings to retry the restore." >&2
+    echo "      Retry ONLY the restore with the same GATEWAY_*/STALWART_* settings:" >&2
+    echo "        SMOKE_RESTORE_DIR=${TMP_DIR} $(basename "$0")" >&2
+    echo "      (a fresh run would snapshot the mailbox again, not replay these)" >&2
   else
     rm -rf "${TMP_DIR}"
   fi
@@ -472,6 +530,42 @@ check_dns_dual_stack() {
 log() {
   printf '[smoke] %s\n' "$*"
 }
+
+# Restore-only mode: rebuild the snapshot state from the kept directory and
+# replay it. Everything below needs `auth`/`base`, so it runs after they are
+# bound and before the EXIT trap is installed (the trap must not replay twice).
+if [[ -n "${SMOKE_RESTORE_DIR:-}" ]]; then
+  # This block IS the restore, and it reports its own outcome: disarm the EXIT
+  # trap (installed above) so it cannot replay the same snapshots again.
+  trap - EXIT
+  log "Restore-only mode: replaying the snapshots in ${TMP_DIR}"
+  if [[ -s "${TMP_DIR}/oof-original.xml" ]]; then
+    oof_restore_payload="$(oof_payload_from_response_file "${TMP_DIR}/oof-original.xml")"
+  fi
+  if [[ -s "${TMP_DIR}/vacation-snapshot.json" ]]; then
+    vacation_capture_done=1
+    vacation_snapshot_file="${TMP_DIR}/vacation-snapshot.json"
+  fi
+  if [[ -f "${TMP_DIR}/sieve-active.txt" ]]; then
+    sieve_capture_done=1
+    sieve_active_id="$(cat "${TMP_DIR}/sieve-active.txt")"
+  fi
+  if [[ -z "${oof_restore_payload}" && "${vacation_capture_done}" != "1" && "${sieve_capture_done}" != "1" ]]; then
+    echo "FAIL: ${TMP_DIR} holds no snapshot this script can replay" >&2
+    exit 2
+  fi
+  rc=0
+  restore_oof_on_exit || rc=1
+  restore_vacation_response_on_exit || rc=1
+  restore_active_sieve_script_on_exit || rc=1
+  if [ "${rc}" -eq 0 ]; then
+    rm -rf "${TMP_DIR}"
+    log "Restore complete; the snapshot directory was removed"
+  else
+    echo "FAIL: the restore did not complete; snapshots kept in ${TMP_DIR}" >&2
+  fi
+  exit "${rc}"
+fi
 
 require_contains() {
   local file="$1"
@@ -757,14 +851,44 @@ request_xml \
 require_contains "${TMP_DIR}/availability.xml" "MergedFreeBusy"
 require_contains "${TMP_DIR}/availability.xml" "CalendarEventArray"
 
+# The mutation probe changes REAL mailbox state, so it runs only when BOTH
+# snapshots needed to undo it are available: the active Sieve script (Stalwart
+# deactivates it when OOF is enabled) and the complete vacation response (the
+# EAS Get does not expose subject/htmlBody/fromDate/toDate, so replaying it
+# alone would leave the smoke reply text behind). Otherwise the run stays
+# read-only. This gate sits BEFORE the first write, so a run without the
+# snapshots never mutates anything.
+if [[ "${RUN_MUTATION_PROBE:-0}" == "1" ]]; then
+  # The snapshots protect the mailbox the EAS probes write to (GATEWAY_USER).
+  # Snapshotting a DIFFERENT mailbox would restore the wrong one, so the probe
+  # refuses to run in that configuration.
+  if [[ -n "${STALWART_USER:-}" && "${STALWART_USER,,}" != "${GATEWAY_USER,,}" ]]; then
+    log "SKIP: STALWART_USER (${STALWART_USER}) differs from GATEWAY_USER (${GATEWAY_USER});"
+    log "      the snapshots would describe another mailbox than the probes mutate."
+    log "      Set STALWART_USER=${GATEWAY_USER} to run the mutation probe."
+    RUN_MUTATION_PROBE=0
+  fi
+fi
+if [[ "${RUN_MUTATION_PROBE:-0}" == "1" ]]; then
+  capture_sieve_snapshot
+  capture_vacation_snapshot
+  if [[ "${sieve_snapshot_ok}" != "1" || "${vacation_capture_done}" != "1" ]]; then
+    log "SKIP: the mutation probe needs the Sieve-script AND vacation-response snapshots to undo itself."
+    log "      Set STALWART_JMAP_URL (plus STALWART_USER/STALWART_PASS when they differ) so both can be"
+    log "      captured; this run continues with the read-only probes only."
+    RUN_MUTATION_PROBE=0
+  fi
+fi
+
 # ---------------------------------------------------------------------------
 # Audit item 5: verify JMAP Calendars against Stalwart v1.1.0 at deploy time.
 #
 # When STALWART_JMAP_URL is set (e.g. http://stalwart:8080/jmap), this checks
 # the backend directly — the capability the gateway itself validates at
-# startup via GATEWAY_CALENDAR_CAPABILITY_CHECK — and performs a real
-# CalendarEvent/set write round-trip with a recurring event plus a per-instance
-# exception (the shape EAS MS-ASCAL <Exceptions> relies on), then destroys it.
+# startup via GATEWAY_CALENDAR_CAPABILITY_CHECK. The real CalendarEvent/set
+# write round-trip (a recurring event plus a per-instance exception, the shape
+# EAS MS-ASCAL <Exceptions> relies on, destroyed afterwards) is a WRITE and so
+# sits under the RUN_MUTATION_PROBE gate with every other mutation.
 # ---------------------------------------------------------------------------
 if [[ -n "${STALWART_JMAP_URL:-}" ]]; then
   log "Checking Stalwart JMAP session advertises urn:ietf:params:jmap:calendars"
@@ -776,7 +900,12 @@ if [[ -n "${STALWART_JMAP_URL:-}" ]]; then
   jmap_base="${jmap_base_url}"
   curl -fsS "${stalwart_auth[@]}" "${jmap_base}/session" >"${TMP_DIR}/jmap-session.json"
   require_contains "${TMP_DIR}/jmap-session.json" '"urn:ietf:params:jmap:calendars"'
+fi
 
+# The round-trip below WRITES a temporary event (destroyed in its `finally`
+# block, but a hard kill would leave it behind), so it needs the mutation gate.
+if [[ "${RUN_MUTATION_PROBE:-0}" == "1" && -n "${STALWART_JMAP_URL:-}" ]]; then
+  jmap_base="${jmap_base_url}"
   log "Running CalendarEvent/set recurring+exception round-trip against Stalwart"
   # Credentials go via the environment, never the argument vector: argv is
   # world-readable through ps and /proc/<pid>/cmdline (CWE-214).
@@ -1147,6 +1276,7 @@ else
     --data-binary 'MAPI' \
     "${base}/mapi/emsmdb/" >"${TMP_DIR}/mapi-wait.code" 2>"${TMP_DIR}/mapi-wait.err" &
   wait_pid=$!
+  mapi_wait_pid="${wait_pid}"
   sleep 3
   if ! kill -0 "${wait_pid}" 2>/dev/null; then
     echo "FAIL: NotificationWait returned before the 15 s cutoff (no long-poll)" >&2
@@ -1165,36 +1295,12 @@ else
   fi
   kill "${wait_pid}" 2>/dev/null || true
   wait "${wait_pid}" 2>/dev/null || true
+  mapi_wait_pid=""
 fi
 
-# Close the MAPI session explicitly. Stopping the wait request does not drop
-# the session: its notification sink and queue would linger until the idle TTL.
-curl -sS -o /dev/null "${auth[@]}" \
-  -X POST \
-  -H 'Content-Type: application/mapi-http' \
-  -H 'X-RequestType: Disconnect' \
-  -H 'X-RequestId: {5C3F7B2A-0000-4000-8000-000000000001}:3' \
-  -H 'X-ClientInfo: {}' \
-  -H "Cookie: MapiContext=${mapi_cookie}" \
-  --data-binary 'MAPI' \
-  "${base}/mapi/emsmdb/" || true
-
-# The mutation probe changes REAL mailbox state, so it runs only when BOTH
-# snapshots needed to undo it are available: the active Sieve script (Stalwart
-# deactivates it when OOF is enabled) and the complete vacation response (the
-# EAS Get does not expose subject/htmlBody/fromDate/toDate, so replaying it
-# alone would leave the smoke reply text behind). Otherwise the run stays
-# read-only.
-if [[ "${RUN_MUTATION_PROBE:-0}" == "1" ]]; then
-  capture_sieve_snapshot
-  capture_vacation_snapshot
-  if [[ "${sieve_snapshot_ok}" != "1" || "${vacation_capture_done}" != "1" ]]; then
-    log "SKIP: the mutation probe needs the Sieve-script AND vacation-response snapshots to undo itself."
-    log "      Set STALWART_JMAP_URL (plus STALWART_USER/STALWART_PASS when they differ) so both can be"
-    log "      captured; this run continues with the read-only probes only."
-    RUN_MUTATION_PROBE=0
-  fi
-fi
+# Close the MAPI session explicitly (the EXIT trap repeats this on an early
+# failure, and the flag keeps it to a single Disconnect).
+mapi_disconnect
 
 if [[ "${RUN_MUTATION_PROBE:-0}" == "1" ]]; then
   log "Checking EAS Settings OOF set/get/disable"
@@ -1206,15 +1312,7 @@ if [[ "${RUN_MUTATION_PROBE:-0}" == "1" ]]; then
     --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Settings xmlns=\"Settings:\"><Oof><Get/></Oof></Settings>" \
     "${base}/Microsoft-Server-ActiveSync?Cmd=Settings&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/oof-original.xml"
   require_eas_status "${TMP_DIR}/oof-original.xml" "Oof" "1"
-  oof_restore_payload="$(python3 - "${TMP_DIR}/oof-original.xml" <<'PY'
-import re
-import sys
-
-data = open(sys.argv[1]).read()
-match = re.search(r"<Get>(.*?)</Get>", data, re.S)
-print(match.group(1).strip() if match else "")
-PY
-)"
+  oof_restore_payload="$(oof_payload_from_response_file "${TMP_DIR}/oof-original.xml")"
   [ -n "${oof_restore_payload}" ] || {
     echo "FAIL: the OOF Get returned no <Get> payload to restore from" >&2
     cat "${TMP_DIR}/oof-original.xml" >&2

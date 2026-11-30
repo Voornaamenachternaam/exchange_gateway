@@ -2177,7 +2177,33 @@ fn requested_item_shape(body: &str) -> ItemShape {
 /// or `Default` GetItem can still ask for the photo, and answering without it
 /// makes the client show a blank avatar.
 fn requested_contact_photo(body: &str) -> bool {
-    body.contains("contacts:Photo")
+    // A substring test is wrong in BOTH directions: a comment that mentions
+    // `contacts:Photo` would leak photo bytes the client never asked for, and
+    // the entity-encoded attribute value `contacts:Ph&#111;to` names the same
+    // property but would not match. Parse the `FieldURI` ATTRIBUTE instead;
+    // the XML reader decodes entities and never reports comment content.
+    let mut reader = Reader::from_str(body);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                if e.name().local_name().as_ref() == "FieldURI" {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.local_name().as_ref() == "FieldURI"
+                            && let Ok(value) = attr.normalized_value(XmlVersion::Implicit1_0)
+                            && value.trim().eq_ignore_ascii_case("contacts:Photo")
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => return false,
+            _ => {}
+        }
+        buf.clear();
+    }
 }
 
 async fn load_current_calendar_items(
@@ -6349,6 +6375,11 @@ async fn handle_sync_contacts_folder_items(
         );
     }
     let shape = requested_item_shape(body);
+    // [MS-OXWSXPROP] allows `AdditionalProperties` beside any base shape: a
+    // client that asks for `contacts:Photo` here must get it in the
+    // Create/Update, otherwise the cursor advances with the contact's current
+    // ChangeKey and no later delta re-sends the photo.
+    let photo_requested = requested_contact_photo(body);
 
     let requested_state = extract_first_tag_text(body, b"SyncState");
     let previous: HashMap<String, String> = requested_state
@@ -6443,7 +6474,7 @@ async fn handle_sync_contacts_folder_items(
                 &entry.change_key,
                 &vcard_parsed,
                 shape,
-                false,
+                photo_requested,
             )
         );
         next_state.push((entry.server_id.clone(), entry.change_key.clone()));
@@ -11172,6 +11203,18 @@ async fn handle_set_user_oof_settings(
     // Replies. [MS-OXWOOF] §2.2.3.2 types both as `ReplyBody`, whose text lives
     // in a `Message` child — read that child first, falling back to the direct
     // text a client may still send.
+    // [MS-OXWOOF] §3.1.4.2.3: `ErrorInvalidUserOofSettings` "Occurs when the
+    // request is missing an internal or external reply". The ELEMENT must be
+    // present — an empty `<t:InternalReply><t:Message/></t:InternalReply>` is a
+    // legitimate cleared reply — so presence, not text, is what is checked.
+    if extract_first_tag_block(body, b"InternalReply").is_none()
+        || extract_first_tag_block(body, b"ExternalReply").is_none()
+    {
+        return set_user_oof_error_response(
+            "ErrorInvalidUserOofSettings",
+            "The request is missing an internal or external reply.",
+        );
+    }
     let internal_reply = oof_reply_text(body, b"InternalReply");
     let external_reply = oof_reply_text(body, b"ExternalReply");
 
@@ -20213,6 +20256,63 @@ mod tests {
         assert!(!requested_contact_photo(
             "<t:BaseShape>Default</t:BaseShape>"
         ));
+        // A COMMENT mentioning the field must not select it...
+        assert!(!requested_contact_photo(
+            r#"<t:AdditionalProperties><!-- contacts:Photo --></t:AdditionalProperties>"#
+        ));
+        // ...and the entity-encoded attribute value names the same property.
+        assert!(requested_contact_photo(
+            r#"<t:FieldURI FieldURI="contacts:Ph&#111;to"/>"#
+        ));
+        // A prefix on the element/attribute is irrelevant (local names).
+        assert!(requested_contact_photo(
+            r#"<a:FieldURI FieldURI="contacts:Photo"/>"#
+        ));
+        assert!(!requested_contact_photo(
+            r#"<t:FieldURI FieldURI="contacts:PhotoAlbum"/>"#
+        ));
+    }
+
+    /// [MS-OXWOOF] §3.1.4.2.3: a request missing `InternalReply` or
+    /// `ExternalReply` MUST answer `ErrorInvalidUserOofSettings`; an EMPTY reply
+    /// element is a legitimate cleared reply and must not be rejected.
+    #[tokio::test]
+    async fn set_user_oof_settings_requires_both_reply_elements() {
+        let state = meeting_test_state().await;
+        let auth = meeting_auth();
+        let missing_external = concat!(
+            "<m:SetUserOofSettingsRequest><t:UserOofSettings>",
+            "<t:OofState>Enabled</t:OofState><t:ExternalAudience>None</t:ExternalAudience>",
+            "<t:InternalReply><t:Message>Away</t:Message></t:InternalReply>",
+            "</t:UserOofSettings></m:SetUserOofSettingsRequest>"
+        );
+        let resp = handle_set_user_oof_settings(&state, &auth, missing_external).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.contains("ErrorInvalidUserOofSettings"),
+            "a missing ExternalReply must be rejected: {text}"
+        );
+
+        // Presence is what counts: an empty (or self-closing) reply element is
+        // a valid cleared body and reaches the backend path.
+        let empty_replies = concat!(
+            "<m:SetUserOofSettingsRequest><t:UserOofSettings>",
+            "<t:OofState>Disabled</t:OofState><t:ExternalAudience>None</t:ExternalAudience>",
+            "<t:InternalReply/><t:ExternalReply><t:Message></t:Message></t:ExternalReply>",
+            "</t:UserOofSettings></m:SetUserOofSettingsRequest>"
+        );
+        let resp = handle_set_user_oof_settings(&state, &auth, empty_replies).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            !text.contains("ErrorInvalidUserOofSettings"),
+            "empty reply elements are present, not missing: {text}"
+        );
     }
 
     #[tokio::test]

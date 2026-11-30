@@ -72,14 +72,34 @@ answers, so either form works.
 
 Without `STALWART_JMAP_URL` the mutation probe is SKIPPED (the run continues
 with the read-only probes): the probe toggles the vacation response and the
-active Sieve script, and both are only restorable through JMAP. Runs against
-the same mailbox are serialized by a lock file, so two smoke runs can never
-interleave their captures.
+active Sieve script, and both are only restorable through JMAP. The gate runs
+BEFORE the first write, so a skipped probe leaves the mailbox untouched — the
+JMAP calendar write round-trip is gated with it. The snapshots must describe the
+mailbox the EAS probes write to, so the probe is also skipped when
+`STALWART_USER` differs from `GATEWAY_USER`. Runs against the same mailbox are
+serialized by a lock file, so two smoke runs can never interleave their
+captures.
+
+### Retrying a failed restore
+
+A run that cannot restore a snapshot fails and keeps its temporary directory
+(the path is printed). Retry ONLY the restore — a fresh run would snapshot the
+already-mutated mailbox as its "original" state:
+
+```bash
+SMOKE_RESTORE_DIR=/tmp/tmp.XXXXXXXXXX bash tests/outlook_cloudflare_smoke.sh
+```
+
+Restore-only mode replays the retained OOF payload, vacation response and
+active Sieve id, then removes the directory on success. It needs the same
+`GATEWAY_*` / `STALWART_*` settings as the failed run.
 
 ## What the mutation probe verifies
 
 When `RUN_MUTATION_PROBE=1`, the script:
 
+0. runs a JMAP `CalendarEvent/set` round-trip (recurring event + per-instance
+   exception) against Stalwart when `STALWART_JMAP_URL` is set,
 1. creates a calendar item through EWS `CreateItem`,
 2. updates that same item through EWS `UpdateItem`,
 3. deletes it through EWS `DeleteItem`,

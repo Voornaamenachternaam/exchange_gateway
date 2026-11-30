@@ -1500,6 +1500,13 @@ path reports the failure instead of mirroring a card the server did not store.
 > (`storage::rotate_contact_cleanup`), so a permanently refused record cannot
 > monopolise the oldest-`SWEEP_LIMIT` window and starve every later one
 > (`rotate_contact_cleanup_moves_a_refused_id_to_the_back`).
+> (e.1) The queued destroy is CONDITIONAL: the record carries the backend
+> identity of the abandoned card (its ETag, or a content hash when the server
+> issues none — `contact_cleanup.fingerprint`, PRAGMA-probed ALTER for older
+> DBs) and the sweep re-reads the card, destroying it only while that identity
+> still matches. The address-book listing makes an orphan reachable, so a card
+> a client has adopted and edited is live data: it is KEPT and only its queue
+> row is dropped (`sweep_contact_cleanup_keeps_a_card_that_changed_since_the_rollback`).
 > (f) The name comparison is kind-AWARE: each sent non-empty component must
 > come back with the same `kind` AND `value`, so a server that swaps given and
 > surname (same value set, different roles) fails the guard

@@ -1452,12 +1452,18 @@ pub async fn jmap_contacts_available(
 /// breaks the rollback) persist the id so a later contact write can retry the
 /// cleanup instead of losing it and letting a client retry create a second
 /// contact (AUDIT.MD §29).
+///
+/// `fingerprint` is the backend identity of the abandoned card (its ETag, or a
+/// content hash when the server issues none): the sweep destroys the card only
+/// while that identity still matches, so a card a client has since edited —
+/// which the address book listing makes reachable — is never deleted.
 async fn rollback_contact_create(
     state: &crate::models::AppState,
     jmap: &crate::jmap::JmapClient,
     username: &str,
     secret: &secrecy::SecretString,
     id: &str,
+    fingerprint: Option<&str>,
 ) {
     let reason = match jmap
         .destroy_contact_card_outcome(username, secret, id)
@@ -1473,7 +1479,11 @@ async fn rollback_contact_create(
         reason = %reason,
         "ContactCard rollback destroy did not complete; queueing for retry"
     );
-    if let Err(e) = state.storage.enqueue_contact_cleanup(username, id).await {
+    if let Err(e) = state
+        .storage
+        .enqueue_contact_cleanup(username, id, fingerprint)
+        .await
+    {
         tracing::error!(
             target: "contacts",
             card_id = %id,
@@ -1510,7 +1520,51 @@ pub async fn sweep_contact_cleanup(
             return;
         }
     };
-    for id in pending {
+    for (id, fingerprint) in pending {
+        // A recorded fingerprint makes the destroy CONDITIONAL: the card is
+        // destroyed only while it is still exactly the abandoned object. The
+        // address book listing makes an orphaned card reachable, so a client
+        // may have adopted and edited it since — that card is live data and
+        // must survive (the queue row is dropped; nothing re-creates it).
+        // The re-read narrows the window to one round trip; closing it fully
+        // needs a conditional destroy (`ifInState`, RFC 8620 §5.3), which an
+        // RFC 9610 backend is not guaranteed to honour.
+        if let Some(want) = fingerprint.as_deref() {
+            match jmap.get_contact_card(username, secret, &id).await {
+                Ok(Some(current)) => {
+                    let now = jmap_contact_etag(&current, native_card_etag(&current).as_deref());
+                    if now.as_deref() != Some(want) {
+                        tracing::warn!(
+                            target: "contacts",
+                            card_id = %id,
+                            "A queued ContactCard changed since its create was rolled back; \
+                             keeping it (it is live data now) and dropping the cleanup record"
+                        );
+                        if let Err(e) = state.storage.delete_contact_cleanup(username, &id).await {
+                            tracing::warn!(
+                                target: "contacts",
+                                card_id = %id,
+                                error = %e,
+                                "Failed to drop the cleanup record of an adopted ContactCard"
+                            );
+                        }
+                        continue;
+                    }
+                }
+                // Already absent: the destroy below reports `notFound` and the
+                // record is dropped there (one code path for "gone").
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::debug!(
+                        target: "contacts",
+                        card_id = %id,
+                        error = %e,
+                        "Queued ContactCard re-read still failing; will retry later"
+                    );
+                    break;
+                }
+            }
+        }
         match jmap
             .destroy_contact_card_outcome(username, secret, &id)
             .await
@@ -1536,7 +1590,11 @@ pub async fn sweep_contact_cleanup(
                 // the back of the queue so a permanently-refused record cannot
                 // monopolise the oldest-`SWEEP_LIMIT` window and starve every
                 // later record.
-                if let Err(e) = state.storage.rotate_contact_cleanup(username, &id).await {
+                if let Err(e) = state
+                    .storage
+                    .rotate_contact_cleanup(username, &id, fingerprint.as_deref())
+                    .await
+                {
                     tracing::warn!(
                         target: "contacts",
                         card_id = %id,
@@ -1602,7 +1660,7 @@ pub async fn create_contact_jmap(
     let book = jmap.get_default_address_book_id(username, &secret).await?;
     card["addressBookIds"] = serde_json::json!({ book: true });
 
-    let (id, _etag) = jmap.create_contact_card(username, &secret, &card).await?;
+    let (id, created_etag) = jmap.create_contact_card(username, &secret, &card).await?;
     let href = format!("jmap://contacts/{id}");
     // AUDIT.MD §29: read the card back and verify every field survived the
     // write; Stalwart silently drops unknown properties, so a "successful"
@@ -1611,17 +1669,23 @@ pub async fn create_contact_jmap(
     let stored_card = match jmap.get_contact_card(username, &secret, &id).await {
         Ok(Some(c)) => c,
         Ok(None) => {
-            rollback_contact_create(state, jmap, username, &secret, &id).await;
+            rollback_contact_create(state, jmap, username, &secret, &id, created_etag.as_deref())
+                .await;
             anyhow::bail!("JMAP contact {id} not found after create");
         }
         Err(e) => {
-            rollback_contact_create(state, jmap, username, &secret, &id).await;
+            rollback_contact_create(state, jmap, username, &secret, &id, created_etag.as_deref())
+                .await;
             return Err(e)
                 .with_context(|| format!("JMAP contact {id} read-back failed after create"));
         }
     };
     if let Err(e) = verify_contact_round_trip(&card, &stored_card) {
-        rollback_contact_create(state, jmap, username, &secret, &id).await;
+        // The stored copy IS observable here, so its identity is the exact
+        // baseline the sweep must re-check before destroying.
+        let fingerprint =
+            jmap_contact_etag(&stored_card, native_card_etag(&stored_card).as_deref());
+        rollback_contact_create(state, jmap, username, &secret, &id, fingerprint.as_deref()).await;
         return Err(e)
             .with_context(|| format!("JMAP ContactCard create {id} round-trip check failed"));
     }
@@ -2205,17 +2269,22 @@ trait VcardPhotoClear {
     fn with_photo_cleared(&self) -> String;
 }
 
-/// The SMTP addresses a JSCard advertises (lower-cased).
-fn jscard_emails(card: &serde_json::Value) -> Vec<String> {
+/// Does a JSCard advertise `target` (already normalised)?
+///
+/// `normalize_email` is the SAME normalisation the request target went through,
+/// so a non-ASCII local part (`Éva@example.com`) matches its stored form
+/// instead of failing an ASCII-only lower-casing. The comparison streams over
+/// the card's addresses, so a full-listing scan allocates nothing per card.
+fn jscard_has_email(card: &serde_json::Value, target: &str) -> bool {
     card.get("emails")
         .and_then(|e| e.as_object())
-        .map(|m| {
-            m.values()
-                .filter_map(|e| e.get("address").and_then(|a| a.as_str()))
-                .map(|a| a.trim().to_ascii_lowercase())
-                .collect()
+        .is_some_and(|m| {
+            m.values().any(|e| {
+                e.get("address")
+                    .and_then(|a| a.as_str())
+                    .is_some_and(|a| crate::util::normalize_email(a).as_ref() == target)
+            })
         })
-        .unwrap_or_default()
 }
 
 /// Best-effort MIME sniff for a contact photo blob.
@@ -2277,7 +2346,7 @@ pub async fn resolve_contact_photo(
     password: &str,
     email: &str,
 ) -> anyhow::Result<Option<(Vec<u8>, String)>> {
-    let target = crate::util::normalize_email(email).to_ascii_lowercase();
+    let target = crate::util::normalize_email(email);
     if target.is_empty() {
         return Ok(None);
     }
@@ -2291,7 +2360,7 @@ pub async fn resolve_contact_photo(
     let mut decode_failure: Option<anyhow::Error> = None;
 
     if let Some(jmap) = state.jmap_client.as_ref() {
-        match jmap_contact_photo(jmap, username, &secret, &target, cap).await {
+        match jmap_contact_photo(jmap, username, &secret, target.as_ref(), cap).await {
             Ok(Some(photo)) => return Ok(Some(photo)),
             Ok(None) => {}
             Err(e) => {
@@ -2364,7 +2433,7 @@ async fn jmap_contact_photo(
     let (cards, _) = jmap.list_contact_cards(username, secret).await?;
     let mut failure = None;
     for card in cards {
-        if !jscard_emails(&card.card).iter().any(|a| a == target) {
+        if !jscard_has_email(&card.card, target) {
             continue;
         }
         let Some(blob) = photo_blob_id(&card.card) else {
@@ -2502,7 +2571,6 @@ fn verify_contact_round_trip(
         ("nicknames", &["name"], LeafNorm::Exact),
         ("media", &["blobId"], LeafNorm::Exact),
         ("onlineServices", &["uri"], LeafNorm::Exact),
-        ("personalInfo", &["value"], LeafNorm::Exact),
     ];
     for (prop, keys, mode) in checks {
         let Some(want_val) = sent.get(*prop) else {
@@ -2574,6 +2642,53 @@ fn verify_contact_round_trip(
         }
     }
 
+    // personalInfo: `kind` selects the EAS field (Spouse / Child / ...), so a
+    // backend that exchanges two kinds still round-trips every *value* and a
+    // value-only check would pass a card whose spouse became the child.
+    if let Some(sent_pi) = sent.get("personalInfo") {
+        let got = contact_kind_value_pairs(
+            stored
+                .get("personalInfo")
+                .unwrap_or(&serde_json::Value::Null),
+        );
+        if sent_pi.is_null() {
+            if !got.is_empty() {
+                anyhow::bail!(
+                    "JMAP ContactCard write kept `personalInfo` entry {got:?} after a null-out"
+                );
+            }
+        } else {
+            let want = contact_kind_value_pairs(sent_pi);
+            for w in &want {
+                if !got.contains(w) {
+                    anyhow::bail!(
+                        "JMAP ContactCard write dropped `personalInfo` entry {w:?} \
+                         (stored {got:?}); the backend silently discards or rewrites \
+                         unknown properties"
+                    );
+                }
+            }
+        }
+    }
+
+    // FileAs: JSContact has no built-in field, so the producer stores it in a
+    // vendor extension. A backend that drops unknown properties would report a
+    // successful write while every later read answers a different FileAs.
+    // Compare through the SAME reader the sync path uses (it also accepts the
+    // legacy keyword encoding), so a backend that normalises the storage form
+    // still passes.
+    if let Some(want) = sent
+        .get("io.exchange-gateway/fileAs")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let got = crate::jscard::jscard_file_as(stored).unwrap_or_default();
+        if got.trim() != want {
+            anyhow::bail!("JMAP ContactCard write dropped `fileAs`: sent {want:?}, stored {got:?}");
+        }
+    }
+
     // Structured name: a component's `kind` is part of its identity, so a
     // backend that swaps `given`/`surname` still round-trips every *value*
     // and a value-only check would pass a name whose roles changed.
@@ -2642,6 +2757,24 @@ fn contact_anniversary_pairs(v: &serde_json::Value) -> Vec<(String, String)> {
         }
         let kind = item.get("kind").and_then(|k| k.as_str()).unwrap_or("");
         Some((kind.to_string(), date))
+    };
+    match v {
+        serde_json::Value::Object(map) => map.values().filter_map(entry).collect(),
+        serde_json::Value::Array(items) => items.iter().filter_map(entry).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// `(kind, value)` pairs of a JSContact `personalInfo` (RFC 9553 §1.4.8),
+/// trimmed, order-independent and map-key-independent.
+fn contact_kind_value_pairs(v: &serde_json::Value) -> Vec<(String, String)> {
+    let entry = |item: &serde_json::Value| -> Option<(String, String)> {
+        let value = item.get("value")?.as_str()?.trim();
+        if value.is_empty() {
+            return None;
+        }
+        let kind = item.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+        Some((kind.to_string(), value.to_string()))
     };
     match v {
         serde_json::Value::Object(map) => map.values().filter_map(entry).collect(),
@@ -2947,6 +3080,90 @@ mod tests {
         assert!(merged.structured_name().unwrap().family.is_empty());
         assert_eq!(merged.emails(), vec!["old@e"]);
         assert_eq!(merged.phones(), vec!["+111"]);
+    }
+
+    /// `kind` selects the EAS field for `personalInfo` (Spouse vs Child), so a
+    /// backend that exchanges two kinds must fail the guard even though every
+    /// *value* survived.
+    #[test]
+    fn contact_round_trip_guard_checks_personal_info_kinds() {
+        let sent = serde_json::json!({
+            "@type": "Card",
+            "personalInfo": {
+                "spouse": { "@type": "PersonalInfo", "kind": "spouse", "value": "Alex" },
+                "child": { "@type": "PersonalInfo", "kind": "child", "value": "Sam" }
+            },
+        });
+        let kept = serde_json::json!({
+            "@type": "Card",
+            "personalInfo": {
+                "0": { "@type": "PersonalInfo", "kind": "child", "value": "Sam" },
+                "1": { "@type": "PersonalInfo", "kind": "spouse", "value": "Alex" }
+            },
+        });
+        verify_contact_round_trip(&sent, &kept).expect("re-keyed / reordered kinds verify");
+
+        let swapped = serde_json::json!({
+            "@type": "Card",
+            "personalInfo": {
+                "0": { "@type": "PersonalInfo", "kind": "child", "value": "Alex" },
+                "1": { "@type": "PersonalInfo", "kind": "spouse", "value": "Sam" }
+            },
+        });
+        let err = verify_contact_round_trip(&sent, &swapped)
+            .expect_err("exchanged kinds must fail the guard");
+        assert!(format!("{err}").contains("personalInfo"), "{err}");
+
+        let dropped = serde_json::json!({ "@type": "Card" });
+        assert!(verify_contact_round_trip(&sent, &dropped).is_err());
+    }
+
+    /// EAS `FileAs` lives in a vendor extension (JSContact has no such field):
+    /// a backend that drops unknown properties must fail the guard instead of
+    /// mirroring a value no later read can reproduce.
+    #[test]
+    fn contact_round_trip_guard_checks_file_as() {
+        let sent = serde_json::json!({
+            "@type": "Card",
+            "io.exchange-gateway/fileAs": "Smith, John",
+        });
+        let kept = serde_json::json!({
+            "@type": "Card",
+            "io.exchange-gateway/fileAs": "Smith, John",
+        });
+        verify_contact_round_trip(&sent, &kept).expect("an intact fileAs verifies");
+
+        // A backend that normalises the storage form (legacy keyword) still
+        // round-trips the VALUE, so the guard must accept it.
+        let as_keyword = serde_json::json!({
+            "@type": "Card",
+            "keywords": { "file-as:Smith, John": true },
+        });
+        verify_contact_round_trip(&sent, &as_keyword)
+            .expect("the legacy keyword form carries the same value");
+
+        let dropped = serde_json::json!({ "@type": "Card" });
+        let err = verify_contact_round_trip(&sent, &dropped)
+            .expect_err("a dropped fileAs must fail the guard");
+        assert!(format!("{err}").contains("fileAs"), "{err}");
+    }
+
+    /// A non-ASCII local part must match the stored address: the request target
+    /// is normalised with `normalize_email`, so the stored side must use the
+    /// SAME normalisation instead of ASCII-only lower-casing.
+    #[test]
+    fn jscard_email_match_is_unicode_aware() {
+        let card = serde_json::json!({
+            "@type": "Card",
+            "emails": { "e1": { "@type": "EmailAddress", "address": "Éva@Example.com" } },
+        });
+        let target = crate::util::normalize_email("éva@example.com");
+        assert!(
+            jscard_has_email(&card, target.as_ref()),
+            "an accented local part must match its normalised form"
+        );
+        let other = crate::util::normalize_email("adam@example.com");
+        assert!(!jscard_has_email(&card, other.as_ref()));
     }
 
     /// The round-trip guard must actually verify ANNIVERSARIES: a JSCalendar
@@ -3491,21 +3708,13 @@ pub(crate) mod contact_test_support {
     async fn sweep_contact_cleanup_drops_already_gone_cards_and_continues() {
         let (base, store) = spawn_stub_contacts_server(vec![seed_card()]).await;
         let state = state_for(&base).await;
-        state
-            .storage
-            .enqueue_contact_cleanup("u", "gone-a")
-            .await
-            .unwrap();
-        state
-            .storage
-            .enqueue_contact_cleanup("u", "c1")
-            .await
-            .unwrap();
-        state
-            .storage
-            .enqueue_contact_cleanup("u", "gone-b")
-            .await
-            .unwrap();
+        for id in ["gone-a", "c1", "gone-b"] {
+            state
+                .storage
+                .enqueue_contact_cleanup("u", id, None)
+                .await
+                .unwrap();
+        }
 
         let secret = secrecy::SecretString::from("pw".to_string());
         sweep_contact_cleanup(&state, "u", &secret).await;
@@ -3522,6 +3731,60 @@ pub(crate) mod contact_test_support {
         assert!(
             store.lock().unwrap().is_empty(),
             "the still-present card must have been destroyed"
+        );
+    }
+
+    /// The sweep must destroy a queued card only while it is STILL the object
+    /// the rolled-back create left behind. The address book listing makes an
+    /// orphan reachable, so a card a client has since edited is live data: the
+    /// sweep keeps it and drops the queue row.
+    #[tokio::test]
+    async fn sweep_contact_cleanup_keeps_a_card_that_changed_since_the_rollback() {
+        let (base, store) = spawn_stub_contacts_server(vec![seed_card()]).await;
+        let state = state_for(&base).await;
+        let unchanged = jmap_contact_etag(&seed_card(), None).expect("fingerprint");
+
+        // Same fingerprint → the abandoned object → destroyed.
+        state
+            .storage
+            .enqueue_contact_cleanup("u", "c1", Some(&unchanged))
+            .await
+            .unwrap();
+        let secret = secrecy::SecretString::from("pw".to_string());
+        sweep_contact_cleanup(&state, "u", &secret).await;
+        assert!(
+            store.lock().unwrap().is_empty(),
+            "an untouched orphan must still be destroyed"
+        );
+        assert!(
+            state
+                .storage
+                .pending_contact_cleanup("u", 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // A stale fingerprint → the card changed → kept, record dropped.
+        store.lock().unwrap().insert("c1".to_string(), seed_card());
+        state
+            .storage
+            .enqueue_contact_cleanup("u", "c1", Some("etag-from-the-rollback"))
+            .await
+            .unwrap();
+        sweep_contact_cleanup(&state, "u", &secret).await;
+        assert!(
+            store.lock().unwrap().contains_key("c1"),
+            "a card edited since the rollback must survive the sweep"
+        );
+        assert!(
+            state
+                .storage
+                .pending_contact_cleanup("u", 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "the adopted card's cleanup record must be dropped, not retried forever"
         );
     }
 
