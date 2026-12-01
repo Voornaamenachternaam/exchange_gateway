@@ -1756,7 +1756,7 @@ async fn execute_one_rop(
                         // contact photo) must use the FlaggedPropertyRow
                         // variant ([MS-OXCDATA] §2.8.1.2) so the client sees
                         // the error instead of a zero-length value.
-                        let flagged = row_has_property_errors(&r.cells);
+                        let flagged = row_needs_flagged(&r.cells, &cs);
                         buf.push(u8::from(flagged));
                         for (tag, cell) in cs.iter().zip(r.cells.iter()) {
                             if flagged {
@@ -1795,7 +1795,7 @@ async fn execute_one_rop(
             let _logon = cur.take_u8()?;
             let input_handle_index = cur.take_u8()?;
             let req = RopGetPropertiesSpecificRequest::decode(cur)?;
-            let (cells, row_id) =
+            let (mut cells, row_id) =
                 match materialize_handle_properties(ctx, input_handle_index, &req.property_tags)
                     .await
                 {
@@ -1810,6 +1810,19 @@ async fn execute_one_rop(
                         return Ok(());
                     }
                 };
+            // [MS-OXCPRPT] §2.2.3.1: a `PtypUnspecified` STRING property is
+            // encoded Unicode only when `WantUnicode` is nonzero; otherwise it
+            // is MBCS (`PtypString8`). The flagged-row type prefix then
+            // carries whichever form was chosen.
+            if req.want_unicode == 0 {
+                for (tag, cell) in req.property_tags.iter().zip(cells.iter_mut()) {
+                    if tag.property_type == crate::mapi::data::PropertyType::PTYP_UNSPECIFIED
+                        && let crate::mapi::data::PropertyValue::String(v) = cell
+                    {
+                        *cell = crate::mapi::data::PropertyValue::String8(std::mem::take(v));
+                    }
+                }
+            }
             let row = crate::mapi::session::TableRow {
                 row_id,
                 cells: Vec::new(),
@@ -1819,7 +1832,7 @@ async fn execute_one_rop(
             // store::email_to_cells / mailbox_to_cells emit exactly one value
             // per requested tag (typed Null for unknown/unsupported columns),
             // so zip covers the whole column set without need for backfill.
-            let flagged = row_has_property_errors(&cells);
+            let flagged = row_needs_flagged(&cells, &req.property_tags);
             for (tag, cell) in req.property_tags.iter().zip(cells.iter()) {
                 if flagged {
                     encode_flagged_cell(&mut buf, tag, cell, &row);
@@ -1880,7 +1893,7 @@ async fn execute_one_rop(
             let mut buf = Vec::new();
             let count = u16::try_from(tags.len()).unwrap_or(u16::MAX);
             for (tag, cell) in tags.iter().zip(cells) {
-                encode_tagged_property_value_rop_buffer(&mut buf, tag, cell, &row);
+                encode_tagged_property_value_row(&mut buf, tag, cell, &row);
             }
             crate::mapi::rops::RopGetPropertiesAllSuccess {
                 input_handle_index,
@@ -2308,6 +2321,48 @@ async fn execute_one_rop(
                     _ => (String::new(), FolderKind::Root),
                 })
                 .unwrap_or((String::new(), FolderKind::Root));
+            // A contact carries ONE virtual attachment: PR_ATTACH_NUM 0 is its
+            // photo. Answer with the SAME decision `RopGetAttachmentTable` and
+            // `RopOpenAttachment` use — `[0]` for a servable photo, nothing for
+            // a confirmed absence, and a retryable error when the lookup itself
+            // fails — so a client that enumerates valid ids can open what the
+            // table advertises.
+            if kind == FolderKind::Contacts && !email_id.is_empty() {
+                let photo = match password {
+                    Some(pw) => {
+                        contact_photo_by_backend_id(cfg, jmap, carddav, username, pw, &email_id)
+                            .await
+                    }
+                    None => Ok(None),
+                };
+                let ids = match photo {
+                    // A zero-byte result is not a photo (same rule as the open
+                    // path), so it is a confirmed absence, not an id to open.
+                    Ok(Some(cp)) if !cp.bytes.is_empty() => vec![0],
+                    Ok(_) => Vec::new(),
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "mapi",
+                            error = %e,
+                            "contact photo lookup failed while listing valid attachments"
+                        );
+                        RopErrorResponse {
+                            rop_id,
+                            output_handle_index: req.input_handle_index,
+                            return_value: RopErrorCode::NetworkError,
+                        }
+                        .encode(out);
+                        return Ok(());
+                    }
+                };
+                RopGetValidAttachmentsSuccess {
+                    input_handle_index: req.input_handle_index,
+                    return_value: RopErrorCode::Success,
+                    attachment_ids: ids,
+                }
+                .encode(out);
+                return Ok(());
+            }
             if kind != FolderKind::Mail || email_id.is_empty() {
                 RopErrorResponse {
                     rop_id,
@@ -8945,6 +9000,12 @@ async fn targeted_contact_photo(
     }
 
     match jmap_error {
+        // A JMAP outage must not veto the CardDAV fallback: when the targeted
+        // CardDAV probe could not run either (`carddav_unusable`), report
+        // `Unavailable` so the caller's FULL CardDAV listing still gets a
+        // chance — a contact that exists only in CardDAV would otherwise fail
+        // for as long as JMAP is down.
+        Some(_) if carddav_unusable => Ok(TargetedPhoto::Unavailable),
         Some(e) => Err(e.context("no contact backend answered the photo lookup")),
         // JMAP answered authoritatively (it knows every card) and this row id
         // is not one of them, so no listing can find a photo either — unless
@@ -9188,6 +9249,21 @@ fn permission_row_cells(
         .collect()
 }
 
+/// Whether the row must use the `FlaggedPropertyRow` variant
+/// ([MS-OXCDATA] §2.8.1.2): it carries a property ERROR, or the request named
+/// a `PtypUnspecified` column, whose value must be prefixed with its type
+/// (§2.8.1.1's `TypedPropertyValue`) — a standard row has nowhere to put that
+/// prefix, so the client would misparse the value.
+fn row_needs_flagged(
+    cells: &[crate::mapi::data::PropertyValue],
+    tags: &[crate::mapi::data::PropertyTag],
+) -> bool {
+    row_has_property_errors(cells)
+        || tags
+            .iter()
+            .any(|t| t.property_type == crate::mapi::data::PropertyType::PTYP_UNSPECIFIED)
+}
+
 /// Whether any cell is a property ERROR, which forces the row to the
 /// `FlaggedPropertyRow` variant ([MS-OXCDATA] §2.8.1.2).
 fn row_has_property_errors(cells: &[crate::mapi::data::PropertyValue]) -> bool {
@@ -9278,11 +9354,15 @@ fn encode_typed_null(
 /// Emit a single tagged `PropertyValue` for the `RopGetPropertiesAll`
 /// response body. Mirrors `encode_typed_null`/`encode_cell_for_row` (the same
 /// `Null` → typed-null materialisation and `PR_FOLDER_ID`/`PR_MID`/
-/// `PR_PARENT_FOLDER_ID` row-id override) but writes the `PropertyTag` prefix
-/// and the ROP-buffer value form (count-prefixed strings), matching the
-/// `TaggedPropertyValue` layout of MS-OXCDATA §2.11.4 used inside a
-/// `PropertyValueArray`.
-fn encode_tagged_property_value_rop_buffer(
+/// `PR_PARENT_FOLDER_ID` row-id override) but writes the `PropertyTag` prefix,
+/// matching the `TaggedPropertyValue` layout of MS-OXCDATA §2.11.4.
+///
+/// The value uses the §2.11.2.1 `PropertyValue` form — a `PtypString` is the
+/// UTF-16LE units plus the terminating NUL with NO character count — the SAME
+/// form `RopGetPropertiesSpecific` emits through `encode_cell_for_row`. A
+/// count-prefixed string (the `RopSetProperties` request form) would be read
+/// as an extra leading character and desynchronise every following tag.
+fn encode_tagged_property_value_row(
     out: &mut Vec<u8>,
     tag: &crate::mapi::data::PropertyTag,
     cell: crate::mapi::data::PropertyValue,
@@ -9305,8 +9385,20 @@ fn encode_tagged_property_value_rop_buffer(
         }
         v
     };
+    if let PropertyValue::ErrorCode(code) = v {
+        // [MS-OXCPRPT] §2.2.3.2: a value the server cannot return MUST be
+        // typed PtypErrorCode (0x000A), not the requested type — otherwise the
+        // 4-byte code reads as a binary length.
+        crate::mapi::data::PropertyTag::new(
+            crate::mapi::data::PropertyType::PTYP_ERROR_CODE,
+            tag.property_id,
+        )
+        .encode(out);
+        code.to_le_bytes().iter().for_each(|b| out.push(*b));
+        return;
+    }
     tag.encode(out);
-    v.encode_rop_buffer(out);
+    v.encode(out);
 }
 
 /// Build the `CellForMatcher` view over a single table row for restriction
@@ -10681,6 +10773,130 @@ mod tests {
     /// cached cells: zipping the larger tag list against the shorter cached
     /// vector mislabels cells and drops the restriction's own column, so a
     /// photo-only filter would exclude the photo.
+    /// A tagged value the server cannot return (a streamed attachment
+    /// payload) must carry `PtypErrorCode`, not the requested type
+    /// ([MS-OXCPRPT] §2.2.3.2); otherwise the 4-byte code reads as a binary
+    /// length.
+    #[test]
+    fn tagged_property_error_is_retyped_to_ptyp_error_code() {
+        use crate::mapi::data::{PropertyTag, PropertyType, PropertyValue};
+        let tag = PropertyTag::new(
+            PropertyType::PTYP_BINARY,
+            crate::mapi::store::PR_ATTACH_DATA_BIN,
+        );
+        let row = crate::mapi::session::TableRow {
+            row_id: 0,
+            cells: Vec::new(),
+            source: None,
+        };
+        let mut out = Vec::new();
+        encode_tagged_property_value_row(
+            &mut out,
+            &tag,
+            PropertyValue::ErrorCode(0x8007_000E),
+            &row,
+        );
+        let written = u16::from_le_bytes([out[0], out[1]]);
+        assert_eq!(
+            PropertyType::from_u16(written),
+            PropertyType::PTYP_ERROR_CODE,
+            "the emitted tag must be retyped"
+        );
+        assert_eq!(
+            u16::from_le_bytes([out[2], out[3]]),
+            crate::mapi::store::PR_ATTACH_DATA_BIN,
+            "the property id is preserved"
+        );
+        assert_eq!(
+            u32::from_le_bytes([out[4], out[5], out[6], out[7]]),
+            0x8007_000E,
+            "the error code follows the tag"
+        );
+    }
+
+    /// A tagged STRING in `RopGetPropertiesAll` must be the §2.11.2.1
+    /// `PropertyValue` form (NUL-terminated, NO character count): a count
+    /// prefix is read as an extra leading character and shifts every following
+    /// tag. Decode the filename AND the next tag, not just the byte count.
+    #[test]
+    fn tagged_string_values_are_nul_terminated_without_a_count() {
+        use crate::mapi::data::{PropertyTag, PropertyType, PropertyValue};
+        use crate::mapi::store::{PR_ATTACH_LONG_FILENAME, PR_ATTACH_NUM};
+        let row = crate::mapi::session::TableRow {
+            row_id: 0,
+            cells: Vec::new(),
+            source: None,
+        };
+        let mut out = Vec::new();
+        encode_tagged_property_value_row(
+            &mut out,
+            &PropertyTag::new(PropertyType::PTYP_STRING, PR_ATTACH_LONG_FILENAME),
+            PropertyValue::String("ContactPicture.jpg".to_string()),
+            &row,
+        );
+        encode_tagged_property_value_row(
+            &mut out,
+            &PropertyTag::new(PropertyType::PTYP_INTEGER32, PR_ATTACH_NUM),
+            PropertyValue::Integer32(0),
+            &row,
+        );
+
+        let mut cur = crate::mapi::rops::Buf::new(&out);
+        let tag = PropertyTag::decode(&mut cur).expect("first tag");
+        assert_eq!(tag.property_id, PR_ATTACH_LONG_FILENAME);
+        match PropertyValue::decode_row(&mut cur, &tag).expect("filename value") {
+            PropertyValue::String(name) => assert_eq!(name, "ContactPicture.jpg"),
+            other => panic!("expected the filename string, got {other:?}"),
+        }
+        // The cursor must land EXACTLY on the next tag.
+        let next = PropertyTag::decode(&mut cur).expect("the following tag");
+        assert_eq!(next.property_id, PR_ATTACH_NUM, "the next tag must decode");
+        assert_eq!(next.property_type, PropertyType::PTYP_INTEGER32);
+        match PropertyValue::decode_row(&mut cur, &next).expect("attach num value") {
+            PropertyValue::Integer32(n) => assert_eq!(n, 0),
+            other => panic!("expected the attachment number, got {other:?}"),
+        }
+        assert_eq!(cur.remaining(), 0, "no bytes may be left over");
+    }
+
+    /// A `PtypUnspecified` column must select the `FlaggedPropertyRow`
+    /// variant: only that form prefixes the value with its real type
+    /// ([MS-OXCDATA] §2.8.1.2), which a `StandardPropertyRow` cannot carry.
+    #[test]
+    fn unspecified_columns_force_a_flagged_row_with_the_type_prefix() {
+        use crate::mapi::data::{PropertyTag, PropertyType, PropertyValue};
+        let tag = PropertyTag::new(
+            PropertyType::PTYP_UNSPECIFIED,
+            crate::mapi::store::PR_HAS_ATTACHMENTS,
+        );
+        let cells = vec![PropertyValue::Boolean(true)];
+        assert!(
+            row_needs_flagged(&cells, &[tag]),
+            "an unspecified column needs the type prefix"
+        );
+        let row = crate::mapi::session::TableRow {
+            row_id: 0,
+            cells: Vec::new(),
+            source: None,
+        };
+        let mut out = Vec::new();
+        encode_flagged_cell(&mut out, &tag, &cells[0], &row);
+        assert_eq!(
+            &out[0..2],
+            &PropertyType::PTYP_BOOLEAN.to_u16().to_le_bytes(),
+            "the value must be prefixed with its actual type"
+        );
+        assert_eq!(out[2], 0x00, "a present value uses flag 0x00");
+        let typed = PropertyTag::new(
+            PropertyType::PTYP_BOOLEAN,
+            crate::mapi::store::PR_HAS_ATTACHMENTS,
+        );
+        assert!(
+            !row_needs_flagged(&cells, &[typed]),
+            "a fully typed request keeps the standard row"
+        );
+    }
+
     #[test]
     fn matcher_cells_materialises_union_column_set_not_cached_cells() {
         use crate::mapi::data::{PropertyTag, PropertyType, PropertyValue};

@@ -1600,12 +1600,13 @@ pub async fn sweep_contact_cleanup(
             return;
         }
     };
-    // A per-card read failure (Stalwart reads and converts each contact's
-    // stored data independently, so ONE corrupt card can fail while the rest
-    // read fine) must not stop the whole sweep: rotate the failing record and
-    // continue. Only TWO consecutive read failures are treated as a
+    // A per-card failure (Stalwart reads and converts each contact's stored
+    // data independently, so ONE corrupt card can fail while the rest read
+    // fine; a per-id destroy can likewise be refused or error while the rest
+    // succeed) must not stop the whole sweep: rotate the failing record and
+    // continue. Only TWO CONSECUTIVE backend failures are treated as a
     // backend-wide outage, so a dead backend is never hit once per record.
-    let mut consecutive_read_errors = 0u32;
+    let mut consecutive_backend_errors = 0u32;
     for (id, fingerprint) in pending {
         // A recorded fingerprint makes the destroy CONDITIONAL: the card is
         // destroyed only while it is still exactly the abandoned object. The
@@ -1623,7 +1624,7 @@ pub async fn sweep_contact_cleanup(
         if let Some(want) = fingerprint.as_deref() {
             match jmap.get_contact_card(username, secret, &id).await {
                 Ok(Some(current)) => {
-                    consecutive_read_errors = 0;
+                    consecutive_backend_errors = 0;
                     let now = jmap_contact_etag(&current, native_card_etag(&current).as_deref());
                     if now.as_deref() != Some(want) {
                         tracing::warn!(
@@ -1645,16 +1646,16 @@ pub async fn sweep_contact_cleanup(
                 }
                 // Already absent: the destroy below reports `notFound` and the
                 // record is dropped there (one code path for "gone").
-                Ok(None) => consecutive_read_errors = 0,
+                Ok(None) => consecutive_backend_errors = 0,
                 Err(e) => {
-                    consecutive_read_errors += 1;
+                    consecutive_backend_errors += 1;
                     tracing::debug!(
                         target: "contacts",
                         card_id = %id,
                         error = %e,
                         "Queued ContactCard re-read failed; rotating this record so later ones can proceed"
                     );
-                    if consecutive_read_errors >= 2 {
+                    if consecutive_backend_errors >= 2 {
                         break;
                     }
                     if let Err(e) = state
@@ -1675,9 +1676,9 @@ pub async fn sweep_contact_cleanup(
         } else {
             match jmap.get_contact_card(username, secret, &id).await {
                 // Confirmed absent: fall through so the destroy path retires it.
-                Ok(None) => consecutive_read_errors = 0,
+                Ok(None) => consecutive_backend_errors = 0,
                 Ok(Some(_)) => {
-                    consecutive_read_errors = 0;
+                    consecutive_backend_errors = 0;
                     tracing::warn!(
                         target: "contacts",
                         card_id = %id,
@@ -1699,14 +1700,14 @@ pub async fn sweep_contact_cleanup(
                     continue;
                 }
                 Err(e) => {
-                    consecutive_read_errors += 1;
+                    consecutive_backend_errors += 1;
                     tracing::debug!(
                         target: "contacts",
                         card_id = %id,
                         error = %e,
                         "Queued ContactCard re-read failed; rotating this record so later ones can proceed"
                     );
-                    if consecutive_read_errors >= 2 {
+                    if consecutive_backend_errors >= 2 {
                         break;
                     }
                     if let Err(e) = state
@@ -1732,6 +1733,7 @@ pub async fn sweep_contact_cleanup(
             .await
         {
             Ok(outcome) if outcome.is_gone() => {
+                consecutive_backend_errors = 0;
                 if let Err(e) = state.storage.delete_contact_cleanup(username, &id).await {
                     tracing::warn!(
                         target: "contacts",
@@ -1742,6 +1744,7 @@ pub async fn sweep_contact_cleanup(
                 }
             }
             Ok(_) => {
+                consecutive_backend_errors = 0;
                 tracing::debug!(
                     target: "contacts",
                     card_id = %id,
@@ -1766,16 +1769,33 @@ pub async fn sweep_contact_cleanup(
                 }
             }
             Err(e) => {
+                consecutive_backend_errors += 1;
                 tracing::debug!(
                     target: "contacts",
                     card_id = %id,
                     error = %e,
-                    "Queued ContactCard cleanup still failing; will retry later"
+                    "Queued ContactCard cleanup still failing; rotating this record so later ones can proceed"
                 );
-                // One transport failure means the backend is still
-                // unavailable; stop so a single write does not pay for the
-                // whole queue.
-                break;
+                // A method-level error is PER-ID (the backend answered), so
+                // rotate this record and keep walking; only consecutive
+                // failures mean the backend is unavailable, in which case a
+                // single write must not pay for the whole queue.
+                if consecutive_backend_errors >= 2 {
+                    break;
+                }
+                if let Err(e) = state
+                    .storage
+                    .rotate_contact_cleanup(username, &id, fingerprint.as_deref())
+                    .await
+                {
+                    tracing::warn!(
+                        target: "contacts",
+                        card_id = %id,
+                        error = %e,
+                        "Failed to rotate a failing ContactCard cleanup record"
+                    );
+                }
+                continue;
             }
         }
     }
@@ -1793,23 +1813,83 @@ pub async fn create_contact_jmap(
     password: &str,
     vcard_str: &str,
 ) -> anyhow::Result<(String, String)> {
+    create_contact_jmap_idempotent(state, username, password, vcard_str, None).await
+}
+
+/// [`create_contact_jmap`] with EAS `Add` idempotence.
+///
+/// A contact `Add` mints a NEW backend card, so a retried `Add` would create a
+/// second contact whenever the first attempt's outcome could not be confirmed
+/// (the create committed, then the read-back AND the rollback both failed —
+/// the abandoned card survives as live data because an unverified fingerprint
+/// is never deleted). `client_id` ([MS-ASCMD] §2.2.3.7.1) identifies the
+/// client's item across retries: the card an earlier attempt produced is
+/// recorded in `contact_add_map` and ADOPTED here — the submitted vCard is
+/// applied to that card instead of minting a duplicate. The adoption is
+/// refused when the live card's UID is not the one we created, so a ClientId
+/// the client later reuses for a different contact can never rewrite an
+/// unrelated card.
+pub async fn create_contact_jmap_idempotent(
+    state: &crate::models::AppState,
+    username: &str,
+    password: &str,
+    vcard_str: &str,
+    client_id: Option<&str>,
+) -> anyhow::Result<(String, String)> {
     let secret = secrecy::SecretString::from(password.to_string());
     let jmap = state
         .jmap_client
         .as_ref()
         .ok_or_else(|| anyhow!("JMAP client not configured"))?;
-    sweep_contact_cleanup(state, username, &secret).await;
     let v =
         vcard::parse_vcard_from_data(vcard_str).context("create_contact_jmap: unparsable vCard")?;
 
+    // Adoption runs BEFORE the cleanup sweep: the sweep destroys an abandoned
+    // card whose fingerprint matches, which is exactly the card this retry is
+    // about to adopt.
+    if let Some(cid) = client_id
+        && let Some((card_id, card_uid)) = state.storage.get_contact_add(username, cid).await?
+    {
+        match jmap.get_contact_card(username, &secret, &card_id).await {
+            Ok(Some(card)) => {
+                let live_uid = card.get("uid").and_then(|v| v.as_str());
+                if card_uid.as_deref().is_none_or(|u| live_uid == Some(u)) {
+                    return adopt_contact_card(state, username, password, &card_id, vcard_str, cid)
+                        .await;
+                }
+                tracing::warn!(
+                    target: "contacts",
+                    client_id = %cid,
+                    card_id = %card_id,
+                    "The Add record's ClientId now names a different card; dropping the stale record"
+                );
+                state.storage.delete_contact_add(username, cid).await?;
+            }
+            // The earlier card is gone (rolled back, or destroyed by the
+            // sweep): the retry creates a fresh one.
+            Ok(None) => state.storage.delete_contact_add(username, cid).await?,
+            // The backend cannot tell us whether the card survived, so neither
+            // answer is safe: fail retryably instead of risking a duplicate.
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("cannot verify the retained ContactCard {card_id} for ClientId {cid}")
+                });
+            }
+        }
+    }
+
+    sweep_contact_cleanup(state, username, &secret).await;
+
+    let mut photo_bytes: Option<Vec<u8>> = None;
     let photo_blob = if let Some(p) = v.photo().map(str::to_string) {
         match decode_photo_data(&p) {
             Some((bytes, _mime)) => {
                 let account = jmap.get_contacts_account_id(username, &secret).await?;
-                Some(
-                    jmap.upload_blob(&account, &bytes, Some("photo"), username, &secret)
-                        .await?,
-                )
+                let blob = jmap
+                    .upload_blob(&account, &bytes, Some("photo"), username, &secret)
+                    .await?;
+                photo_bytes = Some(bytes);
+                Some(blob)
             }
             None => None,
         }
@@ -1824,6 +1904,24 @@ pub async fn create_contact_jmap(
 
     let (id, created_etag, created_state) =
         jmap.create_contact_card(username, &secret, &card).await?;
+    // Record the card identity BEFORE any verification: if the read-back or
+    // the rollback fails, the retry must be able to adopt this card rather
+    // than create a duplicate. A failure to record it is not fatal for the
+    // write itself (the round-trip check below still guards correctness).
+    if let Some(cid) = client_id
+        && let Err(e) = state
+            .storage
+            .set_contact_add(username, cid, &id, Some(&uid))
+            .await
+    {
+        tracing::warn!(
+            target: "contacts",
+            client_id = %cid,
+            card_id = %id,
+            error = %e,
+            "Failed to record the ContactCard Add identity; a retried Add may create a duplicate"
+        );
+    }
     let href = format!("jmap://contacts/{id}");
     // AUDIT.MD §29: read the card back and verify every field survived the
     // write; Stalwart silently drops unknown properties, so a "successful"
@@ -1859,7 +1957,23 @@ pub async fn create_contact_jmap(
                 .with_context(|| format!("JMAP contact {id} read-back failed after create"));
         }
     };
-    if let Err(e) = verify_contact_round_trip(&card, &stored_card) {
+    let round_trip = match verify_contact_round_trip(&card, &stored_card) {
+        Ok(()) => match (photo_blob.as_deref(), photo_bytes.as_deref()) {
+            (Some(sent_id), Some(sent)) => verify_contact_photo_round_trip(
+                jmap,
+                username,
+                &secret,
+                sent_id,
+                sent,
+                &stored_card,
+            )
+            .await
+            .with_context(|| format!("JMAP ContactCard create {id} photo round-trip failed")),
+            _ => Ok(()),
+        },
+        Err(e) => Err(e),
+    };
+    if let Err(e) = round_trip {
         // The deferred fingerprint is the CREATE's identity, never the
         // read-back's: a card another client edited between the two reads must
         // not become deletable by being observed post-edit.
@@ -1912,6 +2026,70 @@ pub async fn create_contact_jmap(
     Ok((server_id, stored))
 }
 
+/// Adopt the card an earlier `Add` attempt created (see
+/// [`create_contact_jmap_idempotent`]): mirror it into the contact map, apply
+/// the retried Add's vCard as a full replacement, and settle both ledgers.
+async fn adopt_contact_card(
+    state: &crate::models::AppState,
+    username: &str,
+    password: &str,
+    card_id: &str,
+    vcard_str: &str,
+    client_id: &str,
+) -> anyhow::Result<(String, String)> {
+    let secret = secrecy::SecretString::from(password.to_string());
+    let jmap = state
+        .jmap_client
+        .as_ref()
+        .ok_or_else(|| anyhow!("JMAP client not configured"))?;
+    let href = format!("jmap://contacts/{card_id}");
+    let server_id = contact_server_id(&href);
+    let card = jmap
+        .get_contact_card(username, &secret, card_id)
+        .await?
+        .ok_or_else(|| anyhow!("adopted ContactCard {card_id} vanished"))?;
+    let etag = jmap_contact_etag(&card, native_card_etag(&card).as_deref());
+    let stored = jscard_to_vcard(&card, card_id).with_photo_cleared();
+    // The earlier attempt may already have written the mapping row (a create
+    // that succeeded with a lost response), so this is an upsert.
+    state
+        .storage
+        .upsert_contact(username, &href, &server_id, etag.as_deref(), Some(&stored))
+        .await?;
+    // The card is live data again: it must not be reaped by the cleanup sweep
+    // (whose fingerprint may still match) while we are adopting it.
+    if let Err(e) = state
+        .storage
+        .delete_contact_cleanup(username, card_id)
+        .await
+    {
+        tracing::warn!(
+            target: "contacts",
+            card_id = %card_id,
+            error = %e,
+            "Failed to drop the cleanup record of an adopted ContactCard"
+        );
+    }
+    // An EAS Add carries the full contact, so it replaces the adopted card's
+    // content (the client's submitted state wins over the abandoned attempt's).
+    let (_etag, stored) = update_contact_jmap(
+        state,
+        username,
+        password,
+        &server_id,
+        vcard_str,
+        &HashSet::new(),
+    )
+    .await?;
+    tracing::info!(
+        target: "contacts",
+        client_id = %client_id,
+        card_id = %card_id,
+        "Adopted the ContactCard an earlier Add attempt created instead of creating a duplicate"
+    );
+    Ok((server_id, stored))
+}
+
 /// Update a contact through the JMAP `ContactCard/set` path (partial EAS-style
 /// merge onto the live server copy, with explicit null-outs for removed
 /// properties). `present` lists the EAS field classes the client sent; an
@@ -1959,14 +2137,16 @@ pub async fn update_contact_jmap(
 
     // Photo handling: if the client supplied a photo, upload it; otherwise
     // keep the existing blob reference.
+    let mut photo_bytes: Option<Vec<u8>> = None;
     let photo_blob = if present.is_empty() || present.contains(K_PHOTO) {
         match merged.photo().and_then(decode_photo_data) {
             Some((bytes, _mime)) => {
                 let account = jmap.get_contacts_account_id(username, &secret).await?;
-                Some(
-                    jmap.upload_blob(&account, &bytes, Some("photo"), username, &secret)
-                        .await?,
-                )
+                let blob = jmap
+                    .upload_blob(&account, &bytes, Some("photo"), username, &secret)
+                    .await?;
+                photo_bytes = Some(bytes);
+                Some(blob)
             }
             None => None,
         }
@@ -1987,9 +2167,11 @@ pub async fn update_contact_jmap(
     if let Some(kind) = existing_obj.get("kind").cloned() {
         card["kind"] = kind;
     }
+    // Keys a full replacement may need to clear. Every name here must be a
+    // REAL JSContact property: Stalwart rejects an unknown property outright,
+    // and a key containing `/` is parsed as a JSON Pointer.
     for key in [
         "name",
-        "fullName",
         "emails",
         "phones",
         "addresses",
@@ -2002,10 +2184,6 @@ pub async fn update_contact_jmap(
         "onlineServices",
         "personalInfo",
         "keywords",
-        "keyboardText",
-        // The FileAs vendor extension must be cleared on a full replacement
-        // that dropped it; an omitted key would keep the old value.
-        "io.exchange-gateway/fileAs",
     ] {
         if card.get(key).is_none() && existing_obj.get(key).is_some() {
             card[key] = serde_json::Value::Null;
@@ -2026,18 +2204,18 @@ pub async fn update_contact_jmap(
             ));
         }
         Err(e) => {
-            // The SET was ACKNOWLEDGED, so the write may well have committed;
-            // the verification read is what failed. Reporting failure here
-            // would leave the mirror stale AND make the client re-apply the
-            // edit. Mirror the merged vCard with an UNKNOWN etag instead: the
-            // next contact sync sees the backend etag differ, re-reads the
-            // authoritative card and converges on whatever was actually
-            // stored (a later edit is never overwritten by an older snapshot).
+            // The SET was ACKNOWLEDGED but the verification read failed, so
+            // the write's outcome is UNKNOWN: an acknowledged update is not a
+            // verified success, and reporting one would tell the client its
+            // edit is saved when the backend may hold something else (and
+            // suppress the retry that would fix it). Mirror the sent state
+            // with an UNKNOWN etag so the next contact sync re-reads the
+            // authoritative card and converges, then fail retryably.
             tracing::warn!(
                 target: "contacts",
                 card_id = %id,
                 error = %e,
-                "ContactCard update was acknowledged but its verification read failed; mirroring the sent state for later reconciliation"
+                "ContactCard update was acknowledged but its verification read failed; mirroring the sent state and reporting a retryable failure"
             );
             let stored = merged.with_photo_cleared();
             if let Err(e) = state
@@ -2047,11 +2225,18 @@ pub async fn update_contact_jmap(
             {
                 tracing::warn!(error = %e, "Failed to update contact in DB after JMAP update");
             }
-            return Ok((None, stored));
+            return Err(e).with_context(|| {
+                format!("JMAP ContactCard update {id} was acknowledged but could not be verified")
+            });
         }
     };
     verify_contact_round_trip(&card, &stored_card)
         .with_context(|| format!("JMAP ContactCard update {id} round-trip check failed"))?;
+    if let (Some(sent_id), Some(sent)) = (photo_blob.as_deref(), photo_bytes.as_deref()) {
+        verify_contact_photo_round_trip(jmap, username, &secret, sent_id, sent, &stored_card)
+            .await
+            .with_context(|| format!("JMAP ContactCard update {id} photo round-trip failed"))?;
+    }
     let stored = merged.with_photo_cleared();
     if let Err(e) = state
         .storage
@@ -2129,15 +2314,13 @@ pub async fn apply_contacts_mutations(
 
     // JMAP-first: use it whenever the configured client is present and the
     // server advertises the contacts capability. CardDAV is the fallback.
-    let jmap_available = match jmap_contacts_backend(state, username, password).await {
-        ContactsBackend::Jmap => true,
-        ContactsBackend::Carddav => false,
-        // Probe failed: do NOT write to CardDAV, which would create the contact
-        // under a different identity than a later JMAP-backed read reports.
-        ContactsBackend::BackendUnavailable => {
-            return Ok(mutations.iter().map(|m| mutation_failure(m, "6")).collect());
-        }
-    };
+    //
+    // The probe is only needed to choose a backend for an ADD, or for a
+    // Change/Delete with no owner-scoped mapping row. A mutation on an
+    // EXISTING contact is routed by its mapping FIRST: a CardDAV-created
+    // contact must stay writable while the JMAP contacts probe is failing,
+    // and a JMAP outage must never silently write it to CardDAV.
+    let backend = jmap_contacts_backend(state, username, password).await;
 
     for mutation in mutations {
         // Choose the backend per EXISTING contact from its owner-scoped
@@ -2147,14 +2330,15 @@ pub async fn apply_contacts_mutations(
         // not there and fail). An Add (and a Change/Delete with no mapping
         // row) uses the global preference. The "no fallback after a JMAP write
         // began" rule is preserved: the backend is chosen BEFORE the write.
-        let use_jmap = match &mutation {
-            ContactsMutation::Add { .. } => jmap_available,
+        let mapped = match &mutation {
+            ContactsMutation::Add { .. } => None,
             ContactsMutation::Change { server_id, .. } | ContactsMutation::Delete { server_id } => {
-                match existing_contact_is_jmap(state, username, server_id).await {
-                    Some(is_jmap) => is_jmap,
-                    None => jmap_available,
-                }
+                existing_contact_is_jmap(state, username, server_id).await
             }
+        };
+        let Some(use_jmap) = select_contact_backend(mapped, backend) else {
+            results.push(mutation_failure(&mutation, "6"));
+            continue;
         };
         let result = if use_jmap {
             match apply_mutation_jmap(state, username, password, &mutation).await {
@@ -2180,6 +2364,26 @@ pub async fn apply_contacts_mutations(
     }
 
     Ok(results)
+}
+
+/// Which backend a single mutation uses, or `None` when the choice cannot be
+/// made safely and the mutation must be answered with a retryable status.
+///
+/// `mapped` is the owner-scoped mapping of an EXISTING contact (`Some(true)` =
+/// JMAP href, `Some(false)` = CardDAV href, `None` = no row). A mapping always
+/// wins: it is the only evidence of where the contact actually lives, so a
+/// CardDAV-created contact stays writable while the JMAP contacts probe is
+/// failing, and a JMAP contact is never rerouted to CardDAV by an outage.
+/// Without a mapping the global preference decides, except that a failed probe
+/// cannot be answered with CardDAV (a different identity than the JMAP-backed
+/// read path reports).
+fn select_contact_backend(mapped: Option<bool>, backend: ContactsBackend) -> Option<bool> {
+    match (mapped, backend) {
+        (Some(is_jmap), _) => Some(is_jmap),
+        (None, ContactsBackend::Jmap) => Some(true),
+        (None, ContactsBackend::Carddav) => Some(false),
+        (None, ContactsBackend::BackendUnavailable) => None,
+    }
 }
 
 fn mutation_failure(m: &ContactsMutation, status: &'static str) -> ContactsMutationResult {
@@ -2223,9 +2427,19 @@ async fn apply_mutation_jmap(
     mutation: &ContactsMutation,
 ) -> anyhow::Result<ContactsMutationResult> {
     match mutation {
-        ContactsMutation::Add { vcard, .. } => {
-            let (server_id, _stored) =
-                create_contact_jmap(state, username, password, vcard).await?;
+        ContactsMutation::Add {
+            client_id, vcard, ..
+        } => {
+            // `client_id` makes a retried Add idempotent: the card an earlier
+            // attempt created is adopted instead of duplicated.
+            let (server_id, _stored) = create_contact_jmap_idempotent(
+                state,
+                username,
+                password,
+                vcard,
+                client_id.as_deref(),
+            )
+            .await?;
             Ok(ContactsMutationResult {
                 server_id,
                 status: "1",
@@ -2967,7 +3181,7 @@ fn verify_contact_round_trip(
     // explicit null (the full-replacement shape clears a field the client
     // removed) must be verified too, or a backend that keeps the old value
     // leaves the client and backend disagreeing.
-    for key in ["fullName", "note"] {
+    for key in ["note"] {
         let Some(sent_val) = sent.get(key) else {
             continue;
         };
@@ -2989,6 +3203,38 @@ fn verify_contact_round_trip(
         }
     }
 
+    // The formatted name is `name/full` (RFC 9553 §2.2.1). A removed name
+    // (an explicit `name` null) must leave no full name behind.
+    let want_full = sent
+        .get("name")
+        .and_then(|n| n.get("full"))
+        .and_then(|v| v.as_str())
+        .or_else(|| sent.get("fullName").and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let got_full = stored
+        .get("name")
+        .and_then(|n| n.get("full"))
+        .and_then(|v| v.as_str())
+        .or_else(|| stored.get("fullName").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    match want_full {
+        Some(want) => {
+            if got_full.trim() != want {
+                anyhow::bail!(
+                    "JMAP ContactCard write dropped the full name: sent {want:?}, stored {got_full:?}"
+                );
+            }
+        }
+        None => {
+            if !got_full.trim().is_empty() {
+                anyhow::bail!(
+                    "JMAP ContactCard write kept the full name {got_full:?} after it was removed"
+                );
+            }
+        }
+    }
+
     // Container properties: (property, leaf key(s), normalisation).
     // `addresses` is verified as RECORDS below (a per-leaf set would pass a
     // read-back that swapped two addresses' fields).
@@ -2997,7 +3243,6 @@ fn verify_contact_round_trip(
         ("organizations", &["name", "units"], LeafNorm::Exact),
         ("titles", &["name"], LeafNorm::Exact),
         ("nicknames", &["name"], LeafNorm::Exact),
-        ("media", &["blobId"], LeafNorm::Exact),
         ("onlineServices", &["uri"], LeafNorm::Exact),
     ];
     for (prop, keys, mode) in checks {
@@ -3036,6 +3281,28 @@ fn verify_contact_round_trip(
                     "JMAP ContactCard write dropped `{prop}` value {w:?} (stored {got:?}); \
                      the backend silently discards unknown properties"
                 );
+            }
+        }
+    }
+
+    // Media: the `blobId` the client sent is NOT comparable — Stalwart embeds
+    // the photo in the stored vCard and re-derives a contact-scoped id on
+    // read, so the upload id never comes back (the bytes are compared
+    // separately by `verify_contact_photo_round_trip`). What this checks is
+    // that a photo of the same KIND survived, and that a removal cleared it.
+    if let Some(sent_media) = sent.get("media") {
+        let got = media_kinds(stored.get("media").unwrap_or(&serde_json::Value::Null));
+        if sent_media.is_null() {
+            if !got.is_empty() {
+                anyhow::bail!("JMAP ContactCard write kept media {got:?} after a null-out");
+            }
+        } else {
+            for want in media_kinds(sent_media) {
+                if !got.contains(&want) {
+                    anyhow::bail!(
+                        "JMAP ContactCard write dropped the `{want}` media entry (stored {got:?})"
+                    );
+                }
             }
         }
     }
@@ -3082,11 +3349,29 @@ fn verify_contact_round_trip(
                 );
             }
         } else {
+            // Features the EAS renderer BRANCHES on: `cell` → Mobile,
+            // `fax` → (Home)Fax, `pager` → Pager, and a `home` context → the
+            // Home slots. A backend that ADDS one of these moves the number to
+            // a different slot, so they must match EXACTLY; any other extra
+            // feature/context does not change the rendered slot and is
+            // tolerated.
+            const ROLE_FEATURES: [&str; 3] = ["cell", "fax", "pager"];
+            let adds_role =
+                |features: &[String],
+                 contexts: &[String],
+                 want: &(String, Vec<String>, Vec<String>)| {
+                    ROLE_FEATURES
+                        .iter()
+                        .any(|f| features.iter().any(|s| s == f) && !want.1.iter().any(|s| s == f))
+                        || (contexts.iter().any(|s| s == "home")
+                            && !want.2.iter().any(|s| s == "home"))
+                };
             for want in contact_phone_entries(sent_phones) {
                 let preserved = got.iter().any(|(number, features, contexts)| {
                     *number == want.0
                         && want.1.iter().all(|f| features.contains(f))
                         && want.2.iter().all(|c| contexts.contains(c))
+                        && !adds_role(features, contexts, &want)
                 });
                 if !preserved {
                     anyhow::bail!(
@@ -3156,17 +3441,14 @@ fn verify_contact_round_trip(
         }
     }
 
-    // FileAs: JSContact has no built-in field, so the producer stores it in a
-    // vendor extension. A backend that drops unknown properties would report a
-    // successful write while every later read answers a different FileAs.
-    // Compare through the SAME reader the sync path uses (it also accepts the
-    // legacy keyword encoding), so a backend that normalises the storage form
-    // still passes. A REMOVED FileAs (the replacement carries no value) must be
-    // verified absent too, or the client's clear silently did not happen.
-    let want_file_as = sent
-        .get("io.exchange-gateway/fileAs")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
+    // FileAs: JSContact has no built-in field, so the producer stores it as a
+    // `file-as:` keyword (a native property Stalwart persists). Compare
+    // through the SAME reader the sync path uses (it also accepts the legacy
+    // extension encoding), so a backend that normalises the storage form
+    // still passes. A REMOVED FileAs (the replacement carries no value) must
+    // be verified absent too, or the client's clear silently did not happen.
+    let want_file_as = crate::jscard::jscard_file_as(sent)
+        .map(|fa| fa.trim().to_string())
         .filter(|s| !s.is_empty());
     let got_file_as = crate::jscard::jscard_file_as(stored).unwrap_or_default();
     match want_file_as {
@@ -3208,6 +3490,52 @@ fn verify_contact_round_trip(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// Verify that the photo the client sent is the photo the backend stored.
+///
+/// The `blobId` cannot be compared: Stalwart embeds the photo in the stored
+/// vCard and re-derives a contact-scoped id (a hash of the bytes) on read, so
+/// the upload id never comes back — comparing ids failed EVERY create with a
+/// photo and rolled the contact back. Download the stored blob (bounded) and
+/// compare the bytes instead.
+async fn verify_contact_photo_round_trip(
+    jmap: &crate::jmap::JmapClient,
+    username: &str,
+    secret: &secrecy::SecretString,
+    sent_blob_id: &str,
+    sent: &[u8],
+    stored: &serde_json::Value,
+) -> anyhow::Result<()> {
+    let Some(blob_id) = photo_blob_id(stored) else {
+        anyhow::bail!("JMAP ContactCard write dropped the contact photo");
+    };
+    // The backend handed back the very blob that was uploaded: nothing to
+    // download.
+    if blob_id == sent_blob_id {
+        return Ok(());
+    }
+    let account = jmap.get_contacts_account_id(username, secret).await?;
+    // One byte of slack: a stored blob that is LARGER than what was sent is a
+    // different image, and the capped download reports that as an error.
+    let (bytes, _mime) = jmap
+        .download_blob_capped(
+            &account,
+            &blob_id,
+            username,
+            secret,
+            sent.len().saturating_add(1),
+        )
+        .await
+        .with_context(|| format!("reading back the stored contact photo {blob_id}"))?;
+    if bytes != sent {
+        anyhow::bail!(
+            "JMAP ContactCard write stored a different photo ({} bytes sent, {} stored)",
+            sent.len(),
+            bytes.len()
+        );
     }
     Ok(())
 }
@@ -3424,6 +3752,26 @@ fn contact_address_records(v: &serde_json::Value) -> Vec<AddressRecord> {
     out
 }
 
+/// The `kind` of every JSContact `media` entry (map or array form), sorted and
+/// de-duplicated. Scoped to the media value on purpose: a generic leaf scan
+/// for `kind` would also collect the structured-name components' kinds.
+fn media_kinds(v: &serde_json::Value) -> Vec<String> {
+    let entries: Vec<&serde_json::Value> = match v {
+        serde_json::Value::Object(o) => o.values().collect(),
+        serde_json::Value::Array(a) => a.iter().collect(),
+        _ => Vec::new(),
+    };
+    let mut kinds: Vec<String> = entries
+        .into_iter()
+        .filter_map(|m| m.get("kind").and_then(|k| k.as_str()))
+        .filter(|k| !k.is_empty())
+        .map(str::to_string)
+        .collect();
+    kinds.sort();
+    kinds.dedup();
+    kinds
+}
+
 fn contact_leaves(v: &serde_json::Value, keys: &[&str], mode: LeafNorm) -> Vec<String> {
     let mut raw = Vec::new();
     collect_contact_leaves(v, keys, &mut raw);
@@ -3516,8 +3864,7 @@ mod tests {
     fn contact_round_trip_guard_detects_dropped_fields_only() {
         let sent = serde_json::json!({
             "@type": "Card",
-            "fullName": "Jane Doe",
-            "name": { "@type": "Name", "components": [
+            "name": { "@type": "Name", "full": "Jane Doe", "components": [
                 { "@type": "NameComponent", "kind": "given", "value": "Jane" },
                 { "@type": "NameComponent", "kind": "surname", "value": "Doe" }
             ], "isOrdered": true },
@@ -3531,8 +3878,7 @@ mod tests {
         // reformats the phone number, but keeps every value.
         let stored = serde_json::json!({
             "@type": "Card",
-            "fullName": "Jane Doe",
-            "name": { "@type": "Name", "components": [
+            "name": { "@type": "Name", "full": "Jane Doe", "components": [
                 { "@type": "NameComponent", "kind": "surname", "value": "Doe" },
                 { "@type": "NameComponent", "kind": "given", "value": "Jane" }
             ] },
@@ -3571,6 +3917,39 @@ mod tests {
         ]);
         let err = verify_contact_round_trip(&sent, &swapped).unwrap_err();
         assert!(err.to_string().contains("name component"), "{err}");
+    }
+
+    /// A phone's ROLE decides its EAS slot, so a backend that ADDS a
+    /// role-determining feature or the `home` context changes how the number
+    /// renders (a work voice number would appear as BusinessFaxNumber) and must
+    /// fail the guard; an extra feature that no slot depends on is tolerated.
+    #[test]
+    fn contact_round_trip_guard_rejects_a_backend_added_phone_role() {
+        let sent = serde_json::json!({
+            "@type": "Card",
+            "phones": { "p0": { "@type": "Phone", "number": "+15550100",
+                                 "features": { "voice": true, "work": true } } },
+        });
+        verify_contact_round_trip(&sent, &sent).expect("an unchanged phone verifies");
+
+        for role in ["fax", "cell", "pager"] {
+            let mut stored = sent.clone();
+            stored["phones"]["p0"]["features"][role] = serde_json::json!(true);
+            let err = verify_contact_round_trip(&sent, &stored)
+                .expect_err("a backend-added phone role must fail the guard");
+            assert!(err.to_string().contains("phone"), "{err}");
+        }
+
+        let mut homed = sent.clone();
+        homed["phones"]["p0"]["contexts"] = serde_json::json!({ "home": true });
+        let err = verify_contact_round_trip(&sent, &homed)
+            .expect_err("an added home context moves the number to a Home slot");
+        assert!(err.to_string().contains("phone"), "{err}");
+
+        // A feature no slot depends on is harmless and stays tolerated.
+        let mut extra = sent.clone();
+        extra["phones"]["p0"]["features"]["main"] = serde_json::json!(true);
+        verify_contact_round_trip(&sent, &extra).expect("a non-role feature is tolerated");
     }
 
     /// The round-trip guard must cover the `onlineServices` and `personalInfo`
@@ -3744,29 +4123,29 @@ mod tests {
         assert!(verify_contact_round_trip(&sent, &dropped).is_err());
     }
 
-    /// EAS `FileAs` lives in a vendor extension (JSContact has no such field):
-    /// a backend that drops unknown properties must fail the guard instead of
+    /// EAS `FileAs` rides in a native `file-as:` keyword (JSContact has no
+    /// FileAs field): a backend that drops it must fail the guard instead of
     /// mirroring a value no later read can reproduce.
     #[test]
     fn contact_round_trip_guard_checks_file_as() {
         let sent = serde_json::json!({
             "@type": "Card",
-            "io.exchange-gateway/fileAs": "Smith, John",
+            "keywords": { "file-as:Smith, John": true },
         });
         let kept = serde_json::json!({
             "@type": "Card",
-            "io.exchange-gateway/fileAs": "Smith, John",
+            "keywords": { "file-as:Smith, John": true },
         });
         verify_contact_round_trip(&sent, &kept).expect("an intact fileAs verifies");
 
-        // A backend that normalises the storage form (legacy keyword) still
-        // round-trips the VALUE, so the guard must accept it.
-        let as_keyword = serde_json::json!({
+        // A backend that stores the pre-keyword extension still round-trips
+        // the VALUE, so the guard must accept it.
+        let as_extension = serde_json::json!({
             "@type": "Card",
-            "keywords": { "file-as:Smith, John": true },
+            "io.exchange-gateway/fileAs": "Smith, John",
         });
-        verify_contact_round_trip(&sent, &as_keyword)
-            .expect("the legacy keyword form carries the same value");
+        verify_contact_round_trip(&sent, &as_extension)
+            .expect("the legacy extension form carries the same value");
 
         let dropped = serde_json::json!({ "@type": "Card" });
         let err = verify_contact_round_trip(&sent, &dropped)
@@ -4056,6 +4435,95 @@ mod tests {
         assert_eq!(photo_blob_id(&none), None);
     }
 
+    /// The photo must be verified by KIND, not by the `blobId` the client
+    /// sent: Stalwart re-derives a contact-scoped id on read, so an id
+    /// comparison rejected EVERY write that carried a photo.
+    #[test]
+    fn round_trip_check_verifies_the_photo_by_kind_not_blob_id() {
+        let sent = serde_json::json!({
+            "media": {"m0": {"kind": "photo", "blobId": "upload-1"}},
+            "name": {"components": [{"kind": "given", "value": "Jane"}]}
+        });
+        let rederived = serde_json::json!({
+            "media": {"m0": {"kind": "photo", "blobId": "b-contact-scoped"}},
+            "name": {"components": [{"kind": "given", "value": "Jane"}]}
+        });
+        verify_contact_round_trip(&sent, &rederived)
+            .expect("a re-derived blob id is the same photo");
+
+        let dropped = serde_json::json!({
+            "name": {"components": [{"kind": "given", "value": "Jane"}]}
+        });
+        assert!(
+            verify_contact_round_trip(&sent, &dropped).is_err(),
+            "a dropped photo must fail the check"
+        );
+
+        let mut cleared = sent.clone();
+        cleared["media"] = serde_json::Value::Null;
+        assert!(
+            verify_contact_round_trip(&cleared, &rederived).is_err(),
+            "a null-out that kept the photo must fail the check"
+        );
+        verify_contact_round_trip(&cleared, &dropped).expect("a cleared photo is absent");
+    }
+
+    #[tokio::test]
+    async fn photo_round_trip_downloads_a_re_derived_blob_and_compares_the_bytes() {
+        use super::contact_test_support::{session_json, state_for};
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/session"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(session_json(&server.uri())))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/download/acct/b-new"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"photo-bytes".to_vec()))
+            .mount(&server)
+            .await;
+
+        let state = state_for(&server.uri()).await;
+        let jmap = state.jmap_client.as_ref().unwrap();
+        let secret = secrecy::SecretString::from("pw".to_string());
+        let stored = serde_json::json!({"media": {"m0": {"kind": "photo", "blobId": "b-new"}}});
+
+        verify_contact_photo_round_trip(jmap, "u", &secret, "upload-1", b"photo-bytes", &stored)
+            .await
+            .expect("the stored bytes match what was sent");
+
+        assert!(
+            verify_contact_photo_round_trip(jmap, "u", &secret, "upload-1", b"other", &stored)
+                .await
+                .is_err(),
+            "different stored bytes must fail"
+        );
+        assert!(
+            verify_contact_photo_round_trip(
+                jmap,
+                "u",
+                &secret,
+                "upload-1",
+                b"photo-bytes",
+                &serde_json::json!({})
+            )
+            .await
+            .is_err(),
+            "a missing photo must fail"
+        );
+
+        // The uploaded id comes back verbatim: no download is needed, so even
+        // a server that cannot serve the blob verifies.
+        let same = serde_json::json!({"media": {"m0": {"kind": "photo", "blobId": "upload-1"}}});
+        verify_contact_photo_round_trip(jmap, "u", &secret, "upload-1", b"photo-bytes", &same)
+            .await
+            .expect("an echoed upload id needs no download");
+    }
+
     #[test]
     fn contact_address_records_detect_a_swap_but_tolerate_rekey() {
         let sent = serde_json::json!({
@@ -4173,7 +4641,7 @@ pub(crate) mod contact_test_support {
 
     pub(crate) type Store = Arc<Mutex<HashMap<String, serde_json::Value>>>;
 
-    fn session_json(base: &str) -> serde_json::Value {
+    pub(crate) fn session_json(base: &str) -> serde_json::Value {
         serde_json::json!({
             "apiUrl": format!("{base}/api"),
             "downloadUrl": format!("{base}/download/{{accountId}}/{{blobId}}"),
@@ -4183,7 +4651,12 @@ pub(crate) mod contact_test_support {
             "username": "u",
             "accounts": {},
             "primaryAccounts": { crate::jmap::JMAP_CONTACTS_CAPABILITY: "acct" },
-            "capabilities": { crate::jmap::JMAP_CONTACTS_CAPABILITY: {} }
+            // A deliberately tiny `maxObjectsInGet` so every listing test
+            // exercises the paged `ContactCard/query` walk.
+            "capabilities": {
+                "urn:ietf:params:jmap:core": { "maxObjectsInGet": 2 },
+                crate::jmap::JMAP_CONTACTS_CAPABILITY: {}
+            }
         })
     }
 
@@ -4208,6 +4681,25 @@ pub(crate) mod contact_test_support {
             let args = call.get(1).cloned().unwrap_or(serde_json::Value::Null);
             let id = call.get(2).and_then(|v| v.as_str()).unwrap_or("x");
             let result = match name {
+                // Test hook: a destroy naming a `boom…` card answers a
+                // METHOD-LEVEL error (the whole call fails), which is what a
+                // per-id server failure looks like on the wire.
+                "ContactCard/set"
+                    if args
+                        .get("destroy")
+                        .and_then(|d| d.as_array())
+                        .is_some_and(|d| {
+                            d.iter()
+                                .any(|id| id.as_str().is_some_and(|i| i.starts_with("boom")))
+                        }) =>
+                {
+                    responses.push(serde_json::json!([
+                        "error",
+                        serde_json::json!({"type": "serverFail", "description": "boom"}),
+                        id
+                    ]));
+                    continue;
+                }
                 "ContactCard/get" => stub_contact_card_get(&store, &args),
                 "AddressBook/get" => serde_json::json!({
                     "accountId": "acct",
@@ -4215,6 +4707,7 @@ pub(crate) mod contact_test_support {
                     "list": [ { "id": "book1", "isDefault": true } ],
                     "notFound": []
                 }),
+                "ContactCard/query" => stub_contact_card_query(&store, &args),
                 "ContactCard/set" => stub_contact_card_set(&store, &args),
                 _ => serde_json::json!({}),
             };
@@ -4234,6 +4727,31 @@ pub(crate) mod contact_test_support {
                 .to_string()
         });
         v
+    }
+
+    fn stub_contact_card_query(store: &Store, args: &serde_json::Value) -> serde_json::Value {
+        let list = stub_sorted_cards(store);
+        let total = list.len();
+        let position = args.get("position").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(total);
+        let ids: Vec<serde_json::Value> = list
+            .iter()
+            .skip(position)
+            .take(limit)
+            .filter_map(|c| c.get("id").cloned())
+            .collect();
+        serde_json::json!({
+            "accountId": "acct",
+            "queryState": "q",
+            "canCalculateChanges": false,
+            "position": position,
+            "ids": ids,
+            "total": total
+        })
     }
 
     fn stub_contact_card_get(store: &Store, args: &serde_json::Value) -> serde_json::Value {
@@ -4387,8 +4905,7 @@ pub(crate) mod contact_test_support {
         serde_json::json!({
             "id": "c1",
             "uid": "uid-1",
-            "fullName": "Jane Doe",
-            "name": { "components": [
+            "name": { "@type": "Name", "full": "Jane Doe", "components": [
                 { "kind": "given", "value": "Jane" },
                 { "kind": "surname", "value": "Doe" }
             ]},
@@ -4436,6 +4953,234 @@ pub(crate) mod contact_test_support {
                 .await
                 .is_err()
         );
+    }
+
+    /// A retried EAS `Add` (same `ClientId`) must ADOPT the card its earlier
+    /// attempt created instead of minting a duplicate contact; a different
+    /// ClientId still creates a new card.
+    #[tokio::test]
+    async fn retried_add_with_the_same_client_id_adopts_the_created_card() {
+        let (base, store) = spawn_stub_contacts_server(Vec::new()).await;
+        let state = state_for(&base).await;
+
+        let vcard_in = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Jane Doe\r\nN:Doe;Jane;;;\r\nEMAIL:jane@example.com\r\nEND:VCARD\r\n";
+        let (first_id, _) = create_contact_jmap_idempotent(&state, "u", "pw", vcard_in, Some("7"))
+            .await
+            .expect("first create");
+        assert_eq!(store.lock().unwrap().len(), 1, "one card after the create");
+
+        // The client retries the SAME item (same ClientId): adopt, no duplicate.
+        let (retry_id, stored) =
+            create_contact_jmap_idempotent(&state, "u", "pw", vcard_in, Some("7"))
+                .await
+                .expect("retry adopts");
+        assert_eq!(retry_id, first_id, "the retry must reuse the same ServerId");
+        assert_eq!(
+            store.lock().unwrap().len(),
+            1,
+            "a retried Add must not create a second contact"
+        );
+        assert!(stored.contains("jane@example.com"));
+
+        // A DIFFERENT ClientId is a different contact: a new card is created.
+        let (other_id, _) = create_contact_jmap_idempotent(&state, "u", "pw", vcard_in, Some("8"))
+            .await
+            .expect("second contact");
+        assert_ne!(other_id, first_id);
+        assert_eq!(store.lock().unwrap().len(), 2);
+    }
+
+    /// A ledger row whose card the client later edited into a DIFFERENT
+    /// contact (a reused ClientId) must not rewrite that unrelated card.
+    #[tokio::test]
+    async fn a_reused_client_id_does_not_rewrite_an_unrelated_card() {
+        let (base, store) = spawn_stub_contacts_server(Vec::new()).await;
+        let state = state_for(&base).await;
+        let vcard_in = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Jane Doe\r\nN:Doe;Jane;;;\r\nEMAIL:jane@example.com\r\nEND:VCARD\r\n";
+        let (first_id, _) = create_contact_jmap_idempotent(&state, "u", "pw", vcard_in, Some("7"))
+            .await
+            .expect("first create");
+
+        // The live card now belongs to somebody else (different UID).
+        {
+            let mut store = store.lock().unwrap();
+            let card = store.values_mut().next().expect("one card");
+            card["uid"] = serde_json::json!("somebody-else");
+            card["name"] = serde_json::json!({"components": [{"kind": "given", "value": "Bob"}]});
+        }
+        let (new_id, _) = create_contact_jmap_idempotent(&state, "u", "pw", vcard_in, Some("7"))
+            .await
+            .expect("a reused ClientId creates a fresh card");
+        assert_ne!(new_id, first_id, "the unrelated card must not be adopted");
+        let store = store.lock().unwrap();
+        assert_eq!(store.len(), 2);
+        let untouched = store
+            .values()
+            .find(|c| c["uid"] == serde_json::json!("somebody-else"))
+            .expect("the unrelated card still exists");
+        assert_eq!(
+            untouched["name"]["components"][0]["value"],
+            serde_json::json!("Bob"),
+            "the unrelated card's content must be untouched"
+        );
+    }
+
+    /// A destroy that errors for ONE card must not stop the sweep: the later
+    /// records are independent, and breaking out left every one of them queued
+    /// behind a single bad id forever.
+    #[tokio::test]
+    async fn sweep_continues_past_a_per_id_destroy_error() {
+        let boom = serde_json::json!({
+            "id": "boom1",
+            "uid": "uid-boom",
+            "name": { "@type": "Name", "full": "Bad Card", "components": [
+                { "kind": "given", "value": "Bad" }
+            ]}
+        });
+        let good = serde_json::json!({
+            "id": "c2",
+            "uid": "uid-good",
+            "name": { "@type": "Name", "full": "Good Card", "components": [
+                { "kind": "given", "value": "Good" }
+            ]}
+        });
+        let (base, store) = spawn_stub_contacts_server(vec![boom.clone(), good.clone()]).await;
+        let state = state_for(&base).await;
+        for card in [&boom, &good] {
+            let id = card["id"].as_str().unwrap();
+            let fp = jmap_contact_etag(card, None).expect("fingerprint");
+            state
+                .storage
+                .enqueue_contact_cleanup("u", id, Some(&fp))
+                .await
+                .expect("enqueue");
+        }
+
+        let secret = secrecy::SecretString::from("pw".to_string());
+        sweep_contact_cleanup(&state, "u", &secret).await;
+
+        let remaining: Vec<String> = store.lock().unwrap().keys().cloned().collect();
+        assert_eq!(
+            remaining,
+            vec!["boom1".to_string()],
+            "only the failing card survives"
+        );
+        let pending = state
+            .storage
+            .pending_contact_cleanup("u", 10)
+            .await
+            .expect("pending");
+        assert_eq!(
+            pending.len(),
+            1,
+            "the failing record stays queued: {pending:?}"
+        );
+        assert_eq!(pending[0].0, "boom1");
+    }
+
+    /// An ACKNOWLEDGED update whose verification read fails has an UNKNOWN
+    /// outcome: reporting success would tell the client its edit is saved when
+    /// the backend may hold something else, and suppress the retry that would
+    /// fix it. The update must fail retryably.
+    #[tokio::test]
+    async fn an_acknowledged_but_unverifiable_update_fails_retryably() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        // The FIRST read is the pre-update snapshot; every later read fails,
+        // so the verification read is what breaks.
+        let gets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = axum::Router::new()
+            .route("/session", axum::routing::get(session))
+            .route(
+                "/",
+                axum::routing::post(
+                    |axum::extract::State(gets): axum::extract::State<
+                        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+                    >,
+                     axum::Json(req): axum::Json<serde_json::Value>| async move {
+                        let mut responses = Vec::new();
+                        for call in req
+                            .get("methodCalls")
+                            .and_then(|c| c.as_array())
+                            .cloned()
+                            .unwrap_or_default()
+                        {
+                            let name =
+                                call.get(0).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let id = call.get(2).and_then(|v| v.as_str()).unwrap_or("x").to_string();
+                            let result = match name.as_str() {
+                                "ContactCard/get" => {
+                                    if gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                                        serde_json::json!({
+                                            "accountId": "acct",
+                                            "state": "s0",
+                                            "list": [seed_card()],
+                                            "notFound": []
+                                        })
+                                    } else {
+                                        // Neither the card nor an explicit
+                                        // notFound: the outcome is unknown.
+                                        serde_json::json!({ "accountId": "acct" })
+                                    }
+                                }
+                                "ContactCard/set" => serde_json::json!({
+                                    "accountId": "acct",
+                                    "oldState": "s0",
+                                    "newState": "s1",
+                                    "updated": { "c1": null }
+                                }),
+                                _ => serde_json::json!({}),
+                            };
+                            responses.push(serde_json::json!([name, result, id]));
+                        }
+                        axum::Json(
+                            serde_json::json!({ "methodResponses": responses, "sessionState": "s" }),
+                        )
+                    },
+                ),
+            )
+            .with_state(gets.clone())
+            .layer(axum::Extension(base.clone()));
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let state = state_for(&base).await;
+        let server_id = contact_server_id("jmap://contacts/c1");
+        state
+            .storage
+            .upsert_contact(
+                "u",
+                "jmap://contacts/c1",
+                &server_id,
+                Some("etag0"),
+                Some("BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Jane Doe\r\nUID:uid-1\r\nEND:VCARD\r\n"),
+            )
+            .await
+            .expect("seed contact row");
+
+        let vcard_up =
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Jane Roe\r\nN:Roe;Jane;;;\r\nEND:VCARD\r\n";
+        let err = update_contact_jmap(&state, "u", "pw", &server_id, vcard_up, &HashSet::new())
+            .await
+            .expect_err("an unverifiable update must not report success");
+        assert!(
+            format!("{err:#}").contains("could not be verified"),
+            "unexpected error: {err:#}"
+        );
+
+        // The mirror keeps the SENT state with an UNKNOWN etag so the next
+        // contact sync re-reads the authoritative card and converges.
+        let row = state
+            .storage
+            .get_contact("u", &server_id)
+            .await
+            .expect("db")
+            .expect("row present");
+        assert_eq!(row.etag, None, "an unverified write must not claim an etag");
+        let vcard = row.vcard.clone().unwrap_or_default();
+        assert!(vcard.contains("Jane Roe"), "{vcard}");
     }
 
     #[tokio::test]
@@ -4771,6 +5516,34 @@ pub(crate) mod contact_test_support {
         );
     }
 
+    /// A mapped CardDAV contact stays writable while the JMAP contacts probe
+    /// is failing; only an UNMAPPED mutation is refused during the outage.
+    #[test]
+    fn contact_backend_routing_prefers_the_mapping_over_the_probe() {
+        use ContactsBackend::*;
+        // The live bug: an outage answered every mutation with status 6,
+        // including Change/Delete on contacts that live in CardDAV.
+        assert_eq!(
+            select_contact_backend(Some(false), BackendUnavailable),
+            Some(false),
+            "a CardDAV-mapped contact must still route to CardDAV during a JMAP outage"
+        );
+        assert_eq!(
+            select_contact_backend(Some(true), BackendUnavailable),
+            Some(true)
+        );
+        assert_eq!(
+            select_contact_backend(None, BackendUnavailable),
+            None,
+            "an unmapped mutation must be retried, never silently written to CardDAV"
+        );
+        assert_eq!(select_contact_backend(None, Jmap), Some(true));
+        assert_eq!(select_contact_backend(None, Carddav), Some(false));
+        // The mapping wins over the global preference in both directions.
+        assert_eq!(select_contact_backend(Some(false), Jmap), Some(false));
+        assert_eq!(select_contact_backend(Some(true), Carddav), Some(true));
+    }
+
     #[tokio::test]
     async fn sync_contacts_errors_instead_of_falling_back_on_jmap_outage() {
         // JMAP selected but unreachable: sync must surface an error (EAS status
@@ -4865,8 +5638,8 @@ pub(crate) mod contact_test_support {
             )
             .route(
                 "/",
-                axum::routing::post(move || async move {
-                    {
+                axum::routing::post(
+                    move |axum::Json(req): axum::Json<serde_json::Value>| async move {
                         let cards: Vec<serde_json::Value> = (0..CARDS)
                             .map(|i| {
                                 serde_json::json!({
@@ -4876,17 +5649,39 @@ pub(crate) mod contact_test_support {
                                 })
                             })
                             .collect();
-                        axum::Json(serde_json::json!({
-                            "methodResponses": [["ContactCard/get", {
-                                "accountId": "acct",
-                                "state": "s",
-                                "list": cards,
-                                "notFound": []
-                            }, "cg0"]],
-                            "sessionState": "s"
-                        }))
-                    }
-                }),
+                        let mut responses = Vec::new();
+                        for call in req
+                            .get("methodCalls")
+                            .and_then(|c| c.as_array())
+                            .cloned()
+                            .unwrap_or_default()
+                        {
+                            let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+                            let id = call.get(2).and_then(|v| v.as_str()).unwrap_or("x");
+                            let result = if name == "ContactCard/query" {
+                                serde_json::json!({
+                                    "accountId": "acct",
+                                    "queryState": "q",
+                                    "canCalculateChanges": false,
+                                    "position": 0,
+                                    "ids": (0..CARDS).map(|i| format!("c{i}")).collect::<Vec<_>>(),
+                                    "total": CARDS
+                                })
+                            } else {
+                                serde_json::json!({
+                                    "accountId": "acct",
+                                    "state": "s",
+                                    "list": cards,
+                                    "notFound": []
+                                })
+                            };
+                            responses.push(serde_json::json!([name, result, id]));
+                        }
+                        axum::Json(
+                            serde_json::json!({ "methodResponses": responses, "sessionState": "s" }),
+                        )
+                    },
+                ),
             )
             .route(
                 "/download/{account}/{blob}",

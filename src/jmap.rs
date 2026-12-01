@@ -119,6 +119,11 @@ fn dedupe_ids(ids: Vec<String>) -> Vec<String> {
     out
 }
 
+/// Upper bound on `ContactCard/query` pages walked by
+/// [`JmapClient::list_contact_cards`]; a server that ignores `position` would
+/// otherwise loop forever.
+const CONTACT_LIST_MAX_PAGES: usize = 200;
+
 /// The server-advertised `maxObjectsInGet` for this session (RFC 8620 §2).
 ///
 /// Falls back to [`DEFAULT_MAX_OBJECTS_IN_GET`] when the core capability is
@@ -8916,53 +8921,128 @@ impl JmapClient {
             .get(JMAP_CONTACTS_CAPABILITY)
             .ok_or_else(|| anyhow!("No primary contacts account found in JMAP session"))?;
 
-        let method_calls = vec![("ContactCard/get", json!({ "accountId": account_id }), "cg0")];
-
-        let response = self
-            .api_call(
-                api_url,
-                &["urn:ietf:params:jmap:core", JMAP_CONTACTS_CAPABILITY],
-                method_calls,
-                username,
-                password,
-            )
-            .await?;
-
-        for (method, data, _) in response.method_responses {
-            if method == "ContactCard/get" {
-                let state = data
-                    .get("state")
-                    .and_then(|v| v.as_str().map(|s| s.to_string()))
-                    .unwrap_or_default();
-                // A response without a usable `list` is not an empty address
-                // book: treating it as one would silently hide every card
-                // (and every contact photo) behind a backend fault.
-                let list = data
-                    .get("list")
-                    .and_then(|v| v.as_array())
-                    .ok_or_else(|| anyhow!("ContactCard/get returned no usable list: {data}"))?;
-                let mut cards = Vec::with_capacity(list.len());
-                for item in list {
-                    let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
-                        continue;
-                    };
-                    let etag = item
-                        .get("@etag")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.trim_matches('"').to_string());
-                    cards.push(JmapContactCard {
-                        id: id.to_string(),
-                        etag,
-                        card: item.clone(),
-                    });
-                }
-                return Ok((cards, state));
+        // An id-less `ContactCard/get` is only legal while the address book
+        // fits in `maxObjectsInGet` (RFC 8620 §5.1); Stalwart answers
+        // `requestTooLarge` past it, which would kill EVERY contact listing
+        // (EWS, MAPI, EAS) for a large address book. Page the ids through
+        // `ContactCard/query` (which honours `position`/`limit`) and fetch
+        // each page with an explicit `ids` list bounded by the same limit.
+        let page = session_max_objects_in_get(&session).max(1);
+        let mut cards: Vec<JmapContactCard> = Vec::new();
+        let mut state = String::new();
+        let mut position: i64 = 0;
+        let mut pages = 0usize;
+        loop {
+            pages += 1;
+            if pages > CONTACT_LIST_MAX_PAGES {
+                return Err(anyhow!(
+                    "ContactCard/query did not advance past {CONTACT_LIST_MAX_PAGES} pages"
+                ));
             }
-        }
+            let query = self
+                .api_call(
+                    api_url,
+                    &["urn:ietf:params:jmap:core", JMAP_CONTACTS_CAPABILITY],
+                    vec![(
+                        "ContactCard/query",
+                        json!({
+                            "accountId": account_id,
+                            "position": position,
+                            "limit": page,
+                        }),
+                        "cq0",
+                    )],
+                    username,
+                    password,
+                )
+                .await?;
+            let mut ids: Vec<String> = Vec::new();
+            let mut query_answered = false;
+            for (method, data, _) in query.method_responses {
+                if method == "ContactCard/query" {
+                    // A response without a usable `ids` array is not an empty
+                    // address book: treating it as one would silently hide
+                    // every card behind a backend fault.
+                    let list = data.get("ids").and_then(|v| v.as_array()).ok_or_else(|| {
+                        anyhow!("ContactCard/query returned no usable ids: {data}")
+                    })?;
+                    ids = list
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect();
+                    query_answered = true;
+                } else if method == "error" {
+                    return Err(anyhow!("ContactCard/query failed: {data}"));
+                }
+            }
+            if !query_answered {
+                return Err(anyhow!(
+                    "Unexpected JMAP response structure for ContactCard/query"
+                ));
+            }
+            if ids.is_empty() {
+                break;
+            }
+            let fetched = ids.len();
 
-        Err(anyhow!(
-            "Unexpected JMAP response structure for ContactCard/get"
-        ))
+            let response = self
+                .api_call(
+                    api_url,
+                    &["urn:ietf:params:jmap:core", JMAP_CONTACTS_CAPABILITY],
+                    vec![(
+                        "ContactCard/get",
+                        json!({ "accountId": account_id, "ids": ids }),
+                        "cg0",
+                    )],
+                    username,
+                    password,
+                )
+                .await?;
+
+            let mut get_answered = false;
+            for (method, data, _) in response.method_responses {
+                if method == "ContactCard/get" {
+                    if state.is_empty() {
+                        state = data
+                            .get("state")
+                            .and_then(|v| v.as_str().map(|s| s.to_string()))
+                            .unwrap_or_default();
+                    }
+                    let list = data.get("list").and_then(|v| v.as_array()).ok_or_else(|| {
+                        anyhow!("ContactCard/get returned no usable list: {data}")
+                    })?;
+                    cards.reserve(list.len());
+                    for item in list {
+                        let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let etag = item
+                            .get("@etag")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim_matches('"').to_string());
+                        cards.push(JmapContactCard {
+                            id: id.to_string(),
+                            etag,
+                            card: item.clone(),
+                        });
+                    }
+                    get_answered = true;
+                } else if method == "error" {
+                    return Err(anyhow!("ContactCard/get failed: {data}"));
+                }
+            }
+            if !get_answered {
+                return Err(anyhow!(
+                    "Unexpected JMAP response structure for ContactCard/get"
+                ));
+            }
+
+            if fetched < page {
+                break;
+            }
+            position += fetched as i64;
+        }
+        Ok((cards, state))
     }
 
     /// Get a single contact card by id via `ContactCard/get` (RFC 9610 §4).

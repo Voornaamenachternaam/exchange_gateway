@@ -4464,6 +4464,57 @@ impl Storage {
         Ok(())
     }
 
+    /// The card a previous EAS `Add` with this `ClientId` produced, when the
+    /// attempt's outcome was never confirmed: `(card_id, vCard UID)`.
+    pub async fn get_contact_add(
+        &self,
+        owner: &str,
+        client_id: &str,
+    ) -> Result<Option<(String, Option<String>)>> {
+        let row: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT card_id, card_uid FROM contact_add_map WHERE owner = ?1 AND client_id = ?2",
+        )
+        .bind(owner)
+        .bind(client_id)
+        .fetch_optional(self.pool.as_ref())
+        .await
+        .map_err(|e| GatewayError::Storage(format!("Query error: {}", e)))?;
+        Ok(row)
+    }
+
+    /// Remember the card a `ClientId` produced, so a retried Add adopts it
+    /// instead of creating a duplicate contact.
+    pub async fn set_contact_add(
+        &self,
+        owner: &str,
+        client_id: &str,
+        card_id: &str,
+        card_uid: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO contact_add_map (owner, client_id, card_id, card_uid)              VALUES (?1, ?2, ?3, ?4)              ON CONFLICT(owner, client_id) DO UPDATE SET card_id = ?3, card_uid = ?4",
+        )
+        .bind(owner)
+        .bind(client_id)
+        .bind(card_id)
+        .bind(card_uid)
+        .execute(self.pool.as_ref())
+        .await
+        .map_err(|e| GatewayError::Storage(format!("Query error: {}", e)))?;
+        Ok(())
+    }
+
+    /// Drop the Add ledger row once its outcome is settled.
+    pub async fn delete_contact_add(&self, owner: &str, client_id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM contact_add_map WHERE owner = ?1 AND client_id = ?2")
+            .bind(owner)
+            .bind(client_id)
+            .execute(self.pool.as_ref())
+            .await
+            .map_err(|e| GatewayError::Storage(format!("Query error: {}", e)))?;
+        Ok(())
+    }
+
     /// Fetch a contact by server_id.
     pub async fn get_contact(&self, owner: &str, server_id: &str) -> Result<Option<ContactRow>> {
         let row = sqlx::query_as::<_, ContactRow>(

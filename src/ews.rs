@@ -17243,7 +17243,7 @@ mod tests {
             serde_json::json!({
                 "id": "c2",
                 "uid": "uid-2",
-                "fullName": "John Smith",
+                "name": { "@type": "Name", "full": "John Smith" },
                 "emails": { "e1": { "address": "john@example.com" } }
             }),
         );
@@ -17304,7 +17304,7 @@ mod tests {
         {
             let mut guard = store.lock().unwrap();
             let card = guard.get_mut("c1").unwrap();
-            card["fullName"] = serde_json::json!("Jane R. Doe");
+            card["name"] = serde_json::json!({ "@type": "Name", "full": "Jane R. Doe" });
         }
         let delta = response_body(
             handle_sync_folder_items(&state, &auth, &sync_contacts_request(Some(&state_token)))

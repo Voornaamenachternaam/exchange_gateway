@@ -1773,8 +1773,11 @@ pub fn all_message_tags() -> Vec<PropertyTag> {
 /// The message tag list answers every attachment column with a typed NULL, so
 /// the client never learns the attachment number, the attach method, or (for a
 /// contact photo) `PR_ATTACHMENT_CONTACTPHOTO` — the flag classic Outlook uses
-/// to render a contact picture. Data-bearing properties are omitted on
-/// purpose: `PR_ATTACH_DATA_BIN` is streamed, never returned in a table.
+/// to render a contact picture. `PR_ATTACH_DATA_BIN` is included even though
+/// the payload is streamed: [MS-OXCPRPT] §2.2.3.2 requires a value that
+/// cannot be returned to travel as `PtypErrorCode`/NotEnoughMemory, which is
+/// what tells the client to open a stream. Omitting the tag would leave the
+/// client believing the attachment carries no data at all.
 pub fn all_attachment_tags() -> Vec<PropertyTag> {
     use crate::mapi::data::PropertyType as T;
     let t = |ty: T, id: u16| PropertyTag::new(ty, id);
@@ -1789,6 +1792,7 @@ pub fn all_attachment_tags() -> Vec<PropertyTag> {
         t(T::PTYP_INTEGER32, PR_ATTACH_SIZE),
         t(T::PTYP_INTEGER32, PR_ATTACH_FLAGS),
         t(T::PTYP_BINARY, PR_ATTACH_ENCODING),
+        t(T::PTYP_BINARY, PR_ATTACH_DATA_BIN),
     ]
 }
 
@@ -2473,8 +2477,8 @@ mod tests {
         assert!(has(PR_ATTACHMENT_CONTACTPHOTO));
         assert!(has(PR_ATTACH_LONG_FILENAME));
         assert!(
-            !has(PR_ATTACH_DATA_BIN),
-            "the data property is streamed, never returned in a table"
+            has(PR_ATTACH_DATA_BIN),
+            "the streamed payload must be advertised as NotEnoughMemory"
         );
     }
 

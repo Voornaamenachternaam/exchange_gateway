@@ -174,6 +174,21 @@ impl CarddavClient {
         password: &str,
         href: &str,
     ) -> Result<(String, Option<String>)> {
+        self.get_contact_optional(username, password, href)
+            .await?
+            .ok_or_else(|| anyhow!("CardDAV GET failed: 404 Not Found"))
+    }
+
+    /// [`Self::get_contact`], but a 404 is `Ok(None)`: the member the server
+    /// listed has vanished (a deletion race), which a caller may skip. Any
+    /// other failure is still an error — a listing that silently dropped an
+    /// unreadable member would read as "this contact has no photo".
+    pub async fn get_contact_optional(
+        &self,
+        username: &str,
+        password: &str,
+        href: &str,
+    ) -> Result<Option<(String, Option<String>)>> {
         let home = self.addressbook_home(username);
         let base_url = reqwest::Url::parse(&home)
             .map_err(|e| anyhow!("invalid CardDAV base URL {}: {}", home, e))?;
@@ -201,6 +216,9 @@ impl CarddavClient {
             .basic_auth(username, Some(password))
             .send()
             .await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
         if !resp.status().is_success() {
             return Err(anyhow!("CardDAV GET failed: {}", resp.status()));
         }
@@ -209,7 +227,7 @@ impl CarddavClient {
             .get("ETag")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
-        Ok((resp.text().await?, etag))
+        Ok(Some((resp.text().await?, etag)))
     }
 
     /// Create or update a contact.
@@ -503,19 +521,19 @@ impl CarddavClient {
                     let vcard = if let Some(vc) = vcard {
                         vc
                     } else {
-                        // Fallback: GET the vCard (rare)
-                        let contact_url = format!("{}{}", home, href);
-                        match self
-                            .client
-                            .get(&contact_url)
-                            .basic_auth(username, Some(password))
-                            .send()
-                            .await
-                        {
-                            Ok(resp) if resp.status().is_success() => {
-                                resp.text().await.unwrap_or_default()
+                        // Fallback: GET the vCard (rare). A member that
+                        // vanished between the REPORT and the GET is skipped;
+                        // any other failure aborts the listing, because a
+                        // silently dropped member is indistinguishable from
+                        // "this contact does not exist".
+                        match self.get_contact_optional(username, password, &href).await {
+                            Ok(Some((vc, _))) => vc,
+                            Ok(None) => continue,
+                            Err(e) => {
+                                return Err(
+                                    e.context(format!("CardDAV member GET for {href} failed"))
+                                );
                             }
-                            _ => continue,
                         }
                     };
 

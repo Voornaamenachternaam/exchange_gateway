@@ -854,7 +854,13 @@ fn property_wire_size(v: &PropertyValue) -> Option<u64> {
         V::Null => 0,
         V::Boolean(_) => 1,
         V::Integer16(_) => 2,
-        V::Integer32(_) | V::Floating32(_) | V::ErrorCode(_) => 4,
+        V::Integer32(_) | V::Floating32(_) => 4,
+        // A PtypErrorCode is the SERIALIZATION error for a property the server
+        // cannot return (a streamed attachment payload is `NotEnoughMemory`),
+        // NOT the property's value: its four bytes say nothing about the real
+        // size, so the size is UNKNOWN and must never satisfy a Size
+        // restriction (a 10 KiB attachment would otherwise match `Size EQ 4`).
+        V::ErrorCode(_) => return None,
         V::Integer64(_) | V::Time(_) | V::Currency(_) | V::Floating64(_) => 8,
         V::Guid(_) => 16,
         V::Binary(b) => b.len() as u64,
@@ -1058,6 +1064,40 @@ mod tests {
             PropertyTag::new(crate::mapi::data::PropertyType::from_u16(ty), tag_id),
             v,
         )
+    }
+
+    /// A streamed attachment payload arrives as `PtypErrorCode`
+    /// (`NotEnoughMemory`), which is a SERIALIZATION error, not the value: a
+    /// `Size` restriction must treat its size as UNKNOWN rather than matching
+    /// the four bytes of the error code (a 10 KiB photo would satisfy
+    /// `Size EQ 4`).
+    #[test]
+    fn matcher_size_ignores_the_error_code_of_a_streamed_payload() {
+        let row: Vec<CellForMatcher> =
+            vec![cell(0x3701, 0x000A, PropertyValue::ErrorCode(0x8007_000E))];
+        for relop in 0..=5u8 {
+            let r = SRestriction::Size {
+                relop: SizeRelOp(relop),
+                tag: tag(0x3701, 0x0102),
+                size: 4,
+            };
+            assert!(
+                !r.matches(&row),
+                "relop {relop} must not size-match a serialization error"
+            );
+        }
+        // A REAL binary value still size-matches.
+        let sized: Vec<CellForMatcher> = vec![cell(
+            0x3701,
+            0x0102,
+            PropertyValue::Binary(vec![0u8; 10240]),
+        )];
+        let r = SRestriction::Size {
+            relop: SizeRelOp(0),
+            tag: tag(0x3701, 0x0102),
+            size: 1024,
+        };
+        assert!(r.matches(&sized), "a 10 KiB payload is at least 1 KiB");
     }
 
     #[test]

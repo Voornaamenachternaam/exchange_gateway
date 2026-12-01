@@ -69,6 +69,12 @@ oof_restore_payload=""
 # Reused literals (SonarQube S1192).
 HTTP_CODE_FMT='%{http_code}'
 EAS_STATUS_OK='<Status>1</Status>'
+# Every request carries a CONNECT and a TOTAL deadline. Without them a request
+# that commits its mutation but then stalls mid-response would leave the shell
+# blocked inside curl with the rollback handler unreachable — the mailbox keeps
+# the smoke OOF reply and the user's rules stay deactivated until an operator
+# notices. A timeout fails the curl, which runs the EXIT handler.
+CURL_DEADLINE=(--connect-timeout 5 --max-time 60)
 # The `<Get>` payload of a captured OOF response, i.e. what the restore replays.
 oof_payload_from_response_file() {
   python3 - "$1" <<'PY'
@@ -109,7 +115,10 @@ restore_oof_on_exit() {
     # the Oof section itself to report 1.
     if printf '%s' "${body}" | python3 -c 'import re,sys; sys.exit(0 if re.search(r"<Oof>\s*<Status>1</Status>", sys.stdin.read()) else 1)'; then
       oof_restore_pending=0
-      mark_restored "${RESTORE_MARKER_OOF}"
+      if ! mark_restored "${RESTORE_MARKER_OOF}"; then
+        echo "FAIL: the OOF settings were restored but the completion marker ${RESTORE_MARKER_OOF} could not be written; the snapshot is kept — reconcile the mailbox by hand before any replay" >&2
+        return 1
+      fi
       return 0
     fi
     sleep 1
@@ -150,9 +159,13 @@ RESTORE_MARKER_OOF="${TMP_DIR}/.restored-oof"
 RESTORE_MARKER_VACATION="${TMP_DIR}/.restored-vacation"
 RESTORE_MARKER_SIEVE="${TMP_DIR}/.restored-sieve"
 
-# Write the completion marker for a restore that just succeeded.
+# Write the completion marker for a restore that just succeeded. Returns
+# non-zero when the marker cannot be written: the caller must then FAIL the run
+# (keeping the snapshot) instead of leaving a restored-but-unmarked directory
+# that a later retry would replay over an operator's newer settings.
 mark_restored() {
-  : >"$1"
+  : >"$1" 2>/dev/null || return 1
+  return 0
 }
 
 sieve_jmap_ready() {
@@ -425,7 +438,10 @@ if not answered:
 PY
     then
       vacation_restore_pending=0
-      mark_restored "${RESTORE_MARKER_VACATION}"
+      if ! mark_restored "${RESTORE_MARKER_VACATION}"; then
+        echo "FAIL: the vacation response was restored but the completion marker ${RESTORE_MARKER_VACATION} could not be written; the snapshot is kept — reconcile the mailbox by hand before any replay" >&2
+        return 1
+      fi
       return 0
     fi
     sleep 1
@@ -490,30 +506,50 @@ else:
     # Stalwart extension: no script was active before the probe.
     arguments["onSuccessDeactivateScript"] = True
 body = call(session, [["SieveScript/set", arguments, "s"]])
-for name, args, _ in body.get("methodResponses", []):
+answered = False
+for name, args, call_id in body.get("methodResponses", []):
     if name == "error":
         raise SystemExit(f"SieveScript/set rejected: {args}")
-    if name == "SieveScript/set":
-        for key in ("notCreated", "notUpdated", "notDestroyed"):
-            entry = args.get(key)
-            if entry:
-                raise SystemExit(f"SieveScript/set failed ({key}): {entry}")
+    if name != "SieveScript/set" or call_id != "s":
+        continue
+    answered = True
+    for key in ("notCreated", "notUpdated", "notDestroyed"):
+        entry = args.get(key)
+        if entry:
+            raise SystemExit(f"SieveScript/set failed ({key}): {entry}")
+if not answered:
+    raise SystemExit("SieveScript/set returned no matching method response")
 # Stalwart can answer success without activating anything: read the state back.
 body = call(session, [["SieveScript/get", {"accountId": account, "properties": ["id", "isActive"]}, "g"]])
 restored = ""
-for name, args, _ in body.get("methodResponses", []):
+answered = False
+for name, args, call_id in body.get("methodResponses", []):
     if name == "error":
         raise SystemExit(f"SieveScript/get rejected: {args}")
-    if name == "SieveScript/get":
-        for script in args.get("list", []):
-            if script.get("isActive"):
-                restored = script["id"]
+    if name != "SieveScript/get" or call_id != "g":
+        continue
+    # A response for another call/account, or one without a `list`, is NOT
+    # evidence that no script is active: comparing an unverified empty id with
+    # an expected empty id would report a restore that never happened.
+    if args.get("accountId") != account:
+        raise SystemExit(f"SieveScript/get answered for account {args.get('accountId')!r}, expected {account!r}")
+    if "list" not in args:
+        raise SystemExit(f"SieveScript/get returned no list: {args}")
+    answered = True
+    for script in args["list"]:
+        if script.get("isActive"):
+            restored = script["id"]
+if not answered:
+    raise SystemExit("SieveScript/get returned no matching method response; the restore is unverified")
 if restored != active:
     raise SystemExit(f"SieveScript restore read back active id {restored!r}, expected {active!r}")
 PY
     then
       sieve_restore_pending=0
-      mark_restored "${RESTORE_MARKER_SIEVE}"
+      if ! mark_restored "${RESTORE_MARKER_SIEVE}"; then
+        echo "FAIL: the active Sieve script was restored but the completion marker ${RESTORE_MARKER_SIEVE} could not be written; the snapshot is kept — reconcile the mailbox by hand before any replay" >&2
+        return 1
+      fi
       return 0
     fi
     sleep 1
@@ -580,7 +616,7 @@ on_exit() {
     if [ "${status}" -ne 0 ]; then
       echo "FAIL: the run did not complete cleanly (status ${status}); all restores completed, scratch directory removed" >&2
     fi
-    rm -rf "${TMP_DIR}"
+    remove_smoke_dir
   fi
   exit "${status}"
 }
@@ -588,6 +624,17 @@ on_exit() {
 # The EXIT trap references `auth`/`base`, so it is installed only once both are
 # bound (`set -u` would otherwise abort the trap on an early failure).
 trap 'on_exit' EXIT
+
+if [[ -z "${restore_dir}" ]]; then
+  # Record what this directory snapshots BEFORE any probe runs, so a later
+  # restore-only invocation can prove the directory belongs to this mailbox.
+  SMOKE_JMAP_ACCOUNT_ID="$(current_jmap_account_id || true)"
+  write_smoke_manifest || {
+    echo "FAIL: could not write the smoke manifest ${SMOKE_MANIFEST}" >&2
+    exit 2
+  }
+fi
+
 created_item_id=""
 created_change_key=""
 
@@ -610,6 +657,95 @@ log() {
   printf '[smoke] %s\n' "$*"
 }
 
+# ---- smoke-run manifest --------------------------------------------------
+# The scratch directory holds snapshots of REAL mailbox state, so it may only
+# ever be replayed or deleted when it is provably one of OUR directories. The
+# manifest records the targets the snapshots were taken from; restore-only
+# refuses a directory whose manifest is missing (an operator's `tests` dir) or
+# names a DIFFERENT mailbox (Alice's directory with Bob's credentials exported
+# must not write Bob's mailbox and then delete Alice's recovery data).
+SMOKE_MANIFEST="${TMP_DIR}/smoke-manifest.json"
+SMOKE_JMAP_ACCOUNT_ID=""
+
+write_smoke_manifest() {
+  SMOKE_GATEWAY_BASE="${GATEWAY_BASE_URL}" \
+  SMOKE_GATEWAY_USER="${GATEWAY_USER}" \
+  SMOKE_BACKEND_URL="${STALWART_JMAP_URL:-}" \
+  SMOKE_BACKEND_USER="${STALWART_USER:-}" \
+  SMOKE_ACCOUNT_ID="${SMOKE_JMAP_ACCOUNT_ID}" \
+  python3 - "${SMOKE_MANIFEST}" <<'PY'
+import json, os, sys
+json.dump(
+    {
+        "tool": "outlook_cloudflare_smoke",
+        "gateway_base": os.environ.get("SMOKE_GATEWAY_BASE", ""),
+        "gateway_user": os.environ.get("SMOKE_GATEWAY_USER", ""),
+        "backend_url": os.environ.get("SMOKE_BACKEND_URL", ""),
+        "backend_user": os.environ.get("SMOKE_BACKEND_USER", ""),
+        "jmap_account": os.environ.get("SMOKE_ACCOUNT_ID", ""),
+    },
+    open(sys.argv[1], "w"),
+)
+PY
+}
+
+# One manifest field, or an empty string. Fails when the file is not a smoke
+# manifest, so an unrelated directory can never be mistaken for one.
+manifest_get() {
+  python3 - "${SMOKE_MANIFEST}" "$1" <<'PY'
+import json, sys
+try:
+    doc = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(1)
+if doc.get("tool") != "outlook_cloudflare_smoke":
+    sys.exit(1)
+print(doc.get(sys.argv[2], ""))
+PY
+}
+
+# The JMAP account the CURRENT credentials resolve to (the mailbox a replay
+# would write), or empty when the session cannot be read.
+current_jmap_account_id() {
+  sieve_jmap_ready || return 0
+  resolve_jmap_base || return 0
+  local jmap_base="${jmap_base_url}"
+  local user="${STALWART_USER:-${GATEWAY_USER}}"
+  local pass="${STALWART_PASS:-${GATEWAY_PASS}}"
+  curl -fsS -u "${user}:${pass}" "${CURL_DEADLINE[@]}" \
+    "${jmap_base}/session" >"${TMP_DIR}/account-session.json" 2>/dev/null || return 0
+  python3 - "${TMP_DIR}/account-session.json" <<'PY'
+import json, sys
+session = json.load(open(sys.argv[1]))
+accounts = session.get("primaryAccounts", {})
+for cap in (
+    "urn:ietf:params:jmap:vacationresponse",
+    "urn:ietf:params:jmap:sieve",
+    "urn:ietf:params:jmap:mail",
+):
+    if accounts.get(cap):
+        print(accounts[cap])
+        raise SystemExit(0)
+PY
+}
+
+# Remove ONLY the artifacts this script creates, then the directory itself with
+# `rmdir`. A directory without our manifest is never touched, and unrelated
+# files an operator keeps next to a snapshot make `rmdir` fail harmlessly
+# instead of being deleted.
+remove_smoke_dir() {
+  if [[ ! -f "${SMOKE_MANIFEST}" ]]; then
+    echo "WARNING: ${TMP_DIR} holds no smoke manifest; leaving it in place" >&2
+    return 0
+  fi
+  local f
+  for f in "${TMP_DIR}"/* "${TMP_DIR}"/.[!.]*; do
+    [[ -e "${f}" ]] || continue
+    [[ -f "${f}" ]] && rm -f "${f}"
+  done
+  rmdir "${TMP_DIR}" 2>/dev/null || echo "WARNING: ${TMP_DIR} still holds files the smoke run did not create; leaving it in place" >&2
+}
+
 # Restore-only mode: rebuild the snapshot state from the kept directory and
 # replay ONLY the restores that are still pending (a marker is written when a
 # restore succeeds). Everything below needs `auth`/`base`, so it runs after
@@ -619,6 +755,36 @@ if [[ -n "${SMOKE_RESTORE_DIR:-}" ]]; then
   # This block IS the restore, and it reports its own outcome: disarm the EXIT
   # trap (installed above) so it cannot replay the same snapshots again.
   trap - EXIT
+  # A directory is only ours when its manifest says so; anything else (a typo
+  # pointing at `tests`) must be left completely untouched.
+  if ! manifest_get tool >/dev/null 2>&1; then
+    echo "FAIL: ${TMP_DIR} is not a smoke snapshot directory (no readable ${SMOKE_MANIFEST}); refusing to replay or delete it." >&2
+    exit 2
+  fi
+  want_base="$(manifest_get gateway_base || true)"
+  want_user="$(manifest_get gateway_user || true)"
+  want_backend_user="$(manifest_get backend_user || true)"
+  want_account="$(manifest_get jmap_account || true)"
+  if [ "${want_base}" != "${GATEWAY_BASE_URL}" ] || [ "${want_user}" != "${GATEWAY_USER}" ]; then
+    echo "FAIL: ${TMP_DIR} holds snapshots for ${want_user}@${want_base}, but this run targets ${GATEWAY_USER}@${GATEWAY_BASE_URL}." >&2
+    echo "      Refusing to replay another mailbox's snapshot (export that mailbox's credentials instead)." >&2
+    exit 2
+  fi
+  if [ -n "${want_backend_user}" ] && [ -n "${STALWART_USER:-}" ] \
+    && [ "${want_backend_user}" != "${STALWART_USER}" ]; then
+    echo "FAIL: ${TMP_DIR} holds snapshots taken against backend user ${want_backend_user}, but STALWART_USER is ${STALWART_USER}." >&2
+    exit 2
+  fi
+  # The password may legitimately have rotated, so the ACCOUNT is compared, not
+  # the credentials: a different resolved account means the replay would write
+  # a mailbox the snapshots never described.
+  if [ -n "${want_account}" ]; then
+    got_account="$(current_jmap_account_id || true)"
+    if [ -n "${got_account}" ] && [ "${got_account}" != "${want_account}" ]; then
+      echo "FAIL: the snapshots were taken against JMAP account ${want_account}, but the current credentials resolve to ${got_account}." >&2
+      exit 2
+    fi
+  fi
   log "Restore-only mode: replaying the pending restores in ${TMP_DIR}"
   if [[ -s "${TMP_DIR}/oof-original.xml" && ! -f "${RESTORE_MARKER_OOF}" ]]; then
     oof_restore_payload="$(oof_payload_from_response_file "${TMP_DIR}/oof-original.xml")"
@@ -638,7 +804,7 @@ if [[ -n "${SMOKE_RESTORE_DIR:-}" ]]; then
     && [ "${vacation_restore_pending}" != "1" ] \
     && [ "${sieve_restore_pending}" != "1" ]; then
     log "Restore-only mode: every snapshot was already restored; removing ${TMP_DIR}"
-    rm -rf "${TMP_DIR}"
+    remove_smoke_dir
     exit 0
   fi
   rc=0
@@ -651,7 +817,7 @@ if [[ -n "${SMOKE_RESTORE_DIR:-}" ]]; then
     rc=1
   fi
   if [ "${rc}" -eq 0 ]; then
-    rm -rf "${TMP_DIR}"
+    remove_smoke_dir
     log "Restore complete; the snapshot directory was removed"
   else
     echo "FAIL: the restore did not complete; snapshots kept in ${TMP_DIR}" >&2
@@ -715,7 +881,7 @@ request_xml() {
   local outfile="$2"
   local data="$3"
   shift 3 || true
-  curl -fsS "${auth[@]}" \
+  curl -fsS "${CURL_DEADLINE[@]}" "${auth[@]}" \
     -H 'Content-Type: text/xml; charset=utf-8' \
     "$@" \
     --data "$data" \
@@ -802,7 +968,7 @@ require_contains "${TMP_DIR}/autodiscover-mobilesync.xml" "<Url>${base}/Microsof
 require_contains "${TMP_DIR}/autodiscover-mobilesync.xml" "<Type>MobileSync</Type>"
 
 log "Checking ActiveSync FolderSync bootstrap"
-curl -fsS "${auth[@]}" \
+curl -fsS "${CURL_DEADLINE[@]}" "${auth[@]}" \
   -H 'Content-Type: application/xml; charset=utf-8' \
   --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><FolderSync xmlns=\"FolderHierarchy:\"><SyncKey>0</SyncKey></FolderSync>" \
   "${base}/Microsoft-Server-ActiveSync?Cmd=FolderSync&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/foldersync.xml"
@@ -810,7 +976,7 @@ require_contains "${TMP_DIR}/foldersync.xml" "${EAS_STATUS_OK}"
 require_contains "${TMP_DIR}/foldersync.xml" "<DisplayName>Calendar</DisplayName>"
 
 log "Checking ActiveSync invalid SyncKey handling"
-curl -fsS "${auth[@]}" \
+curl -fsS "${CURL_DEADLINE[@]}" "${auth[@]}" \
   -H 'Content-Type: application/xml; charset=utf-8' \
   --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Sync xmlns=\"AirSync:\"><Collections><Collection><Class>Calendar</Class><SyncKey>bogus</SyncKey><CollectionId>1</CollectionId></Collection></Collections></Sync>" \
   "${base}/Microsoft-Server-ActiveSync?Cmd=Sync&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/sync-invalid.xml"
@@ -822,7 +988,7 @@ require_contains "${TMP_DIR}/sync-invalid.xml" "<Status>3</Status>"
 # Audit item 9: S/MIME certificates in the GAL (MS-ASCMD ResolveRecipients).
 # ---------------------------------------------------------------------------
 log "Checking EAS ResolveRecipients without CertificateRetrieval emits no Certificates block"
-curl -fsS "${auth[@]}" \
+curl -fsS "${CURL_DEADLINE[@]}" "${auth[@]}" \
   -H 'Content-Type: application/xml; charset=utf-8' \
   --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><ResolveRecipients xmlns=\"ResolveRecipients:\"><To>${GATEWAY_USER}</To></ResolveRecipients>" \
   "${base}/Microsoft-Server-ActiveSync?Cmd=ResolveRecipients&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/rr-nocert.xml"
@@ -830,7 +996,7 @@ require_contains "${TMP_DIR}/rr-nocert.xml" "${EAS_STATUS_OK}"
 require_contains "${TMP_DIR}/rr-nocert.xml" "<EmailAddress>"
 
 log "Checking EAS ResolveRecipients with CertificateRetrieval=2 (S/MIME GAL certificates)"
-curl -fsS "${auth[@]}" \
+curl -fsS "${CURL_DEADLINE[@]}" "${auth[@]}" \
   -H 'Content-Type: application/xml; charset=utf-8' \
   --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><ResolveRecipients xmlns=\"ResolveRecipients:\"><To>${GATEWAY_USER}</To><Options><CertificateRetrieval>2</CertificateRetrieval></Options></ResolveRecipients>" \
   "${base}/Microsoft-Server-ActiveSync?Cmd=ResolveRecipients&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/rr-cert.xml"
@@ -838,7 +1004,7 @@ require_contains "${TMP_DIR}/rr-cert.xml" "${EAS_STATUS_OK}"
 require_contains "${TMP_DIR}/rr-cert.xml" "<Certificates>"
 
 log "Checking EAS ResolveRecipients rejects invalid CertificateRetrieval (MS-ASCMD Status 5)"
-curl -fsS "${auth[@]}" \
+curl -fsS "${CURL_DEADLINE[@]}" "${auth[@]}" \
   -H 'Content-Type: application/xml; charset=utf-8' \
   --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><ResolveRecipients xmlns=\"ResolveRecipients:\"><To>${GATEWAY_USER}</To><Options><CertificateRetrieval>9</CertificateRetrieval></Options></ResolveRecipients>" \
   "${base}/Microsoft-Server-ActiveSync?Cmd=ResolveRecipients&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/rr-badopt.xml"
@@ -1150,7 +1316,7 @@ status="$(curl -sS -o "${TMP_DIR}/health-ready.json" -w "${HTTP_CODE_FMT}" "${ba
 }
 
 log "Checking EAS Sync prime + delta (Calendar collection)"
-curl -fsS "${auth[@]}" \
+curl -fsS "${CURL_DEADLINE[@]}" "${auth[@]}" \
   -H 'Content-Type: application/xml; charset=utf-8' \
   --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Sync xmlns=\"AirSync:\"><Collections><Collection><Class>Calendar</Class><SyncKey>0</SyncKey><CollectionId>1</CollectionId></Collection></Collections></Sync>" \
   "${base}/Microsoft-Server-ActiveSync?Cmd=Sync&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/sync-prime.xml"
@@ -1163,7 +1329,7 @@ print(m.group(1) if m else "")
 PY
 )"
 [ -n "${prime_key}" ] || { echo "FAIL: Sync prime returned no SyncKey" >&2; cat "${TMP_DIR}/sync-prime.xml" >&2; exit 1; }
-curl -fsS "${auth[@]}" \
+curl -fsS "${CURL_DEADLINE[@]}" "${auth[@]}" \
   -H 'Content-Type: application/xml; charset=utf-8' \
   --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Sync xmlns=\"AirSync:\"><Collections><Collection><Class>Calendar</Class><SyncKey>${prime_key}</SyncKey><CollectionId>1</CollectionId></Collection></Collections></Sync>" \
   "${base}/Microsoft-Server-ActiveSync?Cmd=Sync&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/sync-delta.xml"
@@ -1198,7 +1364,7 @@ if [ -n "${fetch_id}" ]; then
   # elements are its SIBLINGS (airsync:CollectionId / airsync:ServerId), not a
   # `<Store>` container. The container form only passed because the parser is
   # tolerant; the smoke should exercise the shape real clients send.
-  curl -fsS "${auth[@]}" \
+  curl -fsS "${CURL_DEADLINE[@]}" "${auth[@]}" \
     -H 'Content-Type: application/xml; charset=utf-8' \
     --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><ItemOperations xmlns=\"ItemOperations:\" xmlns:AirSync=\"AirSync:\"><Fetch><Store>Mailbox</Store><AirSync:CollectionId>1</AirSync:CollectionId><AirSync:ServerId>${fetch_id}</AirSync:ServerId></Fetch></ItemOperations>" \
     "${base}/Microsoft-Server-ActiveSync?Cmd=ItemOperations&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/itemoperations.xml"
@@ -1419,7 +1585,7 @@ if [[ "${RUN_MUTATION_PROBE:-0}" == "1" ]]; then
   # Capture the user's current OOF state first; the EXIT trap writes it back.
   # A Get that does not answer Status 1 leaves the restore payload empty, so a
   # mailbox we cannot read is never written to.
-  curl -fsS "${auth[@]}" \
+  curl -fsS "${CURL_DEADLINE[@]}" "${auth[@]}" \
     -H 'Content-Type: application/xml; charset=utf-8' \
     --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Settings xmlns=\"Settings:\"><Oof><Get/></Oof></Settings>" \
     "${base}/Microsoft-Server-ActiveSync?Cmd=Settings&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/oof-original.xml"
@@ -1442,7 +1608,7 @@ if [[ "${RUN_MUTATION_PROBE:-0}" == "1" ]]; then
   # BodyType as siblings inside each OofMessage. The old shape nested
   # BodyType/Body inside AppliesToInternal, which no client sends and the
   # gateway does not read.
-  curl -fsS "${auth[@]}" \
+  curl -fsS "${CURL_DEADLINE[@]}" "${auth[@]}" \
     -H 'Content-Type: application/xml; charset=utf-8' \
     --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Settings xmlns=\"Settings:\"><Oof><Set><OofState>1</OofState><OofMessage><AppliesToInternal/><Enabled>1</Enabled><ReplyMessage>gateway smoke OOF</ReplyMessage><BodyType>1</BodyType></OofMessage></Set></Oof></Settings>" \
     "${base}/Microsoft-Server-ActiveSync?Cmd=Settings&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/oof-set.xml"
@@ -1453,7 +1619,7 @@ if [[ "${RUN_MUTATION_PROBE:-0}" == "1" ]]; then
     cat "${TMP_DIR}/oof-set.xml" >&2
     exit 1
   fi
-  curl -fsS "${auth[@]}" \
+  curl -fsS "${CURL_DEADLINE[@]}" "${auth[@]}" \
     -H 'Content-Type: application/xml; charset=utf-8' \
     --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Settings xmlns=\"Settings:\"><Oof><Get/></Oof></Settings>" \
     "${base}/Microsoft-Server-ActiveSync?Cmd=Settings&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/oof-get.xml"
@@ -1462,7 +1628,7 @@ if [[ "${RUN_MUTATION_PROBE:-0}" == "1" ]]; then
   # ignored, so check the round trip, not just the status.
   require_contains "${TMP_DIR}/oof-get.xml" "gateway smoke OOF"
   require_contains "${TMP_DIR}/oof-get.xml" "<OofState>1</OofState>"
-  curl -fsS "${auth[@]}" \
+  curl -fsS "${CURL_DEADLINE[@]}" "${auth[@]}" \
     -H 'Content-Type: application/xml; charset=utf-8' \
     --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Settings xmlns=\"Settings:\"><Oof><Set><OofState>0</OofState></Set></Oof></Settings>" \
     "${base}/Microsoft-Server-ActiveSync?Cmd=Settings&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/oof-disable.xml"
@@ -1484,7 +1650,7 @@ msg = (
 print(base64.b64encode(msg.encode()).decode())
 PY
 )"
-  curl -fsS "${auth[@]}" \
+  curl -fsS "${CURL_DEADLINE[@]}" "${auth[@]}" \
     -H 'Content-Type: application/xml; charset=utf-8' \
     --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><SendMail xmlns=\"ComposeMail:\"><ClientId>smoke-eas-${now_stamp}</ClientId><SaveInSentItems/><Mime>${eas_mime_b64}</Mime></SendMail>" \
     "${base}/Microsoft-Server-ActiveSync?Cmd=SendMail&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" >"${TMP_DIR}/eas-sendmail.xml"
