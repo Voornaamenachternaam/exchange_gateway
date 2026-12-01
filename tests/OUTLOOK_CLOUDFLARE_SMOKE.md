@@ -44,14 +44,7 @@ The MAPI probes build a mailbox DN from `GATEWAY_MAPI_ORG` (default
 `ExampleOrg`); set it to the organization configured for the deployment
 (`GATEWAY_MAPI_ORG`) if it differs.
 
-To include the live mutation probe:
-
-```bash
-export RUN_MUTATION_PROBE=1
-bash tests/outlook_cloudflare_smoke.sh
-```
-
-### Sieve script restore (optional but recommended)
+### Sieve script restore (REQUIRED for the mutation probe)
 
 Stalwart keeps exactly ONE active Sieve script, and the OOF probe toggles the
 managed vacation script: enabling OOF deactivates the user's rules script and
@@ -77,6 +70,15 @@ BEFORE the first write, so a skipped probe leaves the mailbox untouched — the
 JMAP calendar write round-trip is gated with it. The snapshots must describe the
 mailbox the EAS probes write to, so the probe is also skipped when
 `STALWART_USER` differs from `GATEWAY_USER`.
+
+Once the JMAP settings above are exported (they are REQUIRED for the mutation
+probe — without them the probe is skipped and the run is read-only), enable the
+mutation probe:
+
+```bash
+export RUN_MUTATION_PROBE=1
+bash tests/outlook_cloudflare_smoke.sh
+```
 
 Runs against the same mailbox are serialized by a lock file — but only when
 BOTH conditions hold: `flock(1)` is installed (otherwise the script warns and

@@ -1507,6 +1507,12 @@ path reports the failure instead of mirroring a card the server did not store.
 > still matches. The address-book listing makes an orphan reachable, so a card
 > a client has adopted and edited is live data: it is KEPT and only its queue
 > row is dropped (`sweep_contact_cleanup_keeps_a_card_that_changed_since_the_rollback`).
+> **The re-read NARROWS the window but does not CLOSE it:** the destroy is a
+> plain `ContactCard/set` `destroy` with no revision precondition, so an edit
+> that lands AFTER the re-read and BEFORE the destroy is still removed with the
+> card. Closing the race fully needs a conditional destroy (`ifInState`,
+> RFC 8620 §5.3) that an RFC 9610 backend is not guaranteed to honour, so the
+> guarantee is "kept when the edit is visible to the re-read", not absolute.
 > (f) The name comparison is kind-AWARE: each sent non-empty component must
 > come back with the same `kind` AND `value`, so a server that swaps given and
 > surname (same value set, different roles) fails the guard

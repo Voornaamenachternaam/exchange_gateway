@@ -8997,28 +8997,22 @@ async fn contact_photo_by_backend_id(
     // only — a `data:` URI prefix and the `=` padding both inflate the raw
     // string and would reject a photo whose decoded size is within the cap.
     let cap = cfg.max_attachment_bytes();
-    if crate::contacts::base64_payload_exceeds(photo_b64, cap) {
-        tracing::warn!(
-            target: "mapi",
-            backend_id = %backend_id,
-            cap,
-            "contact photo exceeds max_attachment_bytes; treated as absent"
-        );
-        return Ok(None);
+    // Classify EXACTLY as the targeted path does: an oversized / remote photo
+    // is an intentional skip (Ok(None)), while inline data that claims to be a
+    // photo but does not decode is a backend DATA error surfaced as a retryable
+    // error (NetworkError at the caller) — never a cacheable "no photo".
+    match crate::contacts::classify_carddav_photo(photo_b64, cap) {
+        crate::contacts::CarddavPhoto::Found(bytes, mime) => {
+            Ok(Some(contact_photo_attachment(bytes, mime)))
+        }
+        crate::contacts::CarddavPhoto::Skip(reason) => {
+            tracing::warn!(target: "mapi", backend_id = %backend_id, cap, "{reason}");
+            Ok(None)
+        }
+        crate::contacts::CarddavPhoto::Malformed => Err(anyhow::anyhow!(
+            "contact photo for {backend_id} is not decodable"
+        )),
     }
-    let Some((bytes, mime)) = crate::contacts::decode_photo_data(photo_b64) else {
-        return Ok(None);
-    };
-    if bytes.len() > cap {
-        tracing::warn!(
-            target: "mapi",
-            backend_id = %backend_id,
-            cap,
-            "contact photo exceeds max_attachment_bytes; treated as absent"
-        );
-        return Ok(None);
-    }
-    Ok(Some(contact_photo_attachment(bytes, mime)))
 }
 
 /// Build one of the gateway-owned virtual folder rows (Calendar / Contacts)

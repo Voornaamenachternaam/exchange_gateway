@@ -569,7 +569,7 @@ impl SRestriction {
             Self::And(children) => children.iter().all(|c| c.matches(row)),
             Self::Or(children) => children.iter().any(|c| c.matches(row)),
             Self::Not(child) => !child.matches(row),
-            Self::Exist { tag } => row.iter().any(|c| c.tag.equivalent(tag) && c.present),
+            Self::Exist { tag } => row.iter().any(|c| c.present && c.tag.exist_compatible(tag)),
             Self::Property { relop, tag, value } => row
                 .iter()
                 .find(|c| c.tag.equivalent(tag))
@@ -636,6 +636,21 @@ impl PropertyTag {
         let a = self.property_id & 0x7FFF;
         let b = other.property_id & 0x7FFF;
         a == b
+    }
+
+    /// Whether `self` (a restriction tag) may test `other` (a row cell) for
+    /// EXISTENCE: same property id, and the types are compatible. A
+    /// `PtypUnspecified` restriction (what Outlook sends for `Exist`) matches
+    /// any type; two EXPLICIT tags must agree. This separates
+    /// `PR_ATTACH_DATA_BIN (0x3701 PtypBinary)` from
+    /// `PR_ATTACH_DATA_OBJ (0x3701 PtypObject)`, which share id 0x3701 and are
+    /// told apart only by type — a contact photo is binary and must not answer
+    /// an embedded-object existence query.
+    fn exist_compatible(self, other: &Self) -> bool {
+        self.property_id & 0x7FFF == other.property_id & 0x7FFF
+            && (self.property_type == crate::mapi::data::PropertyType::PTYP_UNSPECIFIED
+                || other.property_type == crate::mapi::data::PropertyType::PTYP_UNSPECIFIED
+                || self.property_type == other.property_type)
     }
 }
 
@@ -1053,6 +1068,32 @@ mod tests {
             !r.matches(&row3),
             "a typed-NULL cell means the property is absent"
         );
+    }
+
+    #[test]
+    fn matcher_exist_distinguishes_shared_id_by_type() {
+        // PR_ATTACH_DATA_BIN (0x3701 PtypBinary) present as a contact photo.
+        let row: Vec<CellForMatcher> =
+            vec![cell(0x3701, 0x0102, PropertyValue::Binary(vec![1, 2, 3]))];
+        // An embedded-object existence query (0x3701 PtypObject) shares id
+        // 0x3701 but must NOT match the binary photo.
+        let obj = SRestriction::Exist {
+            tag: tag(0x3701, 0x000D),
+        };
+        assert!(
+            !obj.matches(&row),
+            "PtypObject Exist must not match a PtypBinary cell"
+        );
+        // The matching explicit type and a type-less (PtypUnspecified) query
+        // both match.
+        let bin = SRestriction::Exist {
+            tag: tag(0x3701, 0x0102),
+        };
+        assert!(bin.matches(&row));
+        let any = SRestriction::Exist {
+            tag: tag(0x3701, 0x0000),
+        };
+        assert!(any.matches(&row), "PtypUnspecified Exist matches any type");
     }
 
     #[test]

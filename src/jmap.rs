@@ -3015,10 +3015,22 @@ impl JmapClient {
                         if let Some(limit) = data.get("limit").and_then(|v| v.as_u64()) {
                             effective_limit = (limit as usize).max(1);
                         }
-                        query_state = data
-                            .get("queryState")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
+                        // RFC 8620 §5.5: a page without a `queryState` cannot
+                        // be pinned to a snapshot, so a short page could be the
+                        // tail of a result set that shifted under the cursor (a
+                        // deletion moving the exact match behind `position`).
+                        // Reject it rather than concluding absence — a false
+                        // absence lets the caller resend a delivered message.
+                        query_state = Some(
+                            data.get("queryState")
+                                .and_then(|v| v.as_str())
+                                .ok_or_else(|| {
+                                    anyhow!(
+                                        "Email/query (Message-ID) page returned no queryState: {data}"
+                                    )
+                                })?
+                                .to_string(),
+                        );
                     }
                     "Email/get" => {
                         let Some(list) = data.get("list").and_then(|v| v.as_array()) else {
@@ -3113,15 +3125,17 @@ impl JmapClient {
                 // query is discarded rather than re-checked against a later one.
                 exact_candidates.clear();
             }
-            match (&first_query_state, &query_state) {
-                (None, state) => first_query_state = state.clone(),
-                (Some(first), Some(state)) if first != state => {
-                    return Err(anyhow!(
-                        "Sent-copy Message-ID scan: the result set changed between pages \
-                         (queryState {first} -> {state}); the earlier attempt cannot be ruled out"
-                    ));
+            match &first_query_state {
+                None => first_query_state = query_state.clone(),
+                Some(first) => {
+                    if query_state.as_deref() != Some(first.as_str()) {
+                        let state = query_state.as_deref().unwrap_or("");
+                        return Err(anyhow!(
+                            "Sent-copy Message-ID scan: the result set changed between pages \
+                             (queryState {first} -> {state}); the earlier attempt cannot be ruled out"
+                        ));
+                    }
                 }
-                _ => {}
             }
             // A page shorter than the effective limit is the last page.
             if ids.len() < effective_limit {
@@ -8845,11 +8859,12 @@ impl JmapClient {
     /// List all contact cards for the user via ContactCard/get (RFC 9610 §4).
     ///
     /// No `sinceState` is sent, so the server answers the WHOLE address book
-    /// and the returned token is the `state` of that full read. It is NOT a
-    /// delta cursor: the gateway derives contact changes by full diff, and a
-    /// later `sinceState` with a token obtained from an unfiltered GET would
-    /// describe a different result set. Callers use it only to tell whether
-    /// anything changed.
+    /// and the returned token is the account-wide ContactCard `state`. Per
+    /// RFC 8620 §5.5 that state IS a valid `sinceState` for a later
+    /// `ContactCard/changes` — reading every card does not make it a different
+    /// kind of token. The gateway nonetheless derives contact changes by FULL
+    /// DIFF and does not consume the token for deltas; callers use it only to
+    /// tell whether anything changed.
     ///
     /// Returns the cards plus the server state token for change detection.
     pub async fn list_contact_cards(
@@ -13353,7 +13368,7 @@ mod tests {
         let cases = [
             (
                 json!({ "methodResponses": [
-                    ["Email/query", { "ids": ["e1"] }, "q0"],
+                    ["Email/query", { "queryState": "s1", "ids": ["e1"] }, "q0"],
                     ["Email/get", { "list": [ { "id": "e1", "messageId": ["<abc@example.com>"] } ] }, "g0"]
                 ]}),
                 SentCopyMatch::Exact("e1".into()),
@@ -13361,7 +13376,7 @@ mod tests {
             (
                 // Filter hit, but a DIFFERENT message id (case differs).
                 json!({ "methodResponses": [
-                    ["Email/query", { "ids": ["e2"] }, "q0"],
+                    ["Email/query", { "queryState": "s1", "ids": ["e2"] }, "q0"],
                     ["Email/get", { "list": [ { "id": "e2", "messageId": ["<ABC@example.com>"] } ] }, "g0"]
                 ]}),
                 SentCopyMatch::None,
@@ -13369,7 +13384,7 @@ mod tests {
             (
                 // A bare (bracket-less) id still matches exactly.
                 json!({ "methodResponses": [
-                    ["Email/query", { "ids": ["e4"] }, "q0"],
+                    ["Email/query", { "queryState": "s1", "ids": ["e4"] }, "q0"],
                     ["Email/get", { "list": [ { "id": "e4", "messageId": "abc@example.com" } ] }, "g0"]
                 ]}),
                 SentCopyMatch::Exact("e4".into()),
@@ -13378,7 +13393,7 @@ mod tests {
                 // The server exposes no messageId: cannot confirm, so keep the
                 // duplicate-avoiding answer.
                 json!({ "methodResponses": [
-                    ["Email/query", { "ids": ["e3"] }, "q0"],
+                    ["Email/query", { "queryState": "s1", "ids": ["e3"] }, "q0"],
                     ["Email/get", { "list": [ { "id": "e3" } ] }, "g0"]
                 ]}),
                 SentCopyMatch::Unconfirmed,
@@ -13388,14 +13403,14 @@ mod tests {
                 // candidate cannot be ruled out, so the answer stays
                 // conservative.
                 json!({ "methodResponses": [
-                    ["Email/query", { "ids": ["e5"] }, "q0"],
+                    ["Email/query", { "queryState": "s1", "ids": ["e5"] }, "q0"],
                     ["Email/get", { "list": [ { "id": "e5", "messageId": [] } ] }, "g0"]
                 ]}),
                 SentCopyMatch::Unconfirmed,
             ),
             (
                 json!({ "methodResponses": [
-                    ["Email/query", { "ids": [] }, "q0"],
+                    ["Email/query", { "queryState": "s1", "ids": [] }, "q0"],
                     ["Email/get", { "list": [] }, "g0"]
                 ]}),
                 SentCopyMatch::None,
@@ -13433,11 +13448,11 @@ mod tests {
             .map(|i| json!({ "id": format!("f{i}"), "messageId": "<abc@example.com>.extra" }))
             .collect();
         let first_page = json!({ "methodResponses": [
-            ["Email/query", { "ids": filler_ids }, "q0"],
+            ["Email/query", { "queryState": "s1", "ids": filler_ids }, "q0"],
             ["Email/get", { "list": filler_list }, "g0"]
         ]});
         let second_page = json!({ "methodResponses": [
-            ["Email/query", { "ids": ["m2"] }, "q0"],
+            ["Email/query", { "queryState": "s1", "ids": ["m2"] }, "q0"],
             ["Email/get", { "list": [ { "id": "m2", "messageId": "abc@example.com" } ] }, "g0"]
         ]});
         let (base, recorded) = spawn_recording_stub(vec![first_page, second_page]).await;
@@ -13468,7 +13483,7 @@ mod tests {
             .map(|i| json!({ "id": format!("f{i}"), "messageId": format!("<other{i}@example.com>") }))
             .collect();
         let full_page = json!({ "methodResponses": [
-            ["Email/query", { "ids": ids }, "q0"],
+            ["Email/query", { "queryState": "s1", "ids": ids }, "q0"],
             ["Email/get", { "list": list }, "g0"]
         ]});
         // The stub repeats its last response, so every page is full.
@@ -13515,6 +13530,27 @@ mod tests {
         assert!(format!("{err}").contains("queryState"), "{err}");
     }
 
+    /// RFC 8620 §5.5 makes `queryState` a REQUIRED `Email/query` response
+    /// argument. A page without it cannot be pinned to a snapshot, so a short
+    /// page could be the tail of a set that shifted under the cursor. The scan
+    /// must reject such a page rather than conclude absence (which would let a
+    /// delivered message be resent).
+    #[tokio::test]
+    async fn sent_copy_by_message_id_rejects_a_page_without_query_state() {
+        let pw = SecretString::from("pw");
+        let response = json!({ "methodResponses": [
+            ["Email/query", { "ids": [] }, "q0"],
+            ["Email/get", { "list": [] }, "g0"]
+        ]});
+        let (base, _recorded) = spawn_recording_stub(vec![response]).await;
+        let client = JmapClient::new(&base).unwrap();
+        let err = client
+            .sent_copy_by_message_id("acct", "sent", "<abc@example.com>", "u", &pw)
+            .await
+            .expect_err("a page without queryState must not be reported as absent");
+        assert!(format!("{err}").contains("queryState"), "{err}");
+    }
+
     /// A candidate whose `messageId` the server never exposed is still
     /// UNEXPLAINED when the page cap is reached: the answer must be the
     /// duplicate-avoiding `Unconfirmed`, not `Capped` ("no evidence of a copy").
@@ -13529,7 +13565,7 @@ mod tests {
         // One candidate exposes no Message-ID at all.
         list[0] = json!({ "id": "f0" });
         let full_page = json!({ "methodResponses": [
-            ["Email/query", { "ids": ids }, "q0"],
+            ["Email/query", { "queryState": "s1", "ids": ids }, "q0"],
             ["Email/get", { "list": list }, "g0"]
         ]});
         let (base, _recorded) = spawn_recording_stub(vec![full_page]).await;
@@ -13553,11 +13589,11 @@ mod tests {
             .map(|i| json!({ "id": format!("f{i}"), "messageId": format!("<other{i}@example.com>") }))
             .collect();
         let first = json!({ "methodResponses": [
-            ["Email/query", { "ids": clamped, "limit": 10 }, "q0"],
+            ["Email/query", { "queryState": "s1", "ids": clamped, "limit": 10 }, "q0"],
             ["Email/get", { "list": clamped_list }, "g0"]
         ]});
         let second = json!({ "methodResponses": [
-            ["Email/query", { "ids": ["m9"] }, "q0"],
+            ["Email/query", { "queryState": "s1", "ids": ["m9"] }, "q0"],
             ["Email/get", { "list": [ { "id": "m9", "messageId": "<abc@example.com>" } ] }, "g0"]
         ]});
         let (base, recorded) = spawn_recording_stub(vec![first, second]).await;
@@ -13579,7 +13615,7 @@ mod tests {
     async fn sent_copy_by_message_id_fails_when_a_queried_id_is_unaccounted() {
         let pw = SecretString::from("pw");
         let response = json!({ "methodResponses": [
-            ["Email/query", { "ids": ["e1", "e2"] }, "q0"],
+            ["Email/query", { "queryState": "s1", "ids": ["e1", "e2"] }, "q0"],
             ["Email/get", { "list": [ { "id": "e1", "messageId": "<other@example.com>" } ] }, "g0"]
         ]});
         let (base, _recorded) = spawn_recording_stub(vec![response]).await;
@@ -13597,7 +13633,7 @@ mod tests {
     async fn sent_copy_by_message_id_fails_without_a_get_response() {
         let pw = SecretString::from("pw");
         let response = json!({ "methodResponses": [
-            ["Email/query", { "ids": ["e1"] }, "q0"]
+            ["Email/query", { "queryState": "s1", "ids": ["e1"] }, "q0"]
         ]});
         let (base, _recorded) = spawn_recording_stub(vec![response]).await;
         let client = JmapClient::new(&base).unwrap();
@@ -13647,7 +13683,7 @@ mod tests {
                 })
                 .collect();
             axum::Json(json!({ "methodResponses": [
-                ["Email/query", { "ids": ids, "limit": limit }, "q0"],
+                ["Email/query", { "queryState": "s1", "ids": ids, "limit": limit }, "q0"],
                 ["Email/get", { "list": list }, "g0"]
             ]}))
         }

@@ -103,7 +103,11 @@ restore_oof_on_exit() {
       -H 'Content-Type: application/xml; charset=utf-8' \
       --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Settings xmlns=\"Settings:\"><Oof><Set>${restore_payload}</Set></Oof></Settings>" \
       "${base}/Microsoft-Server-ActiveSync?Cmd=Settings&User=${GATEWAY_USER}&DeviceId=smoke-device&DeviceType=Outlook" 2>/dev/null)" || body=""
-    if printf '%s' "${body}" | grep -q "${EAS_STATUS_OK}"; then
+    # A rejected OOF Set can answer HTTP 200 with an outer <Status>1</Status>
+    # but <Oof><Status>6</Status>: the bare outer status is not enough, or the
+    # snapshot would be dropped while the mailbox keeps the smoke reply. Require
+    # the Oof section itself to report 1.
+    if printf '%s' "${body}" | python3 -c 'import re,sys; sys.exit(0 if re.search(r"<Oof>\s*<Status>1</Status>", sys.stdin.read()) else 1)'; then
       oof_restore_pending=0
       mark_restored "${RESTORE_MARKER_OOF}"
       return 0
@@ -570,7 +574,7 @@ on_exit() {
     || [ "${sieve_restore_pending}" = "1" ]; then
     echo "FAIL: the run did not complete cleanly (status ${status}); snapshots kept in ${TMP_DIR}" >&2
     echo "      Retry ONLY the restores still pending with the same GATEWAY_*/STALWART_* settings:" >&2
-    echo "        SMOKE_RESTORE_DIR=${TMP_DIR} $(basename "$0")" >&2
+    echo "        SMOKE_RESTORE_DIR=$(printf '%q' "${TMP_DIR}") bash $(printf '%q' "$0")" >&2
     echo "      (a fresh run would snapshot the mailbox again, not replay these)" >&2
   else
     if [ "${status}" -ne 0 ]; then
@@ -1171,11 +1175,21 @@ log "Checking EAS ItemOperations Fetch"
 # failure.
 fetch_id="$(python3 - "${TMP_DIR}/sync-prime.xml" "${TMP_DIR}/sync-delta.xml" <<'PY'
 import re, sys
+# A ServerId delivered by prime may be DELETED by the delta before this probe
+# runs; the gateway then (correctly) answers Fetch Status 6. Pick an Add/Change
+# that no Delete supersedes, so the probe exercises a live item.
+alive = []
+deleted = set()
 for path in sys.argv[1:]:
     data = open(path).read()
-    m = re.search(r"<ServerId>([^<]+)</ServerId>", data)
-    if m:
-        print(m.group(1))
+    for kind, sid in re.findall(r"<(Add|Change|Delete)>\s*<ServerId>([^<]+)</ServerId>", data):
+        if kind == "Delete":
+            deleted.add(sid)
+        else:
+            alive.append(sid)
+for sid in alive:
+    if sid not in deleted:
+        print(sid)
         break
 PY
 )"
@@ -1366,15 +1380,25 @@ else
   wait_pid=$!
   mapi_wait_pid="${wait_pid}"
   sleep 3
+  # Read the CAPTURE before checking liveness: with a short poll budget curl can
+  # still be alive at this instant yet already hold the fully buffered response,
+  # which carries the leading PROCESSING chunk AND the final DONE. Require a
+  # PROCESSING chunk and reject a capture that already reached DONE, THEN assert
+  # the request is still pending.
+  if ! grep -q 'PROCESSING' "${TMP_DIR}/mapi-wait.txt"; then
+    echo "FAIL: NotificationWait did not stream a PROCESSING chunk while pending" >&2
+    cat "${TMP_DIR}/mapi-wait.txt" >&2
+    exit 1
+  fi
+  if grep -q 'DONE' "${TMP_DIR}/mapi-wait.txt"; then
+    echo "FAIL: NotificationWait already completed before the 15 s observation window (capture held the final DONE marker)" >&2
+    cat "${TMP_DIR}/mapi-wait.txt" >&2
+    exit 1
+  fi
   if ! kill -0 "${wait_pid}" 2>/dev/null; then
     echo "FAIL: NotificationWait returned before the 15 s cutoff (no long-poll)" >&2
     cat "${TMP_DIR}/mapi-wait.txt" >&2
     cat "${TMP_DIR}/mapi-wait.err" >&2
-    exit 1
-  fi
-  if ! grep -q 'PROCESSING' "${TMP_DIR}/mapi-wait.txt"; then
-    echo "FAIL: NotificationWait did not stream a PROCESSING chunk while pending" >&2
-    cat "${TMP_DIR}/mapi-wait.txt" >&2
     exit 1
   fi
   if grep -qi '^HTTP/[0-9.]* 524' "${TMP_DIR}/mapi-wait.headers"; then

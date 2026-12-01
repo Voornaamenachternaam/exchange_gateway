@@ -166,7 +166,12 @@ accepted deviation from the JMAP-first design, not a defect.
 
 Reads and writes behave differently during such an outage, by design:
 
-- **Reads** serve the last mirrored state, so the client keeps working.
+- **Reads** serve the last mirrored state, so the client keeps working — BUT
+  only once the request is AUTHENTICATED. If Stalwart is down and the positive
+  authentication caches have expired, the EAS authentication gate answers HTTP
+  503 before Sync can read the mirror, so the client cannot use the fallback
+  until JMAP (or a cached credential) answers. Mirror reads therefore require
+  successful authentication, e.g. while JMAP remains available.
 - **Writes to an already-synced Task or Note** (one that has a CalDAV href) are
   REJECTED with Sync Status 6. The edit is not kept locally and is not
   acknowledged as accepted; the client must retry after the backend returns.

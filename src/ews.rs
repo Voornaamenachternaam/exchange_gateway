@@ -3175,14 +3175,17 @@ async fn fetch_contact_vcard(
     state: &Arc<AppState>,
     auth: &AuthContext,
     row: &crate::storage::ContactRow,
+    want_photo: bool,
 ) -> Option<String> {
     if row.carddav_href.starts_with("jmap://") {
         return match state.jmap_client.as_ref() {
-            Some(jmap) => match crate::contacts::get_contact_vcard_jmap(
+            Some(jmap) => match crate::contacts::get_contact_vcard_jmap_opt(
                 jmap,
                 &auth.username,
                 auth.password.expose_secret(),
                 &row.carddav_href,
+                want_photo,
+                state.cfg.max_attachment_bytes(),
             )
             .await
             {
@@ -3392,7 +3395,13 @@ async fn contact_get_item_xml(
         }
     };
 
-    let vcard_str = fetch_contact_vcard(state, auth, &row).await;
+    // Only pay for the photo blob when the shape actually renders it: a plain
+    // IdOnly request stays metadata-only. Without this, the live single-card
+    // read returns a photo-LESS vCard and GetItem omits both HasPicture and an
+    // explicitly requested Photo (the cached row vCard is not consulted once
+    // the live read succeeds).
+    let needs_photo = shape != ItemShape::IdOnly || photo_requested || has_picture_requested;
+    let vcard_str = fetch_contact_vcard(state, auth, &row, needs_photo).await;
     let vcard = vcard_str
         .as_ref()
         .and_then(|s| parse_vcard_from_data(s).ok())
@@ -12436,6 +12445,12 @@ async fn handle_set_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: 
     let Some(mime) = crate::contacts::detect_image_mime(&bytes) else {
         return user_photo_error_response("SetUserPhoto", "ErrorInvalidRequest");
     };
+    // A signature alone is not an image: reject a payload that carries the
+    // magic bytes but cannot be a complete raster (truncated / signature-only),
+    // so it is never stored and reported back as a renderable photo.
+    if !crate::contacts::validate_image_structure(&bytes) {
+        return user_photo_error_response("SetUserPhoto", "ErrorInvalidRequest");
+    }
     if let Err(e) = state.storage.set_user_photo(&owner, &bytes, mime).await {
         tracing::warn!(target: "ews", owner = %owner, error = %e, "SetUserPhoto storage write failed");
         return user_photo_error_response("SetUserPhoto", "ErrorInternalServerError");

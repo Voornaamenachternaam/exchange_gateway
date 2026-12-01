@@ -375,8 +375,13 @@ impl CarddavClient {
             // "no photo". This is checked BEFORE excluding the empty/collection
             // href: RFC 6352 §8.6.2 permits a truncated multistatus with a
             // collection-level 507, and that href ends in '/'.
+            // RFC 4918 §13.1.2 distinguishes the RESOURCE status (a direct
+            // `<status>` child of `<response>`) from a PROPSTAT status (nested
+            // inside `<propstat>`). Only a response-level 404/410 means the
+            // contact is absent; a propstat 404 just says the requested
+            // property (here `getetag`) is missing while the contact is live.
             let mut gone = false;
-            for st in resp_elem.descendants().filter(|n| n.has_tag_name("status")) {
+            for st in resp_elem.children().filter(|n| n.has_tag_name("status")) {
                 let Some(code) = st.text().and_then(dav_status_code) else {
                     continue;
                 };
@@ -385,10 +390,29 @@ impl CarddavClient {
                 }
                 if code == 404 || code == 410 {
                     gone = true;
+                } else {
+                    member_failed = true;
+                }
+                break;
+            }
+            // A non-2xx PROPSTAT status is a per-PROPERTY failure, not resource
+            // absence. A 404 (property missing) keeps the href; anything else
+            // (e.g. a 507 collection truncation, RFC 6352 §8.6.2) makes the
+            // listing unusable.
+            for ps in resp_elem.children().filter(|n| n.has_tag_name("propstat")) {
+                for st in ps.children().filter(|n| n.has_tag_name("status")) {
+                    let Some(code) = st.text().and_then(dav_status_code) else {
+                        continue;
+                    };
+                    if (200..300).contains(&code) || code == 404 {
+                        continue;
+                    }
+                    member_failed = true;
                     break;
                 }
-                member_failed = true;
-                break;
+                if member_failed {
+                    break;
+                }
             }
             // The collection itself is not a member (trailing slash).
             if href.is_empty() || href.ends_with('/') || gone {
@@ -711,9 +735,17 @@ mod tests {
     /// the server reports GONE is legitimately dropped.
     #[tokio::test]
     async fn list_contact_hrefs_fails_closed_on_member_errors() {
+        // A member whose PROPSTAT carries the status (a property outcome).
         let member = |href: &str, status: &str| {
             format!(
                 "<D:response><D:href>{href}</D:href><D:propstat><D:prop><D:getetag>\"1\"</D:getetag></D:prop><D:status>HTTP/1.1 {status}</D:status></D:propstat></D:response>"
+            )
+        };
+        // A member whose RESOURCE status is a direct child of <response>
+        // (RFC 4918 §13.1.2 — the resource itself is gone).
+        let resource = |href: &str, status: &str| {
+            format!(
+                "<D:response><D:href>{href}</D:href><D:status>HTTP/1.1 {status}</D:status></D:response>"
             )
         };
         let listing = |members: &[String]| {
@@ -728,13 +760,16 @@ mod tests {
             client: Client::new(),
         };
 
-        // Healthy listing (with a GONE member) → the surviving hrefs.
+        // Healthy listing with: a live member, a RESOURCE-level GONE member
+        // (dropped), and a member whose getetag PROPSTAT is 404 (a missing
+        // property, NOT a gone contact — its href must survive).
         wiremock::Mock::given(wiremock::matchers::method("REPORT"))
             .and(wiremock::matchers::body_string_contains("<C:filter/>"))
             .respond_with(
                 wiremock::ResponseTemplate::new(207).set_body_string(listing(&[
                     member("/dav/card/u/a.vcf", "200 OK"),
-                    member("/dav/card/u/gone.vcf", "404 Not Found"),
+                    resource("/dav/card/u/gone.vcf", "404 Not Found"),
+                    member("/dav/card/u/no-etag.vcf", "404 Not Found"),
                 ])),
             )
             .mount(&server)
@@ -744,7 +779,11 @@ mod tests {
                 .list_contact_hrefs("u@example.com", "p")
                 .await
                 .unwrap(),
-            Some(vec!["/dav/card/u/a.vcf".to_string()])
+            Some(vec![
+                "/dav/card/u/a.vcf".to_string(),
+                "/dav/card/u/no-etag.vcf".to_string(),
+            ]),
+            "a propstat 404 is a missing property, not resource absence"
         );
 
         // A member the server could not answer makes the listing unusable.
@@ -837,7 +876,10 @@ mod tests {
             "http://user:pass@evil.example/dav/card/u/a.vcf",
         ] {
             assert!(
-                client.get_contact("u@example.com", "p", href).await.is_err(),
+                client
+                    .get_contact("u@example.com", "p", href)
+                    .await
+                    .is_err(),
                 "off-origin href {href} must be rejected"
             );
         }
