@@ -1746,6 +1746,7 @@ async fn execute_one_rop(
                                     v,
                                     &cs,
                                     mailbox_id.as_str(),
+                                    r.row_id,
                                 );
                             }
                         }
@@ -8290,6 +8291,7 @@ async fn materialize_handle_properties(
                         v,
                         tags,
                         store::CONTACTS_BACKEND_ID,
+                        target,
                     ))
                 } else {
                     None
@@ -8695,6 +8697,21 @@ async fn try_fetch_contact_rows(
         }
     }
 
+    carddav_contact_rows(cfg, carddav, username, password, jmap_error).await
+}
+
+/// The CardDAV half of the contact listing.
+///
+/// Also used directly by the photo lookup: a row the Contacts table published
+/// from CardDAV must not be answered by a (now healthy) JMAP listing that
+/// cannot contain it, so the full fallback retries CardDAV on its own.
+async fn carddav_contact_rows(
+    cfg: &Config,
+    carddav: Option<&crate::carddav::CarddavClient>,
+    username: &str,
+    password: &secrecy::SecretString,
+    jmap_error: Option<anyhow::Error>,
+) -> anyhow::Result<Vec<crate::mapi::session::TableRow>> {
     // The shared client is built once at startup. The `None` arms keep the old
     // per-call contract for a caller that has no shared client (a hand-built
     // `RopContext` in a fixture): an explicitly configured `carddav_base` wins,
@@ -9057,9 +9074,26 @@ async fn contact_photo_by_backend_id(
             Err(e) => return Err(e),
         }
     }
-    let Some(vcard) =
-        contact_vcard_by_backend_id(cfg, jmap, carddav, username, password, backend_id).await?
-    else {
+    let mut vcard =
+        contact_vcard_by_backend_id(cfg, jmap, carddav, username, password, backend_id).await?;
+    if vcard.is_none() {
+        // The full listing is JMAP-first, so a row the table published from
+        // CardDAV is invisible to it whenever JMAP answers (a healthy JMAP
+        // address book need not contain that card). Retry the CardDAV listing
+        // on its own before reporting the photo absent.
+        let target = u64::from_str_radix(backend_id, 16)
+            .unwrap_or_else(|_| store::folder_id_from_backend(backend_id));
+        vcard = carddav_contact_rows(cfg, carddav, username, password, None)
+            .await?
+            .into_iter()
+            .find_map(|r| {
+                (r.row_id == target)
+                    .then_some(r.source)
+                    .flatten()
+                    .and_then(|s| s.downcast_ref::<String>().cloned())
+            });
+    }
+    let Some(vcard) = vcard else {
         return Ok(None);
     };
     let Ok(parsed) = crate::vcard::parse_vcard_from_data(&vcard) else {
@@ -9435,7 +9469,7 @@ fn matcher_cells(
             } else if let Some(pm) = src.downcast_ref::<PermissionRowSource>() {
                 permission_row_cells(pm, column_set)
             } else if let Some(v) = src.downcast_ref::<String>() {
-                crate::mapi::converters::contact_to_cells(v, column_set, mailbox_id)
+                crate::mapi::converters::contact_to_cells(v, column_set, mailbox_id, row.row_id)
             } else {
                 Vec::new()
             }
@@ -15361,12 +15395,18 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let requests = std::sync::Arc::new(AtomicUsize::new(0));
         let counter = requests.clone();
+        // Every REPORT body the lookup sends, so a return to downloading
+        // unrelated cards (`address-data`) is detected instead of passing on a
+        // stub that answers every REPORT the same way.
+        let reports = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let report_log = reports.clone();
         tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     return;
                 };
                 let counter = counter.clone();
+                let report_log = report_log.clone();
                 tokio::spawn(async move {
                     let mut buf: Vec<u8> = Vec::new();
                     let mut chunk = [0u8; 4096];
@@ -15381,6 +15421,10 @@ mod tests {
                             let total = end + 4 + content_length(&head);
                             if buf.len() < total {
                                 break;
+                            }
+                            let body = String::from_utf8_lossy(&buf[end + 4..total]).to_string();
+                            if head.starts_with("REPORT") {
+                                report_log.lock().unwrap().push(body);
                             }
                             buf.drain(..total);
                             counter.fetch_add(1, Ordering::SeqCst);
@@ -15419,28 +15463,78 @@ mod tests {
             ..Config::default()
         };
         let pw = secrecy::SecretString::from("pw");
-        let row_id = store::message_id_from_jmap("/dav/card/u/a.vcf");
-        let found = contact_photo_by_backend_id(
+        // Take the identity from the REAL row pipeline: whatever the Contacts
+        // table publishes as `row_id` is what the client's PR_MID / EntryID
+        // carries, so that is what must resolve here.
+        let rows = try_fetch_contact_rows(
             &cfg,
             None,
             Some(&shared),
             "u",
             &pw,
-            &format!("{row_id:x}"),
+            store::CONTACTS_BACKEND_ID,
         )
         .await
-        .expect("photo lookup")
-        .expect("the contact photo is found");
+        .expect("contact rows");
+        let row = rows
+            .iter()
+            .find(|r| {
+                r.source
+                    .as_ref()
+                    .and_then(|s| s.downcast_ref::<String>())
+                    .is_some_and(|v| v.contains("UID:c1"))
+            })
+            .expect("the contact row");
+        let row_id = row.row_id;
+        // The wire MID the client reads from that row, fed straight back in.
+        let vcard_source = row
+            .source
+            .as_ref()
+            .unwrap()
+            .downcast_ref::<String>()
+            .unwrap();
+        let cells = crate::mapi::converters::contact_to_cells(
+            vcard_source,
+            &[crate::mapi::data::PropertyTag::new(
+                crate::mapi::data::PropertyType::PTYP_INTEGER64,
+                store::PR_MID,
+            )],
+            store::CONTACTS_BACKEND_ID,
+            row_id,
+        );
+        let crate::mapi::data::PropertyValue::Integer64(mid) = cells[0] else {
+            panic!("PR_MID must be an Integer64");
+        };
+        assert_eq!(
+            mid as u64, row_id,
+            "the wire MID must be the published row id, not a hash of the vCard UID"
+        );
+        let found =
+            contact_photo_by_backend_id(&cfg, None, Some(&shared), "u", &pw, &format!("{mid:x}"))
+                .await
+                .expect("photo lookup")
+                .expect("the contact photo is found");
         assert!(found.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(
             found.bytes.len() > 8,
             "the whole image is served, not only its signature"
         );
         assert_eq!(found.name, "ContactPicture.png");
+        let seen = reports.lock().unwrap().clone();
+        assert!(!seen.is_empty(), "the lookup must issue a REPORT");
+        // The photo lookup must end on an href-only query: the row listing
+        // that preceded it legitimately downloads address data, but re-listing
+        // every card to find ONE photo would be the regression this guards.
+        assert!(
+            !seen.last().expect("a REPORT").contains("address-data"),
+            "the targeted lookup must ask for hrefs only, never address-data: {:?}",
+            seen
+        );
         assert_eq!(
             requests.load(Ordering::SeqCst),
-            2,
-            "one href-only REPORT plus one GET of the match; a full address-book \
+            4,
+            "the row listing (one href-only REPORT + one GET) plus the photo \
+             lookup (one href-only REPORT + one GET); a full address-book \
              listing would transfer every vCard for each photo read"
         );
 
@@ -15456,6 +15550,195 @@ mod tests {
         .await
         .expect("photo lookup");
         assert!(missing.is_none(), "an absent contact has no photo");
+    }
+
+    /// A row the Contacts table published from CardDAV must still resolve its
+    /// photo when JMAP answers the full listing: the JMAP address book need not
+    /// contain that card, so a JMAP-first fallback would report "no photo" for
+    /// a contact whose vCard CardDAV can read.
+    #[tokio::test]
+    async fn contact_photo_falls_back_to_the_source_backend_when_jmap_answers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+            haystack.windows(needle.len()).position(|w| w == needle)
+        }
+        fn content_length(head: &str) -> usize {
+            head.lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0)
+        }
+
+        // CardDAV: REPORT unsupported (the targeted href listing is unusable),
+        // PROPFIND lists the member and a GET serves its vCard.
+        let propfind = concat!(
+            r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">"#,
+            r#"<D:response><D:href>/dav/card/u/a.vcf</D:href><D:propstat>"#,
+            r#"<D:prop><D:getetag>"1"</D:getetag></D:prop>"#,
+            r#"<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"#,
+            r#"</D:multistatus>"#
+        );
+        let vcard = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c1\r\nFN:Jane Doe\r\nPHOTO;ENCODING=b;TYPE=PNG:iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==\r\nEND:VCARD\r\n";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let n = match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&chunk[..n]);
+                        while let Some(end) = find(&buf, b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                            let total = end + 4 + content_length(&head);
+                            if buf.len() < total {
+                                break;
+                            }
+                            buf.drain(..total);
+                            let resp = if head.starts_with("PROPFIND") {
+                                format!(
+                                    "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{}",
+                                    propfind.len(),
+                                    propfind
+                                )
+                            } else if head.contains("/dav/card/u/a.vcf") {
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/vcard\r\nContent-Length: {}\r\n\r\n{}",
+                                    vcard.len(),
+                                    vcard
+                                )
+                            } else {
+                                // Every REPORT (targeted getetag-only and the
+                                // multiget) is refused, so the targeted probe is
+                                // unusable and the full listing must carry it.
+                                "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n"
+                                    .to_string()
+                            };
+                            if sock.write_all(resp.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        // JMAP: healthy, advertises contacts, and lists ONE unrelated card.
+        let api_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits = api_hits.clone();
+        let jmap_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let jmap_addr = jmap_listener.local_addr().unwrap();
+        let base = format!("http://{jmap_addr}");
+        let base_for_session = base.clone();
+        let app = axum::Router::new()
+            .route(
+                "/session",
+                axum::routing::get(move || {
+                    let base = base_for_session.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "apiUrl": base,
+                            "downloadUrl": format!("{base}/download/{{accountId}}/{{blobId}}"),
+                            "uploadUrl": format!("{base}/upload/{{accountId}}"),
+                            "eventSourceUrl": format!("{base}/eventsource"),
+                            "state": "s",
+                            "username": "u",
+                            "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+                            "primaryAccounts": {"urn:ietf:params:jmap:contacts": "a"},
+                            "capabilities": {
+                                "urn:ietf:params:jmap:core": {"maxObjectsInGet": 100, "maxObjectsInSet": 100},
+                                "urn:ietf:params:jmap:contacts": {}
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/",
+                axum::routing::post(move |body: String| {
+                    let hits = hits.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let req: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                        let mut responses = Vec::new();
+                        for call in req
+                            .get("methodCalls")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default()
+                        {
+                            let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+                            let id = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
+                            let result = match name {
+                                "ContactCard/query" => serde_json::json!({
+                                    "accountId": "a", "ids": ["other"], "position": 0, "total": 1
+                                }),
+                                "ContactCard/get" => serde_json::json!({
+                                    "accountId": "a", "state": "s",
+                                    "list": [{
+                                        "id": "other", "uid": "other-uid",
+                                        "name": {"@type": "Name", "full": "Other Person"}
+                                    }]
+                                }),
+                                _ => serde_json::json!({}),
+                            };
+                            responses.push(serde_json::json!([name, result, id]));
+                        }
+                        axum::Json(serde_json::json!({
+                            "methodResponses": responses,
+                            "sessionState": "s"
+                        }))
+                    }
+                }),
+            );
+        tokio::spawn(async move {
+            axum::serve(jmap_listener, app).await.unwrap();
+        });
+
+        let jmap = crate::jmap::JmapClient::new(&base).unwrap();
+        let shared = crate::carddav::CarddavClient::new(&Config {
+            carddav_base: format!("http://{addr}/dav/card"),
+            ..Config::default()
+        })
+        .unwrap();
+        let cfg = Config {
+            jmap_base: base,
+            prefer_jmap_contacts: true,
+            carddav_base: format!("http://{addr}/dav/card"),
+            ..Config::default()
+        };
+        let pw = secrecy::SecretString::from("pw");
+        let row_id = store::message_id_from_jmap("/dav/card/u/a.vcf");
+        let found = contact_photo_by_backend_id(
+            &cfg,
+            Some(&jmap),
+            Some(&shared),
+            "u",
+            &pw,
+            &format!("{row_id:x}"),
+        )
+        .await
+        .expect("photo lookup")
+        .expect("the CardDAV-only contact photo is found even though JMAP answered");
+        assert!(found.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(
+            api_hits.load(Ordering::SeqCst) > 0,
+            "the JMAP listing ran (and missed), which is what the fallback must survive"
+        );
     }
 
     #[tokio::test]

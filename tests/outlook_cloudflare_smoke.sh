@@ -378,8 +378,9 @@ restore_vacation_response_on_exit() {
   local pass="${STALWART_PASS:-${GATEWAY_PASS}}"
   local attempt
   for attempt in 1 2 3; do
-    if SMOKE_JMAP_USER="${user}" SMOKE_JMAP_PASS="${pass}" \
-      python3 - "${jmap_base}" "${vacation_snapshot_file}" <<'PY'
+    rc=0
+    SMOKE_JMAP_USER="${user}" SMOKE_JMAP_PASS="${pass}" \
+      python3 - "${jmap_base}" "${vacation_snapshot_file}" <<'PY' || rc=$?
 import base64, json, os, sys, urllib.request
 
 jmap_base, snapshot_file = sys.argv[1:3]
@@ -418,6 +419,27 @@ snapshot = json.load(open(snapshot_file))
 # user had unset must travel as an explicit null or the smoke value survives.
 for key in ("fromDate", "toDate", "subject", "textBody", "htmlBody"):
     snapshot.setdefault(key, None)
+
+# Do NOT overwrite an edit another client made while this run was in flight.
+# JMAP offers no conditional `VacationResponse/set` (no ifInState), so compare
+# the CURRENT state with what this run can have left behind: the probe ENABLES
+# OOF, so an OOF that is now DISABLED was turned off by someone else (or is
+# already in the snapshot's state when that was disabled too). Either way the
+# snapshot must not be replayed — re-enabling would clobber their change.
+current = None
+get_body = call(
+    session,
+    [["VacationResponse/get", {"accountId": account, "ids": ["singleton"]}, "g"]],
+)
+for name, args, call_id in get_body.get("methodResponses", []):
+    if name == "error":
+        raise SystemExit(f"VacationResponse/get rejected: {args}")
+    if name == "VacationResponse/get" and call_id == "g":
+        entries = args.get("list") or []
+        if entries:
+            current = entries[0]
+if current is not None and not current.get("isEnabled"):
+    raise SystemExit(42)
 body = call(session, [["VacationResponse/set", {"accountId": account, "update": {"singleton": snapshot}}, "s"]])
 answered = False
 for name, args, call_id in body.get("methodResponses", []):
@@ -436,7 +458,18 @@ for name, args, call_id in body.get("methodResponses", []):
 if not answered:
     raise SystemExit("VacationResponse/set returned no matching method response")
 PY
-    then
+    # 42: the OOF state changed while the run was in flight, so the snapshot
+    # must NOT be replayed over it — treat the (deliberate) skip as done.
+    if [[ "${rc}" == "42" ]]; then
+      log "Left the vacation response alone: another client changed the OOF state during the run"
+      vacation_restore_pending=0
+      if ! mark_restored "${RESTORE_MARKER_VACATION}"; then
+        echo "FAIL: the vacation restore was skipped but the completion marker ${RESTORE_MARKER_VACATION} could not be written; the snapshot is kept — reconcile the mailbox by hand before any replay" >&2
+        return 1
+      fi
+      return 0
+    fi
+    if [[ "${rc}" == "0" ]]; then
       vacation_restore_pending=0
       if ! mark_restored "${RESTORE_MARKER_VACATION}"; then
         echo "FAIL: the vacation response was restored but the completion marker ${RESTORE_MARKER_VACATION} could not be written; the snapshot is kept — reconcile the mailbox by hand before any replay" >&2
@@ -602,6 +635,7 @@ mapi_disconnect() {
 on_exit() {
   local status=$?
   mapi_disconnect
+  cleanup_smoke_draft
   restore_oof_on_exit || status=1
   restore_vacation_response_on_exit || status=1
   restore_active_sieve_script_on_exit || status=1
@@ -619,6 +653,41 @@ on_exit() {
     remove_smoke_dir
   fi
   exit "${status}"
+}
+
+# A draft this run created but may not have sent. `smoke_draft_id` is set the
+# moment CreateItem answers, so a failure before SendItem completes still names
+# the item to remove; `smoke_draft_rejected=1` means SendItem answered a
+# definite operation error (the item is still a draft and may be deleted). An
+# UNCERTAIN outcome (transport failure, 5xx, unparsable response) may have
+# committed the send, so the id is only REPORTED — deleting it could destroy
+# the Sent copy.
+smoke_draft_id=""
+smoke_draft_change_key=""
+smoke_draft_rejected=0
+
+cleanup_smoke_draft() {
+  [[ -n "${smoke_draft_id}" ]] || return 0
+  if [[ "${smoke_draft_rejected}" != "1" ]]; then
+    echo "WARNING: the smoke draft ${smoke_draft_id} may or may not have been sent; it is left in place — verify the mailbox by hand" >&2
+    return 0
+  fi
+  log "Deleting the unsent smoke draft ${smoke_draft_id}"
+  if request_xml \
+    "${base}/EWS/Exchange.asmx" \
+    "${TMP_DIR}/delete-draft.xml" \
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><m:DeleteItem xmlns:m=\"http://schemas.microsoft.com/exchange/services/2006/messages\" xmlns:t=\"http://schemas.microsoft.com/exchange/services/2006/types\" DeleteType=\"HardDelete\"><m:ItemIds><t:ItemId Id=\"${smoke_draft_id}\" ChangeKey=\"${smoke_draft_change_key}\"/></m:ItemIds></m:DeleteItem></s:Body></s:Envelope>"; then
+    if grep -q 'ResponseCode>ErrorItemNotFound' "${TMP_DIR}/delete-draft.xml"; then
+      log "The smoke draft was already gone (the send committed); nothing to delete"
+    elif grep -q 'ResponseCode>NoError' "${TMP_DIR}/delete-draft.xml"; then
+      log "Deleted the unsent smoke draft"
+    else
+      echo "WARNING: could not delete the unsent smoke draft ${smoke_draft_id}; remove it by hand" >&2
+    fi
+  else
+    echo "WARNING: could not delete the unsent smoke draft ${smoke_draft_id}; remove it by hand" >&2
+  fi
+  return 0
 }
 
 # The EXIT trap references `auth`/`base`, so it is installed only once both are
@@ -1402,6 +1471,12 @@ request_xml \
   "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><m:GetUserOofSettingsRequest xmlns:m=\"http://schemas.microsoft.com/exchange/services/2006/messages\" xmlns:t=\"http://schemas.microsoft.com/exchange/services/2006/types\"><t:Mailbox><t:Address>${GATEWAY_USER}</t:Address></t:Mailbox></m:GetUserOofSettingsRequest></s:Body></s:Envelope>"
 require_contains "${TMP_DIR}/getoof.xml" "OofState"
 
+# `GATEWAY_MAPI_ENABLED=0` is a supported EWS/EAS-only deployment: the
+# MAPI/HTTP endpoint answers 404 and none of the probes below apply. The
+# opt-out must be EXPLICIT — a 404 with MAPI expected is still a failure.
+if [[ "${GATEWAY_MAPI_ENABLED:-1}" == "0" ]]; then
+  log "SKIP: GATEWAY_MAPI_ENABLED=0 — the MAPI/HTTP probes need that endpoint"
+else
 log "Checking MAPI/HTTP answers 401 (not a transport error) when unauthenticated"
 status="$(curl -sS -o "${TMP_DIR}/mapi-401.txt" -w "${HTTP_CODE_FMT}" \
   -X POST \
@@ -1528,6 +1603,9 @@ log "Checking MAPI/HTTP NotificationWait streams (no Cloudflare 524 buffering)"
 # observation window below ends the poll on its own, which is NOT a missing
 # long-poll: require a budget longer than the window instead of misreporting it.
 notification_wait_budget="${GATEWAY_MAPI_NOTIFICATION_WAIT_SECS:-300}"
+# ZERO is not "no budget": the gateway reads 0 as "use the default" and still
+# long-polls for the server default, so normalise it before the minimum check.
+[[ "${notification_wait_budget}" == "0" ]] && notification_wait_budget=300
 if ! [[ "${notification_wait_budget}" =~ ^[0-9]+$ ]] || [ "${notification_wait_budget}" -lt 5 ]; then
   log "Skipping the NotificationWait streaming check: GATEWAY_MAPI_NOTIFICATION_WAIT_SECS=${notification_wait_budget} is shorter than the 5 s observation window"
 else
@@ -1579,6 +1657,7 @@ fi
 # Close the MAPI session explicitly (the EXIT trap repeats this on an early
 # failure, and the flag keeps it to a single Disconnect).
 mapi_disconnect
+fi
 
 if [[ "${RUN_MUTATION_PROBE:-0}" == "1" ]]; then
   log "Checking EAS Settings OOF set/get/disable"
@@ -1663,10 +1742,23 @@ PY
     "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><m:CreateItem xmlns:m=\"http://schemas.microsoft.com/exchange/services/2006/messages\" xmlns:t=\"http://schemas.microsoft.com/exchange/services/2006/types\" MessageDisposition=\"SaveOnly\"><m:SavedItemFolderId><t:DistinguishedFolderId Id=\"drafts\"/></m:SavedItemFolderId><m:Items><t:Message><t:Subject>gateway-smoke-mail</t:Subject><t:Body BodyType=\"Text\">gateway smoke</t:Body><t:ToRecipients><t:Mailbox><t:EmailAddress>${GATEWAY_USER}</t:EmailAddress></t:Mailbox></t:ToRecipients></t:Message></m:Items></m:CreateItem></s:Body></s:Envelope>"
   mapfile -t msg_bits < <(extract_item_id_and_change_key "${TMP_DIR}/create-message.xml")
   [ -n "${msg_bits[0]:-}" ] || { echo "FAIL: EWS CreateItem(Message) returned no ItemId" >&2; cat "${TMP_DIR}/create-message.xml" >&2; exit 1; }
-  request_xml \
-    "${base}/EWS/Exchange.asmx" \
-    "${TMP_DIR}/send-item.xml" \
-    "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><m:SendItem xmlns:m=\"http://schemas.microsoft.com/exchange/services/2006/messages\" xmlns:t=\"http://schemas.microsoft.com/exchange/services/2006/types\" SaveItemToFolder=\"true\"><m:ItemIds><t:ItemId Id=\"${msg_bits[0]}\" ChangeKey=\"${msg_bits[1]:-}\"/></m:ItemIds></m:SendItem></s:Body></s:Envelope>"
+  # Record the draft BEFORE sending: if the send never completes, the EXIT trap
+  # must know which item this run created.
+  smoke_draft_id="${msg_bits[0]}"
+  smoke_draft_change_key="${msg_bits[1]:-}"
+  send_status="$(curl -sS "${CURL_DEADLINE[@]}" "${auth[@]}" \
+    -H 'Content-Type: text/xml; charset=utf-8' \
+    -o "${TMP_DIR}/send-item.xml" -w "${HTTP_CODE_FMT}" \
+    --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><m:SendItem xmlns:m=\"http://schemas.microsoft.com/exchange/services/2006/messages\" xmlns:t=\"http://schemas.microsoft.com/exchange/services/2006/types\" SaveItemToFolder=\"true\"><m:ItemIds><t:ItemId Id=\"${smoke_draft_id}\" ChangeKey=\"${smoke_draft_change_key}\"/></m:ItemIds></m:SendItem></s:Body></s:Envelope>" \
+    "${base}/EWS/Exchange.asmx")" || send_status=""
+  if grep -q "NoError" "${TMP_DIR}/send-item.xml" 2>/dev/null; then
+    # Sent: the item is (or will be) the Sent copy. Never touch it.
+    smoke_draft_id=""
+    smoke_draft_change_key=""
+  elif [ "${send_status}" = "200" ] && grep -q 'ResponseClass="Error"' "${TMP_DIR}/send-item.xml"; then
+    # A definite operation error: the message is still an unsent draft.
+    smoke_draft_rejected=1
+  fi
   require_contains "${TMP_DIR}/send-item.xml" "NoError"
 fi
 

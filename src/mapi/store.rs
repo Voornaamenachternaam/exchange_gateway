@@ -1859,12 +1859,25 @@ pub fn ttype_matches_pub(want: PropertyType, actual: PropertyType) -> bool {
 /// message id(8 LE) + instance id(8 LE). The folder id comes from the parent
 /// folder backend id (the calendar/contact synthetic backend id); the message
 /// id is the FNV-1a of the item UID.
+///
+/// A contact row must NOT use this: its row id is the hash of the href the
+/// table published, so it uses [`message_entry_id_for_mid`] instead.
 pub fn message_entry_id_for(item_id: &str, mailbox_id: &str) -> Vec<u8> {
+    message_entry_id_for_mid(message_id_from_jmap(item_id), mailbox_id)
+}
+
+/// [`message_entry_id_for`] for a caller that already holds the row id.
+///
+/// A contact row's wire identity is its ROW id (the hash of the backend href
+/// the table published), not a hash of the vCard UID: the entry id and
+/// `PR_MID` a client reads back must resolve to that same row, or opening the
+/// contact by the id it was handed finds nothing and its photo reads as
+/// absent.
+pub fn message_entry_id_for_mid(mid: u64, mailbox_id: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(44);
     out.extend_from_slice(&0x01000000u32.to_le_bytes()); // flags: MAPI message
     out.extend_from_slice(&MDB_PROVIDER_UID);
     out.extend_from_slice(&folder_id_from_backend(mailbox_id).to_le_bytes());
-    let mid = message_id_from_jmap(item_id);
     out.extend_from_slice(&mid.to_le_bytes());
     out.extend_from_slice(&mid.to_le_bytes()); // instance == message id
     out

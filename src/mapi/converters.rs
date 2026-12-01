@@ -518,16 +518,27 @@ fn parse_until(rrule: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 /// structured addresses (ADR) are captured — the shared `vcard::Vcard` model
 /// flattens TEL params to an enum and loses ADR, which is insufficient for
 /// the MS-OXVCARD → MAPI contact cell mapping Outlook reads.
+///
+/// `row_id` is the identity the Contacts table published for this row (the
+/// hash of the backend href); `PR_MID` and `PR_ENTRYID` carry it so the ids a
+/// client reads back resolve to the same row when it re-opens the contact.
 pub fn contact_to_cells(
     vcard: &str,
     column_set: &[PropertyTag],
     mailbox_id: &str,
+    row_id: u64,
 ) -> Vec<PropertyValue> {
     let parsed = parse_vcard(vcard);
     let change_key = contact_change_key(&parsed.uid(), vcard);
     let mut out = Vec::with_capacity(column_set.len());
     for tag in column_set {
-        out.push(contact_cell_for(&parsed, tag, mailbox_id, &change_key));
+        out.push(contact_cell_for(
+            &parsed,
+            tag,
+            mailbox_id,
+            &change_key,
+            row_id,
+        ));
     }
     out
 }
@@ -568,6 +579,7 @@ fn contact_cell_for(
     tag: &PropertyTag,
     mailbox_id: &str,
     change_key: &[u8],
+    row_id: u64,
 ) -> PropertyValue {
     use PropertyType as T;
     let id = tag.property_id;
@@ -692,14 +704,17 @@ fn contact_cell_for(
         PR_HOME_URL => PropertyValue::String(or_null!(c.url().unwrap_or_default(), T::PTYP_STRING)),
         store::PR_ENTRYID => {
             if ttype_matches(want, T::PTYP_BINARY) {
-                PropertyValue::Binary(store::message_entry_id_for(&c.uid(), mailbox_id))
+                PropertyValue::Binary(store::message_entry_id_for_mid(row_id, mailbox_id))
             } else {
                 PropertyValue::Null
             }
         }
+        // The ROW id, not a hash of the vCard UID: a client that stores this
+        // MID and passes it back to OpenMessage must reach the same row (and
+        // through it the photo), which is keyed on the published row id.
         store::PR_MID => {
             if ttype_matches(want, T::PTYP_INTEGER64) {
-                PropertyValue::Integer64(store::message_id_from_jmap(&c.uid()) as i64)
+                PropertyValue::Integer64(row_id as i64)
             } else {
                 PropertyValue::Null
             }
@@ -1167,7 +1182,7 @@ mod tests {
             ttag(store::PR_ENTRYID, PropertyType::PTYP_BINARY),
             ttag(store::PR_MID, PropertyType::PTYP_INTEGER64),
         ];
-        let cells = contact_to_cells(vcard, &cs, store::CONTACTS_BACKEND_ID);
+        let cells = contact_to_cells(vcard, &cs, store::CONTACTS_BACKEND_ID, 7);
         assert!(matches!(&cells[0], PropertyValue::String(s) if s == "Doe, Jane"));
         assert!(matches!(&cells[1], PropertyValue::String(s) if s == "Jane Doe"));
         assert!(matches!(&cells[2], PropertyValue::String(s) if s == "Jane"));
@@ -1178,15 +1193,31 @@ mod tests {
         assert!(matches!(&cells[7], PropertyValue::String(s) if s == "Acme Corp"));
         assert!(matches!(&cells[8], PropertyValue::String(s) if s == "123 Home St"));
         assert!(matches!(&cells[9], PropertyValue::String(s) if s == "Springfield"));
-        assert!(matches!(cells[10], PropertyValue::Binary(_)));
-        assert!(matches!(cells[11], PropertyValue::Integer64(_)));
+        assert!(matches!(&cells[10], PropertyValue::Binary(_)));
+        // The wire MID IS the published row id, not a hash of the vCard UID:
+        // a client that stores it and re-opens the contact must land on the
+        // same row (and so on its photo).
+        assert!(
+            matches!(cells[11], PropertyValue::Integer64(7)),
+            "PR_MID must echo the row id the table published"
+        );
+        // The entry id embeds the SAME id (offset 4 flags + 16 provider uid +
+        // 8 folder id, then the message id little-endian).
+        let PropertyValue::Binary(entry) = &cells[10] else {
+            panic!("entry id");
+        };
+        assert_eq!(
+            u64::from_le_bytes(entry[28..36].try_into().expect("8 bytes")),
+            7,
+            "the entry id must carry the row id, or opening by EntryID misses the row"
+        );
     }
 
     #[test]
     fn contact_file_as_fallback_uses_fn_when_no_n() {
         let vcard = "BEGIN:VCARD\nVERSION:3.0\nFN:Only FN\nEMAIL:a@b.com\nEND:VCARD";
         let cs = vec![ttag(PR_FILE_AS, PropertyType::PTYP_STRING)];
-        let cells = contact_to_cells(vcard, &cs, store::CONTACTS_BACKEND_ID);
+        let cells = contact_to_cells(vcard, &cs, store::CONTACTS_BACKEND_ID, 7);
         assert!(matches!(&cells[0], PropertyValue::String(s) if s == "Only FN"));
     }
 
@@ -1194,7 +1225,7 @@ mod tests {
     fn contact_unknown_tag_is_null() {
         let vcard = "BEGIN:VCARD\nVERSION:3.0\nFN:Jane\nEND:VCARD";
         let cs = vec![ttag(0xFFFE, PropertyType::PTYP_STRING)];
-        let cells = contact_to_cells(vcard, &cs, store::CONTACTS_BACKEND_ID);
+        let cells = contact_to_cells(vcard, &cs, store::CONTACTS_BACKEND_ID, 7);
         assert!(matches!(cells[0], PropertyValue::Null));
     }
 
@@ -1212,20 +1243,20 @@ mod tests {
             ttag(store::PR_HAS_ATTACHMENTS, PropertyType::PTYP_BOOLEAN),
             ttag(store::PR_MESSAGE_FLAGS, PropertyType::PTYP_INTEGER32),
         ];
-        let cells = contact_to_cells(&with_photo, &cs, store::CONTACTS_BACKEND_ID);
+        let cells = contact_to_cells(&with_photo, &cs, store::CONTACTS_BACKEND_ID, 7);
         assert!(matches!(cells[0], PropertyValue::Boolean(true)));
         assert!(matches!(cells[1], PropertyValue::Integer32(0x10)));
 
         // An inline value that decodes but is NOT an image must not advertise
         // an attachment the client could never read.
         let junk = "BEGIN:VCARD\nVERSION:3.0\nFN:Jane\nPHOTO;ENCODING=b:AAAA\nEND:VCARD";
-        let cells = contact_to_cells(junk, &cs, store::CONTACTS_BACKEND_ID);
+        let cells = contact_to_cells(junk, &cs, store::CONTACTS_BACKEND_ID, 7);
         assert!(matches!(cells[0], PropertyValue::Boolean(false)));
         assert!(matches!(cells[1], PropertyValue::Integer32(0)));
 
         let remote =
             "BEGIN:VCARD\nVERSION:3.0\nFN:Jane\nPHOTO:https://example.com/p.png\nEND:VCARD";
-        let cells = contact_to_cells(remote, &cs, store::CONTACTS_BACKEND_ID);
+        let cells = contact_to_cells(remote, &cs, store::CONTACTS_BACKEND_ID, 7);
         assert!(matches!(cells[0], PropertyValue::Boolean(false)));
         assert!(matches!(cells[1], PropertyValue::Integer32(0)));
     }
@@ -1240,8 +1271,8 @@ mod tests {
             ttag(store::PR_CHANGE_KEY, PropertyType::PTYP_BINARY),
             ttag(store::PR_RECORD_KEY, PropertyType::PTYP_BINARY),
         ];
-        let c1 = contact_to_cells(v1, &cs, store::CONTACTS_BACKEND_ID);
-        let c2 = contact_to_cells(v2, &cs, store::CONTACTS_BACKEND_ID);
+        let c1 = contact_to_cells(v1, &cs, store::CONTACTS_BACKEND_ID, 7);
+        let c2 = contact_to_cells(v2, &cs, store::CONTACTS_BACKEND_ID, 7);
         let (PropertyValue::Binary(k1), PropertyValue::Binary(k2)) = (&c1[1], &c2[1]) else {
             panic!("expected binary record key");
         };
