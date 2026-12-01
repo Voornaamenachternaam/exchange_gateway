@@ -972,13 +972,19 @@ fn parse_vcard_line(line: &str, out: &mut ParsedVcard) {
         "ADR" => out.adrs.push((parse_adr(value), labels)),
         "PHOTO" => {
             // The virtual attachment is advertised ONLY when the photo decoder
-            // will actually serve it, using the SAME acceptance rule as the
-            // attachment lookup (`classify_carddav_photo`): a remote reference
-            // is skipped and an undecodable inline value is malformed, so
-            // neither may set the indicator (a `HasAttachments` the client
-            // cannot open is worse than no attachment).
+            // will actually serve it, using the SAME acceptance rule AND the
+            // same default size ceiling as the attachment lookup
+            // (`classify_carddav_photo`): a remote reference is skipped, an
+            // undecodable inline value is malformed and an oversized one is
+            // skipped, so none may set the indicator (a `HasAttachments` the
+            // client cannot open is worse than no attachment). The ceiling also
+            // bounds the base64 decode — a folder listing must not allocate an
+            // unbounded buffer per contact.
             out.has_photo |= matches!(
-                crate::contacts::classify_carddav_photo(value, usize::MAX),
+                crate::contacts::classify_carddav_photo(
+                    value,
+                    crate::config::DEFAULT_MAX_ATTACHMENT_BYTES
+                ),
                 crate::contacts::CarddavPhoto::Found(..)
             );
         }
