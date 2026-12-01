@@ -8769,7 +8769,14 @@ async fn targeted_contact_photo(
     password: &secrecy::SecretString,
     row_id: u64,
 ) -> anyhow::Result<TargetedPhoto> {
-    let cap = cfg.max_attachment_bytes();
+    // The contact-photo ceiling is the SAME fixed constant the `has_photo`
+    // indicator (`converters::parse_vcard_line`) classifies against, so a photo
+    // the Contacts table advertises as a `HasAttachments` is exactly one this
+    // lookup can serve — for any `max_attachment_bytes` configuration. Contact
+    // photos are small, so they use this fixed ceiling independent of the mail
+    // `max_attachment_bytes` cap; keeping the two paths on one constant is what
+    // guarantees the indicator never disagrees with what is served.
+    let cap = crate::config::DEFAULT_MAX_ATTACHMENT_BYTES;
     let mut jmap_error: Option<anyhow::Error> = None;
     // A JMAP identity MISS is not authoritative for a row id the Contacts table
     // published from CardDAV (the table can have been materialised while JMAP
@@ -9002,11 +9009,13 @@ async fn contact_photo_by_backend_id(
     };
     // Reject an oversized photo BEFORE decoding the base64: a hostile or
     // misconfigured contact must not make the gateway materialise an unbounded
-    // buffer per request. `max_attachment_bytes` is the same ceiling the mail
-    // attachment paths enforce. The estimate is taken from the base64 PAYLOAD
-    // only — a `data:` URI prefix and the `=` padding both inflate the raw
-    // string and would reject a photo whose decoded size is within the cap.
-    let cap = cfg.max_attachment_bytes();
+    // buffer per request. This is the SAME fixed contact-photo ceiling the
+    // `has_photo` indicator and `targeted_contact_photo` use, so the served set
+    // and the advertised set always match. The estimate is taken from the
+    // base64 PAYLOAD only — a `data:` URI prefix and the `=` padding both
+    // inflate the raw string and would reject a photo whose decoded size is
+    // within the cap.
+    let cap = crate::config::DEFAULT_MAX_ATTACHMENT_BYTES;
     // Classify EXACTLY as the targeted path does: an oversized / remote photo
     // is an intentional skip (Ok(None)), while inline data that claims to be a
     // photo but does not decode is a backend DATA error surfaced as a retryable
