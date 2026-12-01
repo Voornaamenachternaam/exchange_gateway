@@ -1452,11 +1452,15 @@ pub async fn get_contact_vcard_jmap_opt(
             .download_blob_capped(&account_id, &blob, username, &secret, photo_cap)
             .await
         {
+            // Inline only a complete image: a non-image blob must render as
+            // "no photo" here rather than a `data:image/jpeg` payload a client
+            // would fail to decode.
             Ok((bytes, _)) if !bytes.is_empty() => {
-                let mime = sniff_image_mime(&bytes);
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                v.properties
-                    .push(vcard::Property::Photo(format!("data:{mime};base64,{b64}")));
+                if let Some(mime) = validated_image_mime(&bytes) {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    v.properties
+                        .push(vcard::Property::Photo(format!("data:{mime};base64,{b64}")));
+                }
             }
             // A too-large or empty blob is treated as "no photo" for the
             // render; a transport failure leaves the card photo-less rather
@@ -1516,25 +1520,38 @@ async fn rollback_contact_create(
     created_state: Option<&str>,
     fingerprint: Option<&str>,
 ) {
-    let reason = match jmap
-        .destroy_contact_card_outcome(username, secret, id, created_state)
-        .await
-    {
-        Ok(outcome) if outcome.is_gone() => return,
-        Ok(crate::jmap::ContactCardDestroyOutcome::Changed) => {
-            // The card changed since the create, so it is live data now (a
-            // client adopted or edited it): keep it and do NOT queue a
-            // destroy. The client's failed create is reported as an error; the
-            // card surfaces through the normal address-book listing.
-            tracing::warn!(
-                target: "contacts",
-                card_id = %id,
-                "ContactCard changed since its create; keeping it (live data) and skipping the rollback"
-            );
-            return;
+    let reason = match created_state {
+        // A create whose response carried no `newState` has NO verified
+        // precondition for a destroy: an UNGUARDED destroy could delete a card
+        // a client adopted or edited since the create. Retain the acknowledged
+        // id and let the fingerprint sweep reconcile it (it re-reads the card
+        // before destroying) instead of sending an unguarded destroy now.
+        None => {
+            "the create returned no state, so no guarded destroy is possible; queued for reconciliation"
+                .to_string()
         }
-        Ok(_) => "the backend refused the destroy".to_string(),
-        Err(e) => format!("{e:#}"),
+        Some(state) => {
+            match jmap
+                .destroy_contact_card_outcome(username, secret, id, Some(state))
+                .await
+            {
+                Ok(outcome) if outcome.is_gone() => return,
+                Ok(crate::jmap::ContactCardDestroyOutcome::Changed) => {
+                    // The card changed since the create, so it is live data now
+                    // (a client adopted or edited it): keep it and do NOT queue
+                    // a destroy. The client's failed create is reported as an
+                    // error; the card surfaces through the normal listing.
+                    tracing::warn!(
+                        target: "contacts",
+                        card_id = %id,
+                        "ContactCard changed since its create; keeping it (live data) and skipping the rollback"
+                    );
+                    return;
+                }
+                Ok(_) => "the backend refused the destroy".to_string(),
+                Err(e) => format!("{e:#}"),
+            }
+        }
     };
     tracing::warn!(
         target: "contacts",
@@ -2573,15 +2590,10 @@ fn jscard_has_email(card: &serde_json::Value, target: &str) -> bool {
         })
 }
 
-/// Best-effort MIME sniff for a contact photo blob.
-pub(crate) fn sniff_image_mime(bytes: &[u8]) -> String {
-    detect_image_mime(bytes).unwrap_or("image/jpeg").to_string()
-}
-
 /// Recognise a raster image from its magic bytes.
 ///
-/// Unlike [`sniff_image_mime`] this never guesses: a write path that replaces
-/// a stored photo must not treat arbitrary client bytes as a JPEG.
+/// This never guesses: a write path that replaces a stored photo, or a read
+/// path that advertises one, must not treat arbitrary client bytes as a JPEG.
 pub(crate) fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
         Some("image/png")
@@ -2651,6 +2663,16 @@ pub(crate) fn validate_image_structure(bytes: &[u8]) -> bool {
         }
         _ => true,
     }
+}
+
+/// Validate `bytes` as a complete raster image and return its sniffed MIME.
+///
+/// A bare MIME guess is not enough to admit bytes to the shared photo store or
+/// to advertise an attachment: require a recognised magic AND structural
+/// completeness (the same rule the `SetUserPhoto` write path uses), so a
+/// non-image payload can never be served as a fake JPEG.
+pub(crate) fn validated_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    detect_image_mime(bytes).filter(|_| validate_image_structure(bytes))
 }
 
 /// Whether a JPEG header carries a Start-Of-Frame marker (SOF0..SOF15 minus
@@ -2793,7 +2815,10 @@ async fn jmap_contact_photo(
     }
     let account_id = jmap.get_contacts_account_id(username, secret).await?;
     let (cards, _) = jmap.list_contact_cards(username, secret).await?;
-    let mut failure = None;
+    let mut failure: Option<anyhow::Error> = None;
+    // A blob that downloads but is not a complete image is a backend DATA
+    // error: remember it and keep scanning rather than answering "no photo".
+    let mut decode_failure: Option<anyhow::Error> = None;
     for card in cards {
         if !jscard_has_email(&card.card, target) {
             continue;
@@ -2806,8 +2831,20 @@ async fn jmap_contact_photo(
             .await
         {
             Ok((bytes, _declared)) if !bytes.is_empty() => {
-                let mime = sniff_image_mime(&bytes);
-                return Ok(Some((bytes, mime)));
+                // Serve only a complete image: a blob that is not one is a
+                // backend DATA error (never a cacheable "no photo"), and the
+                // scan must keep looking for a valid photo on a later card.
+                if let Some(mime) = validated_image_mime(&bytes) {
+                    return Ok(Some((bytes, mime.to_string())));
+                }
+                tracing::warn!(
+                    target: "contacts",
+                    card_id = %card.id,
+                    "contact photo blob is not a decodable image; skipped"
+                );
+                decode_failure.get_or_insert_with(|| {
+                    anyhow!("contact photo blob for {target} is not a valid image")
+                });
             }
             Ok(_) => {}
             // An oversized blob is a deliberate "not served" answer, not a
@@ -2829,7 +2866,7 @@ async fn jmap_contact_photo(
             }
         }
     }
-    match failure {
+    match failure.or(decode_failure) {
         Some(e) => Err(e),
         None => Ok(None),
     }
@@ -2868,7 +2905,14 @@ pub(crate) fn classify_carddav_photo(photo: &str, cap: usize) -> CarddavPhoto {
         // explicit "photo cleared" and stop a later repaired photo from ever
         // being consulted.
         Some((bytes, _)) if bytes.is_empty() => CarddavPhoto::Malformed,
-        Some((bytes, mime)) => CarddavPhoto::Found(bytes, mime),
+        // The decoded bytes must actually be a complete image: a `PHOTO` value
+        // whose base64 decodes to non-image data would otherwise be `Found`,
+        // seeded into the shared photo store, and served forever — even after
+        // the contact's real photo is repaired.
+        Some((bytes, _)) => match validated_image_mime(&bytes) {
+            Some(mime) => CarddavPhoto::Found(bytes, mime.to_string()),
+            None => CarddavPhoto::Malformed,
+        },
         None => CarddavPhoto::Malformed,
     }
 }
@@ -3201,15 +3245,23 @@ fn contact_phone_entries(v: &serde_json::Value) -> Vec<(String, Vec<String>, Vec
             })
             .unwrap_or_default();
         features.sort_unstable();
-        let mut contexts: Vec<String> = item
-            .get("contexts")
-            .and_then(|c| c.as_array())
-            .map(|c| {
-                c.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
+        // The gateway WRITES `contexts` as a JSContact map (`{"home":true}`),
+        // so the verifier must read the enabled KEYS of that map — reading only
+        // the array form compared empty-vs-empty and accepted a backend that
+        // dropped `home` (which re-renders the number in the wrong slot). Both
+        // forms are accepted so a card that uses the array form still verifies.
+        let mut contexts: Vec<String> = match item.get("contexts") {
+            Some(serde_json::Value::Object(m)) => m
+                .iter()
+                .filter(|(_, on)| on.as_bool() == Some(true))
+                .map(|(k, _)| k.clone())
+                .collect(),
+            Some(serde_json::Value::Array(a)) => a
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect(),
+            _ => Vec::new(),
+        };
         contexts.sort_unstable();
         Some((digits, features, contexts))
     };
@@ -3288,31 +3340,46 @@ fn contact_kind_value_pairs(v: &serde_json::Value) -> Vec<(String, String)> {
     }
 }
 
-/// Canonical, order-independent signature of each address RECORD in a JSCard
-/// `addresses` map: its effective contexts, its street component roles and
-/// values, and the scalar locality/region/postCode/country.
+/// One address as a TYPED record: every field is kept SEPARATE so a delimiter
+/// that one value happens to contain can never make two DISTINCT addresses
+/// compare equal (a joined string could: locality `A region=B`/region `C` and
+/// locality `A`/region `B region=C` render identically). Map keys are dropped
+/// so a re-keyed card still matches.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct AddressRecord {
+    contexts: Vec<String>,
+    street: Vec<(String, String)>,
+    locality: String,
+    region: String,
+    post_code: String,
+    country: String,
+}
+
+/// Canonical, order-independent identity of each address RECORD in a JSCard
+/// `addresses` map: its effective contexts, its street component (kind, value)
+/// pairs, and the scalar locality/region/postCode/country.
 ///
 /// Map keys (`a0`, `a1`, street `s0`…) are ignored so a backend that re-keys
 /// entries still matches, while a read-back that swaps fields BETWEEN
 /// addresses produces a different record set and is rejected.
-fn contact_address_records(v: &serde_json::Value) -> Vec<String> {
+fn contact_address_records(v: &serde_json::Value) -> Vec<AddressRecord> {
     let Some(map) = v.as_object() else {
         return Vec::new();
     };
     let mut out = Vec::with_capacity(map.len());
     for addr in map.values() {
-        let mut contexts: Vec<&str> = addr
+        let mut contexts: Vec<String> = addr
             .get("contexts")
             .and_then(|c| c.as_object())
             .map(|m| {
                 m.iter()
                     .filter(|(_, on)| on.as_bool() == Some(true))
-                    .map(|(k, _)| k.as_str())
+                    .map(|(k, _)| k.clone())
                     .collect()
             })
             .unwrap_or_default();
         contexts.sort_unstable();
-        let mut street: Vec<String> = addr
+        let mut street: Vec<(String, String)> = addr
             .get("street")
             .and_then(|s| s.as_object())
             .map(|m| {
@@ -3320,29 +3387,35 @@ fn contact_address_records(v: &serde_json::Value) -> Vec<String> {
                     .filter_map(|comp| {
                         let kind = comp.get("kind").and_then(|k| k.as_str())?;
                         let value = comp.get("value").and_then(|x| x.as_str())?.trim();
-                        (!value.is_empty()).then(|| format!("{kind}={value}"))
+                        (!value.is_empty()).then(|| (kind.to_string(), value.to_string()))
                     })
                     .collect()
             })
             .unwrap_or_default();
         street.sort_unstable();
-        let field = |k: &str| addr.get(k).and_then(|x| x.as_str()).unwrap_or("").trim();
-        let has_content = !contexts.is_empty()
-            || !street.is_empty()
-            || !field("locality").is_empty()
-            || !field("region").is_empty()
-            || !field("postCode").is_empty()
-            || !field("country").is_empty();
+        let field = |k: &str| {
+            addr.get(k)
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        let record = AddressRecord {
+            contexts,
+            street,
+            locality: field("locality"),
+            region: field("region"),
+            post_code: field("postCode"),
+            country: field("country"),
+        };
+        let has_content = !record.contexts.is_empty()
+            || !record.street.is_empty()
+            || !record.locality.is_empty()
+            || !record.region.is_empty()
+            || !record.post_code.is_empty()
+            || !record.country.is_empty();
         if has_content {
-            out.push(format!(
-                "contexts=[{}] street=[{}] locality={} region={} postCode={} country={}",
-                contexts.join(","),
-                street.join("|"),
-                field("locality"),
-                field("region"),
-                field("postCode"),
-                field("country"),
-            ));
+            out.push(record);
         }
     }
     // Order-independent so a backend that REORDERS the address map still
@@ -3835,16 +3908,41 @@ mod tests {
     /// error the caller must not cache as "no photo").
     #[test]
     fn classify_carddav_photo_matrix() {
+        // A COMPLETE 1x1 PNG: a signature alone is not a servable image.
         let png = base64::engine::general_purpose::STANDARD
-            .encode([0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
-        let data_uri = format!("data:image/png;base64,{png}");
+            .decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+            )
+            .unwrap();
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        let data_uri = format!("data:image/png;base64,{png_b64}");
         match classify_carddav_photo(&data_uri, 1024) {
             CarddavPhoto::Found(bytes, mime) => {
                 assert_eq!(mime, "image/png");
-                assert_eq!(bytes.len(), 8);
+                assert_eq!(bytes, png);
             }
             _ => panic!("a valid data: URI must decode"),
         }
+        // Non-image bytes that still DECODE must be malformed, never a servable
+        // photo: a signature-only PNG or arbitrary text must not seed the
+        // shared photo store (a later repaired photo would then be ignored).
+        let sig_only = base64::engine::general_purpose::STANDARD
+            .encode([0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        assert!(
+            matches!(
+                classify_carddav_photo(&format!("data:image/png;base64,{sig_only}"), 1024),
+                CarddavPhoto::Malformed
+            ),
+            "a signature-only PNG is malformed"
+        );
+        let text = base64::engine::general_purpose::STANDARD.encode(b"not an image");
+        assert!(
+            matches!(
+                classify_carddav_photo(&format!("data:image/jpeg;base64,{text}"), 1024),
+                CarddavPhoto::Malformed
+            ),
+            "decodable non-image bytes are malformed"
+        );
         assert!(
             matches!(
                 classify_carddav_photo("http://example.com/p.png", 1024),
@@ -3873,18 +3971,17 @@ mod tests {
             "an empty inline image must not be cached as a photo"
         );
         // Exactly at the cap is accepted; one byte over is skipped.
-        let at_cap = base64::engine::general_purpose::STANDARD.encode([0u8; 8]);
-        let at_cap_uri = format!("data:image/png;base64,{at_cap}");
+        let len = png.len();
         assert!(
             matches!(
-                classify_carddav_photo(&at_cap_uri, 8),
-                CarddavPhoto::Found(bytes, _) if bytes.len() == 8
+                classify_carddav_photo(&data_uri, len),
+                CarddavPhoto::Found(bytes, _) if bytes.len() == len
             ),
             "a photo exactly at the cap must be accepted"
         );
         assert!(
             matches!(
-                classify_carddav_photo(&at_cap_uri, 7),
+                classify_carddav_photo(&data_uri, len - 1),
                 CarddavPhoto::Skip(_)
             ),
             "a photo one byte over the cap is absent"
@@ -3989,6 +4086,54 @@ mod tests {
         assert!(
             want.iter().any(|w| !got.contains(w)),
             "a swap between addresses must produce a differing record set"
+        );
+    }
+
+    /// Address fields are compared as SEPARATE typed values, so a delimiter a
+    /// value contains cannot make two distinct addresses alias: locality
+    /// `A region=B`/region `C` must NOT equal locality `A`/region `B region=C`
+    /// (a joined `"... locality=A region=B region=C"` string would).
+    #[test]
+    fn contact_address_records_do_not_alias_on_delimiter_like_values() {
+        let one = serde_json::json!({
+            "a0": {"@type":"Address","locality":"A region=B","region":"C"}
+        });
+        let two = serde_json::json!({
+            "a0": {"@type":"Address","locality":"A","region":"B region=C"}
+        });
+        assert_ne!(
+            contact_address_records(&one),
+            contact_address_records(&two),
+            "distinct field groupings must not compare equal"
+        );
+    }
+
+    /// The phone verifier must read `contexts` in the MAP form the gateway
+    /// actually writes (`{"home":true}`): reading only the array form compared
+    /// empty-vs-empty and accepted a backend that dropped the `home` context,
+    /// which re-renders the number in the wrong EAS slot.
+    #[test]
+    fn contact_round_trip_guard_reads_phone_contexts_in_the_map_form() {
+        let sent = serde_json::json!({
+            "@type": "Card",
+            "phones": { "p1": { "@type": "Phone", "number": "+15550102000",
+                                 "contexts": {"home": true} } },
+        });
+        let kept = serde_json::json!({
+            "@type": "Card",
+            "phones": { "p1": { "@type": "Phone", "number": "+15550102000",
+                                 "contexts": {"home": true} } },
+        });
+        verify_contact_round_trip(&sent, &kept).expect("an intact home context verifies");
+
+        let dropped = serde_json::json!({
+            "@type": "Card",
+            "phones": { "p1": { "@type": "Phone", "number": "+15550102000",
+                                 "contexts": {} } },
+        });
+        assert!(
+            verify_contact_round_trip(&sent, &dropped).is_err(),
+            "a dropped home context must fail the guard"
         );
     }
 
@@ -4494,6 +4639,35 @@ pub(crate) mod contact_test_support {
                 .unwrap()
                 .is_empty(),
             "the adopted card's cleanup record must be dropped, not retried forever"
+        );
+    }
+
+    /// A create whose response carried no `newState` has no verified
+    /// precondition: rollback must NOT send an unguarded `destroy` (which could
+    /// delete a card a client adopted or edited since the create). It must keep
+    /// the acknowledged id queued for the fingerprint sweep instead.
+    #[tokio::test]
+    async fn rollback_without_create_state_queues_instead_of_an_unguarded_destroy() {
+        let (base, store) = spawn_stub_contacts_server(vec![seed_card()]).await;
+        let state = state_for(&base).await;
+        let jmap = state.jmap_client.as_ref().expect("jmap client");
+        let secret = secrecy::SecretString::from("pw".to_string());
+
+        rollback_contact_create(&state, jmap, "u", &secret, "c1", None, Some("fp")).await;
+
+        assert!(
+            store.lock().unwrap().contains_key("c1"),
+            "an unguarded destroy must never run without a create state"
+        );
+        assert_eq!(
+            state
+                .storage
+                .pending_contact_cleanup("u", 10)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "the id is retained for reconciliation"
         );
     }
 

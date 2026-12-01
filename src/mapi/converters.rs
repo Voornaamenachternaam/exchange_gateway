@@ -722,9 +722,7 @@ fn contact_cell_for(
                 PropertyValue::Null
             }
         }
-        store::PR_HAS_ATTACHMENTS => {
-            PropertyValue::Boolean(or_null!(c.has_photo, T::PTYP_BOOLEAN))
-        }
+        store::PR_HAS_ATTACHMENTS => PropertyValue::Boolean(or_null!(c.has_photo, T::PTYP_BOOLEAN)),
         store::PR_MESSAGE_SIZE => PropertyValue::Integer32(or_null!(0, T::PTYP_INTEGER32)),
         store::PR_MESSAGE_FLAGS => PropertyValue::Integer32(or_null!(
             if c.has_photo {
@@ -973,12 +971,16 @@ fn parse_vcard_line(line: &str, out: &mut ParsedVcard) {
         "TEL" => out.tels.push((unescape(value), labels)),
         "ADR" => out.adrs.push((parse_adr(value), labels)),
         "PHOTO" => {
-            // A remote PHOTO is a reference the attachment path does not serve,
-            // so only an inline value counts as the virtual attachment.
-            let inline = !value.trim().is_empty()
-                && !value.starts_with("http://")
-                && !value.starts_with("https://");
-            out.has_photo |= inline;
+            // The virtual attachment is advertised ONLY when the photo decoder
+            // will actually serve it, using the SAME acceptance rule as the
+            // attachment lookup (`classify_carddav_photo`): a remote reference
+            // is skipped and an undecodable inline value is malformed, so
+            // neither may set the indicator (a `HasAttachments` the client
+            // cannot open is worse than no attachment).
+            out.has_photo |= matches!(
+                crate::contacts::classify_carddav_photo(value, usize::MAX),
+                crate::contacts::CarddavPhoto::Found(..)
+            );
         }
         _ => {}
     }
@@ -1195,16 +1197,28 @@ mod tests {
     /// reference must not.
     #[test]
     fn contact_photo_sets_has_attachments_and_flag() {
-        let with_photo = "BEGIN:VCARD\nVERSION:3.0\nFN:Jane\nPHOTO;ENCODING=b:AAAA\nEND:VCARD";
+        // A COMPLETE inline image (1x1 PNG) is the only value that advertises
+        // the virtual attachment, because only it can actually be served.
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let with_photo =
+            format!("BEGIN:VCARD\nVERSION:3.0\nFN:Jane\nPHOTO;ENCODING=b:{png_b64}\nEND:VCARD");
         let cs = vec![
             ttag(store::PR_HAS_ATTACHMENTS, PropertyType::PTYP_BOOLEAN),
             ttag(store::PR_MESSAGE_FLAGS, PropertyType::PTYP_INTEGER32),
         ];
-        let cells = contact_to_cells(with_photo, &cs, store::CONTACTS_BACKEND_ID);
+        let cells = contact_to_cells(&with_photo, &cs, store::CONTACTS_BACKEND_ID);
         assert!(matches!(cells[0], PropertyValue::Boolean(true)));
         assert!(matches!(cells[1], PropertyValue::Integer32(0x10)));
 
-        let remote = "BEGIN:VCARD\nVERSION:3.0\nFN:Jane\nPHOTO:https://example.com/p.png\nEND:VCARD";
+        // An inline value that decodes but is NOT an image must not advertise
+        // an attachment the client could never read.
+        let junk = "BEGIN:VCARD\nVERSION:3.0\nFN:Jane\nPHOTO;ENCODING=b:AAAA\nEND:VCARD";
+        let cells = contact_to_cells(junk, &cs, store::CONTACTS_BACKEND_ID);
+        assert!(matches!(cells[0], PropertyValue::Boolean(false)));
+        assert!(matches!(cells[1], PropertyValue::Integer32(0)));
+
+        let remote =
+            "BEGIN:VCARD\nVERSION:3.0\nFN:Jane\nPHOTO:https://example.com/p.png\nEND:VCARD";
         let cells = contact_to_cells(remote, &cs, store::CONTACTS_BACKEND_ID);
         assert!(matches!(cells[0], PropertyValue::Boolean(false)));
         assert!(matches!(cells[1], PropertyValue::Integer32(0)));

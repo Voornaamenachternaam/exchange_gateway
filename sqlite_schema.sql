@@ -604,7 +604,10 @@ CREATE INDEX IF NOT EXISTS idx_contact_map_href ON contact_map(owner, carddav_hr
 -- but whose `ContactCard/set destroy` also failed (the backend went away
 -- between the create and the rollback). Without this the card id is lost and
 -- a client retry creates a second contact (AUDIT.MD §29). The next contact
--- create/update for the owner drains the queue.
+-- create/update for the owner runs a BOUNDED sweep, which may leave a record
+-- queued when the card still exists and the create supplied no fingerprint;
+-- such a record is retained for reconciliation, and the queue alone does NOT
+-- guarantee the duplicate Add is prevented.
 -- `fingerprint` is the ETag (or, without a server-issued ETag, the content
 -- hash) of the abandoned card as the backend stored it when the create was
 -- rolled back. The sweep re-reads the card and destroys it ONLY while the

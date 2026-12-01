@@ -3040,10 +3040,19 @@ impl JmapClient {
                             ));
                         };
                         saw_get = true;
+                        // Only a row the SENT QUERY returned can prove anything
+                        // about the copy; a foreign row the get includes must
+                        // never raise `unconfirmed` (it would make the caller
+                        // treat an unrelated email as a delivered copy).
+                        let queried: std::collections::HashSet<&str> = query_ids
+                            .as_ref()
+                            .map(|q| q.iter().map(String::as_str).collect())
+                            .unwrap_or_default();
                         for email in list {
                             let Some(id) = email.get("id").and_then(|v| v.as_str()) else {
                                 continue;
                             };
+                            let in_query = queried.contains(id);
                             hydrated.insert(id.to_string());
                             match email.get("messageId") {
                                 Some(Value::Array(values)) => {
@@ -3056,10 +3065,10 @@ impl JmapClient {
                                         }
                                     }
                                     // An EMPTY (or non-string) array cannot
-                                    // rule the candidate out: treating it as a
-                                    // differing Message-ID would report a false
-                                    // absence and let the caller resend.
-                                    if !any_value {
+                                    // rule the queried candidate out: treating
+                                    // it as a differing Message-ID would report
+                                    // a false absence and let the caller resend.
+                                    if !any_value && in_query {
                                         unconfirmed = true;
                                     }
                                 }
@@ -3069,8 +3078,13 @@ impl JmapClient {
                                     }
                                 }
                                 // A server that omits `messageId` cannot confirm
-                                // the match; keep the conservative answer.
-                                _ => unconfirmed = true,
+                                // a QUERIED candidate; keep the conservative
+                                // answer, but ignore a foreign row.
+                                _ => {
+                                    if in_query {
+                                        unconfirmed = true;
+                                    }
+                                }
                             }
                         }
                         if let Some(nf) = data.get("notFound").and_then(|v| v.as_array()) {
@@ -5839,10 +5853,21 @@ impl JmapClient {
                 password,
             )
             .await?;
-        let (_name, value, _id) = resp
+        let (name, value, _id) = resp
             .method_responses
             .first()
             .ok_or_else(|| anyhow!("VacationResponse/set returned no method response"))?;
+        // A method-level error (`["error", {"type":"serverFail"}, "vs0"]`) has
+        // NO `notUpdated`/`updated` payload, so the checks below would all pass
+        // and the OOF manager would report the settings as saved. Reject it
+        // explicitly before inspecting the (absent) response payload.
+        if name == "error" {
+            let desc = value
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("VacationResponse/set rejected");
+            return Err(anyhow!("VacationResponse/set rejected: {desc}"));
+        }
         if let Some(err) = value.get("error").filter(|v| !v.is_null()) {
             let desc = err
                 .get("description")
@@ -5860,6 +5885,18 @@ impl JmapClient {
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown");
             return Err(anyhow!("VacationResponse/set failed: {desc}"));
+        }
+        // Success MUST be acknowledged by an `updated.singleton` entry (its
+        // value is `null` when nothing changed, RFC 8621 §8): a bare response
+        // that names neither `updated` nor `notUpdated` proves nothing.
+        let acknowledged = value
+            .get("updated")
+            .and_then(|v| v.as_object())
+            .is_some_and(|o| o.contains_key("singleton"));
+        if !acknowledged {
+            return Err(anyhow!(
+                "VacationResponse/set did not acknowledge the singleton update"
+            ));
         }
         Ok(())
     }
@@ -8963,17 +9000,34 @@ impl JmapClient {
 
         for (method, data, _) in response.method_responses {
             if method == "ContactCard/get" {
+                // An explicit `notFound` for the requested id IS an
+                // authoritative absence.
                 if let Some(not_found) = data.get("notFound").and_then(|v| v.as_array())
                     && not_found.iter().any(|v| v.as_str() == Some(id))
                 {
                     return Ok(None);
                 }
-                let list = data
-                    .get("list")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                return Ok(list.into_iter().next());
+                // Otherwise the response must contain the REQUESTED card. An
+                // absent `list`, or a `list` holding only a DIFFERENT card,
+                // does not establish what happened to the requested id — a
+                // create verifier must not treat that as "the card is gone"
+                // and start a rollback on an indeterminate read.
+                let Some(list) = data.get("list").and_then(|v| v.as_array()) else {
+                    return Err(anyhow!(
+                        "ContactCard/get returned neither the requested card {id} nor an explicit notFound"
+                    ));
+                };
+                match list
+                    .iter()
+                    .find(|card| card.get("id").and_then(|v| v.as_str()) == Some(id))
+                {
+                    Some(card) => return Ok(Some(card.clone())),
+                    None => {
+                        return Err(anyhow!(
+                            "ContactCard/get did not return the requested card {id} or an explicit notFound"
+                        ));
+                    }
+                }
             }
         }
 
@@ -11603,6 +11657,142 @@ mod tests {
         assert_eq!(args["isEnabled"], json!(false));
     }
 
+    /// A method-level `error` response (`["error", {...}, "s0"]`) carries NO
+    /// `updated`/`notUpdated` payload, and a bare `VacationResponse/set` with
+    /// neither is not proof of success: both must be reported as failures so
+    /// the OOF manager never claims the settings were saved.
+    #[tokio::test]
+    async fn set_vacation_response_rejects_method_error_and_unacknowledged_success() {
+        let vr = VacationResponse {
+            is_enabled: true,
+            from_date: None,
+            to_date: None,
+            subject: None,
+            text_body: Some("away".into()),
+            html_body: None,
+        };
+        let pw = SecretString::from("pw");
+
+        let method_error = json!({ "methodResponses": [
+            ["error", { "type": "serverFail", "description": "boom" }, "s0"]
+        ]});
+        let (base, _) = spawn_recording_stub(vec![method_error]).await;
+        let client = JmapClient::new(&base).unwrap();
+        assert!(
+            client
+                .set_vacation_response("acct", &vr, true, "u", &pw)
+                .await
+                .is_err(),
+            "a method-level error must fail the set"
+        );
+
+        let unacknowledged = json!({ "methodResponses": [
+            ["VacationResponse/set", { "accountId": "acct" }, "s0"]
+        ]});
+        let (base, _) = spawn_recording_stub(vec![unacknowledged]).await;
+        let client = JmapClient::new(&base).unwrap();
+        assert!(
+            client
+                .set_vacation_response("acct", &vr, true, "u", &pw)
+                .await
+                .is_err(),
+            "a set that acknowledges no singleton update must fail"
+        );
+    }
+
+    /// Spawn a stub JMAP server whose session advertises a contacts account and
+    /// whose only method response is the given `ContactCard/get` payload.
+    async fn spawn_contacts_card_get_stub(payload: Value) -> String {
+        use axum::routing::{get, post};
+        async fn session(axum::Extension(base): axum::Extension<String>) -> axum::Json<Value> {
+            axum::Json(json!({
+                "apiUrl": base,
+                "downloadUrl": format!("{base}/download/{{accountId}}/{{blobId}}"),
+                "uploadUrl": format!("{base}/upload/{{accountId}}"),
+                "eventSourceUrl": format!("{base}/eventsource"),
+                "state": "s",
+                "username": "u",
+                "accounts": {},
+                "primaryAccounts": { crate::jmap::JMAP_CONTACTS_CAPABILITY: "acct" },
+                "capabilities": { crate::jmap::JMAP_CONTACTS_CAPABILITY: {} }
+            }))
+        }
+        async fn api(axum::Extension(payload): axum::Extension<Value>) -> axum::Json<Value> {
+            axum::Json(json!({
+                "methodResponses": [["ContactCard/get", payload, "cg0"]],
+                "sessionState": "s"
+            }))
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let app = axum::Router::new()
+            .route("/session", get(session))
+            .route("/", post(api))
+            .layer(axum::Extension(payload))
+            .layer(axum::Extension(base.clone()));
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        base
+    }
+
+    /// `get_contact_card` must prove what happened to the REQUESTED id: an
+    /// explicit `notFound` is an authoritative absence, the requested card is a
+    /// hit, but a `list` holding only a DIFFERENT card (or no `list` at all) is
+    /// indeterminate and must be an error — never a silent wrong-card answer
+    /// that a create verifier would read as "the created card vanished".
+    #[tokio::test]
+    async fn get_contact_card_requires_the_requested_card_or_explicit_notfound() {
+        let pw = SecretString::from("pw");
+
+        let base = spawn_contacts_card_get_stub(json!({
+            "accountId": "acct", "list": [], "notFound": ["c1"]
+        }))
+        .await;
+        let client = JmapClient::new(&base).unwrap();
+        assert!(
+            client
+                .get_contact_card("u", &pw, "c1")
+                .await
+                .unwrap()
+                .is_none(),
+            "an explicit notFound is an authoritative absence"
+        );
+
+        let base = spawn_contacts_card_get_stub(json!({
+            "accountId": "acct", "list": [{"id": "c2"}], "notFound": []
+        }))
+        .await;
+        let client = JmapClient::new(&base).unwrap();
+        assert!(
+            client.get_contact_card("u", &pw, "c1").await.is_err(),
+            "a list with only a different card is indeterminate"
+        );
+
+        let base =
+            spawn_contacts_card_get_stub(json!({ "accountId": "acct", "notFound": [] })).await;
+        let client = JmapClient::new(&base).unwrap();
+        assert!(
+            client.get_contact_card("u", &pw, "c1").await.is_err(),
+            "a response without a list does not establish absence"
+        );
+
+        let base = spawn_contacts_card_get_stub(json!({
+            "accountId": "acct",
+            "list": [{"id": "c2"}, {"id": "c1", "fullName": "X"}],
+            "notFound": []
+        }))
+        .await;
+        let client = JmapClient::new(&base).unwrap();
+        let got = client
+            .get_contact_card("u", &pw, "c1")
+            .await
+            .unwrap()
+            .expect("the requested card is present");
+        assert_eq!(got["fullName"], json!("X"));
+    }
+
     /// A value the caller DOES provide must survive as-is, and only the absent
     /// optional fields become nulls.
     #[tokio::test]
@@ -13407,6 +13597,20 @@ mod tests {
                     ["Email/get", { "list": [ { "id": "e5", "messageId": [] } ] }, "g0"]
                 ]}),
                 SentCopyMatch::Unconfirmed,
+            ),
+            (
+                // A FOREIGN row the get includes (e2, not returned by the
+                // query) must NOT raise `unconfirmed`: only a queried
+                // candidate can prove anything about the copy, else an
+                // unrelated unreadable email would read as a delivered copy.
+                json!({ "methodResponses": [
+                    ["Email/query", { "queryState": "s1", "ids": ["e1"] }, "q0"],
+                    ["Email/get", { "list": [
+                        { "id": "e1", "messageId": ["<other@example.com>"] },
+                        { "id": "e2", "messageId": [] }
+                    ] }, "g0"]
+                ]}),
+                SentCopyMatch::None,
             ),
             (
                 json!({ "methodResponses": [

@@ -187,8 +187,11 @@ Reads and writes behave differently during such an outage, by design:
   the item stays local, so it can take another sync round before Stalwart holds
   it.
 - **Deleting an item that was never pushed** removes its local row and uploads
-  nothing: there is no backend object to delete, so recovery does not recreate
-  it.
+  nothing: there is no backend object to delete. When the upload's commit is
+  certain (the object was never sent, or its PUT clearly failed), recovery does
+  not recreate it. The exception is an UNCERTAIN upload: if CalDAV committed the
+  PUT but its response was lost, the local row keeps no href, and recovery can
+  import that backend object again.
 
 ### PolicyKey enforcement (optional)
 

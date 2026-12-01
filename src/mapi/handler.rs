@@ -8807,8 +8807,18 @@ async fn targeted_contact_photo(
                                 if bytes.is_empty() {
                                     return Ok(TargetedPhoto::NotFound);
                                 }
-                                let mime = crate::contacts::sniff_image_mime(&bytes);
-                                return Ok(TargetedPhoto::Found(bytes, mime));
+                                // Only advertise a servable photo for a
+                                // complete image: a non-image blob must be a
+                                // lookup failure, not a fake JPEG the client
+                                // then cannot decode.
+                                let Some(mime) = crate::contacts::validated_image_mime(&bytes)
+                                else {
+                                    return Err(anyhow::anyhow!(
+                                        "contact photo blob for card {} is not a valid image",
+                                        card.id
+                                    ));
+                                };
+                                return Ok(TargetedPhoto::Found(bytes, mime.to_string()));
                             }
                             // An oversized blob is intentionally not served.
                             Err(e) if crate::jmap::is_blob_too_large(&e) => {
@@ -15118,7 +15128,9 @@ mod tests {
             r#"<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"#,
             r#"</D:multistatus>"#
         );
-        let vcard = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c1\r\nFN:Jane Doe\r\nEMAIL:jane@example.com\r\nPHOTO;ENCODING=b;TYPE=PNG:iVBORw0KGgo=\r\nEND:VCARD\r\n";
+        // A COMPLETE 1x1 PNG: a signature alone is no longer served (it is not
+        // a decodable image), so the fixture must carry the whole file.
+        let vcard = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c1\r\nFN:Jane Doe\r\nEMAIL:jane@example.com\r\nPHOTO;ENCODING=b;TYPE=PNG:iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==\r\nEND:VCARD\r\n";
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -15194,7 +15206,11 @@ mod tests {
         .await
         .expect("photo lookup")
         .expect("the contact photo is found");
-        assert_eq!(found.bytes.as_slice(), b"\x89PNG\r\n\x1a\n");
+        assert!(found.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(
+            found.bytes.len() > 8,
+            "the whole image is served, not only its signature"
+        );
         assert_eq!(found.name, "ContactPicture.png");
         assert_eq!(
             requests.load(Ordering::SeqCst),

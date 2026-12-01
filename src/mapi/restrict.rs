@@ -647,10 +647,22 @@ impl PropertyTag {
     /// told apart only by type — a contact photo is binary and must not answer
     /// an embedded-object existence query.
     fn exist_compatible(self, other: &Self) -> bool {
-        self.property_id & 0x7FFF == other.property_id & 0x7FFF
-            && (self.property_type == crate::mapi::data::PropertyType::PTYP_UNSPECIFIED
-                || other.property_type == crate::mapi::data::PropertyType::PTYP_UNSPECIFIED
-                || self.property_type == other.property_type)
+        use crate::mapi::data::PropertyType as PT;
+        if self.property_id & 0x7FFF != other.property_id & 0x7FFF {
+            return false;
+        }
+        let (st, ot) = (self.property_type, other.property_type);
+        if st == PT::PTYP_UNSPECIFIED || ot == PT::PTYP_UNSPECIFIED || st == ot {
+            return true;
+        }
+        // A string property is the SAME property whether it is read as Unicode
+        // or ANSI: an `Exist` told to test `PtypString` must still match a cell
+        // `SetColumns` projected as `PtypString8` (and vice versa). Without
+        // this an EXISTING filename/photo would report absent purely because
+        // the projected column type differs. `PtypBinary` and `PtypObject`
+        // (which share id 0x3701) stay DISTINCT.
+        let is_string = |t: PT| t == PT::PTYP_STRING || t == PT::PTYP_STRING8;
+        is_string(st) && is_string(ot)
     }
 }
 
@@ -1094,6 +1106,40 @@ mod tests {
             tag: tag(0x3701, 0x0000),
         };
         assert!(any.matches(&row), "PtypUnspecified Exist matches any type");
+    }
+
+    #[test]
+    fn matcher_exist_treats_string_and_string8_as_the_same_property() {
+        // PR_ATTACH_LONG_FILENAME projected as PtypString8 (SetColumns chose
+        // ANSI). An Exist testing the SAME property as PtypString must match:
+        // the projected column TYPE must not decide existence.
+        let row: Vec<CellForMatcher> = vec![cell(
+            0x3704,
+            0x001E,
+            PropertyValue::String8("ContactPicture.jpg".into()),
+        )];
+        let uni = SRestriction::Exist {
+            tag: tag(0x3704, 0x001F),
+        };
+        assert!(
+            uni.matches(&row),
+            "PtypString Exist must match a PtypString8 cell"
+        );
+        // And the reverse: a Unicode cell answers a PtypString8 Exist.
+        let row_uni: Vec<CellForMatcher> =
+            vec![cell(0x3704, 0x001F, PropertyValue::String("x".into()))];
+        let ansi = SRestriction::Exist {
+            tag: tag(0x3704, 0x001E),
+        };
+        assert!(
+            ansi.matches(&row_uni),
+            "PtypString8 Exist must match a PtypString cell"
+        );
+        // A different shared-id type is still distinct.
+        assert!(
+            !tag(0x3704, 0x0003).exist_compatible(&tag(0x3704, 0x001F)),
+            "a non-string type is not interchangeable with a string"
+        );
     }
 
     #[test]
