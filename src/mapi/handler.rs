@@ -1741,7 +1741,9 @@ async fn execute_one_rop(
                                 r.cells = crate::mapi::rules::rule_to_cells(&rr.rule, &cs);
                             } else if let Some(pm) = src.downcast_ref::<PermissionRowSource>() {
                                 r.cells = permission_row_cells(pm, &cs);
-                            } else if let Some(v) = src.downcast_ref::<String>() {
+                            } else if let Some(v) =
+                                src.downcast_ref::<crate::mapi::converters::ContactSource>()
+                            {
                                 r.cells = crate::mapi::converters::contact_to_cells(
                                     v,
                                     &cs,
@@ -8285,7 +8287,7 @@ async fn materialize_handle_properties(
             .find_map(|r| {
                 if r.row_id == target
                     && let Some(src) = r.source
-                    && let Some(v) = src.downcast_ref::<String>()
+                    && let Some(v) = src.downcast_ref::<crate::mapi::converters::ContactSource>()
                 {
                     Some(crate::mapi::converters::contact_to_cells(
                         v,
@@ -8666,15 +8668,7 @@ async fn try_fetch_contact_rows(
                     Ok(contacts) => {
                         return Ok(contacts
                             .into_iter()
-                            .map(|c| {
-                                let source: std::sync::Arc<dyn std::any::Any + Send + Sync> =
-                                    std::sync::Arc::new(c.vcard);
-                                crate::mapi::session::TableRow {
-                                    row_id: store::message_id_from_jmap(&c.href),
-                                    cells: Vec::new(),
-                                    source: Some(source),
-                                }
-                            })
+                            .map(|c| contact_table_row(&c.href, &c.vcard))
                             .collect());
                     }
                     Err(e) => {
@@ -8698,6 +8692,21 @@ async fn try_fetch_contact_rows(
     }
 
     carddav_contact_rows(cfg, carddav, username, password, jmap_error).await
+}
+
+/// Build one Contacts table row from a backend contact.
+///
+/// The retained source drops the inline photo payload (see
+/// [`crate::mapi::converters::ContactSource`]), so a folder view of a large
+/// address book holds the contact data but not every avatar's base64.
+fn contact_table_row(href: &str, vcard: &str) -> crate::mapi::session::TableRow {
+    let source: std::sync::Arc<dyn std::any::Any + Send + Sync> =
+        std::sync::Arc::new(crate::mapi::converters::ContactSource::new(vcard, href));
+    crate::mapi::session::TableRow {
+        row_id: store::message_id_from_jmap(href),
+        cells: Vec::new(),
+        source: Some(source),
+    }
 }
 
 /// The CardDAV half of the contact listing.
@@ -8764,15 +8773,7 @@ async fn carddav_contact_rows(
     };
     Ok(contacts
         .into_iter()
-        .map(|c| {
-            let source: std::sync::Arc<dyn std::any::Any + Send + Sync> =
-                std::sync::Arc::new(c.vcard);
-            crate::mapi::session::TableRow {
-                row_id: store::message_id_from_jmap(&c.href),
-                cells: Vec::new(),
-                source: Some(source),
-            }
-        })
+        .map(|c| contact_table_row(&c.href, &c.vcard))
         .collect())
 }
 
@@ -8780,16 +8781,28 @@ async fn carddav_contact_rows(
 /// handle's `backend_id` is the hex form of the row id (see
 /// `resolve_open_message_backend`), so the row is recovered by re-listing the
 /// address book and matching `row_id`.
-async fn contact_vcard_by_backend_id(
+async fn contact_source_by_backend_id(
     cfg: &Config,
     jmap: Option<&crate::jmap::JmapClient>,
     carddav: Option<&crate::carddav::CarddavClient>,
     username: &str,
     password: &secrecy::SecretString,
     backend_id: &str,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Option<crate::mapi::converters::ContactSource>> {
     let target = u64::from_str_radix(backend_id, 16)
         .unwrap_or_else(|_| store::folder_id_from_backend(backend_id));
+    let find = |rows: Vec<crate::mapi::session::TableRow>| {
+        rows.into_iter().find_map(|r| {
+            if r.row_id == target {
+                r.source.and_then(|s| {
+                    s.downcast_ref::<crate::mapi::converters::ContactSource>()
+                        .cloned()
+                })
+            } else {
+                None
+            }
+        })
+    };
     let rows = try_fetch_contact_rows(
         cfg,
         jmap,
@@ -8799,16 +8812,52 @@ async fn contact_vcard_by_backend_id(
         store::CONTACTS_BACKEND_ID,
     )
     .await?;
-    Ok(rows.into_iter().find_map(|r| {
-        if r.row_id == target
-            && let Some(src) = r.source
-            && let Some(v) = src.downcast_ref::<String>()
-        {
-            Some(v.clone())
-        } else {
-            None
-        }
-    }))
+    if let Some(src) = find(rows) {
+        return Ok(Some(src));
+    }
+    // The shared listing is JMAP-first, so a row the table published from
+    // CardDAV is invisible to it whenever JMAP answers (a healthy JMAP address
+    // book need not contain that card). Retry the CardDAV listing on its own.
+    Ok(find(
+        carddav_contact_rows(cfg, carddav, username, password, None).await?,
+    ))
+}
+
+/// Read ONE contact by the backend identity the Contacts table published for
+/// it — never a full address-book listing.
+///
+/// A JMAP card is re-read through `ContactCard/get` with its photo inlined
+/// (`contacts::get_contact_vcard_jmap_opt`, the same rendering the listing
+/// does), so the photo classification downstream sees identical input either
+/// way.
+async fn contact_vcard_from_href(
+    jmap: Option<&crate::jmap::JmapClient>,
+    carddav: Option<&crate::carddav::CarddavClient>,
+    username: &str,
+    password: &secrecy::SecretString,
+    href: &str,
+) -> anyhow::Result<Option<String>> {
+    if href.starts_with("jmap://contacts/") {
+        let Some(jmap) = jmap else {
+            return Ok(None);
+        };
+        return crate::contacts::get_contact_vcard_jmap_opt(
+            jmap,
+            username,
+            password.expose_secret(),
+            href,
+            true,
+            crate::config::DEFAULT_MAX_ATTACHMENT_BYTES,
+        )
+        .await;
+    }
+    let Some(carddav) = carddav else {
+        return Ok(None);
+    };
+    Ok(carddav
+        .get_contact_optional(username, password.expose_secret(), href)
+        .await?
+        .map(|(vcard, _etag)| vcard))
 }
 
 /// Outcome of the targeted single-contact photo lookup.
@@ -9074,26 +9123,18 @@ async fn contact_photo_by_backend_id(
             Err(e) => return Err(e),
         }
     }
-    let mut vcard =
-        contact_vcard_by_backend_id(cfg, jmap, carddav, username, password, backend_id).await?;
-    if vcard.is_none() {
-        // The full listing is JMAP-first, so a row the table published from
-        // CardDAV is invisible to it whenever JMAP answers (a healthy JMAP
-        // address book need not contain that card). Retry the CardDAV listing
-        // on its own before reporting the photo absent.
-        let target = u64::from_str_radix(backend_id, 16)
-            .unwrap_or_else(|_| store::folder_id_from_backend(backend_id));
-        vcard = carddav_contact_rows(cfg, carddav, username, password, None)
-            .await?
-            .into_iter()
-            .find_map(|r| {
-                (r.row_id == target)
-                    .then_some(r.source)
-                    .flatten()
-                    .and_then(|s| s.downcast_ref::<String>().cloned())
-            });
+    // The retained row does not carry the photo payload, so resolve the row to
+    // learn WHICH object it came from and read that one object.
+    let Some(src) =
+        contact_source_by_backend_id(cfg, jmap, carddav, username, password, backend_id).await?
+    else {
+        return Ok(None);
+    };
+    if !src.has_photo {
+        return Ok(None);
     }
-    let Some(vcard) = vcard else {
+    let Some(vcard) = contact_vcard_from_href(jmap, carddav, username, password, &src.href).await?
+    else {
         return Ok(None);
     };
     let Ok(parsed) = crate::vcard::parse_vcard_from_data(&vcard) else {
@@ -9468,7 +9509,7 @@ fn matcher_cells(
                 crate::mapi::rules::rule_to_cells(&rr.rule, column_set)
             } else if let Some(pm) = src.downcast_ref::<PermissionRowSource>() {
                 permission_row_cells(pm, column_set)
-            } else if let Some(v) = src.downcast_ref::<String>() {
+            } else if let Some(v) = src.downcast_ref::<crate::mapi::converters::ContactSource>() {
                 crate::mapi::converters::contact_to_cells(v, column_set, mailbox_id, row.row_id)
             } else {
                 Vec::new()
@@ -15481,8 +15522,8 @@ mod tests {
             .find(|r| {
                 r.source
                     .as_ref()
-                    .and_then(|s| s.downcast_ref::<String>())
-                    .is_some_and(|v| v.contains("UID:c1"))
+                    .and_then(|s| s.downcast_ref::<crate::mapi::converters::ContactSource>())
+                    .is_some_and(|v| v.vcard.contains("UID:c1"))
             })
             .expect("the contact row");
         let row_id = row.row_id;
@@ -15491,7 +15532,7 @@ mod tests {
             .source
             .as_ref()
             .unwrap()
-            .downcast_ref::<String>()
+            .downcast_ref::<crate::mapi::converters::ContactSource>()
             .unwrap();
         let cells = crate::mapi::converters::contact_to_cells(
             vcard_source,
@@ -15550,6 +15591,40 @@ mod tests {
         .await
         .expect("photo lookup");
         assert!(missing.is_none(), "an absent contact has no photo");
+    }
+
+    /// AUDIT.MD §28 / review: a Contacts row must NOT retain the contact's
+    /// base64 photo. `list_contacts_jmap` inlines every avatar (the ChangeKey
+    /// is `sha256(vCard)`), so keeping the payload in the row would hold tens
+    /// of MiB for a large address book; the photo is served from the
+    /// attachment path, which reads that one object by href.
+    #[test]
+    fn contact_table_row_retains_no_photo_payload() {
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let vcard = format!(
+            "BEGIN:VCARD\nVERSION:3.0\nUID:c1\nFN:Jane\nPHOTO;ENCODING=b;TYPE=PNG:{png_b64}\nEND:VCARD\n"
+        );
+        let row = contact_table_row("jmap://contacts/c1", &vcard);
+        let src = row
+            .source
+            .as_ref()
+            .expect("source")
+            .downcast_ref::<crate::mapi::converters::ContactSource>()
+            .expect("a contact row carries a ContactSource");
+        assert!(
+            src.has_photo,
+            "the indicator must survive the strip, or the client never asks for the photo"
+        );
+        assert!(
+            !src.vcard.contains(&png_b64[..32]),
+            "the retained row must not carry the photo payload: {} bytes retained",
+            src.vcard.len()
+        );
+        assert_eq!(src.href, "jmap://contacts/c1");
+        assert_eq!(
+            row.row_id,
+            store::message_id_from_jmap("jmap://contacts/c1")
+        );
     }
 
     /// A row the Contacts table published from CardDAV must still resolve its

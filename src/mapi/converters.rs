@@ -512,8 +512,70 @@ fn parse_until(rrule: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 // vCard -> IPM.Contact cells
 // ----------------------------------------------------------------------------
 
-/// Convert a raw vCard string into the cells for the requested column set, in
-/// order. The vCard is parsed inline (a minimal RFC 6350 property extractor
+/// The retained form of a Contacts table row.
+///
+/// The vCard is kept WITHOUT its inline photo payload. `list_contacts_jmap`
+/// inlines every photo as base64 (deliberately: `sha256(vCard)` IS the
+/// ChangeKey, so the bytes cannot be deferred to render time without making the
+/// next sync report the whole address book as modified), and retaining those
+/// bytes in every table row would hold tens of MiB in a MAPI session for a
+/// large address book. The photo itself is served by the attachment path,
+/// which fetches that one object by [`Self::href`].
+///
+/// `has_photo` and `change_key` are therefore computed ONCE from the original
+/// text, so stripping the payload changes neither the advertised
+/// `HasAttachments` nor the ChangeKey a client diffs.
+#[derive(Clone)]
+pub struct ContactSource {
+    /// The vCard with its PHOTO property (and its folded continuations)
+    /// removed.
+    pub vcard: String,
+    /// Whether the ORIGINAL vCard carried a photo the gateway will serve.
+    pub has_photo: bool,
+    /// `PR_CHANGE_KEY`/`PR_RECORD_KEY` of the ORIGINAL vCard.
+    pub change_key: Vec<u8>,
+    /// The backend identity the row came from (`jmap://contacts/{id}` or a
+    /// CardDAV href), so one object can be re-read without a full listing.
+    pub href: String,
+}
+
+impl ContactSource {
+    pub fn new(vcard: &str, href: &str) -> Self {
+        let parsed = parse_vcard(vcard);
+        Self {
+            vcard: strip_photo_property(vcard),
+            has_photo: parsed.has_photo,
+            change_key: contact_change_key(&parsed.uid(), vcard),
+            href: href.to_string(),
+        }
+    }
+}
+
+/// Drop the PHOTO property, including any RFC 6350 folded continuation lines.
+fn strip_photo_property(vcard: &str) -> String {
+    let mut out = String::with_capacity(vcard.len());
+    let mut dropping = false;
+    for line in vcard.split_inclusive('\n') {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if !dropping {
+                out.push_str(line);
+            }
+            continue;
+        }
+        dropping = line
+            .split(':')
+            .next()
+            .and_then(|head| head.split(';').next())
+            .is_some_and(|name| name.trim().eq_ignore_ascii_case("PHOTO"));
+        if !dropping {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// Convert a retained contact row into the cells for the requested column set,
+/// in order. The vCard is parsed inline (a minimal RFC 6350 property extractor
 /// preserving TYPE= params) so typed phones (home/business/mobile/fax) and
 /// structured addresses (ADR) are captured — the shared `vcard::Vcard` model
 /// flattens TEL params to an enum and loses ADR, which is insufficient for
@@ -523,20 +585,21 @@ fn parse_until(rrule: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 /// hash of the backend href); `PR_MID` and `PR_ENTRYID` carry it so the ids a
 /// client reads back resolve to the same row when it re-opens the contact.
 pub fn contact_to_cells(
-    vcard: &str,
+    src: &ContactSource,
     column_set: &[PropertyTag],
     mailbox_id: &str,
     row_id: u64,
 ) -> Vec<PropertyValue> {
-    let parsed = parse_vcard(vcard);
-    let change_key = contact_change_key(&parsed.uid(), vcard);
+    let mut parsed = parse_vcard(&src.vcard);
+    // The payload is not retained, so the indicator comes from the original.
+    parsed.has_photo |= src.has_photo;
     let mut out = Vec::with_capacity(column_set.len());
     for tag in column_set {
         out.push(contact_cell_for(
             &parsed,
             tag,
             mailbox_id,
-            &change_key,
+            &src.change_key,
             row_id,
         ));
     }
@@ -1065,6 +1128,55 @@ mod tests {
         }
     }
 
+    /// The retained form of a contact row, as the Contacts table stores it.
+    fn src(vcard: &str) -> ContactSource {
+        ContactSource::new(vcard, "jmap://contacts/c1")
+    }
+
+    /// Stripping the inline photo must not change anything a client diffs:
+    /// `HasAttachments` still advertises the photo, and the ChangeKey stays the
+    /// digest of the ORIGINAL text (a recomputed digest would make the whole
+    /// address book look modified on the next sync).
+    #[test]
+    fn contact_source_strips_the_photo_but_keeps_the_change_key() {
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let full = format!(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:urn:uuid:c1\r\nFN:Jane\r\nPHOTO;ENCODING=b;TYPE=PNG:{png_b64}\r\nTEL;TYPE=cell:+1-555\r\nEND:VCARD\r\n"
+        );
+        let stripped = src(&full);
+        assert!(
+            !stripped.vcard.contains("PHOTO"),
+            "the retained source must not carry the base64 payload: {}",
+            stripped.vcard
+        );
+        assert!(stripped.vcard.contains("TEL;TYPE=cell:+1-555"));
+        assert!(stripped.has_photo, "the photo indicator survives the strip");
+        assert_eq!(
+            stripped.change_key,
+            contact_change_key("urn:uuid:c1", &full),
+            "the ChangeKey must stay the digest of the ORIGINAL vCard"
+        );
+
+        let cs = vec![
+            ttag(store::PR_HAS_ATTACHMENTS, PropertyType::PTYP_BOOLEAN),
+            ttag(store::PR_CHANGE_KEY, PropertyType::PTYP_BINARY),
+        ];
+        let cells = contact_to_cells(&stripped, &cs, store::CONTACTS_BACKEND_ID, 7);
+        assert!(matches!(cells[0], PropertyValue::Boolean(true)));
+        assert!(matches!(&cells[1], PropertyValue::Binary(k) if *k == stripped.change_key));
+    }
+
+    /// A folded photo (RFC 6350 §3.2 continuation lines) is removed whole: a
+    /// leftover continuation would be parsed as a property of its own.
+    #[test]
+    fn contact_source_strips_a_folded_photo() {
+        let full = "BEGIN:VCARD\nVERSION:3.0\nUID:u\nFN:Jane\nPHOTO;ENCODING=b:AAAA\n BBBB\n CCCC\nEMAIL:jane@example.com\nEND:VCARD\n";
+        let stripped = src(full);
+        assert!(!stripped.vcard.contains("AAAA"), "{}", stripped.vcard);
+        assert!(!stripped.vcard.contains("BBBB"), "{}", stripped.vcard);
+        assert!(stripped.vcard.contains("EMAIL:jane@example.com"));
+    }
+
     fn sample_event() -> CalendarItem {
         use chrono::DateTime;
         CalendarItem {
@@ -1182,7 +1294,7 @@ mod tests {
             ttag(store::PR_ENTRYID, PropertyType::PTYP_BINARY),
             ttag(store::PR_MID, PropertyType::PTYP_INTEGER64),
         ];
-        let cells = contact_to_cells(vcard, &cs, store::CONTACTS_BACKEND_ID, 7);
+        let cells = contact_to_cells(&src(vcard), &cs, store::CONTACTS_BACKEND_ID, 7);
         assert!(matches!(&cells[0], PropertyValue::String(s) if s == "Doe, Jane"));
         assert!(matches!(&cells[1], PropertyValue::String(s) if s == "Jane Doe"));
         assert!(matches!(&cells[2], PropertyValue::String(s) if s == "Jane"));
@@ -1217,7 +1329,7 @@ mod tests {
     fn contact_file_as_fallback_uses_fn_when_no_n() {
         let vcard = "BEGIN:VCARD\nVERSION:3.0\nFN:Only FN\nEMAIL:a@b.com\nEND:VCARD";
         let cs = vec![ttag(PR_FILE_AS, PropertyType::PTYP_STRING)];
-        let cells = contact_to_cells(vcard, &cs, store::CONTACTS_BACKEND_ID, 7);
+        let cells = contact_to_cells(&src(vcard), &cs, store::CONTACTS_BACKEND_ID, 7);
         assert!(matches!(&cells[0], PropertyValue::String(s) if s == "Only FN"));
     }
 
@@ -1225,7 +1337,7 @@ mod tests {
     fn contact_unknown_tag_is_null() {
         let vcard = "BEGIN:VCARD\nVERSION:3.0\nFN:Jane\nEND:VCARD";
         let cs = vec![ttag(0xFFFE, PropertyType::PTYP_STRING)];
-        let cells = contact_to_cells(vcard, &cs, store::CONTACTS_BACKEND_ID, 7);
+        let cells = contact_to_cells(&src(vcard), &cs, store::CONTACTS_BACKEND_ID, 7);
         assert!(matches!(cells[0], PropertyValue::Null));
     }
 
@@ -1243,20 +1355,20 @@ mod tests {
             ttag(store::PR_HAS_ATTACHMENTS, PropertyType::PTYP_BOOLEAN),
             ttag(store::PR_MESSAGE_FLAGS, PropertyType::PTYP_INTEGER32),
         ];
-        let cells = contact_to_cells(&with_photo, &cs, store::CONTACTS_BACKEND_ID, 7);
+        let cells = contact_to_cells(&src(&with_photo), &cs, store::CONTACTS_BACKEND_ID, 7);
         assert!(matches!(cells[0], PropertyValue::Boolean(true)));
         assert!(matches!(cells[1], PropertyValue::Integer32(0x10)));
 
         // An inline value that decodes but is NOT an image must not advertise
         // an attachment the client could never read.
         let junk = "BEGIN:VCARD\nVERSION:3.0\nFN:Jane\nPHOTO;ENCODING=b:AAAA\nEND:VCARD";
-        let cells = contact_to_cells(junk, &cs, store::CONTACTS_BACKEND_ID, 7);
+        let cells = contact_to_cells(&src(junk), &cs, store::CONTACTS_BACKEND_ID, 7);
         assert!(matches!(cells[0], PropertyValue::Boolean(false)));
         assert!(matches!(cells[1], PropertyValue::Integer32(0)));
 
         let remote =
             "BEGIN:VCARD\nVERSION:3.0\nFN:Jane\nPHOTO:https://example.com/p.png\nEND:VCARD";
-        let cells = contact_to_cells(remote, &cs, store::CONTACTS_BACKEND_ID, 7);
+        let cells = contact_to_cells(&src(remote), &cs, store::CONTACTS_BACKEND_ID, 7);
         assert!(matches!(cells[0], PropertyValue::Boolean(false)));
         assert!(matches!(cells[1], PropertyValue::Integer32(0)));
     }
@@ -1271,8 +1383,8 @@ mod tests {
             ttag(store::PR_CHANGE_KEY, PropertyType::PTYP_BINARY),
             ttag(store::PR_RECORD_KEY, PropertyType::PTYP_BINARY),
         ];
-        let c1 = contact_to_cells(v1, &cs, store::CONTACTS_BACKEND_ID, 7);
-        let c2 = contact_to_cells(v2, &cs, store::CONTACTS_BACKEND_ID, 7);
+        let c1 = contact_to_cells(&src(v1), &cs, store::CONTACTS_BACKEND_ID, 7);
+        let c2 = contact_to_cells(&src(v2), &cs, store::CONTACTS_BACKEND_ID, 7);
         let (PropertyValue::Binary(k1), PropertyValue::Binary(k2)) = (&c1[1], &c2[1]) else {
             panic!("expected binary record key");
         };
