@@ -1549,6 +1549,33 @@ path reports the failure instead of mirroring a card the server did not store.
 > back to CardDAV, which would create the contact under a different identity
 > than the JMAP-backed read path reports (and could leave a second card behind
 > when the JMAP rollback also failed).
+> (h) `keywords` is the one JSContact property the gateway writes that a client
+> also owns: FileAs rides in it as `file-as:<value>`, but Stalwart persists the
+> map as vCard `CATEGORIES`. An EAS/EWS contact write is a FULL replacement and
+> models no categories, so nulling the property dropped them on the first edit
+> from Outlook. `jscard::preserve_foreign_keywords` now carries the existing
+> non-FileAs entries into the replacement card (the FileAs marker still follows
+> the client: kept when the change does not touch it, replaced when it does)
+> — `update_contact_jmap_keeps_foreign_keywords`,
+> `foreign_keywords_survive_a_replacement_that_only_rewrites_file_as`.
+> **Residual:** categories are preserved but not SURFACED — neither EAS
+> `Contacts:Categories` nor EWS `Categories` is rendered from `keywords`, so a
+> client sees an empty category list. Round-tripping them needs a category
+> class in `field_class`/`merge_vcards` and is out of scope for this change.
+> (i) **Accepted deviation — ghosting ([MS-ASCMD] §2.2.3.179).** The spec makes
+> an omitted ghostable element mean "delete" by default (a client that sends no
+> `<Supported>` element is treated as "nothing is ghosted") and "preserve" only
+> for elements it listed. The gateway does not interpret `<Supported>` (it is
+> accepted by the Sync grammar and ignored) and always PRESERVES an omitted
+> field class — i.e. it treats every element as ghosted. This is deliberate and
+> fail-safe: these clients send complete contact items, and the destructive
+> reading of an ambiguous partial payload would wipe fields the client still
+> holds. [MS-ASCNTC] §3.1.5.4 independently requires the preserve behaviour for
+> an omitted `airsyncbase:Body` (the contact Notes), which is the element most
+> at risk. Implementing per-folder ghosting needs a cached `<Supported>` list
+> keyed by (device, collection) and is tracked as future work; until then the
+> deviation is one-directional (values survive that Exchange would clear, never
+> the reverse).
 
 ---
 

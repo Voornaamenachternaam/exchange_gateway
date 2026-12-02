@@ -2184,6 +2184,9 @@ pub async fn update_contact_jmap(
     if let Some(kind) = existing_obj.get("kind").cloned() {
         card["kind"] = kind;
     }
+    // `keywords` also carries a client's vCard CATEGORIES, which this write
+    // does not model; keep them across the full replacement.
+    crate::jscard::preserve_foreign_keywords(&mut card, &existing_card);
     // Keys a full replacement may need to clear. Every name here must be a
     // REAL JSContact property: Stalwart rejects an unknown property outright,
     // and a key containing `/` is parsed as a JSON Pointer.
@@ -5312,6 +5315,52 @@ pub(crate) mod contact_test_support {
         assert!(
             stored.contains("jane@example.com"),
             "untouched email class preserved: {stored}"
+        );
+    }
+
+    /// `keywords` carries the FileAs marker AND the user's vCard CATEGORIES
+    /// (Stalwart persists the map as CATEGORIES). An EAS/EWS contact write
+    /// models no categories, so a full replacement must carry the foreign
+    /// entries forward instead of nulling the property.
+    #[tokio::test]
+    async fn update_contact_jmap_keeps_foreign_keywords() {
+        let mut card = seed_card();
+        card["keywords"] = serde_json::json!({
+            "file-as:Old, Name": true,
+            "work": true,
+        });
+        let (base, store) = spawn_stub_contacts_server(vec![card]).await;
+        let state = state_for(&base).await;
+        state
+            .storage
+            .insert_contact("u", "jmap://contacts/c1", "contact-x", Some("etag"), None)
+            .await
+            .expect("insert");
+
+        let vcard_patch = "BEGIN:VCARD\r\nVERSION:3.0\r\nN:Smith;Jane;;;\r\nEND:VCARD\r\n";
+        let present: HashSet<String> = [K_NAME.to_string()].into_iter().collect();
+        update_contact_jmap(&state, "u", "pw", "contact-x", vcard_patch, &present)
+            .await
+            .expect("update");
+
+        // The client did not touch FileAs, so the marker it already had
+        // survives — and so does its category.
+        let stored = store.lock().unwrap().get("c1").cloned().expect("card");
+        assert_eq!(
+            stored["keywords"],
+            serde_json::json!({ "file-as:Old, Name": true, "work": true })
+        );
+
+        // A Change that DOES rewrite FileAs replaces the marker only.
+        let fileas_patch = "BEGIN:VCARD\r\nVERSION:3.0\r\nX-FILEAS:New, Name\r\nEND:VCARD\r\n";
+        let present: HashSet<String> = [K_FILEAS.to_string()].into_iter().collect();
+        update_contact_jmap(&state, "u", "pw", "contact-x", fileas_patch, &present)
+            .await
+            .expect("fileas update");
+        let stored = store.lock().unwrap().get("c1").cloned().expect("card");
+        assert_eq!(
+            stored["keywords"],
+            serde_json::json!({ "file-as:New, Name": true, "work": true })
         );
     }
 

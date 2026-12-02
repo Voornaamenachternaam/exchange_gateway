@@ -24,7 +24,39 @@ const FILE_AS_EXTENSION: &str = "io.exchange-gateway/fileAs";
 /// Keyword prefix under which FileAs is stored. `keywords` is a native
 /// JSContact property (RFC 9553 §2.8.5) that Stalwart persists (as vCard
 /// `CATEGORIES`), so it survives the backend's vCard round trip.
-const FILE_AS_KEYWORD_PREFIX: &str = "file-as:";
+pub(crate) const FILE_AS_KEYWORD_PREFIX: &str = "file-as:";
+
+/// Carry the existing card's non-FileAs `keywords` into a replacement card.
+///
+/// `keywords` is the only JSContact property this gateway writes that a client
+/// can also own: it holds the FileAs marker AND the user's vCard `CATEGORIES`
+/// (Stalwart persists the map as CATEGORIES). An EAS/EWS contact write sends a
+/// FULL replacement and models no categories, so without this the first edit
+/// from Outlook would null the whole property and silently delete them.
+pub(crate) fn preserve_foreign_keywords(
+    card: &mut serde_json::Value,
+    existing: &serde_json::Value,
+) {
+    let Some(existing_keywords) = existing.get("keywords").and_then(|k| k.as_object()) else {
+        return;
+    };
+    let foreign: Vec<(&String, &serde_json::Value)> = existing_keywords
+        .iter()
+        .filter(|(k, _)| !k.starts_with(FILE_AS_KEYWORD_PREFIX))
+        .collect();
+    if foreign.is_empty() {
+        return;
+    }
+    let mut merged = card
+        .get("keywords")
+        .and_then(|k| k.as_object())
+        .cloned()
+        .unwrap_or_default();
+    for (k, v) in foreign {
+        merged.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    card["keywords"] = serde_json::Value::Object(merged);
+}
 
 /// Convert a parsed vCard into a JSCard object (RFC 9553).
 ///
@@ -911,6 +943,33 @@ mod tests {
             "io.exchange-gateway/fileAs": "Doe, Jane"
         });
         assert_eq!(jscard_to_vcard(&legacy, "u").file_as(), Some("Doe, Jane"));
+    }
+
+    #[test]
+    fn foreign_keywords_survive_a_replacement_that_only_rewrites_file_as() {
+        let existing = json!({
+            "keywords": {"file-as:Old, Name": true, "work": true, "friend": true}
+        });
+
+        // No FileAs in the new card: the stale marker goes, the client's own
+        // categories stay (the property must NOT be nulled).
+        let mut card = json!({"@type": "Card", "version": "1.0", "uid": "u"});
+        preserve_foreign_keywords(&mut card, &existing);
+        assert_eq!(card["keywords"], json!({"work": true, "friend": true}));
+
+        // FileAs rewritten: the new marker wins, the categories still stay.
+        let mut card = json!({"keywords": {"file-as:New, Name": true}});
+        preserve_foreign_keywords(&mut card, &existing);
+        assert_eq!(
+            card["keywords"],
+            json!({"file-as:New, Name": true, "work": true, "friend": true})
+        );
+
+        // A card with no foreign keywords is left untouched.
+        let only_marker = json!({"keywords": {"file-as:Old, Name": true}});
+        let mut card = json!({"@type": "Card"});
+        preserve_foreign_keywords(&mut card, &only_marker);
+        assert!(card.get("keywords").is_none());
     }
 
     #[test]
