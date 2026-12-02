@@ -1297,11 +1297,15 @@ and `docker inspect` shows `ReadonlyRootfs: true`.
 
 **Status (delivered).** `docker-compose.yml` sets `user: "10001:10001"`,
 `read_only: true`, `security_opt: ["no-new-privileges:true"]`,
-`cap_drop: ["ALL"]`, `tmpfs: ["/tmp"]`, and a `logging:` block
+`cap_drop: ["ALL"]`, `tmpfs: ["/tmp:size=64m"]`, and a `logging:` block
 (`max-size: "10m"`, `max-file: "3"`). No env file is used; every key is inline.
-The Compose healthcheck is `/health/ready`, which stays reachable on the
-read-only rootfs because the gateway writes only to the
-`exchange-gateway-data` volume.
+The `/tmp` tmpfs is size-bounded: production code writes only the SQLite
+database (the only `temp_dir()` users are `#[cfg(test)]`), so 64 MiB is ample
+and a runaway temp write cannot consume host RAM. The Compose healthcheck is
+`/health/ready`, which stays reachable on the read-only rootfs because the
+gateway writes only to the `exchange-gateway-data` volume — that host
+directory must be owned by UID 10001 (documented in `docker-compose.yml` and
+`DEPLOY_RUNBOOK.md`), or the container crash-loops on `SQLITE_CANTOPEN`.
 
 ---
 
@@ -1467,6 +1471,16 @@ photo (`contact_photo_to_cells`, `ContactPhotoAttachment`). Tests:
 > `render_eas_contact` omits an oversized `Picture`, and
 > `apply_contacts_mutations` answers an Add/Change carrying one with status 6
 > before any backend is touched (`eas_contact_picture_is_capped_at_the_spec_limit`).
+> (m) `RopSetProperties` addressed a Contacts/Calendar message handle the
+> same way as a mail message: the handle's `backend_id` is the HEX MAPI row
+> id (not a JMAP email id), and the scalar patch this ROP applies is
+> `Email/set`-only, so a contact edit reached the wrong endpoint with a
+> foreign id and surfaced as a bogus `DiskError` (retryable-looking, so
+> Outlook kept retrying). Those handles now answer `MAPI_E_NO_SUPPORT`
+> ([MS-OXCROPS] §2.2.8.6.1 — the property cannot be set this way) in the
+> 6-byte failure envelope, before any translation or backend call; EAS/EWS
+> own contact and calendar writes
+> (`execute_rop_set_properties_rejects_contact_and_calendar_messages`).
 
 ---
 
@@ -1891,6 +1905,96 @@ TLS) — both are wrong today (finding 2).
 connect to the bridge service `stalwart:465` and verify TLS as
 `GATEWAY_SMTP_TLS_SERVER_NAME` (default `GATEWAY_MAIL_HOST`); setting
 `GATEWAY_SMTP_HOST` to the public MX name breaks the bridge path.
+
+---
+
+## 39. Residual findings closed during PR #2069 review
+
+**Where** — `src/ews.rs`, `src/autodiscover.rs`, `src/main.rs`,
+`src/mapi/{store,handler,restrict}.rs`, `src/jmap.rs`, `src/oof.rs`.
+
+**Evidence** — the PR audit left four gaps where a documented behaviour was
+either unreachable from the wire or contradicted the protocol it cites.
+
+**Status (delivered).**
+
+> (R1) **REST `GetUserPhoto` ([MS-OXWSPHOTO] §3.1.5.1.1) is now served.**
+> `GET /EWS/Exchange.asmx/s/GetUserPhoto?email=…&size=HR48x48` answers the
+> §3.1.5 status table: `200` with the image bytes and a strong `ETag`
+> (SHA-256, RFC 7232 §2.3), `304` when `If-None-Match` matches (weak
+> comparison, list and `*` forms — RFC 7232 §3.2), `400` for a malformed
+> address, `401` without credentials, `404` when no image is available. The
+> address is matched on syntax only, so `404` is also the answer for an
+> address with no mailbox (no account enumeration), and a backend outage is a
+> retryable `503` (never a `401`, which would discard the cached credential).
+> The SOAP operation and the REST resource share ONE lookup
+> (`lookup_user_photo`), so the tombstone (explicit clear) and the
+> owner-only contact-photo seeding behave identically on both. The path is
+> case-folded and trailing-slash-tolerant by `protocol_path_rewrite`, matching
+> IIS (other EWS sub-resources such as `/EWS/Services.wsdl` stay
+> case-sensitive), and Autodiscover now advertises `InternalPhotosUrl` /
+> `ExternalPhotosUrl` — without them a client never asks for a photo at all.
+> Tests: `rest_get_user_photo_serves_image_with_etag_and_revalidates`,
+> `rest_get_user_photo_absent_and_malformed`,
+> `photo_etag_changes_only_with_the_bytes`,
+> `photo_path_is_canonicalised_case_insensitively`,
+> `photo_rest_route_answers_401_without_credentials`,
+> `test_soap_response_advertises_user_photo_urls`.
+>
+> (R2) **Restriction matching keeps named and fixed properties apart.**
+> `PropertyTag::equivalent` is exact on the property ID: a named property
+> (`>= 0x8000`, a LID) is a different property from the fixed PidTag that
+> shares its low 15 bits, so a restriction on a named property can no longer
+> match a fixed one. `exist_compatible` distinguishes the type-sensitive
+> `EXIST` cases — `PR_ATTACH_DATA_BIN` (`PtypBinary`) versus
+> `PR_ATTACH_DATA_OBJ` (`PtypObject`) share ID `0x3701` and differ only by
+> type ([MS-OXPROPS] §2.589/§2.590). `Property`/`Content`/`BitMask`/`Size`
+> comparisons stay exact-ID. Tests: the `matcher_exist_*` matrix plus the
+> named-vs-fixed equivalence cases in `src/mapi/restrict.rs`.
+>
+> (R3) **A MAPI/OOF edit can no longer erase a custom vacation subject.**
+> `JmapClient::set_vacation_response` takes no `clear_subject` flag: every
+> optional field a front door can express travels as an explicit `null`
+> (RFC 8621 §8.1 defines an omitted property as "unchanged", so a cleared
+> reply or schedule must be nulled), but `subject` is written only when the
+> caller supplies one — neither EAS `OofMessage` ([MS-ASCMD] §2.2.3.122) nor
+> EWS `UserOofSettings` ([MS-OXWOOF] §3.1.4.1) carries a subject, so the
+> gateway cannot ask for it to be cleared. Test:
+> `set_vacation_response_clears_omitted_fields_with_explicit_null` (absent
+> subject omitted, supplied subject written).
+>
+> (R4) **MAPI property writes match what JMAP can express.**
+> `RopSetProperties` now writes the read state: `PR_READ`
+> ([MS-OXCMSG] §2.2.1.53) and the `mfRead` bit of `PR_MESSAGE_FLAGS`
+> (§2.2.1.6) map to the `$seen` keyword (the other message flags are
+> server-owned and accepted without a problem, so Outlook is not told the
+> write failed). Body properties stay `MAPI_E_NO_SUPPORT` in this ROP — RFC
+> 8621 §4.1 marks `textBody`/`htmlBody`/`bodyValues` immutable and the body is
+> streamable ([MS-OXCMSG] §2.2.1.58), so it is committed by
+> `RopSaveChangesMessage`, whose bridge was BROKEN and is now fixed:
+> (i) the create payload used `bodyValues` as a flat string map with a stray
+> top-level `blobId`, which is not an RFC 8621 §4.1.4 `EmailBodyValue` — the
+> body is now sent as `bodyValues` keyed by the `partId` that
+> `textBody`/`htmlBody` reference (`store::inline_body_properties`), with the
+> part type chosen from the stream tag so an HTML body is never stored as
+> `text/plain`; (ii) an EXISTING message with an edited body was answered with
+> an idempotent success and the staged bytes were DISCARDED — the edit now
+> travels as an uploaded blob the part list names
+> (`store::blob_body_parts`) and a refusal is a retryable `DiskError`, never a
+> fake success; (iii) `PR_RTF_COMPRESSED` is `NoSupport` (compressed RTF is
+> not text; storing it would corrupt the message). An ATTACHMENT property
+> write answers the documented per-property `MAPI_E_NO_SUPPORT`
+> ([MS-OXCROPS] §2.2.8.6.1) without touching the backend: RFC 8621 §4.1 marks
+> `attachments` immutable, so the old `Blob/upload` + top-level-`blobId`
+> update could never attach anything (a lenient backend would acknowledge it
+> and the attachment would be lost); attachments are attached at create time
+> by `RopCreateAttachment`/`RopSaveChangesAttachment`. The `subject` mapping
+> remains a documented deviation (RFC 8621 marks it immutable) that relies on
+> the backend's in-place content update and fails closed on refusal. Tests:
+> `set_values_read_maps_to_dollar_seen`,
+> `set_values_message_flags_maps_only_the_read_bit`,
+> `inline_body_properties_match_rfc8621_body_part_shape`,
+> `blob_body_parts_reference_the_uploaded_blob`.
 
 ---
 

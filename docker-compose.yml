@@ -39,15 +39,17 @@ services:
     # The gateway writes only to /var/lib/exchange-gateway (the mounted
     # volume) and needs no Linux capabilities, so the root filesystem can be
     # immutable and every capability can be dropped. `no-new-privileges`
-    # prevents any setuid escalation; `/tmp` is a small in-memory scratch
-    # space. The process serves HTTP only (TLS is terminated by Cloudflare).
+    # prevents any setuid escalation; `/tmp` is a bounded in-memory scratch
+    # space (the gateway itself writes only its SQLite database, so 64 MiB is
+    # generous — the cap exists so a runaway temp write cannot consume host
+    # RAM). The process serves HTTP only (TLS is terminated by Cloudflare).
     read_only: true
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
     tmpfs:
-      - /tmp
+      - /tmp:size=64m
     # Bound log growth so a noisy or attack-driven request stream cannot fill
     # the host disk. This PINS the `json-file` driver: when the Docker daemon
     # defaults to `journald`, the override means gateway output lands in the
