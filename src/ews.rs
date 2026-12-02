@@ -39,7 +39,7 @@ use crate::util::{
 use crate::version;
 use anyhow::anyhow;
 use axum::{
-    extract::State,
+    extract::{Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -257,6 +257,18 @@ pub(crate) fn operation_error_response(
     message: &str,
     status: StatusCode,
 ) -> Response {
+    // `GetUserPhoto`/`SetUserPhoto` are the operations whose RESPONSE ELEMENT
+    // *is* the response message type ([MS-OXWSCONT] §3.1.4.7.2.2 /
+    // §3.1.4.8.2.2), so the generic `<ResponseMessages>` wrapper below is
+    // off-schema for them — including on the pre-dispatch error paths.
+    if matches!(action, EwsAction::GetUserPhoto | EwsAction::SetUserPhoto) {
+        let name = if matches!(action, EwsAction::GetUserPhoto) {
+            "GetUserPhoto"
+        } else {
+            "SetUserPhoto"
+        };
+        return direct_response_error(name, code, Some(message), status);
+    }
     let resp_msg = action.response_message_name();
     let inner = format!(
         r#"<m:{resp_msg} ResponseClass="Error" xmlns:m="{msg_ns}" xmlns:t="{type_ns}"><m:MessageText>{}</m:MessageText><m:ResponseCode>{}</m:ResponseCode><m:DescriptiveLinkKey>0</m:DescriptiveLinkKey></m:{resp_msg}>"#,
@@ -12277,57 +12289,55 @@ async fn handle_update_delegate(state: &Arc<AppState>, auth: &AuthContext, body:
     soap_ok(inner)
 }
 
-async fn handle_get_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: &str) -> Response {
-    // MS-OXWSPHOTO §3.1.4.1 — the client supplies the requested recipient email
-    // and a `SizeRequested` (HR48x48/…/HR648x648).
-    //
-    // Stalwart exposes no avatar/photo object (audit §2d), so the gateway
-    // serves photos from a LOCAL opt-in store (`storage::user_photo`, keyed by
-    // normalized SMTP address). Only photos an operator (or a future
-    // `SetUserPhoto` path) explicitly persisted are ever returned, and the
-    // lookup is keyed purely on the client-supplied address string — it never
-    // consults the directory. That keeps the operation disclosure-free: every
-    // syntactically-valid recipient receives a `Success` response with either
-    // `HasChanged=true` + base64 `PictureData` (photo stored) or
-    // `HasChanged=false` + empty `PictureData` (no photo / no such address).
-    // There is no `Success`/`ErrorNoSuchEmailAddress` split, so an
-    // authenticated mailbox user cannot enumerate the Stalwart account set via
-    // this operation (the same vector `autodiscover::resolve_user_display_name`
-    // guards, PR #1821).
-    //
-    // A malformed/empty address is still rejected with `ErrorInvalidSmtpAddress`
-    // (a syntax property of the string, not a directory consult). The requested
-    // `SizeRequested` is honoured as a hint only: a single canonical photo is
-    // stored per owner and returned as-is (Outlook scales to fit).
-    let email = extract_first_tag_text(body, b"Email")
-        .or_else(|| extract_first_tag_text(body, b"EmailAddress"))
-        .unwrap_or_default();
-    let _size_requested = extract_first_tag_text(body, b"SizeRequested").unwrap_or_default();
-    if !is_valid_smtp_address(&email) {
-        return user_photo_error_response("GetUserPhoto", "ErrorInvalidSmtpAddress");
-    }
+/// The outcome of resolving a mailbox photo for one SMTP address.
+enum UserPhotoLookup {
+    Found {
+        data: Vec<u8>,
+        mime: String,
+    },
+    /// No photo is available: never stored, or an explicit tombstone clear.
+    Absent,
+    /// The contact-photo fallback could not be consulted. A client must retry
+    /// rather than cache "no photo" ([MS-OXWSCORE] §2.2.5.1 `ErrorServerBusy`).
+    BackendBusy,
+}
 
+/// Resolve the photo for `email` on behalf of the authenticated caller.
+///
+/// Shared by the SOAP `GetUserPhoto` operation ([MS-OXWSPHOTO] §3.1.4.1) and
+/// the REST `GET …/s/GetUserPhoto` resource (§3.1.5.1.1) so both front doors
+/// answer from the same store with the same lazy contact-photo seeding, the
+/// same tombstone semantics and the same disclosure-free behaviour.
+///
+/// Stalwart exposes no avatar/photo object (audit §2d), so photos come from a
+/// LOCAL opt-in store (`storage::user_photo`, keyed by normalized SMTP
+/// address). Only photos an operator (or `SetUserPhoto`) explicitly persisted
+/// are ever returned, and the lookup is keyed purely on the client-supplied
+/// address string — it never consults the directory, so an authenticated
+/// mailbox user cannot enumerate the Stalwart account set through it (the same
+/// vector `autodiscover::resolve_user_display_name` guards, PR #1821).
+async fn lookup_user_photo(
+    state: &Arc<AppState>,
+    auth: &AuthContext,
+    email: &str,
+) -> UserPhotoLookup {
     // Normalize exactly as every other owner-keyed store does, so a photo saved
     // for `User@Example.com` matches a request for `user@example.com`.
-    let owner = crate::util::normalize_email(&email);
+    let owner = crate::util::normalize_email(email);
     let requester = crate::util::normalize_email(&auth.username);
-    let photo = state.storage.get_user_photo(&owner).await;
-
-    // `GetUserPhotoResponseMessageType` is the sequence `HasChanged`,
-    // `PictureData`, `ContentType` ([MS-OXWSCONT] §3.1.4.7.3.2), all after the
-    // response-status fields. `ContentType` is optional but is the ONLY way the
-    // client learns how to render the bytes, so the stored MIME type is
-    // reported when known.
-    let (has_changed, picture_data, content_type) = match photo {
+    match state.storage.get_user_photo(&owner).await {
         // A tombstone row (empty blob) records an EXPLICIT clear: the user
         // removed the photo, so the lazy contact-photo seed below must not
         // resurrect it.
-        Ok(Some(row)) if row.data.is_empty() => (false, String::new(), None),
-        Ok(Some(row)) => (
-            true,
-            STANDARD.encode(&row.data),
-            Some(row.content_type).filter(|m| !m.is_empty()),
-        ),
+        Ok(Some(row)) if row.data.is_empty() => UserPhotoLookup::Absent,
+        Ok(Some(row)) => UserPhotoLookup::Found {
+            data: row.data,
+            mime: if row.content_type.is_empty() {
+                "image/jpeg".to_string()
+            } else {
+                row.content_type
+            },
+        },
         Ok(None) => {
             // AUDIT.MD §28: lazily populate the store from the contact the
             // address belongs to, so a contact photo surfaces here without a
@@ -12360,12 +12370,9 @@ async fn handle_get_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: 
                             "caching a contact-derived user photo failed"
                         );
                     }
-                    (true, STANDARD.encode(&bytes), Some(mime))
+                    UserPhotoLookup::Found { data: bytes, mime }
                 }
-                Ok(None) => (false, String::new(), None),
-                // A backend outage must not be reported as "no photo": the
-                // client caches that answer. `ErrorServerBusy` is the
-                // retryable EWS operation error ([MS-OXWSCORE] §2.2.5.1).
+                Ok(None) => UserPhotoLookup::Absent,
                 Err(e) => {
                     tracing::warn!(
                         target: "ews",
@@ -12373,7 +12380,7 @@ async fn handle_get_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: 
                         error = %e,
                         "GetUserPhoto contact-photo lookup failed"
                     );
-                    return user_photo_error_response("GetUserPhoto", "ErrorServerBusy");
+                    UserPhotoLookup::BackendBusy
                 }
             }
         }
@@ -12381,9 +12388,179 @@ async fn handle_get_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: 
             // A storage failure must not surface a sensitive internal error;
             // degrade to the "no photo" shape (Outlook falls back to initials).
             tracing::warn!(target: "ews", owner = %owner, error = %e, "GetUserPhoto storage lookup failed");
-            (false, String::new(), None)
+            UserPhotoLookup::Absent
         }
+    }
+}
+
+/// A strong `ETag` for an image: the SHA-256 of its bytes in the quoted form
+/// RFC 7232 §2.3 requires. It changes exactly when the image changes, which is
+/// the [MS-OXWSPHOTO] §3.1.5 revalidation contract.
+fn photo_etag(data: &[u8]) -> String {
+    format!("\"{}\"", hex::encode(Sha256::digest(data)))
+}
+
+/// RFC 7232 §3.2 `If-None-Match` evaluation for a `GET`/`HEAD`: `*` matches any
+/// current representation, a list may carry weak (`W/"…"`) and strong
+/// validators, and the comparison itself is the weak one.
+fn if_none_match_matches(raw: Option<&str>, etag: &str) -> bool {
+    let Some(raw) = raw else { return false };
+    let current = etag.strip_prefix("W/").unwrap_or(etag);
+    raw.split(',').map(str::trim).any(|candidate| {
+        if candidate == "*" {
+            return true;
+        }
+        candidate.strip_prefix("W/").unwrap_or(candidate) == current
+    })
+}
+
+/// Render the REST `GetUserPhoto` answer for an ALREADY-authenticated caller.
+///
+/// Split from the HTTP front door so the status/header contract of
+/// [MS-OXWSPHOTO] §3.1.5 is testable without a live auth backend.
+async fn user_photo_http_response(
+    state: &Arc<AppState>,
+    auth: &AuthContext,
+    email: &str,
+    if_none_match: Option<&str>,
+) -> Response {
+    // A malformed address is a syntax property of the request, not a directory
+    // consult (§3.1.5: 400 for malformed syntax).
+    if !is_valid_smtp_address(email) {
+        return (StatusCode::BAD_REQUEST, "invalid email address").into_response();
+    }
+    match lookup_user_photo(state, auth, email).await {
+        UserPhotoLookup::Found { data, mime } => {
+            let etag = photo_etag(&data);
+            if if_none_match_matches(if_none_match, &etag) {
+                return (StatusCode::NOT_MODIFIED, [("ETag", etag)]).into_response();
+            }
+            (
+                StatusCode::OK,
+                [
+                    ("Content-Type", mime),
+                    ("ETag", etag),
+                    // The image is private to the authenticated mailbox; the
+                    // ETag makes a revalidation cheap, so no stale window.
+                    ("Cache-Control", "private, max-age=0".to_string()),
+                ],
+                data,
+            )
+                .into_response()
+        }
+        // 404 for "no image" is also the answer for an address with no
+        // mailbox, so the two are indistinguishable (no enumeration).
+        UserPhotoLookup::Absent => StatusCode::NOT_FOUND.into_response(),
+        UserPhotoLookup::BackendBusy => ews_backend_unavailable(),
+    }
+}
+
+/// `[MS-OXWSPHOTO] §3.1.5.1.1` — the REST form of `GetUserPhoto`:
+///
+/// The `size` query parameter is ACCEPTED and ignored: the gateway stores one
+/// image per address and returns it whole (a client scales it down), which is
+/// what the SOAP `SizeRequested` handling already does.
+///
+/// `GET /EWS/Exchange.asmx/s/GetUserPhoto?email=<address>&size=<size code>`.
+///
+/// Autodiscover's `InternalPhotosUrl`/`ExternalPhotosUrl` settings point here
+/// (`autodiscover::handle_autodiscover_soap`), so a client that follows them
+/// receives the image bytes directly instead of a SOAP envelope. Status codes
+/// are the §3.1.5 table: 200 with the image and an `ETag`, 304 when
+/// `If-None-Match` matches that ETag, 400 for a malformed request, 401 without
+/// credentials, 404 when no image is available.
+///
+/// `size` is a hint — an unavailable size returns the largest available photo
+/// (§3.1.5.1.1) and the store holds one canonical image per owner — and the
+/// `Accept` header is explicitly not processed by the server.
+pub async fn handle_user_photo_http(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if !state.cfg.forwarded_https_ok(&headers) {
+        return (
+            StatusCode::BAD_REQUEST,
+            "This endpoint must be reached over https",
+        )
+            .into_response();
+    }
+    let mut auth = match parse_basic_auth(&headers) {
+        Some(a) => a,
+        None => return unauthorized(),
     };
+    auth.username = canonicalize_username(&auth.username, &state.cfg.mail_domain);
+    // A backend outage maps to a retryable 503 rather than a 401, so the
+    // client does not discard the cached credential — AUDIT.md §17.
+    match state
+        .auth_verifier
+        .verify_outcome(&auth.username, auth.password.expose_secret())
+        .await
+    {
+        AuthOutcome::Verified => {}
+        AuthOutcome::InvalidCredentials => {
+            tracing::debug!(
+                "GetUserPhoto (REST) authentication failed for user: {}",
+                auth.username
+            );
+            return unauthorized();
+        }
+        AuthOutcome::BackendUnavailable => {
+            tracing::warn!(
+                "GetUserPhoto (REST) authentication backend unavailable for user: {}",
+                auth.username
+            );
+            return ews_backend_unavailable();
+        }
+    }
+    let email = params
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("email"))
+        .map(|(_, v)| v.trim().to_string())
+        .unwrap_or_default();
+    let if_none_match = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok());
+    user_photo_http_response(&state, &auth, &email, if_none_match).await
+}
+
+async fn handle_get_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: &str) -> Response {
+    // MS-OXWSPHOTO §3.1.4.1 — the client supplies the requested recipient email
+    // and a `SizeRequested` (HR48x48/…/HR648x648).
+    //
+    // Every syntactically-valid recipient receives a `Success` response with
+    // either `HasChanged=true` + base64 `PictureData` (photo stored) or
+    // `HasChanged=false` + empty `PictureData` (no photo / no such address):
+    // there is no `Success`/`ErrorNoSuchEmailAddress` split, so the operation
+    // cannot be used to enumerate accounts (see `lookup_user_photo`).
+    //
+    // A malformed/empty address is still rejected with `ErrorInvalidSmtpAddress`
+    // (a syntax property of the string, not a directory consult). The requested
+    // `SizeRequested` is honoured as a hint only: a single canonical photo is
+    // stored per owner and returned as-is (Outlook scales to fit).
+    let email = extract_first_tag_text(body, b"Email")
+        .or_else(|| extract_first_tag_text(body, b"EmailAddress"))
+        .unwrap_or_default();
+    let _size_requested = extract_first_tag_text(body, b"SizeRequested").unwrap_or_default();
+    if !is_valid_smtp_address(&email) {
+        return user_photo_error_response("GetUserPhoto", "ErrorInvalidSmtpAddress");
+    }
+    // `GetUserPhotoResponseMessageType` is the sequence `HasChanged`,
+    // `PictureData`, `ContentType` ([MS-OXWSCONT] §3.1.4.7.3.2), all after the
+    // response-status fields. `ContentType` is optional but is the ONLY way the
+    // client learns how to render the bytes, so the stored MIME type is
+    // reported when known.
+    let (has_changed, picture_data, content_type) =
+        match lookup_user_photo(state, auth, &email).await {
+            UserPhotoLookup::Found { data, mime } => (true, STANDARD.encode(&data), Some(mime)),
+            UserPhotoLookup::Absent => (false, String::new(), None),
+            // A backend outage must not be reported as "no photo": the client
+            // caches that answer. `ErrorServerBusy` is the retryable EWS
+            // operation error ([MS-OXWSCORE] §2.2.5.1).
+            UserPhotoLookup::BackendBusy => {
+                return user_photo_error_response("GetUserPhoto", "ErrorServerBusy");
+            }
+        };
 
     let content_type_element = content_type
         .map(|mime: String| format!("\n<m:ContentType>{}</m:ContentType>", xml_escape(&mime)))
@@ -12511,16 +12688,41 @@ fn decode_photo_payload(content: &str) -> Option<Vec<u8>> {
 /// `<ResponseMessages>` wrapper. The previous nested shape is not in the
 /// schema, so a strict client could not read the error code.
 fn user_photo_error_response(action: &str, code: &str) -> Response {
+    direct_response_error(action, code, None, StatusCode::OK)
+}
+
+/// Render an operation whose response ELEMENT *is* the response message type
+/// (`<m:{action}Response ResponseClass="Error">` with the status children
+/// directly beneath it). `ResponseMessageType` orders `MessageText` before
+/// `ResponseCode`, so the message is emitted first when present.
+fn direct_response_error(
+    action: &str,
+    code: &str,
+    message: Option<&str>,
+    status: StatusCode,
+) -> Response {
+    let message_element = message
+        .map(|m| format!("<m:MessageText>{}</m:MessageText>", xml_escape(m)))
+        .unwrap_or_default();
     let inner = format!(
         r#"<m:{action}Response xmlns:m="{msg_ns}" xmlns:t="{type_ns}" ResponseClass="Error">
-<m:ResponseCode>{code}</m:ResponseCode>
+{message_element}<m:ResponseCode>{code}</m:ResponseCode>
 </m:{action}Response>"#,
         action = action,
         msg_ns = EWS_MSG_NS,
         type_ns = EWS_TYPE_NS,
         code = code,
     );
-    soap_ok(inner)
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
+  <s:Header>{svi}</s:Header>
+  <s:Body>{inner}</s:Body>
+</s:Envelope>"#,
+        svi = version::current().render_ews_header(EWS_TYPE_NS),
+        inner = inner
+    );
+    ews_response(status, xml)
 }
 
 /// Disclosure-free SMTP address-syntax check: a single `@` separating two
@@ -20419,6 +20621,50 @@ mod tests {
         );
     }
 
+    /// The pre-dispatch error paths (`validate_schema`, …) route through the
+    /// generic renderer, but these two operations' response element IS the
+    /// response message type, so the error must not gain a
+    /// `<ResponseMessages>` wrapper either.
+    #[tokio::test]
+    async fn photo_operation_errors_use_the_direct_response_shape() {
+        for action in [EwsAction::GetUserPhoto, EwsAction::SetUserPhoto] {
+            let resp = operation_error_response(
+                &action,
+                "ErrorSchemaValidation",
+                "boom",
+                axum::http::StatusCode::BAD_REQUEST,
+            );
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            let name = if matches!(action, EwsAction::GetUserPhoto) {
+                "GetUserPhoto"
+            } else {
+                "SetUserPhoto"
+            };
+            assert!(
+                text.contains(&format!("<m:{name}Response ")),
+                "{name} error must use the direct shape: {text}"
+            );
+            assert!(
+                !text.contains("<m:ResponseMessages>"),
+                "{name} has no ResponseMessages wrapper: {text}"
+            );
+            assert!(
+                text.contains(r#"ResponseClass="Error""#)
+                    && text.contains("<m:ResponseCode>ErrorSchemaValidation</m:ResponseCode>"),
+                "{name} error code missing: {text}"
+            );
+            let text_at = text.find("<m:MessageText>").expect("MessageText");
+            let code_at = text.find("<m:ResponseCode>").expect("ResponseCode");
+            assert!(
+                text_at < code_at,
+                "ResponseMessageType orders MessageText before ResponseCode: {text}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn set_user_photo_round_trips_through_get_user_photo() {
         let state = meeting_test_state().await;
@@ -20466,6 +20712,89 @@ mod tests {
             text.contains("<m:ContentType>image/png</m:ContentType>"),
             "the stored MIME type is reported so the client can render it: {text}"
         );
+    }
+
+    /// [MS-OXWSPHOTO] §3.1.5.1.1 — the REST form of `GetUserPhoto`, the target
+    /// of Autodiscover's `InternalPhotosUrl`/`ExternalPhotosUrl`. The
+    /// status/header contract is the §3.1.5 table: 200 + image + `ETag`, 304 on
+    /// a matching `If-None-Match`, 400 for malformed syntax, 404 when no image
+    /// is available.
+    #[tokio::test]
+    async fn rest_get_user_photo_serves_image_with_etag_and_revalidates() {
+        let state = meeting_test_state().await;
+        let auth = meeting_auth();
+        let png = STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+            .unwrap();
+        state
+            .storage
+            .set_user_photo("user@example.com", &png, "image/png")
+            .await
+            .unwrap();
+
+        let resp = user_photo_http_response(&state, &auth, "user@example.com", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let etag = resp
+            .headers()
+            .get("etag")
+            .expect("an ETag is always sent with the image")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            etag.starts_with('"') && etag.ends_with('"'),
+            "RFC 7232 §2.3 requires a quoted strong validator: {etag}"
+        );
+        assert_eq!(resp.headers().get("content-type").unwrap(), "image/png");
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), png.as_slice(), "the image is the payload");
+
+        // A revalidation with the same validator is a 304 carrying the ETag.
+        let resp = user_photo_http_response(&state, &auth, "user@example.com", Some(&etag)).await;
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(resp.headers().get("etag").unwrap().to_str().unwrap(), etag);
+
+        // A weak validator matches (RFC 7232 §3.2 weak comparison), a list is
+        // scanned, `*` matches any representation, and an unrelated validator
+        // revalidates to a full 200.
+        let weak = format!("W/{etag}");
+        let resp = user_photo_http_response(&state, &auth, "user@example.com", Some(&weak)).await;
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+        let resp =
+            user_photo_http_response(&state, &auth, "user@example.com", Some("\"other\", *")).await;
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+        let resp =
+            user_photo_http_response(&state, &auth, "user@example.com", Some("\"other\"")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// §3.1.5: 404 when no image is available (also the answer for an address
+    /// with no mailbox, so the resource cannot enumerate accounts) and 400 for
+    /// a malformed address.
+    #[tokio::test]
+    async fn rest_get_user_photo_absent_and_malformed() {
+        let state = meeting_test_state().await;
+        let auth = meeting_auth();
+        // A tombstone row is an explicit clear, so the answer is 404 and the
+        // lazy contact-photo seed does not resurrect it.
+        state
+            .storage
+            .set_user_photo("cleared@example.com", &[], "image/png")
+            .await
+            .unwrap();
+        let resp = user_photo_http_response(&state, &auth, "cleared@example.com", None).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        let resp = user_photo_http_response(&state, &auth, "not-an-address", None).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn photo_etag_changes_only_with_the_bytes() {
+        assert_eq!(photo_etag(b"abc"), photo_etag(b"abc"));
+        assert_ne!(photo_etag(b"abc"), photo_etag(b"abd"));
     }
 
     /// AUDIT.MD §28: a photo resolved from the REQUESTER's address book is
