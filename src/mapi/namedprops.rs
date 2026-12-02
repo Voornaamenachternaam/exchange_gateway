@@ -123,6 +123,31 @@ const KNOWN_NAMED_PROPS: &[NamedPropEntry] = &[
         property_id: 0x802E,
         lid: 0x0000802E,
     }, // PidLidYomiCompanyName
+    NamedPropEntry {
+        guid: PSETID_ADDRESS,
+        property_id: 0x8005,
+        lid: 0x00008005,
+    }, // PidLidFileUnder
+    NamedPropEntry {
+        guid: PSETID_ADDRESS,
+        property_id: 0x8006,
+        lid: 0x00008006,
+    }, // PidLidFileUnderId
+    NamedPropEntry {
+        guid: PSETID_ADDRESS,
+        property_id: 0x8083,
+        lid: 0x00008083,
+    }, // PidLidEmail1EmailAddress
+    NamedPropEntry {
+        guid: PSETID_ADDRESS,
+        property_id: 0x8084,
+        lid: 0x00008084,
+    }, // PidLidEmail1OriginalDisplayName
+    NamedPropEntry {
+        guid: PSETID_ADDRESS,
+        property_id: 0x8015,
+        lid: 0x00008015,
+    }, // PidLidHasPicture
     // PSETID_Appointment — calendar identity.
     NamedPropEntry {
         guid: PSETID_APPOINTMENT,
@@ -149,6 +174,57 @@ const KNOWN_NAMED_PROPS: &[NamedPropEntry] = &[
         property_id: 0x8238,
         lid: 0x00008238,
     }, // PidLidAllAttendeesString
+    NamedPropEntry {
+        guid: PSETID_APPOINTMENT,
+        property_id: 0x8201,
+        lid: 0x00008201,
+    }, // PidLidAppointmentSequence
+    NamedPropEntry {
+        guid: PSETID_APPOINTMENT,
+        property_id: 0x8215,
+        lid: 0x00008215,
+    }, // PidLidAppointmentSubType (all-day)
+    NamedPropEntry {
+        guid: PSETID_APPOINTMENT,
+        property_id: 0x8216,
+        lid: 0x00008216,
+    }, // PidLidAppointmentRecur
+    NamedPropEntry {
+        guid: PSETID_APPOINTMENT,
+        property_id: 0x8217,
+        lid: 0x00008217,
+    }, // PidLidAppointmentStateFlags
+    NamedPropEntry {
+        guid: PSETID_APPOINTMENT,
+        property_id: 0x8218,
+        lid: 0x00008218,
+    }, // PidLidResponseStatus
+    NamedPropEntry {
+        guid: PSETID_APPOINTMENT,
+        property_id: 0x8220,
+        lid: 0x00008220,
+    }, // PidLidAppointmentReplyTime
+    NamedPropEntry {
+        guid: PSETID_APPOINTMENT,
+        property_id: 0x8223,
+        lid: 0x00008223,
+    }, // PidLidRecurring
+    // PSETID_Common — reminders.
+    NamedPropEntry {
+        guid: PSETID_COMMON,
+        property_id: 0x8501,
+        lid: 0x00008501,
+    }, // PidLidReminderDelta
+    NamedPropEntry {
+        guid: PSETID_COMMON,
+        property_id: 0x8502,
+        lid: 0x00008502,
+    }, // PidLidReminderTime
+    NamedPropEntry {
+        guid: PSETID_COMMON,
+        property_id: 0x8503,
+        lid: 0x00008503,
+    }, // PidLidReminderSet
     // PSETID_Task — task status/date round-trip.
     NamedPropEntry {
         guid: PSETID_TASK,
@@ -181,6 +257,31 @@ const KNOWN_NAMED_PROPS: &[NamedPropEntry] = &[
         property_id: 0x8026,
         lid: 0x00000026,
     }, // PidLidMeetingType
+    NamedPropEntry {
+        guid: PSETID_MEETING,
+        property_id: 0x8003,
+        lid: 0x00000003,
+    }, // PidLidGlobalObjectId
+    NamedPropEntry {
+        guid: PSETID_MEETING,
+        property_id: 0x8023,
+        lid: 0x00000023,
+    }, // PidLidCleanGlobalObjectId
+    // NOTE: 0x8006/0x8007 are PidLidFileUnderId / PidLidEmail1... in
+    // PSETID_Address, which the gateway also maps to 0x8006. The two ids are
+    // never live on the same item (a contact has the file-as, an appointment
+    // the attendee list), so the shared id is unambiguous in practice; the
+    // reverse lookup (`name_for_property_id`) reports the PSETID_Address pair.
+    NamedPropEntry {
+        guid: PSETID_MEETING,
+        property_id: 0x8006,
+        lid: 0x00000006,
+    }, // PidLidRequiredAttendees
+    NamedPropEntry {
+        guid: PSETID_MEETING,
+        property_id: 0x8007,
+        lid: 0x00000007,
+    }, // PidLidOptionalAttendees
 ];
 
 /// Resolve a `(guid, kind, lid/name)` request triple to a property id.

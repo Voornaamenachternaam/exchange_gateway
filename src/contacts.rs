@@ -263,8 +263,11 @@ pub fn render_eas_contact(_server_id: &str, carddav_contact: &CarddavContact) ->
         xml.push_str("<AirSyncBase:Truncated>0</AirSyncBase:Truncated></AirSyncBase:Body>");
     }
 
-    // Picture (base64 image payload).
-    if let Some(p) = vcard.photo().and_then(extract_photo_base64) {
+    // Picture (base64 image payload). [MS-ASCNTC] §2.2.2.58 caps the value at
+    // 48 KB, so an oversized photo is omitted rather than sent.
+    if let Some(p) = vcard.photo().and_then(extract_photo_base64)
+        && p.len() <= EAS_CONTACT_PICTURE_MAX_BASE64
+    {
         let _ = write!(xml, "<Contacts:Picture>{}</Contacts:Picture>", p);
     }
 
@@ -365,6 +368,20 @@ fn eas_date_to_vcard(v: &str) -> String {
     } else {
         v.to_string()
     }
+}
+
+/// [MS-ASCNTC] §2.2.2.58: the `Picture` element's base64 value MUST be limited
+/// to 48 KB; a larger value must be answered with status 6 (request) and is
+/// not sent at all (response).
+const EAS_CONTACT_PICTURE_MAX_BASE64: usize = 48 * 1024;
+
+/// Whether a vCard's photo, as it would travel in the EAS `Picture` element,
+/// exceeds the [MS-ASCNTC] §2.2.2.58 ceiling.
+pub(crate) fn picture_exceeds_eas_limit(vcard_text: &str) -> bool {
+    vcard::parse_vcard_from_data(vcard_text)
+        .ok()
+        .and_then(|v| v.photo().and_then(extract_photo_base64).map(str::len))
+        .is_some_and(|len| len > EAS_CONTACT_PICTURE_MAX_BASE64)
 }
 
 /// Extract the base64 image payload from a photo value (data URI or raw b64).
@@ -2336,6 +2353,18 @@ pub async fn apply_contacts_mutations(
                 existing_contact_is_jmap(state, username, server_id).await
             }
         };
+        // [MS-ASCNTC] §2.2.2.58: an oversized `Picture` MUST be answered with
+        // status 6, before any backend is touched.
+        let oversized_picture = match &mutation {
+            ContactsMutation::Add { vcard, .. } | ContactsMutation::Change { vcard, .. } => {
+                picture_exceeds_eas_limit(vcard)
+            }
+            ContactsMutation::Delete { .. } => false,
+        };
+        if oversized_picture {
+            results.push(mutation_failure(&mutation, "6"));
+            continue;
+        }
         let Some(use_jmap) = select_contact_backend(mapped, backend) else {
             results.push(mutation_failure(&mutation, "6"));
             continue;
@@ -4005,6 +4034,35 @@ mod tests {
         assert!(xml.contains("<Contacts:LastName>Doe</Contacts:LastName>"));
         assert!(xml.contains("<Contacts:Suffix>III</Contacts:Suffix>"));
         assert!(xml.contains("<Contacts:Title>Dr.</Contacts:Title>"));
+    }
+
+    /// [MS-ASCNTC] §2.2.2.58: the `Picture` value MUST be limited to 48 KB of
+    /// base64 content — an oversized photo is omitted from the response and
+    /// rejected with status 6 on the way in.
+    #[test]
+    fn eas_contact_picture_is_capped_at_the_spec_limit() {
+        let small = "A".repeat(EAS_CONTACT_PICTURE_MAX_BASE64);
+        let big = "A".repeat(EAS_CONTACT_PICTURE_MAX_BASE64 + 4);
+        let card = |payload: &str| {
+            sample_carddav(&format!(
+                "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:X\r\nN:;X;;;;\r\nPHOTO;ENCODING=b;TYPE=JPEG:{payload}\r\nEND:VCARD\r\n"
+            ))
+        };
+        assert!(
+            render_eas_contact("1", &card(&small)).contains("<Contacts:Picture>"),
+            "a value at the ceiling is still sent"
+        );
+        assert!(
+            !render_eas_contact("1", &card(&big)).contains("<Contacts:Picture>"),
+            "a value over the ceiling must not be sent"
+        );
+        assert!(!picture_exceeds_eas_limit(&card(&small).vcard));
+        assert!(picture_exceeds_eas_limit(&card(&big).vcard));
+        // A data: URI carries the same payload, so the same rule applies.
+        let data_uri = format!(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:X\r\nPHOTO;ENCODING=b;TYPE=JPEG:data:image/jpeg;base64,{big}\r\nEND:VCARD\r\n"
+        );
+        assert!(picture_exceeds_eas_limit(&data_uri));
     }
 
     #[test]

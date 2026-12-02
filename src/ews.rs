@@ -3463,6 +3463,14 @@ fn render_ews_contact(
             xml_escape(display_name)
         );
     }
+    // [MS-OXWSCONT] §3.1.4.1.3.1 `ContactItemType` is an `xs:sequence`:
+    // DisplayName, CompanyName, EmailAddresses, PhoneNumbers, JobTitle,
+    // HasPicture, … Notes, Photo. The children MUST be emitted in that order —
+    // a schema-validating client rejects a CompanyName that follows
+    // EmailAddresses.
+    if !org.is_empty() {
+        let _ = write!(xml, "<t:CompanyName>{}</t:CompanyName>", xml_escape(&org));
+    }
     if !email.is_empty() {
         let _ = write!(
             xml,
@@ -3476,9 +3484,6 @@ fn render_ews_contact(
             "<t:PhoneNumbers><t:Entry Key=\"Phone\">{}</t:Entry></t:PhoneNumbers>",
             xml_escape(phone)
         );
-    }
-    if !org.is_empty() {
-        let _ = write!(xml, "<t:CompanyName>{}</t:CompanyName>", xml_escape(&org));
     }
     if !title.is_empty() {
         let _ = write!(xml, "<t:JobTitle>{}</t:JobTitle>", xml_escape(title));
@@ -12308,16 +12313,21 @@ async fn handle_get_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: 
     let requester = crate::util::normalize_email(&auth.username);
     let photo = state.storage.get_user_photo(&owner).await;
 
-    // `GetUserPhotoResponseMessageType` permits only `HasChanged` and
-    // `PictureData` after the response-status fields ([MS-OXWSCONT] §3.1.4.7):
-    // the stored MIME type is NOT a response element, and a schema-validating
-    // client rejects one.
-    let (has_changed, picture_data) = match photo {
+    // `GetUserPhotoResponseMessageType` is the sequence `HasChanged`,
+    // `PictureData`, `ContentType` ([MS-OXWSCONT] §3.1.4.7.3.2), all after the
+    // response-status fields. `ContentType` is optional but is the ONLY way the
+    // client learns how to render the bytes, so the stored MIME type is
+    // reported when known.
+    let (has_changed, picture_data, content_type) = match photo {
         // A tombstone row (empty blob) records an EXPLICIT clear: the user
         // removed the photo, so the lazy contact-photo seed below must not
         // resurrect it.
-        Ok(Some(row)) if row.data.is_empty() => (false, String::new()),
-        Ok(Some(row)) => (true, STANDARD.encode(&row.data)),
+        Ok(Some(row)) if row.data.is_empty() => (false, String::new(), None),
+        Ok(Some(row)) => (
+            true,
+            STANDARD.encode(&row.data),
+            Some(row.content_type).filter(|m| !m.is_empty()),
+        ),
         Ok(None) => {
             // AUDIT.MD §28: lazily populate the store from the contact the
             // address belongs to, so a contact photo surfaces here without a
@@ -12350,9 +12360,9 @@ async fn handle_get_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: 
                             "caching a contact-derived user photo failed"
                         );
                     }
-                    (true, STANDARD.encode(&bytes))
+                    (true, STANDARD.encode(&bytes), Some(mime))
                 }
-                Ok(None) => (false, String::new()),
+                Ok(None) => (false, String::new(), None),
                 // A backend outage must not be reported as "no photo": the
                 // client caches that answer. `ErrorServerBusy` is the
                 // retryable EWS operation error ([MS-OXWSCORE] §2.2.5.1).
@@ -12371,20 +12381,24 @@ async fn handle_get_user_photo(state: &Arc<AppState>, auth: &AuthContext, body: 
             // A storage failure must not surface a sensitive internal error;
             // degrade to the "no photo" shape (Outlook falls back to initials).
             tracing::warn!(target: "ews", owner = %owner, error = %e, "GetUserPhoto storage lookup failed");
-            (false, String::new())
+            (false, String::new(), None)
         }
     };
 
+    let content_type_element = content_type
+        .map(|mime: String| format!("\n<m:ContentType>{}</m:ContentType>", xml_escape(&mime)))
+        .unwrap_or_default();
     let inner = format!(
         r#"<m:GetUserPhotoResponse xmlns:m="{}" xmlns:t="{}" ResponseClass="Success">
 <m:ResponseCode>NoError</m:ResponseCode>
 <m:HasChanged>{}</m:HasChanged>
-<m:PictureData>{}</m:PictureData>
+<m:PictureData>{}</m:PictureData>{}
 </m:GetUserPhotoResponse>"#,
         EWS_MSG_NS,
         EWS_TYPE_NS,
         if has_changed { "true" } else { "false" },
-        picture_data
+        picture_data,
+        content_type_element
     );
     soap_ok(inner)
 }
@@ -20251,7 +20265,7 @@ mod tests {
     }
 
     fn contact_with_photo() -> crate::vcard::Vcard {
-        let vcard_text = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c1\r\nFN:Jane Doe\r\nEMAIL:jane@example.com\r\nPHOTO;ENCODING=b;TYPE=PNG:iVBORw0KGgo=\r\nEND:VCARD\r\n";
+        let vcard_text = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c1\r\nFN:Jane Doe\r\nORG:Acme;Engineering\r\nTITLE:Engineer\r\nTEL:+15550100\r\nEMAIL:jane@example.com\r\nPHOTO;ENCODING=b;TYPE=PNG:iVBORw0KGgo=\r\nEND:VCARD\r\n";
         crate::vcard::parse_vcard_from_data(vcard_text).expect("vcard parses")
     }
 
@@ -20275,6 +20289,31 @@ mod tests {
         );
         assert!(all.contains("<t:HasPicture>true</t:HasPicture>"), "{all}");
         assert!(all.contains("<t:Photo>iVBORw0KGgo=</t:Photo>"), "{all}");
+
+        // [MS-OXWSCONT] §3.1.4.1.3.1 `ContactItemType` is an `xs:sequence`:
+        // DisplayName, CompanyName, EmailAddresses, PhoneNumbers, JobTitle,
+        // HasPicture, Notes, Photo. Emitting them in any other order is
+        // schema-invalid, so pin the order rather than just the presence.
+        let order = [
+            "<t:DisplayName>",
+            "<t:CompanyName>",
+            "<t:EmailAddresses>",
+            "<t:PhoneNumbers>",
+            "<t:JobTitle>",
+            "<t:HasPicture>",
+            "<t:Photo>",
+        ];
+        let mut last = 0;
+        for element in order {
+            let at = all
+                .find(element)
+                .unwrap_or_else(|| panic!("{element} missing from {all}"));
+            assert!(
+                at >= last,
+                "{element} is out of the ContactItemType sequence order: {all}"
+            );
+            last = at;
+        }
 
         let id_only = render_ews_contact("contact-1", "ck", &v, ItemShape::IdOnly, false, false);
         assert!(!id_only.contains("HasPicture"), "{id_only}");
@@ -20407,14 +20446,25 @@ mod tests {
         let text = String::from_utf8_lossy(&bytes);
         assert!(
             text.contains("<m:GetUserPhotoResponse xmlns:m=")
-                && text.contains(r#"ResponseClass="Success""#)
-                && !text.contains("<m:ContentType>"),
+                && text.contains(r#"ResponseClass="Success""#),
             "the response element IS the response message type (no wrapper): {text}"
         );
-        assert!(text.contains("<m:HasChanged>true</m:HasChanged>"), "{text}");
+        // [MS-OXWSCONT] §3.1.4.7.3.2: the sequence is HasChanged, PictureData,
+        // ContentType — a schema-validating client rejects any other order.
+        let changed_at = text
+            .find("<m:HasChanged>true</m:HasChanged>")
+            .expect("HasChanged");
+        let data_at = text
+            .find(&format!("<m:PictureData>{png}</m:PictureData>"))
+            .expect("PictureData");
+        let ctype_at = text.find("<m:ContentType>").expect("ContentType");
         assert!(
-            text.contains(&format!("<m:PictureData>{png}</m:PictureData>")),
-            "{text}"
+            changed_at < data_at && data_at < ctype_at,
+            "GetUserPhotoResponse children are out of schema order: {text}"
+        );
+        assert!(
+            text.contains("<m:ContentType>image/png</m:ContentType>"),
+            "the stored MIME type is reported so the client can render it: {text}"
         );
     }
 

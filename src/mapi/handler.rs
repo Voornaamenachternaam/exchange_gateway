@@ -11916,7 +11916,7 @@ mod tests {
         run(
             set_columns(
                 crate::mapi::data::PropertyType::PTYP_INTEGER64.to_u16(),
-                0x6748,
+                store::PR_MID,
             ),
             crate::mapi::rops::RopId::ROP_SET_COLUMNS,
         )
@@ -11991,7 +11991,8 @@ mod tests {
             );
         });
 
-        // Column set: PR_SUBJECT (PtypString=0x001F + id 0x0037) + PR_MID (PtypInteger64=0x0014 + id 0x6748).
+        // Column set: PR_SUBJECT (PtypString=0x001F + id 0x0037) + PR_MID
+        // (PtypInteger64=0x0014 + id 0x674A).
         // MS-OXCDATA ┬¦2.9 PropertyTag wire order is PropertyType(2 LE) THEN PropertyId(2 LE).
         let set_columns_body: Vec<u8> = {
             let mut b = Vec::new();
@@ -12009,7 +12010,7 @@ mod tests {
                     .to_u16()
                     .to_le_bytes(),
             );
-            b.extend_from_slice(&0x6748u16.to_le_bytes()); // PR_MID id
+            b.extend_from_slice(&store::PR_MID.to_le_bytes());
             b
         };
         let mut cur = crate::mapi::rops::Buf::new(&set_columns_body);
@@ -13629,7 +13630,7 @@ mod tests {
             ),
             crate::mapi::data::PropertyTag::new(
                 crate::mapi::data::PropertyType::PTYP_INTEGER64,
-                0x6748, // PR_MID
+                0x674A, // PR_MID
             ),
         ];
         let cells = crate::mapi::store::email_to_cells(&email, &cs, FolderKind::Mail, "I");
@@ -13993,7 +13994,7 @@ mod tests {
     // used to verify the walk accepts well-formed IncrSyncChg/Del/Read
     // streams and fails closed (`Err`) on a structurally malformed stream.
 
-    /// Build an FXICS message-id cell (PR_MID = 0x6748, PtypInteger64 = 0x0014)
+    /// Build an FXICS message-id cell (PR_MID = 0x674A, PtypInteger64 = 0x0014)
     /// for the IcsStreamBuilder: the 4-byte tag LE then the 8-byte LE value.
     fn pushfx_mid(b: &mut crate::mapi::fxics::IcsStreamBuilder, mid: u64) {
         let tag = ((store::PR_MID as u32) << 16)

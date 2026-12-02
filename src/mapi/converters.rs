@@ -22,21 +22,21 @@
 use crate::calendar::CalendarItem;
 use crate::mapi::data::{PropertyTag, PropertyType, PropertyValue};
 use crate::mapi::store::{
-    self, PR_ADDRESS_TYPE, PR_ALL_DAY, PR_APPOINTMENT_REPLY_TIME, PR_APPOINTMENT_SEQUENCE,
-    PR_APPOINTMENT_STATE_FLAGS, PR_APPOINTMENT_SUB_TYPE, PR_BUSINESS_ADDRESS_CITY,
+    self, LID_LOCATION, PR_ADDRESS_TYPE, PR_ALL_DAY, PR_APPOINTMENT_REPLY_TIME,
+    PR_APPOINTMENT_SEQUENCE, PR_APPOINTMENT_STATE_FLAGS, PR_BUSINESS_ADDRESS_CITY,
     PR_BUSINESS_ADDRESS_COUNTRY, PR_BUSINESS_ADDRESS_POSTAL, PR_BUSINESS_ADDRESS_STATE,
     PR_BUSINESS_ADDRESS_STREET, PR_BUSINESS_FAX, PR_BUSINESS_HOME_PAGE, PR_BUSINESS_TEL,
     PR_BUSY_STATUS, PR_CHANGE_KEY, PR_CLEAN_GLOBAL_OBJECT_ID, PR_COMPANY_MAIN_TEL, PR_COMPANY_NAME,
     PR_DISPLAY_NAME, PR_DISPLAY_NAME_PREFIX, PR_EMAIL_ADDRESS, PR_EMAIL1_ADDRESS,
     PR_EMAIL1_DISPLAY, PR_END, PR_FILE_AS, PR_GENERATION, PR_GIVEN_NAME, PR_GLOBAL_OBJECT_ID,
-    PR_HOME_ADDRESS_CITY, PR_HOME_ADDRESS_COUNTRY, PR_HOME_ADDRESS_POSTAL, PR_HOME_ADDRESS_STATE,
-    PR_HOME_ADDRESS_STREET, PR_HOME_FAX, PR_HOME_TEL, PR_HOME_URL, PR_INITIALS, PR_LOCATION,
-    PR_MESSAGE_CLASS, PR_MIDDLE_NAME, PR_MOBILE, PR_NORMALIZED_SUBJECT, PR_ORGANIZER,
-    PR_OTHER_ADDRESS_CITY, PR_OTHER_ADDRESS_COUNTRY, PR_OTHER_ADDRESS_POSTAL,
+    PR_HAS_PICTURE, PR_HOME_ADDRESS_CITY, PR_HOME_ADDRESS_COUNTRY, PR_HOME_ADDRESS_POSTAL,
+    PR_HOME_ADDRESS_STATE, PR_HOME_ADDRESS_STREET, PR_HOME_FAX, PR_HOME_TEL, PR_HOME_URL,
+    PR_INITIALS, PR_LOCATION, PR_MESSAGE_CLASS, PR_MIDDLE_NAME, PR_MOBILE, PR_NORMALIZED_SUBJECT,
+    PR_ORGANIZER, PR_OTHER_ADDRESS_CITY, PR_OTHER_ADDRESS_COUNTRY, PR_OTHER_ADDRESS_POSTAL,
     PR_OTHER_ADDRESS_STATE, PR_OTHER_ADDRESS_STREET, PR_OTHER_TEL, PR_PREDECESSOR_CHANGE_LIST,
     PR_PRIMARY_TEL, PR_RECORD_KEY, PR_RECURRENCE_PATTERN, PR_RECURRING, PR_REMINDER_DELTA,
-    PR_REMINDER_SET, PR_REMINDER_TIME, PR_REQUIRED_ATTENDEES, PR_RESPONSE_STATUS, PR_RESPONSE_TYPE,
-    PR_SEARCH_KEY, PR_START, PR_SUBJECT, PR_SURNAME, PR_TITLE,
+    PR_REMINDER_SET, PR_REMINDER_TIME, PR_REQUIRED_ATTENDEES, PR_RESPONSE_STATUS, PR_SEARCH_KEY,
+    PR_START, PR_SUBJECT, PR_SURNAME, PR_TITLE,
 };
 use chrono::Datelike;
 
@@ -112,16 +112,20 @@ fn calendar_cell_for(item: &CalendarItem, tag: &PropertyTag, mailbox_id: &str) -
             store::message_class_for(crate::mapi::session::FolderKind::Calendar).to_string(),
             T::PTYP_STRING
         )),
-        PR_LOCATION => PropertyValue::String(or_null!(item.location.clone(), T::PTYP_STRING)),
+        // PidTagLocation and PidLidLocation are the same field in two id
+        // spaces; answer both so a client that resolved the named property
+        // (0x8208) sees the location as well as one asking the plain tag.
+        PR_LOCATION | LID_LOCATION => {
+            PropertyValue::String(or_null!(item.location.clone(), T::PTYP_STRING))
+        }
         PR_BUSY_STATUS => PropertyValue::Integer32(or_null!(
             item.busy_status.unwrap_or(2) as i32,
             T::PTYP_INTEGER32
         )),
+        // PidLidAppointmentSubType: 1 == all-day event (fSubType). MS-OXPROPS
+        // has ONE property for this bit, so `PR_ALL_DAY` and
+        // `PR_APPOINTMENT_SUB_TYPE` are the same id.
         PR_ALL_DAY => PropertyValue::Boolean(or_null!(item.all_day, T::PTYP_BOOLEAN)),
-        PR_APPOINTMENT_SUB_TYPE => {
-            // PidTagAppointmentSubType: 1 == all-day event hint (fSubType).
-            PropertyValue::Boolean(or_null!(item.all_day, T::PTYP_BOOLEAN))
-        }
         PR_RECURRING => PropertyValue::Boolean(or_null!(item.rrule.is_some(), T::PTYP_BOOLEAN)),
         PR_RECURRENCE_PATTERN => {
             if let Some(rrule) = item.rrule.as_deref() {
@@ -137,10 +141,6 @@ fn calendar_cell_for(item: &CalendarItem, tag: &PropertyTag, mailbox_id: &str) -
         PR_RESPONSE_STATUS | PR_APPOINTMENT_STATE_FLAGS => {
             PropertyValue::Integer32(or_null!(appointment_state_flags(item), T::PTYP_INTEGER32))
         }
-        PR_RESPONSE_TYPE => PropertyValue::Integer32(or_null!(
-            item.response_type.unwrap_or(0) as i32,
-            T::PTYP_INTEGER32
-        )),
         PR_APPOINTMENT_REPLY_TIME => match item.appointment_reply_time.and_then(dt_to_filetime) {
             Some(ft) => PropertyValue::Time(or_null!(ft, T::PTYP_TIME)),
             None => PropertyValue::Null,
@@ -692,6 +692,9 @@ fn contact_cell_for(
             T::PTYP_STRING
         )),
         PR_EMAIL1_DISPLAY => PropertyValue::String(or_null!(display_name(), T::PTYP_STRING)),
+        // [MS-OXOCNTC] §2.2.1.8.1: the indicator Outlook's contact card reads
+        // before it asks for the picture attachment.
+        PR_HAS_PICTURE => PropertyValue::Boolean(or_null!(c.has_photo, T::PTYP_BOOLEAN)),
         PR_ADDRESS_TYPE => PropertyValue::String(or_null!("SMTP".to_string(), T::PTYP_STRING)),
         PR_PRIMARY_TEL | PR_BUSINESS_TEL => {
             PropertyValue::String(or_null!(c.tel("WORK").unwrap_or_default(), T::PTYP_STRING))
@@ -1322,6 +1325,37 @@ mod tests {
             u64::from_le_bytes(entry[28..36].try_into().expect("8 bytes")),
             7,
             "the entry id must carry the row id, or opening by EntryID misses the row"
+        );
+    }
+
+    /// [MS-OXOCNTC] §2.2.1.8.1: `PidLidHasPicture` (PSETID_Address LID
+    /// 0x8015) is TRUE exactly when the contact carries a photo, and FALSE
+    /// otherwise — never absent, so Outlook's contact card can decide whether
+    /// to request the picture attachment.
+    #[test]
+    fn contact_has_picture_reflects_the_photo() {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let with = format!(
+            "BEGIN:VCARD\nVERSION:3.0\nFN:Jane\nPHOTO;ENCODING=b;TYPE=PNG:{png}\nEND:VCARD"
+        );
+        let without = "BEGIN:VCARD\nVERSION:3.0\nFN:Jane\nEND:VCARD";
+        let cs = vec![
+            ttag(PR_HAS_PICTURE, PropertyType::PTYP_BOOLEAN),
+            ttag(PR_HAS_PICTURE, PropertyType::PTYP_UNSPECIFIED),
+        ];
+        let cells = contact_to_cells(&src(&with), &cs, store::CONTACTS_BACKEND_ID, 1);
+        assert!(
+            matches!(cells[0], PropertyValue::Boolean(true)),
+            "{cells:?}"
+        );
+        assert!(
+            matches!(cells[1], PropertyValue::Boolean(true)),
+            "{cells:?}"
+        );
+        let cells = contact_to_cells(&src(without), &cs, store::CONTACTS_BACKEND_ID, 1);
+        assert!(
+            matches!(cells[0], PropertyValue::Boolean(false)),
+            "{cells:?}"
         );
     }
 

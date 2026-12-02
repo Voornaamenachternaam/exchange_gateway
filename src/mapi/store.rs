@@ -31,11 +31,12 @@ use crate::mapi::data::{PropertyRowEntry, PropertyTag, PropertyType, PropertyVal
 // `PropertyTag.property_id`.
 // ----------------------------------------------------------------------------
 
-/// PidTagFolderId — folder id, 0000_6710 (Integer64). Returned in a hierarchy
-/// table rowset and on `RopOpenFolder`.
-pub const PR_FOLDER_ID: u16 = 0x6710;
-/// PidTagParentFolderId — 0000_6715 (Integer64).
-pub const PR_PARENT_FOLDER_ID: u16 = 0x6715;
+/// PidTagFolderId — 0x6748 (Integer64). The parent folder of a message; a
+/// client writing this on a message is performing a cross-folder move
+/// ([MS-OXCFXICS] §2.2.1.2.3), and the hierarchy table carries it per row.
+pub const PR_FOLDER_ID: u16 = 0x6748;
+/// PidTagParentFolderId — 0x6749 (Integer64). The parent of a FOLDER row.
+pub const PR_PARENT_FOLDER_ID: u16 = 0x6749;
 /// PidTagDisplayName — 3001 (String).
 pub const PR_DISPLAY_NAME: u16 = 0x3001;
 /// PidTagContainerClass — 3613 (String). "IPF.Note" / "IPF.Appointment" / "IPF.Contact".
@@ -46,7 +47,10 @@ pub const PR_CONTENT_COUNT: u16 = 0x3602;
 pub const PR_CONTENT_UNREAD: u16 = 0x3603;
 /// PidTagSubfolders — 360A (Boolean).
 pub const PR_SUBFOLDERS: u16 = 0x360A;
-/// PidTagChildCount — 360D (Integer32).
+/// The number of subfolders of a folder row. MS-OXPROPS defines no such
+/// property; the folder table's child count is `PR_SUBFOLDERS` (0x360A,
+/// Boolean) plus `PR_CONTENT_COUNT` (0x3602, items). Kept for the internal
+/// folder-cell converter only — never advertised to a client.
 pub const PR_CHILD_COUNT: u16 = 0x360D;
 
 /// PidTagMessageClass — 001A (String). "IPM.Note" / "IPM.Appointment" / "IPM.Contact".
@@ -165,172 +169,184 @@ pub const PR_PARENT_ENTRYID: u16 = 0x0E09;
 pub const PR_RECORD_KEY: u16 = 0x0FF9;
 /// PidTagSearchKey — 300B (Binary).
 pub const PR_SEARCH_KEY: u16 = 0x300B;
-/// PidTagMid — 6748 (Integer64). The message's folder-relative id.
-pub const PR_MID: u16 = 0x6748;
+/// PidTagMid — 0x674A (Integer64). The message's folder-relative id. NOT
+/// 0x6748: that is PidTagFolderId, and conflating the two made a client's
+/// `PR_MID` read resolve to nothing while its `PR_FOLDER_ID` move write
+/// compared against the wrong tag.
+pub const PR_MID: u16 = 0x674A;
 /// PidTagChangeKey — 65E2 (Binary). The per-revision key; we derive from
 /// JMAP blob/etag. Outlook uses it for sync de-dupe.
 pub const PR_CHANGE_KEY: u16 = 0x65E2;
-/// PidTagPredecessorChangeList — `0x65E8` (Binary, XID array). The chain of
+/// PidTagPredecessorChangeList — `0x65E3` (Binary, XID array). The chain of
 /// prior change keys; we emit an empty list for gateway-synthesised rows.
-pub const PR_PREDECESSOR_CHANGE_LIST: u16 = 0x65E8;
+pub const PR_PREDECESSOR_CHANGE_LIST: u16 = 0x65E3;
 /// PidTagLastModificationTime — 3008 (Time).
 pub const PR_LAST_MODIFICATION_TIME: u16 = 0x3008;
-/// PidTagLastModifierName — 3FFB String (often empty for JMAP).
-pub const PR_LAST_MODIFIER_NAME: u16 = 0x3FFB;
+/// PidTagLastModifierName — 3FFA String (often empty for JMAP).
+pub const PR_LAST_MODIFIER_NAME: u16 = 0x3FFA;
 /// PidTagRead — 0E69 Boolean (subset of MessageFlags; Outlook reads both).
 pub const PR_READ: u16 = 0x0E69;
-/// PidTagUnread — 0E67 Boolean inverse.
-pub const PR_UNREAD: u16 = 0x0E67;
-/// PidTagHasNamedProperties — 0x6546 Boolean. We always return false (JMAP).
-pub const PR_HAS_NAMED_PROPERTIES: u16 = 0x6546;
+/// PidTagHasNamedProperties — 0x664A Boolean. We always return false (JMAP).
+pub const PR_HAS_NAMED_PROPERTIES: u16 = 0x664A;
 
 // ---------------------------------------------------------------------------
-// IPM.Appointment properties (MS-OXOCAL §2.2 / MS-OXPROPS). Outlook calendar
-// contents-table rows + message GetProperties read these. The recurrence
-// pattern is serialised per MS-OXOCAL §2.2.4 (`PR_RECURRENCE_PATTERN`, Binary).
+// IPM.Appointment properties (MS-OXPROPS). Two id spaces appear here:
+//   * PidTag* — fixed tags a client asks for directly (e.g. PidTagLocation
+//     0x3A0D). These are what New Outlook's calendar item reads.
+//   * PidLid* — named properties in PSETID_Appointment / PSETID_Meeting /
+//     PSETID_Common. The gateway's named-property table returns the LID itself
+//     as the property id (src/mapi/namedprops.rs), so these are the on-wire ids
+//     a client receives from `RopGetPropertyIdsFromNames` and then asks for.
 // ---------------------------------------------------------------------------
 
-/// PidTagStartDate / AppointmentStart — `0x0060` (Time). Appointment start.
+/// PidTagStartDate (AppointmentStartWhole) — `0x0060` (Time).
 pub const PR_START: u16 = 0x0060;
-/// PidTagEndDate (AppointmentEnd) — `0x0061` (Time). Appointment end.
+/// PidTagEndDate (AppointmentEndWhole) — `0x0061` (Time).
 pub const PR_END: u16 = 0x0061;
-/// PidTagAppointmentRecurring — `0x8510` (Boolean). 1 == recurring series.
-pub const PR_RECURRING: u16 = 0x8510;
-/// PidTagAppointmentRecurrencePattern — `0x8216` (Binary). MS-OXOCAL §2.2.4.
+/// PidTagLocation — `0x3A0D` (String). The plain tag Outlook reads for the
+/// appointment location; `LID_LOCATION` is the named-property form.
+pub const PR_LOCATION: u16 = 0x3A0D;
+/// PidLidLocation (PSETID_Appointment) — `0x8208` (String).
+pub const LID_LOCATION: u16 = 0x8208;
+/// PidLidRecurring (PSETID_Appointment) — `0x8223` (Boolean). 1 == series.
+pub const PR_RECURRING: u16 = 0x8223;
+/// PidLidAppointmentRecur (PSETID_Appointment) — `0x8216` (Binary). MS-OXOCAL
+/// §2.2.4 recurrence blob.
 pub const PR_RECURRENCE_PATTERN: u16 = 0x8216;
-/// PidTagLocation — `0x8208` (String). Appointment location.
-pub const PR_LOCATION: u16 = 0x8208;
-/// PidTagBusyStatus — `0x8205` (Integer32). 0=Free 1=Tentative 2=Busy 3=OOF.
+/// PidLidBusyStatus (PSETID_Appointment) — `0x8205` (Integer32).
 pub const PR_BUSY_STATUS: u16 = 0x8205;
-/// PidTagResponseStatus (AppointmentStateFlags in newer docs) — `0x8218`
-/// (Integer32). Bitmask: 1=meeting, 2=received, 4=canceled.
+/// PidLidResponseStatus (PSETID_Appointment) — `0x8218` (Integer32).
 pub const PR_RESPONSE_STATUS: u16 = 0x8218;
-/// PidTagAppointmentStateFlags — `0x8217` (Integer32). Same semantics as the
-/// legacy ResponseStatus bitmask Outlook also reads on the calendar row.
+/// PidLidAppointmentStateFlags (PSETID_Appointment) — `0x8217` (Integer32).
 pub const PR_APPOINTMENT_STATE_FLAGS: u16 = 0x8217;
-/// PidTagResponseStatusInternal — `0x80F1` (Integer32). 0=None 1=Organizer
-/// 2=Tentative 3=Accepted 4=Declined 5=NotResponded (MS-ASCAL / MS-OXOCAL).
-/// Outlook derives the "response" icon from this on the calendar row.
-pub const PR_RESPONSE_TYPE: u16 = 0x8219;
-/// PidTagAppointmentReplyTime — `0x8220` (Time). Last reply time.
+/// PidLidAppointmentReplyTime (PSETID_Appointment) — `0x8220` (Time).
 pub const PR_APPOINTMENT_REPLY_TIME: u16 = 0x8220;
-/// PidTagAppointmentSequence — `0x8201` (Integer32). iTIP sequence number.
+/// PidLidAppointmentSequence (PSETID_Appointment) — `0x8201` (Integer32).
 pub const PR_APPOINTMENT_SEQUENCE: u16 = 0x8201;
-/// PidTagAllDayEvent — `0x821E` (Boolean).
-pub const PR_ALL_DAY: u16 = 0x821E;
-/// PidTagReminderDelta — `0x8501` (Integer32). Minutes before start.
+/// PidLidAppointmentSubType (PSETID_Appointment) — `0x8215` (Boolean). 1 ==
+/// all-day. MS-OXPROPS defines ONE property for the all-day bit, so
+/// `PR_APPOINTMENT_SUB_TYPE` is the same value under its MS-OXPROPS name.
+pub const PR_ALL_DAY: u16 = 0x8215;
+/// PidLidAppointmentSubType — alias of `PR_ALL_DAY` (one property, two names).
+pub const PR_APPOINTMENT_SUB_TYPE: u16 = PR_ALL_DAY;
+/// PidLidReminderDelta (PSETID_Common) — `0x8501` (Integer32).
 pub const PR_REMINDER_DELTA: u16 = 0x8501;
-/// PidTagReminderTime — `0x8502` (Time). Absolute reminder fire time.
+/// PidLidReminderTime (PSETID_Common) — `0x8502` (Time).
 pub const PR_REMINDER_TIME: u16 = 0x8502;
-/// PidTagReminderSet — `0x8503` (Boolean). 1 == a reminder is set.
+/// PidLidReminderSet (PSETID_Common) — `0x8503` (Boolean).
 pub const PR_REMINDER_SET: u16 = 0x8503;
-/// PidTagGlobalObjectId — `0x8109` (Binary). The CAL-UID; MS-OXOCAL §2.2.5.
-pub const PR_GLOBAL_OBJECT_ID: u16 = 0x8109;
-/// PidTagCleanGlobalObjectId — `0x80C8` (Binary). Same as GOID sans the
-/// outlier Fix-Repeat bits — Outlook matches invites by this id.
-pub const PR_CLEAN_GLOBAL_OBJECT_ID: u16 = 0x80C8;
-/// PidTagAppointmentSubType — `0x8211` (Boolean). 1 == all-day event hint.
-pub const PR_APPOINTMENT_SUB_TYPE: u16 = 0x8211;
-/// PidTagRequiredAttendees / display-name aggregate — `0x821A` String.
-/// Outlook reads this as the comma-joined required-attendee names list.
-pub const PR_REQUIRED_ATTENDEES: u16 = 0x821A;
-/// PidTagOptionalAttendees — `0x821B` String (comma-joined optional names).
-pub const PR_OPTIONAL_ATTENDEES: u16 = 0x821B;
-/// PidTagOrganizer — `0x821C` String ("Name <email>" display form).
-pub const PR_ORGANIZER: u16 = 0x821C;
+/// PidLidGlobalObjectId (PSETID_Meeting, LID `0x00000003`) — named id
+/// `0x8003` (Binary). The CAL-UID [MS-OXOCAL] §2.2.5.
+pub const PR_GLOBAL_OBJECT_ID: u16 = 0x8003;
+/// PidLidCleanGlobalObjectId (PSETID_Meeting, LID `0x00000023`) — named id
+/// `0x8023` (Binary). The GOID without the outlier Fix/Repeat bits.
+pub const PR_CLEAN_GLOBAL_OBJECT_ID: u16 = 0x8023;
+/// PidLidRequiredAttendees (PSETID_Meeting, LID `0x00000006`) — named id
+/// `0x8006` (String). NOTE the same id is PidLidFileUnderId in PSETID_Address;
+/// the item type disambiguates (a calendar item's `0x8006` is the attendee
+/// list, a contact's is the file-as template).
+pub const PR_REQUIRED_ATTENDEES: u16 = 0x8006;
+/// PidLidOptionalAttendees (PSETID_Meeting, LID `0x00000007`) — named id
+/// `0x8007` (String).
+pub const PR_OPTIONAL_ATTENDEES: u16 = 0x8007;
+/// PidTagSentRepresentingName — `0x0042` (String). On a meeting item this is
+/// the ORGANIZER's display name; MS-OXPROPS has no `PR_ORGANIZER`, and the
+/// in-repo [MS-OXOCAL] text does not pin PidLidFrom's LID, so the organizer is
+/// answered through the grounded sent-representing pair.
+pub const PR_ORGANIZER: u16 = 0x0042;
 
 // ---------------------------------------------------------------------------
 // IPM.Contact properties (MS-OXOCNTC / MS-OXVCARD / MS-OXPROPS). Outlook
-// contacts contents-table rows + message GetProperties read these.
+// addresses contact fields by their PidTag ids (0x3Axx). The PSETID_Address
+// PidLid forms (0x80xx) are answered as well, for a client that resolved the
+// name through `RopGetPropertyIdsFromNames`.
 // ---------------------------------------------------------------------------
 
-/// PidTagFileAs — `0x8005` (String). The contact's "file as" sort name.
+/// PidLidFileUnder (PSETID_Address) — `0x8005` (String). The "file as" name.
 pub const PR_FILE_AS: u16 = 0x8005;
-/// PidTagFileUnderId — `0x8006` (Integer32). File-as template selector.
+/// PidLidFileUnderId (PSETID_Address) — `0x8006` (Integer32).
 pub const PR_FILE_UNDER_ID: u16 = 0x8006;
-/// PidTagDisplayNamePrefix — `0x8012` (String). "Mr."/"Ms."/title prefix.
-pub const PR_DISPLAY_NAME_PREFIX: u16 = 0x8012;
-/// PidTagGivenName — `0x8013` (String). Given (first) name.
-pub const PR_GIVEN_NAME: u16 = 0x8013;
-/// PidTagSurname — `0x8014` (String). Surname / family name.
-pub const PR_SURNAME: u16 = 0x8014;
-/// PidTagInitials — `0x3A0A` (String). NOT `0x800A` (the named-property
-/// range ≥ 0x8000); the canonical MS-OXPROPS id is `0x3A0A`.
+/// PidTagDisplayNamePrefix — `0x3A45` (String). "Mr."/"Ms." prefix.
+pub const PR_DISPLAY_NAME_PREFIX: u16 = 0x3A45;
+/// PidTagGivenName — `0x3A06` (String). Given (first) name.
+pub const PR_GIVEN_NAME: u16 = 0x3A06;
+/// PidTagSurname — `0x3A11` (String). Surname / family name.
+pub const PR_SURNAME: u16 = 0x3A11;
+/// PidTagInitials — `0x3A0A` (String).
 pub const PR_INITIALS: u16 = 0x3A0A;
-/// PidTagEmail1EmailAddress — `0x8017` (String).
-pub const PR_EMAIL1_ADDRESS: u16 = 0x8017;
-/// PidTagEmail1DisplayName — `0x8018` (String).
-pub const PR_EMAIL1_DISPLAY: u16 = 0x8018;
-/// PidTagMiddleName — `0x3A44` (String). Canonical MS-OXPROPS id.
+/// PidLidEmail1EmailAddress (PSETID_Address) — `0x8083` (String).
+pub const PR_EMAIL1_ADDRESS: u16 = 0x8083;
+/// PidLidEmail1OriginalDisplayName (PSETID_Address) — `0x8084` (String).
+pub const PR_EMAIL1_DISPLAY: u16 = 0x8084;
+
+/// PidLidHasPicture ([MS-OXOCNTC] §2.2.1.8.1, PSETID_Address LID 0x8015):
+/// TRUE when the contact has a photo attachment. Outlook's contact card reads
+/// it to decide whether to request the picture at all.
+pub const PR_HAS_PICTURE: u16 = 0x8015;
+/// PidTagMiddleName — `0x3A44` (String).
 pub const PR_MIDDLE_NAME: u16 = 0x3A44;
-/// PidTagGeneration — `0x3A05` (String). Generational qualifier (honorific
-/// suffix: Jr./Sr./III) — the vCard `N:` 5th field.
+/// PidTagGeneration — `0x3A05` (String). Generational qualifier (Jr./Sr./III).
 pub const PR_GENERATION: u16 = 0x3A05;
-/// PidTagEmailAddress — `0x3003` (String). The primary email (the vCard EMAIL).
+/// PidTagEmailAddress — `0x3003` (String). The primary SMTP address.
 pub const PR_EMAIL_ADDRESS: u16 = 0x3003;
-/// PidTagAddresstype — `0x3002` (String). "SMTP" for the contact addresses.
+/// PidTagAddressType — `0x3002` (String). "SMTP" for the contact addresses.
 pub const PR_ADDRESS_TYPE: u16 = 0x3002;
-/// PidTagPrimaryTelephoneNumber — `0x8010` (String). Business/primary phone.
-pub const PR_PRIMARY_TEL: u16 = 0x8010;
-/// PidTagBusinessTelephoneNumber — `0x8011` (String).
-pub const PR_BUSINESS_TEL: u16 = 0x8011;
-/// PidTagMobileTelephoneNumber — `0x8016` (String).
-pub const PR_MOBILE: u16 = 0x8016;
-/// PidTagHomeTelephoneNumber — `0x800B` (String).
-pub const PR_HOME_TEL: u16 = 0x800B;
-/// PidTagName — `0x3001` (already `PR_DISPLAY_NAME`) — full display name.
-/// PidTagTitle — `0x8015` (String). Job title.
-pub const PR_TITLE: u16 = 0x8015;
-/// PidTagCompanyName — `0x801D` (String).
-pub const PR_COMPANY_NAME: u16 = 0x801D;
-/// PidTagDepartmentName — `0x801E` (String).
-pub const PR_DEPARTMENT_NAME: u16 = 0x801E;
-/// PidTagHomeAddressStreet — `0x801A` (String).
-pub const PR_HOME_ADDRESS_STREET: u16 = 0x801A;
-/// PidTagHomeAddressCity — `0x801B` (String).
-pub const PR_HOME_ADDRESS_CITY: u16 = 0x801B;
-/// PidTagHomeAddressStateOrProvince — `0x801C` (String).
-pub const PR_HOME_ADDRESS_STATE: u16 = 0x801C;
-/// PidTagHomeAddressPostalCode — `0x8019` (String).
-pub const PR_HOME_ADDRESS_POSTAL: u16 = 0x8019;
-/// PidTagHomeAddressCountry — `0x8026` (String).
-pub const PR_HOME_ADDRESS_COUNTRY: u16 = 0x8026;
-/// PidTagBusinessAddressStreet — `0x8045` (String).
-pub const PR_BUSINESS_ADDRESS_STREET: u16 = 0x8045;
-/// PidTagBusinessAddressCity — `0x8046` (String).
-pub const PR_BUSINESS_ADDRESS_CITY: u16 = 0x8046;
-/// PidTagBusinessAddressStateOrProvince — `0x8047` (String).
-pub const PR_BUSINESS_ADDRESS_STATE: u16 = 0x8047;
-/// PidTagBusinessAddressPostalCode — `0x8048` (String).
-pub const PR_BUSINESS_ADDRESS_POSTAL: u16 = 0x8048;
-/// PidTagBusinessAddressCountry — `0x8049` (String).
-pub const PR_BUSINESS_ADDRESS_COUNTRY: u16 = 0x8049;
-/// PidTagOtherAddressStreet — `0x8043`? — canonical MS-OXPROPS id `0x3A5C`.
-pub const PR_OTHER_ADDRESS_STREET: u16 = 0x3A5C;
-/// PidTagOtherAddressCity — canonical MS-OXPROPS id `0x3A5F`.
+/// PidTagPrimaryTelephoneNumber — `0x3A1A` (String).
+pub const PR_PRIMARY_TEL: u16 = 0x3A1A;
+/// PidTagBusinessTelephoneNumber — `0x3A08` (String).
+pub const PR_BUSINESS_TEL: u16 = 0x3A08;
+/// PidTagMobileTelephoneNumber — `0x3A1C` (String).
+pub const PR_MOBILE: u16 = 0x3A1C;
+/// PidTagHomeTelephoneNumber — `0x3A09` (String).
+pub const PR_HOME_TEL: u16 = 0x3A09;
+/// PidTagTitle — `0x3A17` (String). Job title.
+pub const PR_TITLE: u16 = 0x3A17;
+/// PidTagCompanyName — `0x3A16` (String).
+pub const PR_COMPANY_NAME: u16 = 0x3A16;
+/// PidTagDepartmentName — `0x3A18` (String).
+pub const PR_DEPARTMENT_NAME: u16 = 0x3A18;
+/// PidTagHomeAddressStreet — `0x3A5D` (String).
+pub const PR_HOME_ADDRESS_STREET: u16 = 0x3A5D;
+/// PidTagHomeAddressCity — `0x3A59` (String).
+pub const PR_HOME_ADDRESS_CITY: u16 = 0x3A59;
+/// PidTagHomeAddressStateOrProvince — `0x3A5C` (String).
+pub const PR_HOME_ADDRESS_STATE: u16 = 0x3A5C;
+/// PidTagHomeAddressPostalCode — `0x3A5B` (String).
+pub const PR_HOME_ADDRESS_POSTAL: u16 = 0x3A5B;
+/// PidTagHomeAddressCountry — `0x3A5A` (String).
+pub const PR_HOME_ADDRESS_COUNTRY: u16 = 0x3A5A;
+/// PidTagStreetAddress (business street) — `0x3A29` (String).
+pub const PR_BUSINESS_ADDRESS_STREET: u16 = 0x3A29;
+/// PidTagLocality (business city) — `0x3A27` (String).
+pub const PR_BUSINESS_ADDRESS_CITY: u16 = 0x3A27;
+/// PidTagStateOrProvince (business state) — `0x3A28` (String).
+pub const PR_BUSINESS_ADDRESS_STATE: u16 = 0x3A28;
+/// PidTagPostalCode (business postal code) — `0x3A2A` (String).
+pub const PR_BUSINESS_ADDRESS_POSTAL: u16 = 0x3A2A;
+/// PidTagCountry (business country) — `0x3A26` (String).
+pub const PR_BUSINESS_ADDRESS_COUNTRY: u16 = 0x3A26;
+/// PidTagOtherAddressStreet — `0x3A63` (String).
+pub const PR_OTHER_ADDRESS_STREET: u16 = 0x3A63;
+/// PidTagOtherAddressCity — `0x3A5F` (String).
 pub const PR_OTHER_ADDRESS_CITY: u16 = 0x3A5F;
-/// PidTagOtherAddressStateOrProvince — canonical MS-OXPROPS id `0x3A5E`.
-pub const PR_OTHER_ADDRESS_STATE: u16 = 0x3A5E;
-/// PidTagOtherAddressPostalCode — canonical MS-OXPROPS id `0x3A5D`.
-pub const PR_OTHER_ADDRESS_POSTAL: u16 = 0x3A5D;
-/// PidTagOtherAddressCountry — canonical MS-OXPROPS id `0x3A60`.
+/// PidTagOtherAddressStateOrProvince — `0x3A62` (String).
+pub const PR_OTHER_ADDRESS_STATE: u16 = 0x3A62;
+/// PidTagOtherAddressPostalCode — `0x3A61` (String).
+pub const PR_OTHER_ADDRESS_POSTAL: u16 = 0x3A61;
+/// PidTagOtherAddressCountry — `0x3A60` (String).
 pub const PR_OTHER_ADDRESS_COUNTRY: u16 = 0x3A60;
-/// PidTagSenderFlags — `0x8001`… (unused). PidTagURL — `0x802B` (String).
-pub const PR_HOME_URL: u16 = 0x802B;
-/// PidTagWorkAddress — `0x002B`? — PidTagBusinessHomePage — `0x802B` overlaps
-/// with home page; use `0x803A` (PidTagBusinessHomePage / companyName URL).
-pub const PR_BUSINESS_HOME_PAGE: u16 = 0x803A;
-/// PidTagNotes — `0x800A`... overlap; the body/notes go to the message body.
-/// PidTagCompanyMainTelephoneNumber — `0x8044` (String).
-pub const PR_COMPANY_MAIN_TEL: u16 = 0x8044;
-/// PidTagFaxNumberOfPages → use PidTagBusinessFaxNumber — `0x8038` (String).
-pub const PR_BUSINESS_FAX: u16 = 0x8038;
-/// PidTagHomeFaxNumber — `0x8039` (String).
-pub const PR_HOME_FAX: u16 = 0x8039;
-/// PidTagOtherTelephoneNumber — `0x8041` (String).
-pub const PR_OTHER_TEL: u16 = 0x8041;
-/// PidTagContactItemData — `0x8000` (Binary/unused). Kept for completeness.
-pub const PR_CONTACT_ITEM_DATA: u16 = 0x8000;
+/// PidTagPersonalHomePage — `0x3A50` (String).
+pub const PR_HOME_URL: u16 = 0x3A50;
+/// PidTagBusinessHomePage — `0x3A51` (String).
+pub const PR_BUSINESS_HOME_PAGE: u16 = 0x3A51;
+/// PidTagCompanyMainTelephoneNumber — `0x3A57` (String).
+pub const PR_COMPANY_MAIN_TEL: u16 = 0x3A57;
+/// PidTagBusinessFaxNumber — `0x3A24` (String).
+pub const PR_BUSINESS_FAX: u16 = 0x3A24;
+/// PidTagHomeFaxNumber — `0x3A25` (String).
+pub const PR_HOME_FAX: u16 = 0x3A25;
+/// PidTagOtherTelephoneNumber — `0x3A1F` (String).
+pub const PR_OTHER_TEL: u16 = 0x3A1F;
 
 // Special folder backend ids for the gateway-synthesised Calendar/Contacts
 // folders (JMAP has no mailbox for them; CalDAV/CardDAV own them). These
@@ -1095,7 +1111,6 @@ fn cell_for_email(
         },
         PR_LAST_MODIFIER_NAME => PropertyValue::String8(or_null!(String::new(), T::PTYP_STRING8)),
         PR_READ => PropertyValue::Boolean(or_null!(is_read(email), T::PTYP_BOOLEAN)),
-        PR_UNREAD => PropertyValue::Boolean(or_null!(!is_read(email), T::PTYP_BOOLEAN)),
         PR_HAS_NAMED_PROPERTIES => PropertyValue::Boolean(or_null!(false, T::PTYP_BOOLEAN)),
         PR_NATIVE_BODY => PropertyValue::Integer32(or_null!(0, T::PTYP_INTEGER32)),
         // Folder-level ids on a message request echo the parent folder id.
@@ -1759,7 +1774,6 @@ pub fn all_message_tags() -> Vec<PropertyTag> {
         t(T::PTYP_TIME, PR_LAST_MODIFICATION_TIME),
         t(T::PTYP_STRING8, PR_LAST_MODIFIER_NAME),
         t(T::PTYP_BOOLEAN, PR_READ),
-        t(T::PTYP_BOOLEAN, PR_UNREAD),
         t(T::PTYP_BOOLEAN, PR_HAS_NAMED_PROPERTIES),
         t(T::PTYP_INTEGER32, PR_NATIVE_BODY),
         t(T::PTYP_INTEGER64, PR_FOLDER_ID),
@@ -2735,6 +2749,270 @@ mod tests {
                 "{name} is 0x{ty:04X} in [MS-OXPROPS], not 0x{spec_ty:04X}"
             );
         }
+    }
+
+    /// Every `PR_*` property-id constant in this module is either a
+    /// [MS-OXPROPS] alternate name (so its id must equal the spec's) or a
+    /// PidLid named property (whose on-wire id is the LID, per the
+    /// named-property model in `mapi::namedprops`) — or it is listed here with
+    /// the reason it is a local alias.
+    ///
+    /// This exists because the constants had drifted badly: a whole family of
+    /// PSETID_Address LIDs (0x8013 "given name", 0x8015 "title", 0x802B
+    /// "home URL" — actually PidLidHtml, the HTML body) was being answered in
+    /// place of the PidTag ids Outlook asks for, so contact fields and the
+    /// appointment location rendered empty, and `PR_MID` held PidTagFolderId.
+    /// A constant that is neither a spec name nor a spec LID fails here.
+    #[test]
+    fn every_property_id_constant_matches_ms_oxprops_or_is_a_documented_alias() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/exchange_protocols/[MS-OXPROPS].txt"
+        );
+        let spec = std::fs::read_to_string(path).expect("in-repo [MS-OXPROPS] spec");
+
+        // name -> id, from the "Alternate names:" lines of every PidTag entry.
+        let mut by_name: std::collections::HashMap<String, u16> = std::collections::HashMap::new();
+        // PidLid canonical name -> (property-set name, LID).
+        let mut lids: std::collections::HashMap<String, (String, u32)> =
+            std::collections::HashMap::new();
+        for chunk in spec.split("\n2.") {
+            if let Some(p) = chunk.find("Property ID: 0x") {
+                let id = u16::from_str_radix(&chunk[p + 15..p + 19], 16).unwrap_or(0);
+                if let Some(ap) = chunk.find("Alternate names:") {
+                    for line in chunk[ap + "Alternate names:".len()..].lines() {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() || trimmed.starts_with("Defining reference") {
+                            break;
+                        }
+                        for word in
+                            trimmed.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        {
+                            if word.starts_with("PR_") || word.starts_with("ptag") {
+                                by_name.entry(word.to_string()).or_insert(id);
+                            }
+                        }
+                        if !line.starts_with(' ') {
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(p) = chunk.find("Property long ID (LID): 0x") {
+                let lid = u32::from_str_radix(&chunk[p + 26..p + 34], 16).unwrap_or(0);
+                if let Some(cn) = chunk.find("Canonical name: ") {
+                    let canon = chunk[cn + 16..]
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let set = chunk
+                        .find("Property set: ")
+                        .map(|ps| {
+                            chunk[ps + 14..]
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .split_whitespace()
+                                .next()
+                                .unwrap_or("")
+                                .to_string()
+                        })
+                        .unwrap_or_default();
+                    lids.entry(canon).or_insert((set, lid));
+                }
+            }
+        }
+        assert!(
+            by_name.len() > 500,
+            "spec parse found {} names",
+            by_name.len()
+        );
+        assert!(lids.len() > 300, "spec parse found {} PidLids", lids.len());
+
+        // (constant, PidLid canonical name, expected property set)
+        let lid_constants: &[(&str, &str, &str)] = &[
+            ("PR_FILE_AS", "PidLidFileUnder", "PSETID_Address"),
+            ("PR_FILE_UNDER_ID", "PidLidFileUnderId", "PSETID_Address"),
+            (
+                "PR_EMAIL1_ADDRESS",
+                "PidLidEmail1EmailAddress",
+                "PSETID_Address",
+            ),
+            (
+                "PR_EMAIL1_DISPLAY",
+                "PidLidEmail1OriginalDisplayName",
+                "PSETID_Address",
+            ),
+            ("PR_HAS_PICTURE", "PidLidHasPicture", "PSETID_Address"),
+            ("LID_LOCATION", "PidLidLocation", "PSETID_Appointment"),
+            ("PR_RECURRING", "PidLidRecurring", "PSETID_Appointment"),
+            (
+                "PR_RECURRENCE_PATTERN",
+                "PidLidAppointmentRecur",
+                "PSETID_Appointment",
+            ),
+            ("PR_BUSY_STATUS", "PidLidBusyStatus", "PSETID_Appointment"),
+            (
+                "PR_RESPONSE_STATUS",
+                "PidLidResponseStatus",
+                "PSETID_Appointment",
+            ),
+            (
+                "PR_APPOINTMENT_STATE_FLAGS",
+                "PidLidAppointmentStateFlags",
+                "PSETID_Appointment",
+            ),
+            (
+                "PR_APPOINTMENT_REPLY_TIME",
+                "PidLidAppointmentReplyTime",
+                "PSETID_Appointment",
+            ),
+            (
+                "PR_APPOINTMENT_SEQUENCE",
+                "PidLidAppointmentSequence",
+                "PSETID_Appointment",
+            ),
+            (
+                "PR_ALL_DAY",
+                "PidLidAppointmentSubType",
+                "PSETID_Appointment",
+            ),
+            ("PR_REMINDER_DELTA", "PidLidReminderDelta", "PSETID_Common"),
+            ("PR_REMINDER_TIME", "PidLidReminderTime", "PSETID_Common"),
+            ("PR_REMINDER_SET", "PidLidReminderSet", "PSETID_Common"),
+            (
+                "PR_GLOBAL_OBJECT_ID",
+                "PidLidGlobalObjectId",
+                "PSETID_Meeting",
+            ),
+            (
+                "PR_CLEAN_GLOBAL_OBJECT_ID",
+                "PidLidCleanGlobalObjectId",
+                "PSETID_Meeting",
+            ),
+            (
+                "PR_REQUIRED_ATTENDEES",
+                "PidLidRequiredAttendees",
+                "PSETID_Meeting",
+            ),
+            (
+                "PR_OPTIONAL_ATTENDEES",
+                "PidLidOptionalAttendees",
+                "PSETID_Meeting",
+            ),
+        ];
+        // (constant, the spec alternate name it is an alias FOR, or "" when
+        // MS-OXPROPS has no property at all).
+        let local_aliases: &[(&str, &str)] = &[
+            ("PR_START", "PR_START_DATE"),
+            ("PR_END", "PR_END_DATE"),
+            ("PR_ADDRESS_TYPE", "PR_ADDRTYPE"),
+            ("PR_HAS_ATTACHMENTS", "PR_HASATTACH"),
+            ("PR_SENDER_EMAIL", "PR_SENDER_EMAIL_ADDRESS"),
+            (
+                "PR_SENT_REPRESENTING_EMAIL",
+                "PR_SENT_REPRESENTING_EMAIL_ADDRESS",
+            ),
+            ("PR_ORGANIZER", "PR_SENT_REPRESENTING_NAME"),
+            ("PR_FOLDER_ID", "ptagFID"),
+            ("PR_PARENT_FOLDER_ID", "ptagParentFID"),
+            ("PR_MID", "ptagMID"),
+            ("PR_NATIVE_BODY", "PR_NATIVE_BODY_INFO"),
+            ("PR_PRIMARY_TEL", "PR_PRIMARY_TELEPHONE_NUMBER"),
+            ("PR_BUSINESS_TEL", "PR_BUSINESS_TELEPHONE_NUMBER"),
+            ("PR_HOME_TEL", "PR_HOME_TELEPHONE_NUMBER"),
+            ("PR_MOBILE", "PR_MOBILE_TELEPHONE_NUMBER"),
+            ("PR_OTHER_TEL", "PR_OTHER_TELEPHONE_NUMBER"),
+            ("PR_BUSINESS_FAX", "PR_BUSINESS_FAX_NUMBER"),
+            ("PR_HOME_FAX", "PR_HOME_FAX_NUMBER"),
+            ("PR_COMPANY_MAIN_TEL", "PR_COMPANY_MAIN_PHONE_NUMBER"),
+            ("PR_HOME_URL", "PR_PERSONAL_HOME_PAGE"),
+            ("PR_BUSINESS_ADDRESS_CITY", "PR_LOCALITY"),
+            ("PR_BUSINESS_ADDRESS_STATE", "PR_STATE_OR_PROVINCE"),
+            ("PR_BUSINESS_ADDRESS_POSTAL", "PR_POSTAL_CODE"),
+            ("PR_BUSINESS_ADDRESS_COUNTRY", "PR_COUNTRY"),
+            ("PR_BUSINESS_ADDRESS_STREET", "PR_STREET_ADDRESS"),
+            ("PR_HOME_ADDRESS_POSTAL", "PR_HOME_ADDRESS_POSTAL_CODE"),
+            ("PR_HOME_ADDRESS_STATE", "PR_HOME_ADDRESS_STATE_OR_PROVINCE"),
+            (
+                "PR_OTHER_ADDRESS_STATE",
+                "PR_OTHER_ADDRESS_STATE_OR_PROVINCE",
+            ),
+            ("PR_OTHER_ADDRESS_POSTAL", "PR_OTHER_ADDRESS_POSTAL_CODE"),
+            ("PR_CHILD_COUNT", ""),
+            ("PR_APPOINTMENT_SUB_TYPE", ""),
+        ];
+
+        // Parse this module's own constant definitions.
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/mapi/store.rs"))
+                .expect("store.rs");
+        let mut checked = 0usize;
+        for line in source.lines() {
+            let Some(rest) = line.trim_start().strip_prefix("pub const ") else {
+                continue;
+            };
+            let Some((name, value)) = rest.split_once(':') else {
+                continue;
+            };
+            let name = name.trim();
+            if !(name.starts_with("PR_") || name.starts_with("LID_")) {
+                continue;
+            }
+            let Some(hex) = value.split_once('=').map(|(_, v)| v.trim()) else {
+                continue;
+            };
+            let Some(hex) = hex.strip_prefix("0x") else {
+                // Alias of another constant (e.g. PR_APPOINTMENT_SUB_TYPE).
+                continue;
+            };
+            let hex = hex.trim_end_matches(';').trim();
+            let id = u16::from_str_radix(hex, 16).unwrap_or_else(|_| panic!("{name} = {hex}"));
+            checked += 1;
+
+            if let Some((_, lid_name, want_set)) = lid_constants.iter().find(|e| e.0 == name) {
+                let (set, lid) = lids
+                    .get(*lid_name)
+                    .unwrap_or_else(|| panic!("{lid_name} missing from [MS-OXPROPS]"));
+                assert_eq!(set, want_set, "{lid_name} is in {set}, not {want_set}");
+                let expected = if *lid >= 0x8000 { *lid } else { 0x8000 | *lid };
+                assert_eq!(
+                    u32::from(id),
+                    expected,
+                    "{name} = 0x{id:04X} but {lid_name} (LID 0x{lid:04X}) is 0x{expected:04X}"
+                );
+                continue;
+            }
+            if let Some((_, alias)) = local_aliases.iter().find(|e| e.0 == name) {
+                if !alias.is_empty() {
+                    let want = by_name
+                        .get(*alias)
+                        .unwrap_or_else(|| panic!("{alias} missing from [MS-OXPROPS]"));
+                    assert_eq!(id, *want, "{name} = 0x{id:04X} but {alias} is 0x{want:04X}");
+                }
+                continue;
+            }
+            let want = by_name.get(name).unwrap_or_else(|| {
+                panic!(
+                    "{name} = 0x{id:04X} is not an [MS-OXPROPS] alternate name, not a \
+                     documented PidLid, and not a listed local alias"
+                )
+            });
+            assert_eq!(
+                id, *want,
+                "{name} = 0x{id:04X} but [MS-OXPROPS] says 0x{want:04X}"
+            );
+        }
+        assert!(
+            checked > 80,
+            "only {checked} property constants were checked"
+        );
+        assert_eq!(
+            PR_APPOINTMENT_SUB_TYPE, PR_ALL_DAY,
+            "the all-day bit is ONE MS-OXPROPS property"
+        );
     }
 
     /// A client may ask for the photo cells with PTYP_UNSPECIFIED ("whatever

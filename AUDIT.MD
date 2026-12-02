@@ -1440,6 +1440,33 @@ photo (`contact_photo_to_cells`, `ContactPhotoAttachment`). Tests:
 > `Default`), while a plain `IdOnly` response stays photo-free
 > (`render_ews_contact_exposes_picture_for_all_properties_only`,
 > `requested_contact_photo_matches_the_field_uri`).
+> (j) `GetUserPhotoResponseMessageType` is the sequence `HasChanged`,
+> `PictureData`, `ContentType` ([MS-OXWSCONT] §3.1.4.7.3.2). The response
+> emitted the first two only and carried a comment claiming `ContentType` is
+> not a response element — so the client never learned how to render the
+> bytes. The stored MIME type is now reported (still optional per the schema,
+> and omitted when unknown), and the test pins the child ORDER rather than
+> mere presence, since a schema-validating client rejects a different one
+> (`set_user_photo_round_trips_through_get_user_photo`).
+> (k) `ContactItemType` is an `xs:sequence` ([MS-OXWSCONT] §3.1.4.1.3.1:
+> DisplayName, CompanyName, EmailAddresses, PhoneNumbers, JobTitle,
+> HasPicture, Notes, Photo), and the renderer emitted `CompanyName` AFTER
+> `EmailAddresses`/`PhoneNumbers` — schema-invalid. The order is now canonical
+> and pinned by the same test. The MAPI contact also answers
+> `PidLidHasPicture` (PSETID_Address LID 0x8015, [MS-OXOCNTC] §2.2.1.8.1),
+> the indicator Outlook's contact card reads before it asks for the picture
+> attachment; it is TRUE only when the photo is actually servable (the same
+> `classify_carddav_photo` rule `HasAttachments` uses)
+> (`contact_has_picture_reflects_the_photo`, and the constant is covered by
+> `every_property_id_constant_matches_ms_oxprops_or_is_a_documented_alias`).
+> (l) The EAS `Picture` element has a hard ceiling: [MS-ASCNTC] §2.2.2.58
+> limits its base64 value to 48 KB and says the server MUST answer an
+> oversized value with status 6. The renderer emitted the photo unbounded (a
+> 25 MiB contact photo became a ~33 MiB Sync response) and the mutation path
+> stored any size. Both directions now enforce the ceiling:
+> `render_eas_contact` omits an oversized `Picture`, and
+> `apply_contacts_mutations` answers an Add/Change carrying one with status 6
+> before any backend is touched (`eas_contact_picture_is_capped_at_the_spec_limit`).
 
 ---
 
