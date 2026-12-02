@@ -5814,32 +5814,30 @@ impl JmapClient {
 
     /// Write the account's vacation response / OOF singleton (RFC 8621 §8).
     ///
-    /// `clear_subject` distinguishes the two callers that pass a COMPLETE
-    /// state: a snapshot restore must remove a subject it did not capture
-    /// (`true`), while an OOF edit cannot express a subject at all and must
-    /// leave any custom one untouched (`false` → the key is omitted, which
-    /// RFC 8621 §8.1 defines as "unchanged").
+    /// The caller supplies the COMPLETE desired state for every field a
+    /// protocol front door can express. RFC 8621 §8.1 defines an OMITTED
+    /// property as "unchanged", so an absent optional field travels as an
+    /// explicit `null` — dropping the key kept a stale reply or schedule alive
+    /// after the client cleared it.
+    ///
+    /// `subject` is the one exception. Neither EAS `OofMessage`
+    /// ([MS-ASCMD] §2.2.3.122) nor EWS `UserOofSettings` ([MS-OXWOOF]
+    /// §3.1.4.1) carries a subject, so no front door can ask for it to be
+    /// cleared: an absent subject is written as "unchanged" and only a value
+    /// the caller actually supplies replaces it. Clearing a custom subject set
+    /// in another client would otherwise be an unavoidable side effect of
+    /// every OOF edit.
     pub async fn set_vacation_response(
         &self,
         account_id: &str,
         settings: &VacationResponse,
-        clear_subject: bool,
         username: &str,
         password: &SecretString,
     ) -> Result<()> {
         let mut patch = serde_json::to_value(settings)?;
         if let Some(obj) = patch.as_object_mut() {
-            // RFC 8621 §8.1: an OMITTED property is left UNCHANGED. The caller
-            // passes the COMPLETE desired state, so an absent optional field
-            // means "clear it" and must travel as an explicit null — Stalwart's
-            // VacationResponse/set removes the stored value on null. Dropping
-            // the key (the previous behaviour) kept a stale reply or schedule
-            // alive after the client cleared it.
             for key in ["fromDate", "toDate", "textBody", "htmlBody"] {
                 obj.entry(key).or_insert(serde_json::Value::Null);
-            }
-            if clear_subject {
-                obj.entry("subject").or_insert(serde_json::Value::Null);
             }
         }
         let resp = self
@@ -11704,13 +11702,15 @@ mod tests {
     /// RFC 8621 §8.1: an OMITTED property is left UNCHANGED. The caller passes
     /// the COMPLETE desired state, so an absent optional field must travel as
     /// an explicit null — dropping the key (the previous behaviour) kept a
-    /// stale reply or schedule alive after the client cleared it.
+    /// stale reply or schedule alive after the client cleared it. `subject` is
+    /// the exception: no EAS/EWS front door can express it, so an absent
+    /// subject is omitted (unchanged) and a supplied one is written.
     #[tokio::test]
     async fn set_vacation_response_clears_omitted_fields_with_explicit_null() {
         let ok = json!({ "methodResponses": [
             ["VacationResponse/set", { "accountId": "acct", "updated": { "singleton": null } }, "s0"]
         ]});
-        let (base, recorded) = spawn_recording_stub(vec![ok]).await;
+        let (base, recorded) = spawn_recording_stub(vec![ok.clone(), ok]).await;
         let client = JmapClient::new(&base).unwrap();
         let pw = SecretString::from("pw");
         let vr = VacationResponse {
@@ -11722,19 +11722,38 @@ mod tests {
             html_body: None,
         };
         client
-            .set_vacation_response("acct", &vr, true, "u", &pw)
+            .set_vacation_response("acct", &vr, "u", &pw)
             .await
             .expect("set");
         let rec = recorded.lock().unwrap().clone();
         assert_eq!(rec[0]["methodCalls"][0][0], json!("VacationResponse/set"));
         let args = &rec[0]["methodCalls"][0][1]["update"]["singleton"];
-        for key in ["fromDate", "toDate", "subject", "textBody", "htmlBody"] {
+        for key in ["fromDate", "toDate", "textBody", "htmlBody"] {
             assert!(
                 args.get(key).is_some_and(serde_json::Value::is_null),
                 "{key} must be an explicit null to clear it: {args}"
             );
         }
+        assert!(
+            args.get("subject").is_none(),
+            "an absent subject must stay omitted so a custom one survives: {args}"
+        );
         assert_eq!(args["isEnabled"], json!(false));
+
+        // A subject the caller DOES supply replaces the stored one.
+        let with_subject = VacationResponse {
+            subject: Some("Out of office".to_string()),
+            ..vr
+        };
+        client
+            .set_vacation_response("acct", &with_subject, "u", &pw)
+            .await
+            .expect("set");
+        let rec = recorded.lock().unwrap().clone();
+        assert_eq!(
+            rec[1]["methodCalls"][0][1]["update"]["singleton"]["subject"],
+            json!("Out of office")
+        );
     }
 
     /// A method-level `error` response (`["error", {...}, "s0"]`) carries NO
@@ -11760,7 +11779,7 @@ mod tests {
         let client = JmapClient::new(&base).unwrap();
         assert!(
             client
-                .set_vacation_response("acct", &vr, true, "u", &pw)
+                .set_vacation_response("acct", &vr, "u", &pw)
                 .await
                 .is_err(),
             "a method-level error must fail the set"
@@ -11773,7 +11792,7 @@ mod tests {
         let client = JmapClient::new(&base).unwrap();
         assert!(
             client
-                .set_vacation_response("acct", &vr, true, "u", &pw)
+                .set_vacation_response("acct", &vr, "u", &pw)
                 .await
                 .is_err(),
             "a set that acknowledges no singleton update must fail"
@@ -11892,7 +11911,7 @@ mod tests {
             html_body: None,
         };
         client
-            .set_vacation_response("acct", &vr, false, "u", &pw)
+            .set_vacation_response("acct", &vr, "u", &pw)
             .await
             .expect("set");
         let rec = recorded.lock().unwrap().clone();

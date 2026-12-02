@@ -655,9 +655,9 @@ impl OofManager for JmapOofManager {
         let account_id = self.account_id(username, password).await?;
         let vr = vacation_from_oof(&settings);
         self.jmap_client
-            // OOF settings carry no subject, so omit it and preserve any custom
-            // subject the user set elsewhere.
-            .set_vacation_response(&account_id, &vr, false, username, password)
+            // OOF settings carry no subject, so the writer omits it and a
+            // custom subject set in another client survives the edit.
+            .set_vacation_response(&account_id, &vr, username, password)
             .await
             .map_err(|e| OofError::NetworkError(e.to_string()))?;
         Ok(settings)

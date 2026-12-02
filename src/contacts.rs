@@ -396,6 +396,42 @@ fn extract_photo_base64(p: &str) -> Option<&str> {
     Some(p)
 }
 
+/// The media type of an EAS `Picture` payload.
+///
+/// `Picture` carries no content type — it is a bare base64 stream
+/// ([MS-ASCNTC] §2.2.2.58) — so sniff the image's magic bytes rather than
+/// asserting JPEG for a PNG/GIF photo. Only the payload's first 18 bytes are
+/// decoded: this runs before the 48 KB ceiling is enforced, so the full value
+/// may be arbitrarily large.
+fn picture_media_type(base64_payload: &str) -> &'static str {
+    use base64::Engine;
+    const HEAD_BYTES: usize = 18;
+    // Only the leading 24 non-whitespace characters are needed (24 base64
+    // characters decode to exactly 18 bytes), so the whole payload is never
+    // copied: it may be far larger than the 48 KB ceiling checked later.
+    let cleaned: String = base64_payload
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .take(24)
+        .collect();
+    let mut head = [0u8; HEAD_BYTES];
+    // A short payload is decoded whole so its padding stays at the end of the
+    // input; `decode_slice` fills at most HEAD_BYTES.
+    let n = base64::engine::general_purpose::STANDARD
+        .decode_slice(cleaned.as_bytes(), &mut head)
+        .unwrap_or_else(|_| {
+            base64::engine::general_purpose::STANDARD
+                .decode(cleaned.as_bytes())
+                .map(|all| {
+                    let n = all.len().min(HEAD_BYTES);
+                    head[..n].copy_from_slice(&all[..n]);
+                    n
+                })
+                .unwrap_or(0)
+        });
+    detect_image_mime(&head[..n]).unwrap_or("image/jpeg")
+}
+
 // --------------------------------------------------------------------------
 // EAS mutation parsing (MS-ASCNTC ApplicationData -> vCard)
 // --------------------------------------------------------------------------
@@ -677,8 +713,10 @@ fn vcard_from_eas(f: &EasContactFields, uid: &str) -> Vcard {
         v.properties.push(Property::Note(f.note.clone()));
     }
     if let Some(pic) = f.get("Picture") {
-        v.properties
-            .push(Property::Photo(format!("data:image/jpeg;base64,{pic}")));
+        v.properties.push(Property::Photo(format!(
+            "data:{};base64,{pic}",
+            picture_media_type(pic)
+        )));
     }
     if let Some(url) = f.get("WebPage") {
         v.properties.push(Property::Url(url.to_string()));
@@ -4066,6 +4104,33 @@ mod tests {
             "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:X\r\nPHOTO;ENCODING=b;TYPE=JPEG:data:image/jpeg;base64,{big}\r\nEND:VCARD\r\n"
         );
         assert!(picture_exceeds_eas_limit(&data_uri));
+    }
+
+    /// `Picture` carries no content type, so the stored photo must be labelled
+    /// from its magic bytes: a PNG sent as a raw base64 `Picture` used to be
+    /// stored as `data:image/jpeg;base64,…`, which a CardDAV client that trusts
+    /// the data URI then fails to render.
+    #[test]
+    fn eas_contact_picture_media_type_is_sniffed() {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let gif = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+        let jpeg = "/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AKp//2Q==";
+        assert_eq!(picture_media_type(png), "image/png");
+        assert_eq!(picture_media_type(gif), "image/gif");
+        assert_eq!(picture_media_type(jpeg), "image/jpeg");
+        // Unrecognised or undecodable payloads keep the historical default.
+        assert_eq!(picture_media_type("not base64 at all!"), "image/jpeg");
+        assert_eq!(picture_media_type(""), "image/jpeg");
+        let mut f = EasContactFields::default();
+        f.fields.push(("Picture".to_string(), png.to_string()));
+        f.fields.push(("FirstName".to_string(), "Jane".to_string()));
+        let v = vcard_from_eas(&f, "uid-1");
+        assert!(
+            v.photo()
+                .is_some_and(|p| p.starts_with("data:image/png;base64,")),
+            "the photo keeps its real media type: {:?}",
+            v.photo()
+        );
     }
 
     #[test]

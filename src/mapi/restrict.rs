@@ -627,15 +627,18 @@ impl SRestriction {
 }
 
 impl PropertyTag {
-    /// Two tags match if they name the same `property_id` (the high 0x8000
-    /// named-bit is dropped -- a named prop and its resolved id are treated
-    /// as equivalent for the gateway's row-matching). Property type mismatch
-    /// does NOT fail the match because Outlook issues Exist restrictions
-    /// with PtypUnspecified sometimes.
+    /// Two tags name the same property when their ids are EQUAL.
+    ///
+    /// Property ids are exact: `0x0001..=0x7FFF` are the fixed `PidTag*` ids
+    /// and `0x8000..=0xFFFE` are named-property LIDs, where the `0x8000` bit is
+    /// PART of the id ([MS-OXPROPS] §1.3; see `mapi::namedprops`). Masking the
+    /// high bit — the previous behaviour — made `PidLidHasPicture` (0x8015)
+    /// indistinguishable from the unrelated `PidTag*` 0x0015 and let a
+    /// restriction over a named property match a different, fixed-id property.
+    /// Property type mismatch does NOT fail the match because Outlook issues
+    /// `Exist`/`Property` restrictions with `PtypUnspecified`.
     fn equivalent(self, other: &Self) -> bool {
-        let a = self.property_id & 0x7FFF;
-        let b = other.property_id & 0x7FFF;
-        a == b
+        self.property_id == other.property_id
     }
 
     /// Whether `self` (a restriction tag) may test `other` (a row cell) for
@@ -648,7 +651,7 @@ impl PropertyTag {
     /// an embedded-object existence query.
     fn exist_compatible(self, other: &Self) -> bool {
         use crate::mapi::data::PropertyType as PT;
-        if self.property_id & 0x7FFF != other.property_id & 0x7FFF {
+        if self.property_id != other.property_id {
             return false;
         }
         let (st, ot) = (self.property_type, other.property_type);
@@ -1098,6 +1101,35 @@ mod tests {
             size: 1024,
         };
         assert!(r.matches(&sized), "a 10 KiB payload is at least 1 KiB");
+    }
+
+    /// A named property (id >= 0x8000) is a DIFFERENT property from a fixed
+    /// `PidTag*` whose low 15 bits happen to match: the 0x8000 bit is part of
+    /// the id ([MS-OXPROPS] §1.3). `PidLidHasPicture` (0x8015) must never
+    /// answer a restriction over the unrelated 0x0015, in either direction.
+    #[test]
+    fn matcher_treats_named_and_fixed_property_ids_as_distinct() {
+        let named: Vec<CellForMatcher> = vec![cell(0x8015, 0x000B, PropertyValue::Boolean(true))];
+        let fixed: Vec<CellForMatcher> = vec![cell(0x0015, 0x0003, PropertyValue::Integer32(7))];
+        // 0x0000 is `PtypUnspecified`, the type an `Exist` restriction carries.
+        let exist_named = SRestriction::Exist {
+            tag: tag(0x8015, 0x0000),
+        };
+        let exist_fixed = SRestriction::Exist {
+            tag: tag(0x0015, 0x0000),
+        };
+        assert!(exist_named.matches(&named));
+        assert!(!exist_named.matches(&fixed));
+        assert!(exist_fixed.matches(&fixed));
+        assert!(!exist_fixed.matches(&named));
+        // The same exact-id rule governs Property/Content/BitMask/Size, so a
+        // relational restriction cannot read a same-low-bits named cell.
+        let property_named = SRestriction::Property {
+            relop: RelOp::EQ,
+            tag: tag(0x8015, 0x000B),
+            value: PropertyValue::Boolean(false),
+        };
+        assert!(!property_named.matches(&named));
     }
 
     #[test]

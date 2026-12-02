@@ -276,8 +276,14 @@ pub const PR_SURNAME: u16 = 0x3A11;
 pub const PR_INITIALS: u16 = 0x3A0A;
 /// PidLidEmail1EmailAddress (PSETID_Address) — `0x8083` (String).
 pub const PR_EMAIL1_ADDRESS: u16 = 0x8083;
-/// PidLidEmail1OriginalDisplayName (PSETID_Address) — `0x8084` (String).
-pub const PR_EMAIL1_DISPLAY: u16 = 0x8084;
+/// PidLidEmail1DisplayName (PSETID_Address) — `0x8080` (String): the
+/// user-readable display name for the address ([MS-OXOCNTC] §2.2.1.2.1).
+pub const PR_EMAIL1_DISPLAY_NAME: u16 = 0x8080;
+/// PidLidEmail1OriginalDisplayName (PSETID_Address) — `0x8084` (String): the
+/// SMTP address equivalent to Email1. For an "SMTP" address type it SHOULD
+/// equal PidLidEmail1EmailAddress ([MS-OXOCNTC] §2.2.1.2.4) — it is NOT the
+/// contact's display name.
+pub const PR_EMAIL1_ORIGINAL_DISPLAY: u16 = 0x8084;
 
 /// PidLidHasPicture ([MS-OXOCNTC] §2.2.1.8.1, PSETID_Address LID 0x8015):
 /// TRUE when the contact has a photo attachment. Outlook's contact card reads
@@ -649,9 +655,8 @@ pub fn utf16_le(s: &str) -> Vec<u8> {
 
 /// True iff `property_tag` is one of the message body tags this gateway
 /// stream-serves (`PR_BODY` / `PR_BODY_HTML` / `PR_RTF_COMPRESSED`). Used by the
-/// `RopSaveChangesMessage` arm to detect a dirty body stream that would be
-/// dropped (write-back flush is pending the Blob/upload-backed `Email/set`
-/// bridge) and surface `NoSupport` so the client is not told Success.
+/// `RopSaveChangesMessage` arm to find the dirty body stream whose bytes the
+/// save must persist through JMAP.
 ///
 /// Note: `PR_RTF_COMPRESSED` now returns the HTML body as a fallback rather than
 /// an empty stream. This means a dirty body stream detection for RTF will use the
@@ -661,6 +666,47 @@ pub fn is_body_stream_tag(property_tag: &crate::mapi::data::PropertyTag) -> bool
         property_tag.property_id,
         PR_BODY | PR_BODY_HTML | PR_RTF_COMPRESSED
     )
+}
+
+/// The RFC 8621 §4.1.4 body properties for a message whose body is supplied
+/// INLINE: `bodyValues` keyed by the part id that `textBody`/`htmlBody`
+/// reference. This is the shape an `Email/set` **create** takes — the same one
+/// the EAS submit path uses — and it needs no blob round-trip.
+///
+/// `is_html` selects the part type, so an HTML body is never stored as
+/// `text/plain` (a body's MIME type is what every client renders by).
+pub fn inline_body_properties(body: &str, is_html: bool) -> serde_json::Value {
+    let (part_id, mime) = if is_html {
+        ("html", "text/html")
+    } else {
+        ("text", "text/plain")
+    };
+    let mut value = serde_json::json!({
+        "bodyValues": {
+            (part_id): {
+                "value": body,
+                "type": mime,
+                "charset": "utf-8",
+                "isEncodingProblem": false,
+                "isTruncated": false,
+            }
+        }
+    });
+    let part = serde_json::json!([{ "partId": part_id, "type": mime }]);
+    value[if is_html { "htmlBody" } else { "textBody" }] = part;
+    value
+}
+
+/// The RFC 8621 §4.1.4 body-part list that references an UPLOADED blob, for
+/// editing the body of an EXISTING message: `bodyValues` is derived on a
+/// stored message, so the octets travel as a blob and the part list names it.
+pub fn blob_body_parts(blob_id: &str, is_html: bool) -> serde_json::Value {
+    let (key, mime) = if is_html {
+        ("htmlBody", "text/html")
+    } else {
+        ("textBody", "text/plain")
+    };
+    serde_json::json!({ key: [{ "blobId": blob_id, "type": mime }] })
 }
 
 /// Find the JMAP attachment blob id on a mail message matching the requested
@@ -776,6 +822,10 @@ fn cell_for_attachment(
         PR_ATTACH_NUM => PropertyValue::Integer32(or_null!(attach_num as i32, T::PTYP_INTEGER32)),
         PR_ATTACH_LONG_FILENAME => string_cell(att.name.as_deref().unwrap_or(""), want),
         PR_ATTACH_FILENAME => string_cell(att.name.as_deref().unwrap_or(""), want),
+        // [MS-OXOCNTC] §2.2.1.8.3: the contact photo attachment's display
+        // name SHOULD be "ContactPicture.jpg"; for a mail attachment the
+        // display name is the file name Outlook shows in the attachment list.
+        PR_DISPLAY_NAME => string_cell(att.name.as_deref().unwrap_or(""), want),
         PR_ATTACH_MIME_TAG => string_cell(
             att.content_type
                 .as_deref()
@@ -1138,22 +1188,31 @@ fn cell_for_email(
 // follow-up flag -- map directly to JMAP fields; the remaining props fall
 // into three buckets so a single untranslatable entry never drops the rest:
 //
-//   * PR_BODY / PR_BODY_HTML (the long-text body): JMAP represents the body
-//     as a `Blob/upload`-backed part referenced by `textBody`/`htmlBody` plus
-//     a `bodyValues` entry. Coordinating the blob upload with the property
-//     patch is the OpenStream/WriteStream path (audit 2a #2), so here these
-//     props report NO_SUPPORT so Outlook edits the body through the stream
-//     ROPs rather than corrupting a partial patch.
-//   * Read-only / intrinsic props (PR_MESSAGE_FLAGS, PR_ENTRYID, PR_MID,
-//     change keys, delivery/submit times): NO_SUPPORT, surfaced as a
-//     PropertyProblem per MS-OXCDATA 2.7 so Outlook's state machine learns
-//     the value did not take.
+//   * PR_BODY / PR_BODY_HTML (the long-text body): RFC 8621 §4.1 marks
+//     `textBody`/`htmlBody`/`bodyValues` immutable, so the body is written by
+//     the OpenStream/WriteStream ROPs and committed on RopSaveChangesMessage
+//     ([MS-OXCMSG] §2.2.1.58 lists the body as streamable) — here these props
+//     report NO_SUPPORT so Outlook edits the body through the stream path
+//     rather than a partial patch that could not be applied.
+//   * Read-only / intrinsic props (PR_ENTRYID, PR_MID, change keys,
+//     delivery/submit times): NO_SUPPORT, surfaced as a PropertyProblem per
+//     MS-OXCDATA 2.7 so Outlook's state machine learns the value did not take.
 //   * Named properties (0x8000 bit, e.g. PidLidCategories) and unknowns:
-//     tolerated as a no-op success; named-property persistence is Phase 2.
+//     MAPI_E_NO_SUPPORT problems — a named-property write is never silently
+//     accepted (the gateway persists no named-property table).
 //
 // MS-OXOFLAG 2.2.1.1 PidTagFlagStatus: 0x01 followupComplete, 0x02
 // followupFlagged, absent = unflagged. Maps to the JMAP keyword $flagged.
 // MS-OXOMSG importance: 0 Low, 1 Normal (default), 2 High; 2 sets $important.
+// PR_READ / PR_MESSAGE_FLAGS: the read bit maps to the JMAP keyword $seen
+// ([MS-OXCMSG] §2.2.1.53, §2.2.1.6); every other message flag is server-owned.
+//
+// RFC 8621 §4.1 marks `subject` immutable, so the subject mapping below is a
+// deliberate deviation: it relies on the backend's in-place content update
+// (Stalwart accepts it, as the EAS/EWS create paths already rely on) and a
+// refusal is surfaced as a MAPI error by the ROP layer — never a fake success.
+// Without it a MAPI subject edit would be unrepresentable (RFC 8621 requires
+// destroy + create, which would churn the ServerId the client holds).
 //
 // This module is the wire-array -> JSON-bridge half of the property-write
 // ROPs; it stays I/O-free so it is fully unit-testable.
@@ -1225,6 +1284,26 @@ pub fn set_values_to_patch(values: &[TaggedPropertyValue]) -> PropertyPatch {
                 None if matches!(tv.value, PropertyValue::Null) => {}
                 None => out.problem(index, tag, ERR_INVALID_TYPE),
             },
+            // [MS-OXCMSG] §2.2.1.53: PidTagRead is the read bit of the message
+            // in boolean form; both spellings of the same fact are honoured so
+            // a client that marks read/unread through SetProperties (rather
+            // than RopSetMessageReadFlag) is not silently ignored.
+            PR_READ => match &tv.value {
+                PropertyValue::Boolean(read) => out.set_keyword(*read, "$seen"),
+                PropertyValue::Null => {}
+                _ => out.problem(index, tag, ERR_INVALID_TYPE),
+            },
+            // [MS-OXCMSG] §2.2.1.6: the flags are a bitwise OR of server-owned
+            // state. Only mfRead is a client decision (it is what
+            // RopSetMessageReadFlag changes), so it maps to `$seen`; the
+            // remaining bits are accepted and ignored — the read path derives
+            // them from the backend (core_message_flags), and a problem would
+            // make Outlook believe the whole write failed.
+            PR_MESSAGE_FLAGS => match int32_value(&tv.value) {
+                Some(flags) => out.set_keyword(flags & msgflag::READ as i32 != 0, "$seen"),
+                None if matches!(tv.value, PropertyValue::Null) => {}
+                None => out.problem(index, tag, ERR_INVALID_TYPE),
+            },
             PR_FLAG_STATUS => match int32_value(&tv.value) {
                 // MS-OXOFLAG 2.2.1.1: 0x02 followupFlagged sets the flag; 0x01
                 // followupComplete marks it done (no JMAP keyword analogue -
@@ -1246,8 +1325,7 @@ pub fn set_values_to_patch(values: &[TaggedPropertyValue]) -> PropertyPatch {
             // stream path rather than corrupt a partial patch.
             PR_BODY | PR_BODY_HTML => out.problem(index, tag, ERR_NO_SUPPORT),
             // Read-only / intrinsic props.
-            PR_MESSAGE_FLAGS
-            | PR_ENTRYID
+            PR_ENTRYID
             | PR_PARENT_ENTRYID
             | PR_RECORD_KEY
             | PR_SEARCH_KEY
@@ -2287,6 +2365,128 @@ mod tests {
     }
 
     #[test]
+    fn set_values_read_maps_to_dollar_seen() {
+        // [MS-OXCMSG] §2.2.1.53: PR_READ is the read bit in boolean form. A
+        // client that marks read/unread through SetProperties (rather than
+        // RopSetMessageReadFlag) must not be silently ignored.
+        use crate::mapi::data::{PropertyValue, TaggedPropertyValue};
+        for (read, expected) in [
+            (true, serde_json::json!(true)),
+            (false, serde_json::json!(null)),
+        ] {
+            let values = vec![TaggedPropertyValue {
+                tag: ttag(PR_READ, crate::mapi::data::PropertyType::PTYP_BOOLEAN),
+                value: PropertyValue::Boolean(read),
+            }];
+            let patch = set_values_to_patch(&values);
+            assert!(patch.problems.is_empty(), "PR_READ is writable");
+            assert_eq!(patch.patch.get("keywords/$seen"), Some(&expected));
+        }
+    }
+
+    #[test]
+    fn set_values_message_flags_maps_only_the_read_bit() {
+        // [MS-OXCMSG] §2.2.1.6: only mfRead is a client decision; the other
+        // flags are server-owned and must be accepted without a problem (a
+        // problem would tell Outlook the whole write failed).
+        use crate::mapi::data::{PropertyValue, TaggedPropertyValue};
+        let with_read = vec![TaggedPropertyValue {
+            tag: ttag(
+                PR_MESSAGE_FLAGS,
+                crate::mapi::data::PropertyType::PTYP_INTEGER32,
+            ),
+            value: PropertyValue::Integer32((msgflag::READ | msgflag::UNSENT) as i32),
+        }];
+        let patch = set_values_to_patch(&with_read);
+        assert!(patch.problems.is_empty());
+        assert_eq!(
+            patch.patch.get("keywords/$seen"),
+            Some(&serde_json::json!(true))
+        );
+
+        let without_read = vec![TaggedPropertyValue {
+            tag: ttag(
+                PR_MESSAGE_FLAGS,
+                crate::mapi::data::PropertyType::PTYP_INTEGER32,
+            ),
+            value: PropertyValue::Integer32(msgflag::UNSENT as i32),
+        }];
+        let patch = set_values_to_patch(&without_read);
+        assert!(patch.problems.is_empty());
+        assert_eq!(
+            patch.patch.get("keywords/$seen"),
+            Some(&serde_json::json!(null))
+        );
+
+        // A non-integer value is a type error, not a silent success.
+        let wrong_type = vec![TaggedPropertyValue {
+            tag: ttag(
+                PR_MESSAGE_FLAGS,
+                crate::mapi::data::PropertyType::PTYP_INTEGER32,
+            ),
+            value: PropertyValue::String8("read".to_string()),
+        }];
+        let patch = set_values_to_patch(&wrong_type);
+        assert_eq!(patch.problems.len(), 1);
+        assert_eq!(patch.problems[0].error_code, ERR_INVALID_TYPE);
+    }
+
+    #[test]
+    fn inline_body_properties_match_rfc8621_body_part_shape() {
+        // RFC 8621 §4.1.4: `textBody`/`htmlBody` reference a partId whose
+        // content lives in `bodyValues` (an EmailBodyValue object, NOT a bare
+        // string) — the shape the previous MAPI bridge got wrong.
+        let text = inline_body_properties("hello", false);
+        assert_eq!(
+            text["textBody"],
+            serde_json::json!([{ "partId": "text", "type": "text/plain" }])
+        );
+        assert_eq!(
+            text["bodyValues"]["text"]["value"],
+            serde_json::json!("hello")
+        );
+        assert_eq!(
+            text["bodyValues"]["text"]["type"],
+            serde_json::json!("text/plain")
+        );
+        assert_eq!(
+            text["bodyValues"]["text"]["isTruncated"],
+            serde_json::json!(false)
+        );
+        assert!(text.get("htmlBody").is_none());
+
+        let html = inline_body_properties("<b>hi</b>", true);
+        assert_eq!(
+            html["htmlBody"],
+            serde_json::json!([{ "partId": "html", "type": "text/html" }])
+        );
+        assert_eq!(
+            html["bodyValues"]["html"]["type"],
+            serde_json::json!("text/html")
+        );
+        assert!(html.get("textBody").is_none());
+    }
+
+    #[test]
+    fn blob_body_parts_reference_the_uploaded_blob() {
+        // An EXISTING message has no `bodyValues` to update, so the edited
+        // bytes travel as a blob the part list names (RFC 8621 §4.1.4).
+        let text = blob_body_parts("blob-1", false);
+        assert_eq!(
+            text["textBody"],
+            serde_json::json!([{ "blobId": "blob-1", "type": "text/plain" }])
+        );
+        assert!(text.get("htmlBody").is_none());
+
+        let html = blob_body_parts("blob-2", true);
+        assert_eq!(
+            html["htmlBody"],
+            serde_json::json!([{ "blobId": "blob-2", "type": "text/html" }])
+        );
+        assert!(html.get("textBody").is_none());
+    }
+
+    #[test]
     fn set_values_body_reports_no_support_problem() {
         // PR_BODY (and PR_BODY_HTML) report MAPI_E_NO_SUPPORT because the
         // stream ROPs own body editing; the body must never corrupt a
@@ -2841,7 +3041,12 @@ mod tests {
                 "PSETID_Address",
             ),
             (
-                "PR_EMAIL1_DISPLAY",
+                "PR_EMAIL1_DISPLAY_NAME",
+                "PidLidEmail1DisplayName",
+                "PSETID_Address",
+            ),
+            (
+                "PR_EMAIL1_ORIGINAL_DISPLAY",
                 "PidLidEmail1OriginalDisplayName",
                 "PSETID_Address",
             ),

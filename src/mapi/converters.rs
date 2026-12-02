@@ -28,15 +28,16 @@ use crate::mapi::store::{
     PR_BUSINESS_ADDRESS_STREET, PR_BUSINESS_FAX, PR_BUSINESS_HOME_PAGE, PR_BUSINESS_TEL,
     PR_BUSY_STATUS, PR_CHANGE_KEY, PR_CLEAN_GLOBAL_OBJECT_ID, PR_COMPANY_MAIN_TEL, PR_COMPANY_NAME,
     PR_DISPLAY_NAME, PR_DISPLAY_NAME_PREFIX, PR_EMAIL_ADDRESS, PR_EMAIL1_ADDRESS,
-    PR_EMAIL1_DISPLAY, PR_END, PR_FILE_AS, PR_GENERATION, PR_GIVEN_NAME, PR_GLOBAL_OBJECT_ID,
-    PR_HAS_PICTURE, PR_HOME_ADDRESS_CITY, PR_HOME_ADDRESS_COUNTRY, PR_HOME_ADDRESS_POSTAL,
-    PR_HOME_ADDRESS_STATE, PR_HOME_ADDRESS_STREET, PR_HOME_FAX, PR_HOME_TEL, PR_HOME_URL,
-    PR_INITIALS, PR_LOCATION, PR_MESSAGE_CLASS, PR_MIDDLE_NAME, PR_MOBILE, PR_NORMALIZED_SUBJECT,
-    PR_ORGANIZER, PR_OTHER_ADDRESS_CITY, PR_OTHER_ADDRESS_COUNTRY, PR_OTHER_ADDRESS_POSTAL,
-    PR_OTHER_ADDRESS_STATE, PR_OTHER_ADDRESS_STREET, PR_OTHER_TEL, PR_PREDECESSOR_CHANGE_LIST,
-    PR_PRIMARY_TEL, PR_RECORD_KEY, PR_RECURRENCE_PATTERN, PR_RECURRING, PR_REMINDER_DELTA,
-    PR_REMINDER_SET, PR_REMINDER_TIME, PR_REQUIRED_ATTENDEES, PR_RESPONSE_STATUS, PR_SEARCH_KEY,
-    PR_START, PR_SUBJECT, PR_SURNAME, PR_TITLE,
+    PR_EMAIL1_DISPLAY_NAME, PR_EMAIL1_ORIGINAL_DISPLAY, PR_END, PR_FILE_AS, PR_GENERATION,
+    PR_GIVEN_NAME, PR_GLOBAL_OBJECT_ID, PR_HAS_PICTURE, PR_HOME_ADDRESS_CITY,
+    PR_HOME_ADDRESS_COUNTRY, PR_HOME_ADDRESS_POSTAL, PR_HOME_ADDRESS_STATE, PR_HOME_ADDRESS_STREET,
+    PR_HOME_FAX, PR_HOME_TEL, PR_HOME_URL, PR_INITIALS, PR_LOCATION, PR_MESSAGE_CLASS,
+    PR_MIDDLE_NAME, PR_MOBILE, PR_NORMALIZED_SUBJECT, PR_ORGANIZER, PR_OTHER_ADDRESS_CITY,
+    PR_OTHER_ADDRESS_COUNTRY, PR_OTHER_ADDRESS_POSTAL, PR_OTHER_ADDRESS_STATE,
+    PR_OTHER_ADDRESS_STREET, PR_OTHER_TEL, PR_PREDECESSOR_CHANGE_LIST, PR_PRIMARY_TEL,
+    PR_RECORD_KEY, PR_RECURRENCE_PATTERN, PR_RECURRING, PR_REMINDER_DELTA, PR_REMINDER_SET,
+    PR_REMINDER_TIME, PR_REQUIRED_ATTENDEES, PR_RESPONSE_STATUS, PR_SEARCH_KEY, PR_START,
+    PR_SUBJECT, PR_SURNAME, PR_TITLE,
 };
 use chrono::Datelike;
 
@@ -691,7 +692,14 @@ fn contact_cell_for(
             c.primary_email().unwrap_or_default(),
             T::PTYP_STRING
         )),
-        PR_EMAIL1_DISPLAY => PropertyValue::String(or_null!(display_name(), T::PTYP_STRING)),
+        // [MS-OXOCNTC] §2.2.1.2.1: the display name belongs to
+        // PidLidEmail1DisplayName; §2.2.1.2.4 makes OriginalDisplayName the
+        // SMTP address equivalent to Email1 (equal for an "SMTP" address).
+        PR_EMAIL1_DISPLAY_NAME => PropertyValue::String(or_null!(display_name(), T::PTYP_STRING)),
+        PR_EMAIL1_ORIGINAL_DISPLAY => PropertyValue::String(or_null!(
+            c.primary_email().unwrap_or_default(),
+            T::PTYP_STRING
+        )),
         // [MS-OXOCNTC] §2.2.1.8.1: the indicator Outlook's contact card reads
         // before it asks for the picture attachment.
         PR_HAS_PICTURE => PropertyValue::Boolean(or_null!(c.has_photo, T::PTYP_BOOLEAN)),
@@ -1278,6 +1286,21 @@ mod tests {
         assert_eq!(parse_freq("FREQ=WEEKLY").as_recurrence_type(), 1);
         assert_eq!(parse_freq("FREQ=MONTHLY").as_recurrence_type(), 2);
         assert_eq!(parse_freq("FREQ=YEARLY").as_recurrence_type(), 3);
+    }
+
+    #[test]
+    fn contact_email1_display_name_and_original_display_name_are_distinct() {
+        // [MS-OXOCNTC] §2.2.1.2.1/§2.2.1.2.4: 0x8080 carries the user-readable
+        // display name; 0x8084 carries the SMTP address equivalent to Email1
+        // (which MUST NOT be the contact's display name).
+        let vcard = "BEGIN:VCARD\nVERSION:3.0\nFN:Jane Doe\nN:Doe;Jane;;;\nEMAIL;TYPE=work:jane@example.com\nUID:urn:uuid:abcd\nEND:VCARD";
+        let cs = vec![
+            ttag(PR_EMAIL1_DISPLAY_NAME, PropertyType::PTYP_STRING),
+            ttag(PR_EMAIL1_ORIGINAL_DISPLAY, PropertyType::PTYP_STRING),
+        ];
+        let cells = contact_to_cells(&src(vcard), &cs, store::CONTACTS_BACKEND_ID, 7);
+        assert!(matches!(&cells[0], PropertyValue::String(s) if s == "Jane Doe"));
+        assert!(matches!(&cells[1], PropertyValue::String(s) if s == "jane@example.com"));
     }
 
     #[test]

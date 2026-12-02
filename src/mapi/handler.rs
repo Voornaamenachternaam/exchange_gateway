@@ -2579,41 +2579,53 @@ async fn execute_one_rop(
             // None and the downstream create-email path proceeds without a body
             //  patch (the client may have supplied body in the UI or via other
             //  means).
-            let body_bytes = sessions
+            // Extract the body content staged by a dirty stream owned by this
+            // message (PR_BODY / PR_BODY_HTML / PR_HTML). The tag travels with
+            // the bytes because it selects the MIME type of the body part —
+            // writing an HTML body as `text/plain` (or vice versa) corrupts
+            // how every client renders the message.
+            let body_stream: Option<(Vec<u8>, crate::mapi::data::PropertyTag)> = sessions
                 .with_session_mut(session_id, |s| {
-                    s.handles.values().find_map(|h| {
-                        match h {
-                            Handle::Stream {
-                                source_handle_index,
-                                property_tag,
-                                is_dirty,
-                                read_only,
-                                data,
-                                ..
-                            } if *is_dirty
-                                && !*read_only
-                                && *source_handle_index == req.input_handle_index
-                                && store::is_body_stream_tag(property_tag) =>
-                            {
-                                // Return the raw stream bytes; the caller will
-                                // decode based on property type.
-                                data.clone()
-                            }
-                            _ => None,
+                    s.handles.values().find_map(|h| match h {
+                        Handle::Stream {
+                            source_handle_index,
+                            property_tag,
+                            is_dirty,
+                            read_only,
+                            data,
+                            ..
+                        } if *is_dirty
+                            && !*read_only
+                            && *source_handle_index == req.input_handle_index
+                            && store::is_body_stream_tag(property_tag) =>
+                        {
+                            data.as_ref().map(|bytes| (bytes.clone(), *property_tag))
                         }
+                        _ => None,
                     })
                 })
                 .flatten();
             let outcome: RopErrorCode;
             let saved_mid: u64;
-            if let Some(bytes) = &body_bytes {
-                // We have a dirty body stream — persist the bytes via JMAP Blob/upload,
-                //  then include the blobId in the Email/set create call so the bytes
-                //  are not dropped. This replaces the previous approach of embedding
-                //  body text directly, which could lose formatting or truncate. The
-                //  backend client, password, and account id are bound here (they are
-                //  not in scope outside this branch) so a missing backend surfaces a
-                //  meaningful ROP error instead of a panic/crash.
+            if let Some((bytes, tag)) = &body_stream {
+                // PR_RTF_COMPRESSED cannot become a JMAP body part: the bytes
+                // are a compressed RTF stream, not text, and storing them as a
+                // text body would corrupt the message. Fail closed so the
+                // client writes PR_BODY / PR_BODY_HTML instead.
+                let is_html = match tag.property_id {
+                    store::PR_BODY => false,
+                    store::PR_BODY_HTML => true,
+                    _ => {
+                        RopSaveChangesMessageSuccess {
+                            response_handle_index: req.response_handle_index,
+                            return_value: RopErrorCode::NoSupport,
+                            input_handle_index: req.input_handle_index,
+                            message_id: 0,
+                        }
+                        .encode(out);
+                        return Ok(());
+                    }
+                };
                 match (jmap, password) {
                     (Some(jc), Some(pw)) => {
                         let account_id = jc
@@ -2624,64 +2636,55 @@ async fn execute_one_rop(
                         if account_id.is_empty() {
                             outcome = RopErrorCode::NotFound;
                             saved_mid = 0;
-                        } else {
+                        } else if is_new {
+                            // Create the draft with the body inline: RFC 8621
+                            // §4.1.4 carries the text in `bodyValues` keyed by
+                            // the `partId` that `textBody`/`htmlBody` reference
+                            // (the same shape the EAS submit path uses), so the
+                            // bytes need no blob round-trip.
                             let body_value = String::from_utf8_lossy(bytes).to_string();
-                            let blob_id = match jc
-                                .upload_blob(&account_id, bytes, Some("message-body"), username, pw)
-                                .await
-                            {
-                                Ok(id) => id,
-                                Err(e) => {
-                                    tracing::warn!(
-                                        error = %e,
-                                        "Blob/upload failed for message body, falling back to text embedding"
-                                    );
-                                    // Fall back to embedding the body text directly
-                                    // (may lose some formatting but at least doesn't drop the body)
-                                    // Use empty string - the email will be created without blobId reference
-                                    "".to_string()
-                                }
+                            // A create-message handle opened on the root
+                            // folder carries no mailbox, so resolve Drafts the
+                            // same way the body-less path does — an empty
+                            // mailbox id is not a valid `mailboxIds` key.
+                            let mbox = if mailbox_id.is_empty() {
+                                resolve_drafts_mailbox(jc, &account_id, username, pw).await
+                            } else {
+                                mailbox_id.clone()
                             };
-                            // Build the Email/set create object with bodyValues referencing the blob.
-                            let email_obj = serde_json::json!({
-                                "mailboxIds": { (mailbox_id.clone()): true },
+                            let mut email_obj = serde_json::json!({
+                                "mailboxIds": { (mbox.clone()): true },
                                 "keywords": { "$draft": true },
-                                "bodyValues": {
-                                    "text": body_value.clone(),
-                                    "html": Some(body_value),
-                                    "blobId": blob_id,
-                                },
                             });
-                            // Create the email via JMAP Email/set with the body patch.
-                            let account_id_val = account_id.clone();
-                            match jc
-                                .create_email(&account_id_val, email_obj, username, pw)
-                                .await
-                            {
+                            if let (Some(obj), Some(body)) = (
+                                email_obj.as_object_mut(),
+                                store::inline_body_properties(&body_value, is_html)
+                                    .as_object()
+                                    .cloned(),
+                            ) {
+                                for (key, value) in body {
+                                    obj.insert(key, value);
+                                }
+                            }
+                            match jc.create_email(&account_id, email_obj, username, pw).await {
                                 Ok(new_id) => {
                                     saved_mid = store::message_id_from_jmap(&new_id);
-                                    // Promote the handle to a saved, non-new message.
+                                    // Promote the handle to a saved,
+                                    // non-new message.
                                     sessions.with_session_mut(session_id, |s| {
                                         if let Some(Handle::Message {
                                             backend_id: bid,
                                             mailbox_id: mid,
                                             is_new: new_flag,
                                             ..
-                                        }) = s.handles.get_mut(&req.input_handle_index)
+                                        }) = s.handle_mut(req.input_handle_index)
                                         {
                                             *bid = new_id.clone();
-                                            *mid = mailbox_id.clone();
+                                            *mid = mbox.clone();
                                             *new_flag = false;
                                         }
                                     });
-                                    RopSaveChangesMessageSuccess {
-                                        response_handle_index: req.response_handle_index,
-                                        return_value: RopErrorCode::Success,
-                                        input_handle_index: req.input_handle_index,
-                                        message_id: saved_mid,
-                                    }
-                                    .encode(out);
-                                    return Ok(());
+                                    outcome = RopErrorCode::Success;
                                 }
                                 Err(e) => {
                                     tracing::warn!(
@@ -2692,14 +2695,59 @@ async fn execute_one_rop(
                                     saved_mid = 0;
                                 }
                             }
+                        } else {
+                            // An EXISTING message with an edited body: the
+                            // bytes travel as a blob that `textBody`/`htmlBody`
+                            // reference (RFC 8621 §4.1.4 — `bodyValues` is
+                            // derived on a stored message). A refused update is
+                            // surfaced as DiskError so the client retries
+                            // instead of believing the body was saved.
+                            let parts = match jc
+                                .upload_blob(&account_id, bytes, Some("message-body"), username, pw)
+                                .await
+                            {
+                                Ok(blob_id) => store::blob_body_parts(&blob_id, is_html),
+                                Err(e) => {
+                                    tracing::warn!(
+                                        error = %e,
+                                        "Blob/upload failed for an edited message body"
+                                    );
+                                    serde_json::Value::Null
+                                }
+                            };
+                            if parts.is_null() {
+                                outcome = RopErrorCode::DiskError;
+                                saved_mid = 0;
+                            } else {
+                                let update = serde_json::json!({
+                                    backend_id.clone(): parts,
+                                });
+                                match jc
+                                    .update_email_checked(&account_id, &update, username, pw)
+                                    .await
+                                {
+                                    Ok(outcome_code) => {
+                                        outcome =
+                                            outcome_to_code(outcome_code, "Email/set body update");
+                                        saved_mid = store::message_id_from_jmap(&backend_id);
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            error = %e,
+                                            "JMAP Email/set body update failed"
+                                        );
+                                        outcome = RopErrorCode::DiskError;
+                                        saved_mid = 0;
+                                    }
+                                }
+                            }
                         }
                     }
                     (None, _) | (_, None) => {
-                        // A dirty body stream is staged but the write-back
-                        // bridge (or credentials) is unavailable, so the staged
-                        // bytes cannot be persisted: surface `NoSupport` rather
-                        // than a spurious `NotFound`, matching the documented
-                        // "dirty body -> NoSupport" contract.
+                        // The body is staged but the write-back bridge (or
+                        // credentials) is unavailable, so the bytes cannot be
+                        // persisted: surface `NoSupport` rather than a spurious
+                        // `NotFound`.
                         outcome = RopErrorCode::NoSupport;
                         saved_mid = 0;
                     }
@@ -2765,7 +2813,8 @@ async fn execute_one_rop(
                         saved_mid = 0;
                     }
                     (_, _, false) => {
-                        // Already saved: idempotent success echoing the existing id.
+                        // Already saved and nothing staged: idempotent success
+                        // echoing the existing id.
                         outcome = RopErrorCode::Success;
                         saved_mid = store::message_id_from_jmap(&backend_id);
                     }
@@ -3242,6 +3291,7 @@ async fn execute_one_rop(
                 Message {
                     backend_id: String,
                     mailbox_id: String,
+                    kind: FolderKind,
                 },
                 Attachment,
                 None,
@@ -3251,96 +3301,56 @@ async fn execute_one_rop(
                     Handle::Message {
                         backend_id,
                         mailbox_id,
+                        kind,
                         ..
                     } => SetPropsTarget::Message {
                         backend_id: backend_id.clone(),
                         mailbox_id: mailbox_id.clone(),
+                        kind: *kind,
                     },
                     Handle::Attachment { .. } => SetPropsTarget::Attachment,
                     _ => SetPropsTarget::None,
                 })
                 .unwrap_or(SetPropsTarget::None);
-            if matches!(target, SetPropsTarget::Attachment) {
-                // Attachment property write via MAPI is not directly supported;
-                //  instead, we upload the attachment blob via JMAP Blob/upload and
-                //  then reference it in the Email/set update. This enables
-                //  MAPI-compose-with-attachment scenarios (gap #3/#4).
-                let (backend_id, _mailbox_id) = match &target {
-                    SetPropsTarget::Message {
-                        backend_id,
-                        mailbox_id,
-                    } => (backend_id.clone(), mailbox_id.clone()),
-                    _ => (String::new(), String::new()),
-                };
-                // Translate the requested properties. The attachment blob is not
-                // carried by the translation patch (which handles scalar/header
-                // props for Email/set); it must be located in the raw request
-                // values, whose binary payload is what Blob/upload consumes.
-                let store::PropertyPatch { patch, problems } =
-                    store::set_values_to_patch(&req.property_values);
-                let attach = req.property_values.iter().find(|tv| {
-                    tv.tag.property_id == store::PR_ATTACH_DATA_BIN
-                        && store::ttype_matches_pub(
-                            tv.tag.property_type,
-                            crate::mapi::data::PropertyType::PTYP_BINARY,
-                        )
-                });
-                if let (Some(attach_prop), Some(jc), Some(pw)) = (attach, jmap, password)
-                    && let crate::mapi::data::PropertyValue::Binary(data) = &attach_prop.value
-                {
-                    let account_id = jc
-                        .get_account_id(username, pw)
-                        .await
-                        .ok()
-                        .unwrap_or_default();
-                    if !account_id.is_empty() {
-                        let blob_id = jc
-                            .upload_blob(&account_id, data, Some("attachment.bin"), username, pw)
-                            .await;
-                        match blob_id {
-                            Ok(blob_id) => {
-                                // Per RFC 8621, Email/set update must be keyed by
-                                // email ID; reference the uploaded blob by id so the
-                                // composed attachment is persisted.
-                                let update = serde_json::json!({
-                                    backend_id.clone(): serde_json::json!({
-                                        "blobId": blob_id,
-                                    })
-                                });
-                                match jc
-                                    .update_email_checked(&account_id, &update, username, pw)
-                                    .await
-                                {
-                                    Ok(_) => {
-                                        RopPropertyWriteSuccess {
-                                            rop_id,
-                                            handle_index: input_handle_index,
-                                            return_value: RopErrorCode::Success,
-                                            problems: vec![],
-                                        }
-                                        .encode(out);
-                                        return Ok(());
-                                    }
-                                    Err(e) => {
-                                        tracing::warn!(
-                                            error = %e,
-                                            "JMAP Email/set update after Blob/upload failed"
-                                        );
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    error = %e,
-                                    "Blob/upload failed for attachment in RopSetProperties"
-                                );
-                            }
-                        }
-                    }
+            // A Calendar/Contacts message is the gateway's mirror of a
+            // CalDAV/CardDAV/JMAP object, NOT a JMAP Email: the scalar patch
+            // below is `Email/set`-only, so applying it would address a foreign
+            // id on the wrong endpoint (a contact edit could never succeed and
+            // would surface a bogus DiskError). Answer the documented
+            // "cannot be set this way" return instead ([MS-OXCROPS] §2.2.8.6.1
+            // `MAPI_E_NO_SUPPORT`); EAS/EWS own those writes.
+            if matches!(
+                &target,
+                SetPropsTarget::Message {
+                    kind: FolderKind::Calendar | FolderKind::Contacts,
+                    ..
                 }
-                let _ = patch;
-                // If we get here, either no attach prop found or upload failed;
-                //  surface NoSupport so the client gets a meaningful error.
+            ) {
+                RopPropertyWriteSuccess {
+                    rop_id,
+                    handle_index: input_handle_index,
+                    return_value: RopErrorCode::NoSupport,
+                    problems: vec![],
+                }
+                .encode(out);
+                return Ok(());
+            }
+            if matches!(target, SetPropsTarget::Attachment) {
+                // RFC 8621 §4.1 marks the Email's `attachments` list (and the
+                // body parts) immutable, so an attachment's content cannot be
+                // added to an EXISTING message over `Email/set`: a message
+                // update only carries `keywords`/`mailboxIds`. The compliant
+                // route is composition-time — RopCreateAttachment +
+                // RopSaveChangesAttachment stage the blob and the message is
+                // created with it — so this property write answers the
+                // documented per-property `MAPI_E_NO_SUPPORT` ([MS-OXCROPS]
+                // §2.2.8.6.1) instead of uploading a blob that no `Email/set`
+                // update could attach (the previous attempt sent a top-level
+                // `blobId` update, which is not a valid Email/set patch: a
+                // lenient backend would acknowledge it while attaching
+                // nothing).
+                let store::PropertyPatch { problems, .. } =
+                    store::set_values_to_patch(&req.property_values);
                 RopPropertyWriteSuccess {
                     rop_id,
                     handle_index: input_handle_index,
@@ -3355,6 +3365,7 @@ async fn execute_one_rop(
                 SetPropsTarget::Message {
                     backend_id,
                     mailbox_id,
+                    ..
                 } => (backend_id, mailbox_id),
                 _ => (String::new(), String::new()),
             };
@@ -12539,6 +12550,73 @@ mod tests {
             "no JMAP backend ŌćÆ NotFound, not silent Success"
         );
         assert_eq!(payload[6], INPUT_HANDLE, "input handle echoed");
+    }
+
+    /// `RopSetProperties` on a Contacts/Calendar message handle must answer
+    /// `MAPI_E_NO_SUPPORT` ([MS-OXCROPS] §2.2.8.6.1): those messages mirror a
+    /// CardDAV/CalDAV/JMAP object, and the scalar patch this ROP applies is
+    /// `Email/set`-only, so applying it would address a foreign (row-id)
+    /// backend id on the wrong endpoint and surface a bogus `DiskError`.
+    #[tokio::test]
+    async fn execute_rop_set_properties_rejects_contact_and_calendar_messages() {
+        for kind in [
+            crate::mapi::session::FolderKind::Contacts,
+            crate::mapi::session::FolderKind::Calendar,
+        ] {
+            let mut cfg = Config::test_with_mail_domain("example.com");
+            cfg.mapi_enabled = true;
+            let state = MapiState::new(
+                cfg,
+                std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+            );
+            let sid = state
+                .sessions
+                .create(crate::mapi::session::SessionPrincipal {
+                    email: "u@example.com".into(),
+                    basic_auth: true,
+                });
+            const INPUT_HANDLE: u8 = 3;
+            state.sessions.with_session_mut(&sid, |s| {
+                s.set_handle(
+                    INPUT_HANDLE,
+                    crate::mapi::session::Handle::Message {
+                        // A Contacts/Calendar message handle carries the HEX
+                        // row id, not a JMAP email id.
+                        backend_id: "0000000000000007".into(),
+                        mailbox_id: "contacts-mbox".into(),
+                        kind,
+                        is_new: false,
+                    },
+                );
+            });
+            // Wire: RopId(0x0A) · LogonId(0) · InputHandleIndex(3)
+            // · PropertyValueSize(2 LE = 2) · PropertyValueCount(2 LE = 0).
+            let body: Vec<u8> = vec![0x0A, 0, INPUT_HANDLE, 2, 0, 0, 0];
+            let req = MapiRequest {
+                kind: RpcKind::Mailbox(MapiRequestType::Execute),
+                request_id: "{G}:1".into(),
+                client_application: None,
+                client_info: Some(format!("{{{}}}:0", sid.as_hyphenated())),
+                username: None,
+                password: Some("pw".into()),
+                cookies: Vec::new(),
+                body: body.into(),
+            };
+            let resp = handle(req, &state).await;
+            assert_eq!(resp.code, ResponseCode::Success);
+            let (_status, _h, _ct, body_out) = resp.render();
+            let payload = &body_out[4..];
+            assert_eq!(payload[0], 0x0A, "echoed RopId ({kind:?})");
+            assert_eq!(payload[1], INPUT_HANDLE, "handle index ({kind:?})");
+            let rv = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+            assert_eq!(
+                RopErrorCode::from_u32(rv),
+                RopErrorCode::NoSupport,
+                "{kind:?} message must answer NO_SUPPORT, not attempt Email/set"
+            );
+            // The failure envelope is exactly 6 bytes: no problem array.
+            assert_eq!(payload.len(), 6, "{kind:?}");
+        }
     }
 
     /// `RopSaveChangesMessage` with a dirty body stream on the message must
