@@ -329,16 +329,28 @@ pub enum FolderKind {
 /// fixed the column set. It is typed as `Arc<dyn Any + Send + Sync>` to keep
 /// `session.rs` decoupled from the `jmap`/`caldav`/`carddav` crate modules
 /// (which would otherwise create a cross-module dependency cycle through the
-/// session manager). Once cells have been materialised the handler clears
-/// `source` to bound memory.
+/// session manager). The source is RETAINED for the table's lifetime: a later
+/// `SetColumns` clears `cells`, and the next QueryRows rematerialises them for
+/// the new column set — consuming the source would leave those rows with no
+/// property values. The `Arc` is shared, so retention copies nothing.
 #[derive(Clone)]
 pub struct TableRow {
     pub row_id: u64,
     pub cells: Vec<crate::mapi::data::PropertyValue>,
     /// Opaque raw backend object the row was built from (a `JmapEmail`
-    /// / `JmapMailbox` / parsed iCalendar `VEVENT` / `vCard`). Cleared once
-    /// `cells` have been materialised. See the type's doc for the rationale.
+    /// / `JmapMailbox` / parsed iCalendar `VEVENT` / `vCard`), kept so a new
+    /// column set can be materialised. See the type's doc for the rationale.
     pub source: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+/// A contact's photo surfaced as a MAPI attachment
+/// (`PR_ATTACHMENT_CONTACTPHOTO`). Carries the decoded bytes so the attachment
+/// table and stream serve it without a second backend read (AUDIT.MD §28).
+#[derive(Clone)]
+pub struct ContactPhotoAttachment {
+    pub bytes: std::sync::Arc<Vec<u8>>,
+    pub mime: String,
+    pub name: String,
 }
 
 impl std::fmt::Debug for TableRow {

@@ -518,6 +518,34 @@ impl SRestriction {
 pub struct CellForMatcher {
     pub tag: PropertyTag,
     pub value: PropertyValue,
+    /// `Exist` presence, which is NOT the same as "carries a non-NULL value":
+    /// `PR_ATTACH_DATA_BIN` can be arbitrarily large, so the converters put a
+    /// typed NULL placeholder in the row and the bytes are read with
+    /// `OpenStream`. That placeholder means "present, stream it", not "absent".
+    pub present: bool,
+}
+
+impl CellForMatcher {
+    /// A cell whose presence follows its value: a typed NULL is the absent
+    /// marker the row builder emits for a property the converter could not
+    /// answer.
+    pub fn new(tag: PropertyTag, value: PropertyValue) -> Self {
+        Self {
+            present: !matches!(value, PropertyValue::Null),
+            tag,
+            value,
+        }
+    }
+
+    /// A cell whose property EXISTS although its bytes are not materialised
+    /// (streamable properties such as `PR_ATTACH_DATA_BIN`).
+    pub fn streamed(tag: PropertyTag, value: PropertyValue) -> Self {
+        Self {
+            present: true,
+            tag,
+            value,
+        }
+    }
 }
 
 impl SRestriction {
@@ -526,15 +554,22 @@ impl SRestriction {
     /// → false, Property/Content/BitMask/Size → false, CompareProperties →
     /// false): the gateway returns no rows for a restriction over a property
     /// the backend cannot serve, mirroring MAPI's "no value ⇒ match false"
-    /// semantics. The matcher is total: it never panics on a novel
-    /// `PropertyValue::Opaque` payload — opaque bytes are compared by length
-    /// only for the relational arms.
+    /// semantics. A materialised `PropertyValue::Null` cell IS that marker:
+    /// the row builder emits one per tag the converter could not answer, so
+    /// `Exist` tests [`CellForMatcher::present`], not merely the tag's
+    /// presence in the column set (a restriction applied over a union column
+    /// set always carries its own tag). Presence and value are separate for
+    /// STREAMABLE properties: `PR_ATTACH_DATA_BIN` carries a typed NULL
+    /// placeholder because the bytes are read with `OpenStream`, and
+    /// [`CellForMatcher::streamed`] marks it present. The matcher is total: it
+    /// never panics on a novel `PropertyValue::Opaque` payload — opaque bytes
+    /// are compared by length only for the relational arms.
     pub fn matches(&self, row: &[CellForMatcher]) -> bool {
         match self {
             Self::And(children) => children.iter().all(|c| c.matches(row)),
             Self::Or(children) => children.iter().any(|c| c.matches(row)),
             Self::Not(child) => !child.matches(row),
-            Self::Exist { tag } => row.iter().any(|c| c.tag.equivalent(tag)),
+            Self::Exist { tag } => row.iter().any(|c| c.present && c.tag.exist_compatible(tag)),
             Self::Property { relop, tag, value } => row
                 .iter()
                 .find(|c| c.tag.equivalent(tag))
@@ -592,15 +627,45 @@ impl SRestriction {
 }
 
 impl PropertyTag {
-    /// Two tags match if they name the same `property_id` (the high 0x8000
-    /// named-bit is dropped -- a named prop and its resolved id are treated
-    /// as equivalent for the gateway's row-matching). Property type mismatch
-    /// does NOT fail the match because Outlook issues Exist restrictions
-    /// with PtypUnspecified sometimes.
+    /// Two tags name the same property when their ids are EQUAL.
+    ///
+    /// Property ids are exact: `0x0001..=0x7FFF` are the fixed `PidTag*` ids
+    /// and `0x8000..=0xFFFE` are named-property LIDs, where the `0x8000` bit is
+    /// PART of the id ([MS-OXPROPS] §1.3; see `mapi::namedprops`). Masking the
+    /// high bit — the previous behaviour — made `PidLidHasPicture` (0x8015)
+    /// indistinguishable from the unrelated `PidTag*` 0x0015 and let a
+    /// restriction over a named property match a different, fixed-id property.
+    /// Property type mismatch does NOT fail the match because Outlook issues
+    /// `Exist`/`Property` restrictions with `PtypUnspecified`.
     fn equivalent(self, other: &Self) -> bool {
-        let a = self.property_id & 0x7FFF;
-        let b = other.property_id & 0x7FFF;
-        a == b
+        self.property_id == other.property_id
+    }
+
+    /// Whether `self` (a restriction tag) may test `other` (a row cell) for
+    /// EXISTENCE: same property id, and the types are compatible. A
+    /// `PtypUnspecified` restriction (what Outlook sends for `Exist`) matches
+    /// any type; two EXPLICIT tags must agree. This separates
+    /// `PR_ATTACH_DATA_BIN (0x3701 PtypBinary)` from
+    /// `PR_ATTACH_DATA_OBJ (0x3701 PtypObject)`, which share id 0x3701 and are
+    /// told apart only by type — a contact photo is binary and must not answer
+    /// an embedded-object existence query.
+    fn exist_compatible(self, other: &Self) -> bool {
+        use crate::mapi::data::PropertyType as PT;
+        if self.property_id != other.property_id {
+            return false;
+        }
+        let (st, ot) = (self.property_type, other.property_type);
+        if st == PT::PTYP_UNSPECIFIED || ot == PT::PTYP_UNSPECIFIED || st == ot {
+            return true;
+        }
+        // A string property is the SAME property whether it is read as Unicode
+        // or ANSI: an `Exist` told to test `PtypString` must still match a cell
+        // `SetColumns` projected as `PtypString8` (and vice versa). Without
+        // this an EXISTING filename/photo would report absent purely because
+        // the projected column type differs. `PtypBinary` and `PtypObject`
+        // (which share id 0x3701) stay DISTINCT.
+        let is_string = |t: PT| t == PT::PTYP_STRING || t == PT::PTYP_STRING8;
+        is_string(st) && is_string(ot)
     }
 }
 
@@ -792,7 +857,13 @@ fn property_wire_size(v: &PropertyValue) -> Option<u64> {
         V::Null => 0,
         V::Boolean(_) => 1,
         V::Integer16(_) => 2,
-        V::Integer32(_) | V::Floating32(_) | V::ErrorCode(_) => 4,
+        V::Integer32(_) | V::Floating32(_) => 4,
+        // A PtypErrorCode is the SERIALIZATION error for a property the server
+        // cannot return (a streamed attachment payload is `NotEnoughMemory`),
+        // NOT the property's value: its four bytes say nothing about the real
+        // size, so the size is UNKNOWN and must never satisfy a Size
+        // restriction (a 10 KiB attachment would otherwise match `Size EQ 4`).
+        V::ErrorCode(_) => return None,
         V::Integer64(_) | V::Time(_) | V::Currency(_) | V::Floating64(_) => 8,
         V::Guid(_) => 16,
         V::Binary(b) => b.len() as u64,
@@ -923,7 +994,8 @@ mod tests {
                 sub_object: 0,
                 tag: tag(0x0E21, 0x0003),
                 child: Box::new(SRestriction::Exist {
-                    tag: tag(0x3702, 0x0102),
+                    // PidTagAttachDataBinary (PR_ATTACH_DATA_BIN).
+                    tag: tag(0x3701, 0x0102),
                 }),
             },
             SRestriction::Comment {
@@ -991,10 +1063,73 @@ mod tests {
     // ---- restriction matcher -----------------------------------------------
 
     fn cell(tag_id: u16, ty: u16, v: PropertyValue) -> CellForMatcher {
-        CellForMatcher {
-            tag: PropertyTag::new(crate::mapi::data::PropertyType::from_u16(ty), tag_id),
-            value: v,
+        CellForMatcher::new(
+            PropertyTag::new(crate::mapi::data::PropertyType::from_u16(ty), tag_id),
+            v,
+        )
+    }
+
+    /// A streamed attachment payload arrives as `PtypErrorCode`
+    /// (`NotEnoughMemory`), which is a SERIALIZATION error, not the value: a
+    /// `Size` restriction must treat its size as UNKNOWN rather than matching
+    /// the four bytes of the error code (a 10 KiB photo would satisfy
+    /// `Size EQ 4`).
+    #[test]
+    fn matcher_size_ignores_the_error_code_of_a_streamed_payload() {
+        let row: Vec<CellForMatcher> =
+            vec![cell(0x3701, 0x000A, PropertyValue::ErrorCode(0x8007_000E))];
+        for relop in 0..=5u8 {
+            let r = SRestriction::Size {
+                relop: SizeRelOp(relop),
+                tag: tag(0x3701, 0x0102),
+                size: 4,
+            };
+            assert!(
+                !r.matches(&row),
+                "relop {relop} must not size-match a serialization error"
+            );
         }
+        // A REAL binary value still size-matches.
+        let sized: Vec<CellForMatcher> = vec![cell(
+            0x3701,
+            0x0102,
+            PropertyValue::Binary(vec![0u8; 10240]),
+        )];
+        let r = SRestriction::Size {
+            relop: SizeRelOp(0),
+            tag: tag(0x3701, 0x0102),
+            size: 1024,
+        };
+        assert!(r.matches(&sized), "a 10 KiB payload is at least 1 KiB");
+    }
+
+    /// A named property (id >= 0x8000) is a DIFFERENT property from a fixed
+    /// `PidTag*` whose low 15 bits happen to match: the 0x8000 bit is part of
+    /// the id ([MS-OXPROPS] §1.3). `PidLidHasPicture` (0x8015) must never
+    /// answer a restriction over the unrelated 0x0015, in either direction.
+    #[test]
+    fn matcher_treats_named_and_fixed_property_ids_as_distinct() {
+        let named: Vec<CellForMatcher> = vec![cell(0x8015, 0x000B, PropertyValue::Boolean(true))];
+        let fixed: Vec<CellForMatcher> = vec![cell(0x0015, 0x0003, PropertyValue::Integer32(7))];
+        // 0x0000 is `PtypUnspecified`, the type an `Exist` restriction carries.
+        let exist_named = SRestriction::Exist {
+            tag: tag(0x8015, 0x0000),
+        };
+        let exist_fixed = SRestriction::Exist {
+            tag: tag(0x0015, 0x0000),
+        };
+        assert!(exist_named.matches(&named));
+        assert!(!exist_named.matches(&fixed));
+        assert!(exist_fixed.matches(&fixed));
+        assert!(!exist_fixed.matches(&named));
+        // The same exact-id rule governs Property/Content/BitMask/Size, so a
+        // relational restriction cannot read a same-low-bits named cell.
+        let property_named = SRestriction::Property {
+            relop: RelOp::EQ,
+            tag: tag(0x8015, 0x000B),
+            value: PropertyValue::Boolean(false),
+        };
+        assert!(!property_named.matches(&named));
     }
 
     #[test]
@@ -1009,6 +1144,74 @@ mod tests {
         // PR_SUBJECT absent (cell for another tag only) -> false.
         let row2: Vec<CellForMatcher> = vec![cell(0x0E07, 0x0003, PropertyValue::Integer32(0))];
         assert!(!r.matches(&row2));
+        // A materialised typed NULL is the row builder's ABSENT marker: the
+        // union column set always carries the restriction's own tag, so the
+        // tag alone must not satisfy Exist.
+        let row3: Vec<CellForMatcher> = vec![cell(0x0037, 0x001F, PropertyValue::Null)];
+        assert!(
+            !r.matches(&row3),
+            "a typed-NULL cell means the property is absent"
+        );
+    }
+
+    #[test]
+    fn matcher_exist_distinguishes_shared_id_by_type() {
+        // PR_ATTACH_DATA_BIN (0x3701 PtypBinary) present as a contact photo.
+        let row: Vec<CellForMatcher> =
+            vec![cell(0x3701, 0x0102, PropertyValue::Binary(vec![1, 2, 3]))];
+        // An embedded-object existence query (0x3701 PtypObject) shares id
+        // 0x3701 but must NOT match the binary photo.
+        let obj = SRestriction::Exist {
+            tag: tag(0x3701, 0x000D),
+        };
+        assert!(
+            !obj.matches(&row),
+            "PtypObject Exist must not match a PtypBinary cell"
+        );
+        // The matching explicit type and a type-less (PtypUnspecified) query
+        // both match.
+        let bin = SRestriction::Exist {
+            tag: tag(0x3701, 0x0102),
+        };
+        assert!(bin.matches(&row));
+        let any = SRestriction::Exist {
+            tag: tag(0x3701, 0x0000),
+        };
+        assert!(any.matches(&row), "PtypUnspecified Exist matches any type");
+    }
+
+    #[test]
+    fn matcher_exist_treats_string_and_string8_as_the_same_property() {
+        // PR_ATTACH_LONG_FILENAME projected as PtypString8 (SetColumns chose
+        // ANSI). An Exist testing the SAME property as PtypString must match:
+        // the projected column TYPE must not decide existence.
+        let row: Vec<CellForMatcher> = vec![cell(
+            0x3704,
+            0x001E,
+            PropertyValue::String8("ContactPicture.jpg".into()),
+        )];
+        let uni = SRestriction::Exist {
+            tag: tag(0x3704, 0x001F),
+        };
+        assert!(
+            uni.matches(&row),
+            "PtypString Exist must match a PtypString8 cell"
+        );
+        // And the reverse: a Unicode cell answers a PtypString8 Exist.
+        let row_uni: Vec<CellForMatcher> =
+            vec![cell(0x3704, 0x001F, PropertyValue::String("x".into()))];
+        let ansi = SRestriction::Exist {
+            tag: tag(0x3704, 0x001E),
+        };
+        assert!(
+            ansi.matches(&row_uni),
+            "PtypString8 Exist must match a PtypString cell"
+        );
+        // A different shared-id type is still distinct.
+        assert!(
+            !tag(0x3704, 0x0003).exist_compatible(&tag(0x3704, 0x001F)),
+            "a non-string type is not interchangeable with a string"
+        );
     }
 
     #[test]

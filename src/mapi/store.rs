@@ -31,11 +31,12 @@ use crate::mapi::data::{PropertyRowEntry, PropertyTag, PropertyType, PropertyVal
 // `PropertyTag.property_id`.
 // ----------------------------------------------------------------------------
 
-/// PidTagFolderId — folder id, 0000_6710 (Integer64). Returned in a hierarchy
-/// table rowset and on `RopOpenFolder`.
-pub const PR_FOLDER_ID: u16 = 0x6710;
-/// PidTagParentFolderId — 0000_6715 (Integer64).
-pub const PR_PARENT_FOLDER_ID: u16 = 0x6715;
+/// PidTagFolderId — 0x6748 (Integer64). The parent folder of a message; a
+/// client writing this on a message is performing a cross-folder move
+/// ([MS-OXCFXICS] §2.2.1.2.3), and the hierarchy table carries it per row.
+pub const PR_FOLDER_ID: u16 = 0x6748;
+/// PidTagParentFolderId — 0x6749 (Integer64). The parent of a FOLDER row.
+pub const PR_PARENT_FOLDER_ID: u16 = 0x6749;
 /// PidTagDisplayName — 3001 (String).
 pub const PR_DISPLAY_NAME: u16 = 0x3001;
 /// PidTagContainerClass — 3613 (String). "IPF.Note" / "IPF.Appointment" / "IPF.Contact".
@@ -46,7 +47,10 @@ pub const PR_CONTENT_COUNT: u16 = 0x3602;
 pub const PR_CONTENT_UNREAD: u16 = 0x3603;
 /// PidTagSubfolders — 360A (Boolean).
 pub const PR_SUBFOLDERS: u16 = 0x360A;
-/// PidTagChildCount — 360D (Integer32).
+/// The number of subfolders of a folder row. MS-OXPROPS defines no such
+/// property; the folder table's child count is `PR_SUBFOLDERS` (0x360A,
+/// Boolean) plus `PR_CONTENT_COUNT` (0x3602, items). Kept for the internal
+/// folder-cell converter only — never advertised to a client.
 pub const PR_CHILD_COUNT: u16 = 0x360D;
 
 /// PidTagMessageClass — 001A (String). "IPM.Note" / "IPM.Appointment" / "IPM.Contact".
@@ -76,31 +80,40 @@ pub const PR_NATIVE_BODY: u16 = 0x1016;
 /// to RTF-only rendering, potentially losing the HTML content entirely).
 pub const PR_RTF_COMPRESSED: u16 = 0x1009;
 
-/// PidTagAttachDataBinary — 3702 (Binary). The raw attachment payload fetched
-/// via JMAP `/download/{accountId}/{blobId}`.
-pub const PR_ATTACH_DATA_BIN: u16 = 0x3702;
-/// PidTagAttachDataObj — 3701 (Object). OLE attachments; unsupported (treated
-/// as a typed NULL). Exported so the stream codec can identify it.
+/// PidTagAttachDataBinary — 3701 (Binary, PT_BINARY 0x0102). The raw
+/// attachment payload fetched via JMAP `/download/{accountId}/{blobId}`
+/// ([MS-OXPROPS] §2.589).
+pub const PR_ATTACH_DATA_BIN: u16 = 0x3701;
+/// PidTagAttachDataObject — 3701 (Object, PT_OBJECT 0x000D). OLE attachments;
+/// unsupported (treated as a typed NULL). [MS-OXPROPS] §2.590 gives it the
+/// SAME property ID as PidTagAttachDataBinary, so the two are distinguished by
+/// property TYPE: a match on the id alone must also check the type.
 pub const PR_ATTACH_DATA_OBJ: u16 = 0x3701;
-/// PidTagAttachEncoding — 3703 (Binary). MIME encoding hints; passed through.
-pub const PR_ATTACH_ENCODING: u16 = 0x3703;
-/// PidTagAttachExtension — 370B (String8). The attachment file extension.
-pub const PR_ATTACH_EXTENSION: u16 = 0x370B;
+/// PidTagAttachEncoding — 3702 (Binary). MIME encoding hints; passed through
+/// ([MS-OXPROPS] §2.591).
+pub const PR_ATTACH_ENCODING: u16 = 0x3702;
+/// PidTagAttachExtension — 3703 (String). The attachment file extension
+/// ([MS-OXPROPS] §2.592).
+pub const PR_ATTACH_EXTENSION: u16 = 0x3703;
 /// PidTagAttachFilename — 3704 (String8). The short (8.3) attachment file name.
 pub const PR_ATTACH_FILENAME: u16 = 0x3704;
 /// PidTagAttachLongFilename — 3707 (String). The long attachment file name.
 pub const PR_ATTACH_LONG_FILENAME: u16 = 0x3707;
-/// PidTagAttachMimeTag — 3712 (String). The attachment MIME content type.
-pub const PR_ATTACH_MIME_TAG: u16 = 0x3712;
+/// PidTagAttachMimeTag — 370E (String). The attachment MIME content type
+/// ([MS-OXPROPS] §2.604).
+pub const PR_ATTACH_MIME_TAG: u16 = 0x370E;
 /// PidTagAttachMethod — 3705 (Integer32). 0=by value, 1=by reference, 6=OLE.
 pub const PR_ATTACH_METHOD: u16 = 0x3705;
 /// PidTagAttachNumber — 0E21 (Integer32). Sequential attachment index.
 pub const PR_ATTACH_NUM: u16 = 0x0E21;
 /// PidTagAttachSize — 0E20 (Integer32). Attachment size incl. overhead.
 pub const PR_ATTACH_SIZE: u16 = 0x0E20;
-/// PidTagAttachFlags — 3710 (Bitmap). Flags controlling display of the
-/// attachment; passed through opaquely.
-pub const PR_ATTACH_FLAGS: u16 = 0x3710;
+/// PidTagAttachFlags — 3714 (Integer32). Flags controlling display of the
+/// attachment; passed through opaquely ([MS-OXPROPS] §2.594).
+pub const PR_ATTACH_FLAGS: u16 = 0x3714;
+/// PidTagAttachmentContactPhoto — 7FFF (Boolean). Marks the single attachment
+/// on a contact that carries the contact's photo (AUDIT.MD §28).
+pub const PR_ATTACHMENT_CONTACTPHOTO: u16 = 0x7FFF;
 
 /// PidTagSenderName — 0C1A (String).
 pub const PR_SENDER_NAME: u16 = 0x0C1A;
@@ -156,172 +169,190 @@ pub const PR_PARENT_ENTRYID: u16 = 0x0E09;
 pub const PR_RECORD_KEY: u16 = 0x0FF9;
 /// PidTagSearchKey — 300B (Binary).
 pub const PR_SEARCH_KEY: u16 = 0x300B;
-/// PidTagMid — 6748 (Integer64). The message's folder-relative id.
-pub const PR_MID: u16 = 0x6748;
+/// PidTagMid — 0x674A (Integer64). The message's folder-relative id. NOT
+/// 0x6748: that is PidTagFolderId, and conflating the two made a client's
+/// `PR_MID` read resolve to nothing while its `PR_FOLDER_ID` move write
+/// compared against the wrong tag.
+pub const PR_MID: u16 = 0x674A;
 /// PidTagChangeKey — 65E2 (Binary). The per-revision key; we derive from
 /// JMAP blob/etag. Outlook uses it for sync de-dupe.
 pub const PR_CHANGE_KEY: u16 = 0x65E2;
-/// PidTagPredecessorChangeList — `0x65E8` (Binary, XID array). The chain of
+/// PidTagPredecessorChangeList — `0x65E3` (Binary, XID array). The chain of
 /// prior change keys; we emit an empty list for gateway-synthesised rows.
-pub const PR_PREDECESSOR_CHANGE_LIST: u16 = 0x65E8;
+pub const PR_PREDECESSOR_CHANGE_LIST: u16 = 0x65E3;
 /// PidTagLastModificationTime — 3008 (Time).
 pub const PR_LAST_MODIFICATION_TIME: u16 = 0x3008;
-/// PidTagLastModifierName — 3FFB String (often empty for JMAP).
-pub const PR_LAST_MODIFIER_NAME: u16 = 0x3FFB;
+/// PidTagLastModifierName — 3FFA String (often empty for JMAP).
+pub const PR_LAST_MODIFIER_NAME: u16 = 0x3FFA;
 /// PidTagRead — 0E69 Boolean (subset of MessageFlags; Outlook reads both).
 pub const PR_READ: u16 = 0x0E69;
-/// PidTagUnread — 0E67 Boolean inverse.
-pub const PR_UNREAD: u16 = 0x0E67;
-/// PidTagHasNamedProperties — 0x6546 Boolean. We always return false (JMAP).
-pub const PR_HAS_NAMED_PROPERTIES: u16 = 0x6546;
+/// PidTagHasNamedProperties — 0x664A Boolean. We always return false (JMAP).
+pub const PR_HAS_NAMED_PROPERTIES: u16 = 0x664A;
 
 // ---------------------------------------------------------------------------
-// IPM.Appointment properties (MS-OXOCAL §2.2 / MS-OXPROPS). Outlook calendar
-// contents-table rows + message GetProperties read these. The recurrence
-// pattern is serialised per MS-OXOCAL §2.2.4 (`PR_RECURRENCE_PATTERN`, Binary).
+// IPM.Appointment properties (MS-OXPROPS). Two id spaces appear here:
+//   * PidTag* — fixed tags a client asks for directly (e.g. PidTagLocation
+//     0x3A0D). These are what New Outlook's calendar item reads.
+//   * PidLid* — named properties in PSETID_Appointment / PSETID_Meeting /
+//     PSETID_Common. The gateway's named-property table returns the LID itself
+//     as the property id (src/mapi/namedprops.rs), so these are the on-wire ids
+//     a client receives from `RopGetPropertyIdsFromNames` and then asks for.
 // ---------------------------------------------------------------------------
 
-/// PidTagStartDate / AppointmentStart — `0x0060` (Time). Appointment start.
+/// PidTagStartDate (AppointmentStartWhole) — `0x0060` (Time).
 pub const PR_START: u16 = 0x0060;
-/// PidTagEndDate (AppointmentEnd) — `0x0061` (Time). Appointment end.
+/// PidTagEndDate (AppointmentEndWhole) — `0x0061` (Time).
 pub const PR_END: u16 = 0x0061;
-/// PidTagAppointmentRecurring — `0x8510` (Boolean). 1 == recurring series.
-pub const PR_RECURRING: u16 = 0x8510;
-/// PidTagAppointmentRecurrencePattern — `0x8216` (Binary). MS-OXOCAL §2.2.4.
+/// PidTagLocation — `0x3A0D` (String). The plain tag Outlook reads for the
+/// appointment location; `LID_LOCATION` is the named-property form.
+pub const PR_LOCATION: u16 = 0x3A0D;
+/// PidLidLocation (PSETID_Appointment) — `0x8208` (String).
+pub const LID_LOCATION: u16 = 0x8208;
+/// PidLidRecurring (PSETID_Appointment) — `0x8223` (Boolean). 1 == series.
+pub const PR_RECURRING: u16 = 0x8223;
+/// PidLidAppointmentRecur (PSETID_Appointment) — `0x8216` (Binary). MS-OXOCAL
+/// §2.2.4 recurrence blob.
 pub const PR_RECURRENCE_PATTERN: u16 = 0x8216;
-/// PidTagLocation — `0x8208` (String). Appointment location.
-pub const PR_LOCATION: u16 = 0x8208;
-/// PidTagBusyStatus — `0x8205` (Integer32). 0=Free 1=Tentative 2=Busy 3=OOF.
+/// PidLidBusyStatus (PSETID_Appointment) — `0x8205` (Integer32).
 pub const PR_BUSY_STATUS: u16 = 0x8205;
-/// PidTagResponseStatus (AppointmentStateFlags in newer docs) — `0x8218`
-/// (Integer32). Bitmask: 1=meeting, 2=received, 4=canceled.
+/// PidLidResponseStatus (PSETID_Appointment) — `0x8218` (Integer32).
 pub const PR_RESPONSE_STATUS: u16 = 0x8218;
-/// PidTagAppointmentStateFlags — `0x8217` (Integer32). Same semantics as the
-/// legacy ResponseStatus bitmask Outlook also reads on the calendar row.
+/// PidLidAppointmentStateFlags (PSETID_Appointment) — `0x8217` (Integer32).
 pub const PR_APPOINTMENT_STATE_FLAGS: u16 = 0x8217;
-/// PidTagResponseStatusInternal — `0x80F1` (Integer32). 0=None 1=Organizer
-/// 2=Tentative 3=Accepted 4=Declined 5=NotResponded (MS-ASCAL / MS-OXOCAL).
-/// Outlook derives the "response" icon from this on the calendar row.
-pub const PR_RESPONSE_TYPE: u16 = 0x8219;
-/// PidTagAppointmentReplyTime — `0x8220` (Time). Last reply time.
+/// PidLidAppointmentReplyTime (PSETID_Appointment) — `0x8220` (Time).
 pub const PR_APPOINTMENT_REPLY_TIME: u16 = 0x8220;
-/// PidTagAppointmentSequence — `0x8201` (Integer32). iTIP sequence number.
+/// PidLidAppointmentSequence (PSETID_Appointment) — `0x8201` (Integer32).
 pub const PR_APPOINTMENT_SEQUENCE: u16 = 0x8201;
-/// PidTagAllDayEvent — `0x821E` (Boolean).
-pub const PR_ALL_DAY: u16 = 0x821E;
-/// PidTagReminderDelta — `0x8501` (Integer32). Minutes before start.
+/// PidLidAppointmentSubType (PSETID_Appointment) — `0x8215` (Boolean). 1 ==
+/// all-day. MS-OXPROPS defines ONE property for the all-day bit, so
+/// `PR_APPOINTMENT_SUB_TYPE` is the same value under its MS-OXPROPS name.
+pub const PR_ALL_DAY: u16 = 0x8215;
+/// PidLidAppointmentSubType — alias of `PR_ALL_DAY` (one property, two names).
+pub const PR_APPOINTMENT_SUB_TYPE: u16 = PR_ALL_DAY;
+/// PidLidReminderDelta (PSETID_Common) — `0x8501` (Integer32).
 pub const PR_REMINDER_DELTA: u16 = 0x8501;
-/// PidTagReminderTime — `0x8502` (Time). Absolute reminder fire time.
+/// PidLidReminderTime (PSETID_Common) — `0x8502` (Time).
 pub const PR_REMINDER_TIME: u16 = 0x8502;
-/// PidTagReminderSet — `0x8503` (Boolean). 1 == a reminder is set.
+/// PidLidReminderSet (PSETID_Common) — `0x8503` (Boolean).
 pub const PR_REMINDER_SET: u16 = 0x8503;
-/// PidTagGlobalObjectId — `0x8109` (Binary). The CAL-UID; MS-OXOCAL §2.2.5.
-pub const PR_GLOBAL_OBJECT_ID: u16 = 0x8109;
-/// PidTagCleanGlobalObjectId — `0x80C8` (Binary). Same as GOID sans the
-/// outlier Fix-Repeat bits — Outlook matches invites by this id.
-pub const PR_CLEAN_GLOBAL_OBJECT_ID: u16 = 0x80C8;
-/// PidTagAppointmentSubType — `0x8211` (Boolean). 1 == all-day event hint.
-pub const PR_APPOINTMENT_SUB_TYPE: u16 = 0x8211;
-/// PidTagRequiredAttendees / display-name aggregate — `0x821A` String.
-/// Outlook reads this as the comma-joined required-attendee names list.
-pub const PR_REQUIRED_ATTENDEES: u16 = 0x821A;
-/// PidTagOptionalAttendees — `0x821B` String (comma-joined optional names).
-pub const PR_OPTIONAL_ATTENDEES: u16 = 0x821B;
-/// PidTagOrganizer — `0x821C` String ("Name <email>" display form).
-pub const PR_ORGANIZER: u16 = 0x821C;
+/// PidLidGlobalObjectId (PSETID_Meeting, LID `0x00000003`) — named id
+/// `0x8003` (Binary). The CAL-UID [MS-OXOCAL] §2.2.5.
+pub const PR_GLOBAL_OBJECT_ID: u16 = 0x8003;
+/// PidLidCleanGlobalObjectId (PSETID_Meeting, LID `0x00000023`) — named id
+/// `0x8023` (Binary). The GOID without the outlier Fix/Repeat bits.
+pub const PR_CLEAN_GLOBAL_OBJECT_ID: u16 = 0x8023;
+/// PidLidRequiredAttendees (PSETID_Meeting, LID `0x00000006`) — named id
+/// `0x8006` (String). NOTE the same id is PidLidFileUnderId in PSETID_Address;
+/// the item type disambiguates (a calendar item's `0x8006` is the attendee
+/// list, a contact's is the file-as template).
+pub const PR_REQUIRED_ATTENDEES: u16 = 0x8006;
+/// PidLidOptionalAttendees (PSETID_Meeting, LID `0x00000007`) — named id
+/// `0x8007` (String).
+pub const PR_OPTIONAL_ATTENDEES: u16 = 0x8007;
+/// PidTagSentRepresentingName — `0x0042` (String). On a meeting item this is
+/// the ORGANIZER's display name; MS-OXPROPS has no `PR_ORGANIZER`, and the
+/// in-repo [MS-OXOCAL] text does not pin PidLidFrom's LID, so the organizer is
+/// answered through the grounded sent-representing pair.
+pub const PR_ORGANIZER: u16 = 0x0042;
 
 // ---------------------------------------------------------------------------
 // IPM.Contact properties (MS-OXOCNTC / MS-OXVCARD / MS-OXPROPS). Outlook
-// contacts contents-table rows + message GetProperties read these.
+// addresses contact fields by their PidTag ids (0x3Axx). The PSETID_Address
+// PidLid forms (0x80xx) are answered as well, for a client that resolved the
+// name through `RopGetPropertyIdsFromNames`.
 // ---------------------------------------------------------------------------
 
-/// PidTagFileAs — `0x8005` (String). The contact's "file as" sort name.
+/// PidLidFileUnder (PSETID_Address) — `0x8005` (String). The "file as" name.
 pub const PR_FILE_AS: u16 = 0x8005;
-/// PidTagFileUnderId — `0x8006` (Integer32). File-as template selector.
+/// PidLidFileUnderId (PSETID_Address) — `0x8006` (Integer32).
 pub const PR_FILE_UNDER_ID: u16 = 0x8006;
-/// PidTagDisplayNamePrefix — `0x8012` (String). "Mr."/"Ms."/title prefix.
-pub const PR_DISPLAY_NAME_PREFIX: u16 = 0x8012;
-/// PidTagGivenName — `0x8013` (String). Given (first) name.
-pub const PR_GIVEN_NAME: u16 = 0x8013;
-/// PidTagSurname — `0x8014` (String). Surname / family name.
-pub const PR_SURNAME: u16 = 0x8014;
-/// PidTagInitials — `0x3A0A` (String). NOT `0x800A` (the named-property
-/// range ≥ 0x8000); the canonical MS-OXPROPS id is `0x3A0A`.
+/// PidTagDisplayNamePrefix — `0x3A45` (String). "Mr."/"Ms." prefix.
+pub const PR_DISPLAY_NAME_PREFIX: u16 = 0x3A45;
+/// PidTagGivenName — `0x3A06` (String). Given (first) name.
+pub const PR_GIVEN_NAME: u16 = 0x3A06;
+/// PidTagSurname — `0x3A11` (String). Surname / family name.
+pub const PR_SURNAME: u16 = 0x3A11;
+/// PidTagInitials — `0x3A0A` (String).
 pub const PR_INITIALS: u16 = 0x3A0A;
-/// PidTagEmail1EmailAddress — `0x8017` (String).
-pub const PR_EMAIL1_ADDRESS: u16 = 0x8017;
-/// PidTagEmail1DisplayName — `0x8018` (String).
-pub const PR_EMAIL1_DISPLAY: u16 = 0x8018;
-/// PidTagMiddleName — `0x3A44` (String). Canonical MS-OXPROPS id.
+/// PidLidEmail1EmailAddress (PSETID_Address) — `0x8083` (String).
+pub const PR_EMAIL1_ADDRESS: u16 = 0x8083;
+/// PidLidEmail1DisplayName (PSETID_Address) — `0x8080` (String): the
+/// user-readable display name for the address ([MS-OXOCNTC] §2.2.1.2.1).
+pub const PR_EMAIL1_DISPLAY_NAME: u16 = 0x8080;
+/// PidLidEmail1OriginalDisplayName (PSETID_Address) — `0x8084` (String): the
+/// SMTP address equivalent to Email1. For an "SMTP" address type it SHOULD
+/// equal PidLidEmail1EmailAddress ([MS-OXOCNTC] §2.2.1.2.4) — it is NOT the
+/// contact's display name.
+pub const PR_EMAIL1_ORIGINAL_DISPLAY: u16 = 0x8084;
+
+/// PidLidHasPicture ([MS-OXOCNTC] §2.2.1.8.1, PSETID_Address LID 0x8015):
+/// TRUE when the contact has a photo attachment. Outlook's contact card reads
+/// it to decide whether to request the picture at all.
+pub const PR_HAS_PICTURE: u16 = 0x8015;
+/// PidTagMiddleName — `0x3A44` (String).
 pub const PR_MIDDLE_NAME: u16 = 0x3A44;
-/// PidTagGeneration — `0x3A05` (String). Generational qualifier (honorific
-/// suffix: Jr./Sr./III) — the vCard `N:` 5th field.
+/// PidTagGeneration — `0x3A05` (String). Generational qualifier (Jr./Sr./III).
 pub const PR_GENERATION: u16 = 0x3A05;
-/// PidTagEmailAddress — `0x3003` (String). The primary email (the vCard EMAIL).
+/// PidTagEmailAddress — `0x3003` (String). The primary SMTP address.
 pub const PR_EMAIL_ADDRESS: u16 = 0x3003;
-/// PidTagAddresstype — `0x3002` (String). "SMTP" for the contact addresses.
+/// PidTagAddressType — `0x3002` (String). "SMTP" for the contact addresses.
 pub const PR_ADDRESS_TYPE: u16 = 0x3002;
-/// PidTagPrimaryTelephoneNumber — `0x8010` (String). Business/primary phone.
-pub const PR_PRIMARY_TEL: u16 = 0x8010;
-/// PidTagBusinessTelephoneNumber — `0x8011` (String).
-pub const PR_BUSINESS_TEL: u16 = 0x8011;
-/// PidTagMobileTelephoneNumber — `0x8016` (String).
-pub const PR_MOBILE: u16 = 0x8016;
-/// PidTagHomeTelephoneNumber — `0x800B` (String).
-pub const PR_HOME_TEL: u16 = 0x800B;
-/// PidTagName — `0x3001` (already `PR_DISPLAY_NAME`) — full display name.
-/// PidTagTitle — `0x8015` (String). Job title.
-pub const PR_TITLE: u16 = 0x8015;
-/// PidTagCompanyName — `0x801D` (String).
-pub const PR_COMPANY_NAME: u16 = 0x801D;
-/// PidTagDepartmentName — `0x801E` (String).
-pub const PR_DEPARTMENT_NAME: u16 = 0x801E;
-/// PidTagHomeAddressStreet — `0x801A` (String).
-pub const PR_HOME_ADDRESS_STREET: u16 = 0x801A;
-/// PidTagHomeAddressCity — `0x801B` (String).
-pub const PR_HOME_ADDRESS_CITY: u16 = 0x801B;
-/// PidTagHomeAddressStateOrProvince — `0x801C` (String).
-pub const PR_HOME_ADDRESS_STATE: u16 = 0x801C;
-/// PidTagHomeAddressPostalCode — `0x8019` (String).
-pub const PR_HOME_ADDRESS_POSTAL: u16 = 0x8019;
-/// PidTagHomeAddressCountry — `0x8026` (String).
-pub const PR_HOME_ADDRESS_COUNTRY: u16 = 0x8026;
-/// PidTagBusinessAddressStreet — `0x8045` (String).
-pub const PR_BUSINESS_ADDRESS_STREET: u16 = 0x8045;
-/// PidTagBusinessAddressCity — `0x8046` (String).
-pub const PR_BUSINESS_ADDRESS_CITY: u16 = 0x8046;
-/// PidTagBusinessAddressStateOrProvince — `0x8047` (String).
-pub const PR_BUSINESS_ADDRESS_STATE: u16 = 0x8047;
-/// PidTagBusinessAddressPostalCode — `0x8048` (String).
-pub const PR_BUSINESS_ADDRESS_POSTAL: u16 = 0x8048;
-/// PidTagBusinessAddressCountry — `0x8049` (String).
-pub const PR_BUSINESS_ADDRESS_COUNTRY: u16 = 0x8049;
-/// PidTagOtherAddressStreet — `0x8043`? — canonical MS-OXPROPS id `0x3A5C`.
-pub const PR_OTHER_ADDRESS_STREET: u16 = 0x3A5C;
-/// PidTagOtherAddressCity — canonical MS-OXPROPS id `0x3A5F`.
+/// PidTagPrimaryTelephoneNumber — `0x3A1A` (String).
+pub const PR_PRIMARY_TEL: u16 = 0x3A1A;
+/// PidTagBusinessTelephoneNumber — `0x3A08` (String).
+pub const PR_BUSINESS_TEL: u16 = 0x3A08;
+/// PidTagMobileTelephoneNumber — `0x3A1C` (String).
+pub const PR_MOBILE: u16 = 0x3A1C;
+/// PidTagHomeTelephoneNumber — `0x3A09` (String).
+pub const PR_HOME_TEL: u16 = 0x3A09;
+/// PidTagTitle — `0x3A17` (String). Job title.
+pub const PR_TITLE: u16 = 0x3A17;
+/// PidTagCompanyName — `0x3A16` (String).
+pub const PR_COMPANY_NAME: u16 = 0x3A16;
+/// PidTagDepartmentName — `0x3A18` (String).
+pub const PR_DEPARTMENT_NAME: u16 = 0x3A18;
+/// PidTagHomeAddressStreet — `0x3A5D` (String).
+pub const PR_HOME_ADDRESS_STREET: u16 = 0x3A5D;
+/// PidTagHomeAddressCity — `0x3A59` (String).
+pub const PR_HOME_ADDRESS_CITY: u16 = 0x3A59;
+/// PidTagHomeAddressStateOrProvince — `0x3A5C` (String).
+pub const PR_HOME_ADDRESS_STATE: u16 = 0x3A5C;
+/// PidTagHomeAddressPostalCode — `0x3A5B` (String).
+pub const PR_HOME_ADDRESS_POSTAL: u16 = 0x3A5B;
+/// PidTagHomeAddressCountry — `0x3A5A` (String).
+pub const PR_HOME_ADDRESS_COUNTRY: u16 = 0x3A5A;
+/// PidTagStreetAddress (business street) — `0x3A29` (String).
+pub const PR_BUSINESS_ADDRESS_STREET: u16 = 0x3A29;
+/// PidTagLocality (business city) — `0x3A27` (String).
+pub const PR_BUSINESS_ADDRESS_CITY: u16 = 0x3A27;
+/// PidTagStateOrProvince (business state) — `0x3A28` (String).
+pub const PR_BUSINESS_ADDRESS_STATE: u16 = 0x3A28;
+/// PidTagPostalCode (business postal code) — `0x3A2A` (String).
+pub const PR_BUSINESS_ADDRESS_POSTAL: u16 = 0x3A2A;
+/// PidTagCountry (business country) — `0x3A26` (String).
+pub const PR_BUSINESS_ADDRESS_COUNTRY: u16 = 0x3A26;
+/// PidTagOtherAddressStreet — `0x3A63` (String).
+pub const PR_OTHER_ADDRESS_STREET: u16 = 0x3A63;
+/// PidTagOtherAddressCity — `0x3A5F` (String).
 pub const PR_OTHER_ADDRESS_CITY: u16 = 0x3A5F;
-/// PidTagOtherAddressStateOrProvince — canonical MS-OXPROPS id `0x3A5E`.
-pub const PR_OTHER_ADDRESS_STATE: u16 = 0x3A5E;
-/// PidTagOtherAddressPostalCode — canonical MS-OXPROPS id `0x3A5D`.
-pub const PR_OTHER_ADDRESS_POSTAL: u16 = 0x3A5D;
-/// PidTagOtherAddressCountry — canonical MS-OXPROPS id `0x3A60`.
+/// PidTagOtherAddressStateOrProvince — `0x3A62` (String).
+pub const PR_OTHER_ADDRESS_STATE: u16 = 0x3A62;
+/// PidTagOtherAddressPostalCode — `0x3A61` (String).
+pub const PR_OTHER_ADDRESS_POSTAL: u16 = 0x3A61;
+/// PidTagOtherAddressCountry — `0x3A60` (String).
 pub const PR_OTHER_ADDRESS_COUNTRY: u16 = 0x3A60;
-/// PidTagSenderFlags — `0x8001`… (unused). PidTagURL — `0x802B` (String).
-pub const PR_HOME_URL: u16 = 0x802B;
-/// PidTagWorkAddress — `0x002B`? — PidTagBusinessHomePage — `0x802B` overlaps
-/// with home page; use `0x803A` (PidTagBusinessHomePage / companyName URL).
-pub const PR_BUSINESS_HOME_PAGE: u16 = 0x803A;
-/// PidTagNotes — `0x800A`... overlap; the body/notes go to the message body.
-/// PidTagCompanyMainTelephoneNumber — `0x8044` (String).
-pub const PR_COMPANY_MAIN_TEL: u16 = 0x8044;
-/// PidTagFaxNumberOfPages → use PidTagBusinessFaxNumber — `0x8038` (String).
-pub const PR_BUSINESS_FAX: u16 = 0x8038;
-/// PidTagHomeFaxNumber — `0x8039` (String).
-pub const PR_HOME_FAX: u16 = 0x8039;
-/// PidTagOtherTelephoneNumber — `0x8041` (String).
-pub const PR_OTHER_TEL: u16 = 0x8041;
-/// PidTagContactItemData — `0x8000` (Binary/unused). Kept for completeness.
-pub const PR_CONTACT_ITEM_DATA: u16 = 0x8000;
+/// PidTagPersonalHomePage — `0x3A50` (String).
+pub const PR_HOME_URL: u16 = 0x3A50;
+/// PidTagBusinessHomePage — `0x3A51` (String).
+pub const PR_BUSINESS_HOME_PAGE: u16 = 0x3A51;
+/// PidTagCompanyMainTelephoneNumber — `0x3A57` (String).
+pub const PR_COMPANY_MAIN_TEL: u16 = 0x3A57;
+/// PidTagBusinessFaxNumber — `0x3A24` (String).
+pub const PR_BUSINESS_FAX: u16 = 0x3A24;
+/// PidTagHomeFaxNumber — `0x3A25` (String).
+pub const PR_HOME_FAX: u16 = 0x3A25;
+/// PidTagOtherTelephoneNumber — `0x3A1F` (String).
+pub const PR_OTHER_TEL: u16 = 0x3A1F;
 
 // Special folder backend ids for the gateway-synthesised Calendar/Contacts
 // folders (JMAP has no mailbox for them; CalDAV/CardDAV own them). These
@@ -624,9 +655,8 @@ pub fn utf16_le(s: &str) -> Vec<u8> {
 
 /// True iff `property_tag` is one of the message body tags this gateway
 /// stream-serves (`PR_BODY` / `PR_BODY_HTML` / `PR_RTF_COMPRESSED`). Used by the
-/// `RopSaveChangesMessage` arm to detect a dirty body stream that would be
-/// dropped (write-back flush is pending the Blob/upload-backed `Email/set`
-/// bridge) and surface `NoSupport` so the client is not told Success.
+/// `RopSaveChangesMessage` arm to find the dirty body stream whose bytes the
+/// save must persist through JMAP.
 ///
 /// Note: `PR_RTF_COMPRESSED` now returns the HTML body as a fallback rather than
 /// an empty stream. This means a dirty body stream detection for RTF will use the
@@ -636,6 +666,47 @@ pub fn is_body_stream_tag(property_tag: &crate::mapi::data::PropertyTag) -> bool
         property_tag.property_id,
         PR_BODY | PR_BODY_HTML | PR_RTF_COMPRESSED
     )
+}
+
+/// The RFC 8621 §4.1.4 body properties for a message whose body is supplied
+/// INLINE: `bodyValues` keyed by the part id that `textBody`/`htmlBody`
+/// reference. This is the shape an `Email/set` **create** takes — the same one
+/// the EAS submit path uses — and it needs no blob round-trip.
+///
+/// `is_html` selects the part type, so an HTML body is never stored as
+/// `text/plain` (a body's MIME type is what every client renders by).
+pub fn inline_body_properties(body: &str, is_html: bool) -> serde_json::Value {
+    let (part_id, mime) = if is_html {
+        ("html", "text/html")
+    } else {
+        ("text", "text/plain")
+    };
+    let mut value = serde_json::json!({
+        "bodyValues": {
+            (part_id): {
+                "value": body,
+                "type": mime,
+                "charset": "utf-8",
+                "isEncodingProblem": false,
+                "isTruncated": false,
+            }
+        }
+    });
+    let part = serde_json::json!([{ "partId": part_id, "type": mime }]);
+    value[if is_html { "htmlBody" } else { "textBody" }] = part;
+    value
+}
+
+/// The RFC 8621 §4.1.4 body-part list that references an UPLOADED blob, for
+/// editing the body of an EXISTING message: `bodyValues` is derived on a
+/// stored message, so the octets travel as a blob and the part list names it.
+pub fn blob_body_parts(blob_id: &str, is_html: bool) -> serde_json::Value {
+    let (key, mime) = if is_html {
+        ("htmlBody", "text/html")
+    } else {
+        ("textBody", "text/plain")
+    };
+    serde_json::json!({ key: [{ "blobId": blob_id, "type": mime }] })
 }
 
 /// Find the JMAP attachment blob id on a mail message matching the requested
@@ -714,6 +785,23 @@ pub fn attachment_to_cells(
     out
 }
 
+/// Emit a string-valued cell in the wire type the client ASKED for.
+///
+/// `ttype_matches` accepts `PtypString` and `PtypString8` interchangeably, so
+/// answering a `PtypString` request with a `String8` cell (or vice versa) would
+/// pass the gate but make the encoder write a different type than the client's
+/// column descriptor. `PtypUnspecified` gets the property's natural
+/// `PtypString` ([MS-OXPROPS] types every PidTagAttach* string as 0x001F).
+/// The value is borrowed so a non-string request allocates nothing.
+fn string_cell(value: &str, want: PropertyType) -> PropertyValue {
+    use crate::mapi::data::PropertyType as T;
+    match want {
+        T::PTYP_STRING | T::PTYP_UNSPECIFIED => PropertyValue::String(value.to_string()),
+        T::PTYP_STRING8 => PropertyValue::String8(value.to_string()),
+        _ => PropertyValue::Null,
+    }
+}
+
 fn cell_for_attachment(
     att: &crate::jmap::JmapAttachment,
     attach_num: u32,
@@ -732,20 +820,18 @@ fn cell_for_attachment(
     }
     match id {
         PR_ATTACH_NUM => PropertyValue::Integer32(or_null!(attach_num as i32, T::PTYP_INTEGER32)),
-        PR_ATTACH_LONG_FILENAME => PropertyValue::String(or_null!(
-            att.name.clone().unwrap_or_default(),
-            T::PTYP_STRING
-        )),
-        PR_ATTACH_FILENAME => PropertyValue::String8(or_null!(
-            att.name.clone().unwrap_or_default(),
-            T::PTYP_STRING8
-        )),
-        PR_ATTACH_MIME_TAG => PropertyValue::String(or_null!(
+        PR_ATTACH_LONG_FILENAME => string_cell(att.name.as_deref().unwrap_or(""), want),
+        PR_ATTACH_FILENAME => string_cell(att.name.as_deref().unwrap_or(""), want),
+        // [MS-OXOCNTC] §2.2.1.8.3: the contact photo attachment's display
+        // name SHOULD be "ContactPicture.jpg"; for a mail attachment the
+        // display name is the file name Outlook shows in the attachment list.
+        PR_DISPLAY_NAME => string_cell(att.name.as_deref().unwrap_or(""), want),
+        PR_ATTACH_MIME_TAG => string_cell(
             att.content_type
-                .clone()
-                .unwrap_or_else(|| "application/octet-stream".to_string()),
-            T::PTYP_STRING
-        )),
+                .as_deref()
+                .unwrap_or("application/octet-stream"),
+            want,
+        ),
         PR_ATTACH_EXTENSION => {
             // MS-OXPROPS PidTagAttachExtension: the file-name extension
             // INCLUDING the leading period (e.g. ".txt"); an empty string
@@ -755,10 +841,9 @@ fn cell_for_attachment(
             let ext = att
                 .name
                 .as_deref()
-                .and_then(|n| n.rfind('.'))
-                .map(|i| att.name.as_deref().unwrap_or("")[i..].to_string())
-                .unwrap_or_default();
-            PropertyValue::String8(or_null!(ext, T::PTYP_STRING8))
+                .and_then(|n| n.rfind('.').map(|i| &n[i..]))
+                .unwrap_or("");
+            string_cell(ext, want)
         }
         PR_ATTACH_SIZE => {
             // PR_ATTACH_SIZE is PtypInteger32; an attachment ≥ 2 GiB would
@@ -770,19 +855,98 @@ fn cell_for_attachment(
             PropertyValue::Integer32(or_null!(size, T::PTYP_INTEGER32))
         }
         PR_ATTACH_METHOD => {
-            // 0 = attByValue (file). JMAP attachments are by-value; reference
-            // (1) and OLE (6) are not modelled by JMAP.
-            PropertyValue::Integer32(or_null!(0i32, T::PTYP_INTEGER32))
+            // [MS-OXCMSG] §2.2.2.9: afByValue = 1 — the attachment data is in
+            // PidTagAttachDataBinary. JMAP attachments are by-value; reference
+            // (2) and storage (6) are not modelled by JMAP.
+            PropertyValue::Integer32(or_null!(1i32, T::PTYP_INTEGER32))
         }
         PR_ATTACH_FLAGS => PropertyValue::Integer32(or_null!(0i32, T::PTYP_INTEGER32)),
         PR_ATTACH_ENCODING => PropertyValue::Binary(or_null!(Vec::new(), T::PTYP_BINARY)),
-        // PR_ATTACH_DATA_BIN is only relevant for streaming (OpenStream), not
-        // for table cells or GetProperties (it can be arbitrarily large); emit
-        // a typed NULL so a client asking for it via GetProperties gets a
-        // safe placeholder and opens a stream for the real bytes.
-        PR_ATTACH_DATA_BIN => PropertyValue::Null,
+        // PR_ATTACH_DATA_BIN is stream-only ([MS-OXCMSG] §2.2.2.9): it can be
+        // arbitrarily large and is fetched with RopOpenStream. A converter
+        // Null would encode as a ZERO-LENGTH binary with Success, which reads
+        // to the client as "the attachment is empty" instead of "stream it".
+        // Answer the documented property error for exactly this case —
+        // NotEnoughMemory (0x8007000E) tells the client to open a stream
+        // ([MS-OXCDATA] §2.4.2) — and keep every other requested property in
+        // the row.
+        PR_ATTACH_DATA_BIN => {
+            if att.size.unwrap_or(0) > 0
+                && ttype_matches(want, crate::mapi::data::PropertyType::PTYP_BINARY)
+            {
+                PropertyValue::ErrorCode(0x8007_000E)
+            } else {
+                PropertyValue::Null
+            }
+        }
         _ => crate::mapi::data::PropertyValue::Null,
     }
+}
+
+/// Convert a contact-photo attachment into cells for the requested column set.
+///
+/// Mirrors [`attachment_to_cells`] but marks the row as the contact photo
+/// (`PR_ATTACHMENT_CONTACTPHOTO` = true) and reports `PR_ATTACH_METHOD` 1
+/// (attByValue), the shape Outlook expects for a contact picture.
+pub fn contact_photo_to_cells(
+    cp: &crate::mapi::session::ContactPhotoAttachment,
+    attach_num: u32,
+    column_set: &[PropertyTag],
+) -> Vec<PropertyValue> {
+    let att = crate::jmap::JmapAttachment {
+        id: None,
+        blob_id: None,
+        size: Some(cp.bytes.len() as u64),
+        content_type: Some(cp.mime.clone()),
+        name: Some(cp.name.clone()),
+    };
+    let mut out = Vec::with_capacity(column_set.len());
+    for tag in column_set {
+        let value = match tag.property_id {
+            PR_ATTACHMENT_CONTACTPHOTO => {
+                // Ask for PTYP_UNSPECIFIED must still be answered (the client
+                // is saying "whatever type you have"), exactly as the mail
+                // attachment converter does via `ttype_matches`.
+                if ttype_matches(
+                    tag.property_type,
+                    crate::mapi::data::PropertyType::PTYP_BOOLEAN,
+                ) {
+                    PropertyValue::Boolean(true)
+                } else {
+                    PropertyValue::Null
+                }
+            }
+            PR_ATTACH_METHOD => {
+                if ttype_matches(
+                    tag.property_type,
+                    crate::mapi::data::PropertyType::PTYP_INTEGER32,
+                ) {
+                    PropertyValue::Integer32(1) // ATTACH_BY_VALUE
+                } else {
+                    PropertyValue::Null
+                }
+            }
+            // The photo bytes are STREAM-ONLY (they can be arbitrarily large).
+            // A converter Null would encode as a zero-length binary with
+            // Success, which reads to the client as "the attachment is empty".
+            // Return the property error [MS-OXCDATA] §2.4.2 defines for
+            // exactly this: NotEnoughMemory (0x8007000E) tells the client to
+            // open the value with RopOpenStream.
+            PR_ATTACH_DATA_BIN if !cp.bytes.is_empty() => {
+                if ttype_matches(
+                    tag.property_type,
+                    crate::mapi::data::PropertyType::PTYP_BINARY,
+                ) {
+                    PropertyValue::ErrorCode(0x8007_000E)
+                } else {
+                    PropertyValue::Null
+                }
+            }
+            _ => cell_for_attachment(&att, attach_num, tag),
+        };
+        out.push(value);
+    }
+    out
 }
 
 /// Convert a JmapEmail into the `PropertyValue` cell set for the requested
@@ -997,7 +1161,6 @@ fn cell_for_email(
         },
         PR_LAST_MODIFIER_NAME => PropertyValue::String8(or_null!(String::new(), T::PTYP_STRING8)),
         PR_READ => PropertyValue::Boolean(or_null!(is_read(email), T::PTYP_BOOLEAN)),
-        PR_UNREAD => PropertyValue::Boolean(or_null!(!is_read(email), T::PTYP_BOOLEAN)),
         PR_HAS_NAMED_PROPERTIES => PropertyValue::Boolean(or_null!(false, T::PTYP_BOOLEAN)),
         PR_NATIVE_BODY => PropertyValue::Integer32(or_null!(0, T::PTYP_INTEGER32)),
         // Folder-level ids on a message request echo the parent folder id.
@@ -1025,22 +1188,31 @@ fn cell_for_email(
 // follow-up flag -- map directly to JMAP fields; the remaining props fall
 // into three buckets so a single untranslatable entry never drops the rest:
 //
-//   * PR_BODY / PR_BODY_HTML (the long-text body): JMAP represents the body
-//     as a `Blob/upload`-backed part referenced by `textBody`/`htmlBody` plus
-//     a `bodyValues` entry. Coordinating the blob upload with the property
-//     patch is the OpenStream/WriteStream path (audit 2a #2), so here these
-//     props report NO_SUPPORT so Outlook edits the body through the stream
-//     ROPs rather than corrupting a partial patch.
-//   * Read-only / intrinsic props (PR_MESSAGE_FLAGS, PR_ENTRYID, PR_MID,
-//     change keys, delivery/submit times): NO_SUPPORT, surfaced as a
-//     PropertyProblem per MS-OXCDATA 2.7 so Outlook's state machine learns
-//     the value did not take.
+//   * PR_BODY / PR_BODY_HTML (the long-text body): RFC 8621 §4.1 marks
+//     `textBody`/`htmlBody`/`bodyValues` immutable, so the body is written by
+//     the OpenStream/WriteStream ROPs and committed on RopSaveChangesMessage
+//     ([MS-OXCMSG] §2.2.1.58 lists the body as streamable) — here these props
+//     report NO_SUPPORT so Outlook edits the body through the stream path
+//     rather than a partial patch that could not be applied.
+//   * Read-only / intrinsic props (PR_ENTRYID, PR_MID, change keys,
+//     delivery/submit times): NO_SUPPORT, surfaced as a PropertyProblem per
+//     MS-OXCDATA 2.7 so Outlook's state machine learns the value did not take.
 //   * Named properties (0x8000 bit, e.g. PidLidCategories) and unknowns:
-//     tolerated as a no-op success; named-property persistence is Phase 2.
+//     MAPI_E_NO_SUPPORT problems — a named-property write is never silently
+//     accepted (the gateway persists no named-property table).
 //
 // MS-OXOFLAG 2.2.1.1 PidTagFlagStatus: 0x01 followupComplete, 0x02
 // followupFlagged, absent = unflagged. Maps to the JMAP keyword $flagged.
 // MS-OXOMSG importance: 0 Low, 1 Normal (default), 2 High; 2 sets $important.
+// PR_READ / PR_MESSAGE_FLAGS: the read bit maps to the JMAP keyword $seen
+// ([MS-OXCMSG] §2.2.1.53, §2.2.1.6); every other message flag is server-owned.
+//
+// RFC 8621 §4.1 marks `subject` immutable, so the subject mapping below is a
+// deliberate deviation: it relies on the backend's in-place content update
+// (Stalwart accepts it, as the EAS/EWS create paths already rely on) and a
+// refusal is surfaced as a MAPI error by the ROP layer — never a fake success.
+// Without it a MAPI subject edit would be unrepresentable (RFC 8621 requires
+// destroy + create, which would churn the ServerId the client holds).
 //
 // This module is the wire-array -> JSON-bridge half of the property-write
 // ROPs; it stays I/O-free so it is fully unit-testable.
@@ -1112,6 +1284,26 @@ pub fn set_values_to_patch(values: &[TaggedPropertyValue]) -> PropertyPatch {
                 None if matches!(tv.value, PropertyValue::Null) => {}
                 None => out.problem(index, tag, ERR_INVALID_TYPE),
             },
+            // [MS-OXCMSG] §2.2.1.53: PidTagRead is the read bit of the message
+            // in boolean form; both spellings of the same fact are honoured so
+            // a client that marks read/unread through SetProperties (rather
+            // than RopSetMessageReadFlag) is not silently ignored.
+            PR_READ => match &tv.value {
+                PropertyValue::Boolean(read) => out.set_keyword(*read, "$seen"),
+                PropertyValue::Null => {}
+                _ => out.problem(index, tag, ERR_INVALID_TYPE),
+            },
+            // [MS-OXCMSG] §2.2.1.6: the flags are a bitwise OR of server-owned
+            // state. Only mfRead is a client decision (it is what
+            // RopSetMessageReadFlag changes), so it maps to `$seen`; the
+            // remaining bits are accepted and ignored — the read path derives
+            // them from the backend (core_message_flags), and a problem would
+            // make Outlook believe the whole write failed.
+            PR_MESSAGE_FLAGS => match int32_value(&tv.value) {
+                Some(flags) => out.set_keyword(flags & msgflag::READ as i32 != 0, "$seen"),
+                None if matches!(tv.value, PropertyValue::Null) => {}
+                None => out.problem(index, tag, ERR_INVALID_TYPE),
+            },
             PR_FLAG_STATUS => match int32_value(&tv.value) {
                 // MS-OXOFLAG 2.2.1.1: 0x02 followupFlagged sets the flag; 0x01
                 // followupComplete marks it done (no JMAP keyword analogue -
@@ -1133,8 +1325,7 @@ pub fn set_values_to_patch(values: &[TaggedPropertyValue]) -> PropertyPatch {
             // stream path rather than corrupt a partial patch.
             PR_BODY | PR_BODY_HTML => out.problem(index, tag, ERR_NO_SUPPORT),
             // Read-only / intrinsic props.
-            PR_MESSAGE_FLAGS
-            | PR_ENTRYID
+            PR_ENTRYID
             | PR_PARENT_ENTRYID
             | PR_RECORD_KEY
             | PR_SEARCH_KEY
@@ -1661,11 +1852,39 @@ pub fn all_message_tags() -> Vec<PropertyTag> {
         t(T::PTYP_TIME, PR_LAST_MODIFICATION_TIME),
         t(T::PTYP_STRING8, PR_LAST_MODIFIER_NAME),
         t(T::PTYP_BOOLEAN, PR_READ),
-        t(T::PTYP_BOOLEAN, PR_UNREAD),
         t(T::PTYP_BOOLEAN, PR_HAS_NAMED_PROPERTIES),
         t(T::PTYP_INTEGER32, PR_NATIVE_BODY),
         t(T::PTYP_INTEGER64, PR_FOLDER_ID),
         t(T::PTYP_INTEGER64, PR_PARENT_FOLDER_ID),
+    ]
+}
+
+/// Canonical attachment property set for `RopGetPropertiesAll` on an
+/// attachment handle.
+///
+/// The message tag list answers every attachment column with a typed NULL, so
+/// the client never learns the attachment number, the attach method, or (for a
+/// contact photo) `PR_ATTACHMENT_CONTACTPHOTO` — the flag classic Outlook uses
+/// to render a contact picture. `PR_ATTACH_DATA_BIN` is included even though
+/// the payload is streamed: [MS-OXCPRPT] §2.2.3.2 requires a value that
+/// cannot be returned to travel as `PtypErrorCode`/NotEnoughMemory, which is
+/// what tells the client to open a stream. Omitting the tag would leave the
+/// client believing the attachment carries no data at all.
+pub fn all_attachment_tags() -> Vec<PropertyTag> {
+    use crate::mapi::data::PropertyType as T;
+    let t = |ty: T, id: u16| PropertyTag::new(ty, id);
+    vec![
+        t(T::PTYP_INTEGER32, PR_ATTACH_NUM),
+        t(T::PTYP_INTEGER32, PR_ATTACH_METHOD),
+        t(T::PTYP_BOOLEAN, PR_ATTACHMENT_CONTACTPHOTO),
+        t(T::PTYP_STRING, PR_ATTACH_LONG_FILENAME),
+        t(T::PTYP_STRING, PR_ATTACH_FILENAME),
+        t(T::PTYP_STRING, PR_ATTACH_MIME_TAG),
+        t(T::PTYP_STRING, PR_ATTACH_EXTENSION),
+        t(T::PTYP_INTEGER32, PR_ATTACH_SIZE),
+        t(T::PTYP_INTEGER32, PR_ATTACH_FLAGS),
+        t(T::PTYP_BINARY, PR_ATTACH_ENCODING),
+        t(T::PTYP_BINARY, PR_ATTACH_DATA_BIN),
     ]
 }
 
@@ -1732,12 +1951,25 @@ pub fn ttype_matches_pub(want: PropertyType, actual: PropertyType) -> bool {
 /// message id(8 LE) + instance id(8 LE). The folder id comes from the parent
 /// folder backend id (the calendar/contact synthetic backend id); the message
 /// id is the FNV-1a of the item UID.
+///
+/// A contact row must NOT use this: its row id is the hash of the href the
+/// table published, so it uses [`message_entry_id_for_mid`] instead.
 pub fn message_entry_id_for(item_id: &str, mailbox_id: &str) -> Vec<u8> {
+    message_entry_id_for_mid(message_id_from_jmap(item_id), mailbox_id)
+}
+
+/// [`message_entry_id_for`] for a caller that already holds the row id.
+///
+/// A contact row's wire identity is its ROW id (the hash of the backend href
+/// the table published), not a hash of the vCard UID: the entry id and
+/// `PR_MID` a client reads back must resolve to that same row, or opening the
+/// contact by the id it was handed finds nothing and its photo reads as
+/// absent.
+pub fn message_entry_id_for_mid(mid: u64, mailbox_id: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(44);
     out.extend_from_slice(&0x01000000u32.to_le_bytes()); // flags: MAPI message
     out.extend_from_slice(&MDB_PROVIDER_UID);
     out.extend_from_slice(&folder_id_from_backend(mailbox_id).to_le_bytes());
-    let mid = message_id_from_jmap(item_id);
     out.extend_from_slice(&mid.to_le_bytes());
     out.extend_from_slice(&mid.to_le_bytes()); // instance == message id
     out
@@ -2133,6 +2365,128 @@ mod tests {
     }
 
     #[test]
+    fn set_values_read_maps_to_dollar_seen() {
+        // [MS-OXCMSG] §2.2.1.53: PR_READ is the read bit in boolean form. A
+        // client that marks read/unread through SetProperties (rather than
+        // RopSetMessageReadFlag) must not be silently ignored.
+        use crate::mapi::data::{PropertyValue, TaggedPropertyValue};
+        for (read, expected) in [
+            (true, serde_json::json!(true)),
+            (false, serde_json::json!(null)),
+        ] {
+            let values = vec![TaggedPropertyValue {
+                tag: ttag(PR_READ, crate::mapi::data::PropertyType::PTYP_BOOLEAN),
+                value: PropertyValue::Boolean(read),
+            }];
+            let patch = set_values_to_patch(&values);
+            assert!(patch.problems.is_empty(), "PR_READ is writable");
+            assert_eq!(patch.patch.get("keywords/$seen"), Some(&expected));
+        }
+    }
+
+    #[test]
+    fn set_values_message_flags_maps_only_the_read_bit() {
+        // [MS-OXCMSG] §2.2.1.6: only mfRead is a client decision; the other
+        // flags are server-owned and must be accepted without a problem (a
+        // problem would tell Outlook the whole write failed).
+        use crate::mapi::data::{PropertyValue, TaggedPropertyValue};
+        let with_read = vec![TaggedPropertyValue {
+            tag: ttag(
+                PR_MESSAGE_FLAGS,
+                crate::mapi::data::PropertyType::PTYP_INTEGER32,
+            ),
+            value: PropertyValue::Integer32((msgflag::READ | msgflag::UNSENT) as i32),
+        }];
+        let patch = set_values_to_patch(&with_read);
+        assert!(patch.problems.is_empty());
+        assert_eq!(
+            patch.patch.get("keywords/$seen"),
+            Some(&serde_json::json!(true))
+        );
+
+        let without_read = vec![TaggedPropertyValue {
+            tag: ttag(
+                PR_MESSAGE_FLAGS,
+                crate::mapi::data::PropertyType::PTYP_INTEGER32,
+            ),
+            value: PropertyValue::Integer32(msgflag::UNSENT as i32),
+        }];
+        let patch = set_values_to_patch(&without_read);
+        assert!(patch.problems.is_empty());
+        assert_eq!(
+            patch.patch.get("keywords/$seen"),
+            Some(&serde_json::json!(null))
+        );
+
+        // A non-integer value is a type error, not a silent success.
+        let wrong_type = vec![TaggedPropertyValue {
+            tag: ttag(
+                PR_MESSAGE_FLAGS,
+                crate::mapi::data::PropertyType::PTYP_INTEGER32,
+            ),
+            value: PropertyValue::String8("read".to_string()),
+        }];
+        let patch = set_values_to_patch(&wrong_type);
+        assert_eq!(patch.problems.len(), 1);
+        assert_eq!(patch.problems[0].error_code, ERR_INVALID_TYPE);
+    }
+
+    #[test]
+    fn inline_body_properties_match_rfc8621_body_part_shape() {
+        // RFC 8621 §4.1.4: `textBody`/`htmlBody` reference a partId whose
+        // content lives in `bodyValues` (an EmailBodyValue object, NOT a bare
+        // string) — the shape the previous MAPI bridge got wrong.
+        let text = inline_body_properties("hello", false);
+        assert_eq!(
+            text["textBody"],
+            serde_json::json!([{ "partId": "text", "type": "text/plain" }])
+        );
+        assert_eq!(
+            text["bodyValues"]["text"]["value"],
+            serde_json::json!("hello")
+        );
+        assert_eq!(
+            text["bodyValues"]["text"]["type"],
+            serde_json::json!("text/plain")
+        );
+        assert_eq!(
+            text["bodyValues"]["text"]["isTruncated"],
+            serde_json::json!(false)
+        );
+        assert!(text.get("htmlBody").is_none());
+
+        let html = inline_body_properties("<b>hi</b>", true);
+        assert_eq!(
+            html["htmlBody"],
+            serde_json::json!([{ "partId": "html", "type": "text/html" }])
+        );
+        assert_eq!(
+            html["bodyValues"]["html"]["type"],
+            serde_json::json!("text/html")
+        );
+        assert!(html.get("textBody").is_none());
+    }
+
+    #[test]
+    fn blob_body_parts_reference_the_uploaded_blob() {
+        // An EXISTING message has no `bodyValues` to update, so the edited
+        // bytes travel as a blob the part list names (RFC 8621 §4.1.4).
+        let text = blob_body_parts("blob-1", false);
+        assert_eq!(
+            text["textBody"],
+            serde_json::json!([{ "blobId": "blob-1", "type": "text/plain" }])
+        );
+        assert!(text.get("htmlBody").is_none());
+
+        let html = blob_body_parts("blob-2", true);
+        assert_eq!(
+            html["htmlBody"],
+            serde_json::json!([{ "blobId": "blob-2", "type": "text/html" }])
+        );
+        assert!(html.get("textBody").is_none());
+    }
+
+    #[test]
     fn set_values_body_reports_no_support_problem() {
         // PR_BODY (and PR_BODY_HTML) report MAPI_E_NO_SUPPORT because the
         // stream ROPs own body editing; the body must never corrupt a
@@ -2309,7 +2663,50 @@ mod tests {
         let crate::mapi::data::PropertyValue::Integer32(method) = &cells[4] else {
             panic!("method");
         };
-        assert_eq!(*method, 0); // attByValue
+        assert_eq!(*method, 1); // afByValue ([MS-OXCMSG] §2.2.2.9)
+    }
+
+    /// `ttype_matches` accepts `PtypString` and `PtypString8` interchangeably,
+    /// so the cell must follow the type the CLIENT asked for: a `String8` cell
+    /// answering a `PtypString` column makes the encoder write a different type
+    /// than the client's column descriptor.
+    #[test]
+    fn attachment_string_cells_follow_the_requested_wire_type() {
+        use crate::mapi::data::PropertyType as T;
+        use crate::mapi::data::PropertyValue;
+        let a = att(Some("report.pdf"), Some("application/pdf"), Some(4096));
+        let cols = [
+            ttag(PR_ATTACH_LONG_FILENAME, T::PTYP_STRING8),
+            ttag(PR_ATTACH_FILENAME, T::PTYP_STRING),
+            ttag(PR_ATTACH_EXTENSION, T::PTYP_STRING8),
+            ttag(PR_ATTACH_MIME_TAG, T::PTYP_STRING),
+        ];
+        let cells = attachment_to_cells(&a, 0, &cols);
+        assert!(matches!(cells[0], PropertyValue::String8(ref v) if v == "report.pdf"));
+        assert!(matches!(cells[1], PropertyValue::String(ref v) if v == "report.pdf"));
+        assert!(matches!(cells[2], PropertyValue::String8(ref v) if v == ".pdf"));
+        assert!(matches!(cells[3], PropertyValue::String(ref v) if v == "application/pdf"));
+        // A non-string request still yields a typed NULL.
+        let null = attachment_to_cells(&a, 0, &[ttag(PR_ATTACH_LONG_FILENAME, T::PTYP_INTEGER32)]);
+        assert!(matches!(null[0], PropertyValue::Null));
+    }
+
+    /// `RopGetPropertiesAll` on an attachment handle must return the ATTACHMENT
+    /// tag set: the message list answers every attachment column with a typed
+    /// NULL, hiding the attach number/method and the contact-photo flag Outlook
+    /// needs to render a picture.
+    #[test]
+    fn all_attachment_tags_exposes_attachment_identity() {
+        let tags = all_attachment_tags();
+        let has = |id: u16| tags.iter().any(|t| t.property_id == id);
+        assert!(has(PR_ATTACH_NUM));
+        assert!(has(PR_ATTACH_METHOD));
+        assert!(has(PR_ATTACHMENT_CONTACTPHOTO));
+        assert!(has(PR_ATTACH_LONG_FILENAME));
+        assert!(
+            has(PR_ATTACH_DATA_BIN),
+            "the streamed payload must be advertised as NotEnoughMemory"
+        );
     }
 
     #[test]
@@ -2334,6 +2731,44 @@ mod tests {
         assert_eq!(ext2, "");
     }
 
+    /// The attachment payload is STREAM-ONLY: a nonempty attachment asked for
+    /// PR_ATTACH_DATA_BIN via GetProperties must answer the documented
+    /// property error (NotEnoughMemory) so the client opens a stream instead
+    /// of reading a zero-length "success" as an empty attachment.
+    #[test]
+    fn attachment_to_cells_marks_the_stream_only_payload_with_a_property_error() {
+        use crate::mapi::data::PropertyValue;
+        let a = att(Some("report.pdf"), Some("application/pdf"), Some(4096));
+        let tag = ttag(
+            PR_ATTACH_DATA_BIN,
+            crate::mapi::data::PropertyType::PTYP_BINARY,
+        );
+        assert!(
+            matches!(
+                attachment_to_cells(&a, 0, &[tag])[0],
+                PropertyValue::ErrorCode(0x8007_000E)
+            ),
+            "a nonempty payload is stream-only"
+        );
+        // An empty attachment is genuinely empty: no error, just a null.
+        let empty = att(Some("empty.bin"), None, Some(0));
+        assert!(matches!(
+            attachment_to_cells(&empty, 0, &[tag])[0],
+            PropertyValue::Null
+        ));
+        // The other requested properties of the same row stay intact.
+        let cols = [
+            tag,
+            ttag(
+                PR_ATTACH_LONG_FILENAME,
+                crate::mapi::data::PropertyType::PTYP_STRING,
+            ),
+        ];
+        let cells = attachment_to_cells(&a, 0, &cols);
+        assert!(matches!(cells[0], PropertyValue::ErrorCode(_)));
+        assert!(matches!(&cells[1], PropertyValue::String(s) if s == "report.pdf"));
+    }
+
     #[test]
     fn attachment_to_cells_size_saturates_at_i32_max() {
         // An attachment ≥ 2 GiB must NOT wrap to a negative PR_ATTACH_SIZE;
@@ -2351,16 +2786,77 @@ mod tests {
     }
 
     #[test]
-    fn attachment_to_cells_pr_attach_data_bin_is_null_not_streamed() {
+    fn contact_photo_to_cells_marks_contact_photo_and_by_value() {
+        // AUDIT.MD §28: the contact photo row must advertise
+        // PR_ATTACHMENT_CONTACTPHOTO = true and PR_ATTACH_METHOD = 1
+        // (attByValue) so Outlook renders it as the contact picture.
+        let cp = crate::mapi::session::ContactPhotoAttachment {
+            bytes: std::sync::Arc::new(vec![0xFF, 0xD8, 0xFF, 0x00]),
+            mime: "image/jpeg".to_string(),
+            name: "ContactPicture.jpg".to_string(),
+        };
+        let cols = [
+            ttag(
+                PR_ATTACHMENT_CONTACTPHOTO,
+                crate::mapi::data::PropertyType::PTYP_BOOLEAN,
+            ),
+            ttag(
+                PR_ATTACH_METHOD,
+                crate::mapi::data::PropertyType::PTYP_INTEGER32,
+            ),
+            ttag(
+                PR_ATTACH_SIZE,
+                crate::mapi::data::PropertyType::PTYP_INTEGER32,
+            ),
+            ttag(
+                PR_ATTACH_MIME_TAG,
+                crate::mapi::data::PropertyType::PTYP_STRING,
+            ),
+            ttag(
+                PR_ATTACH_LONG_FILENAME,
+                crate::mapi::data::PropertyType::PTYP_STRING,
+            ),
+        ];
+        let cells = contact_photo_to_cells(&cp, 0, &cols);
+        assert!(matches!(
+            cells[0],
+            crate::mapi::data::PropertyValue::Boolean(true)
+        ));
+        let crate::mapi::data::PropertyValue::Integer32(method) = &cells[1] else {
+            panic!("method");
+        };
+        assert_eq!(*method, 1);
+        let crate::mapi::data::PropertyValue::Integer32(size) = &cells[2] else {
+            panic!("size");
+        };
+        assert_eq!(*size, 4);
+        let crate::mapi::data::PropertyValue::String(mime) = &cells[3] else {
+            panic!("mime");
+        };
+        assert_eq!(mime, "image/jpeg");
+        let crate::mapi::data::PropertyValue::String(name) = &cells[4] else {
+            panic!("name");
+        };
+        assert_eq!(name, "ContactPicture.jpg");
+    }
+
+    #[test]
+    fn attachment_to_cells_pr_attach_data_bin_is_never_materialised() {
         // PR_ATTACH_DATA_BIN must NOT materialise via cells (it can be
         // arbitrarily large and is delivered through OpenStream+ReadStream).
+        // A typed Null would encode as a ZERO-LENGTH binary with Success —
+        // "the attachment is empty" — so the cell carries the property error
+        // that tells the client to open a stream instead.
         let a = att(Some("x.bin"), None, Some(8));
         let tag = ttag(
             PR_ATTACH_DATA_BIN,
             crate::mapi::data::PropertyType::PTYP_BINARY,
         );
         let cells = attachment_to_cells(&a, 0, &[tag]);
-        assert!(matches!(cells[0], crate::mapi::data::PropertyValue::Null));
+        assert!(matches!(
+            cells[0],
+            crate::mapi::data::PropertyValue::ErrorCode(0x8007_000E)
+        ));
     }
 
     #[test]
@@ -2369,5 +2865,397 @@ mod tests {
         let tag = ttag(0xFFFF, crate::mapi::data::PropertyType::PTYP_INTEGER32);
         let cells = attachment_to_cells(&a, 0, &[tag]);
         assert!(matches!(cells[0], crate::mapi::data::PropertyValue::Null));
+    }
+
+    /// Grounds every exported attachment property constant in the in-repo
+    /// spec text ([MS-OXPROPS] v20250520). A wrong property ID is invisible
+    /// until a client asks for the tag and silently gets nothing — exactly the
+    /// class of bug this pins (PidTagAttachDataBinary is 0x3701, and it shares
+    /// that ID with PidTagAttachDataObject, distinguished by type).
+    #[test]
+    fn attachment_property_ids_and_types_match_ms_oxprops() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/exchange_protocols/[MS-OXPROPS].txt"
+        );
+        let spec = std::fs::read_to_string(path).expect("in-repo [MS-OXPROPS] spec");
+        let mut entries: std::collections::HashMap<String, (u16, u32)> =
+            std::collections::HashMap::new();
+        for chunk in spec.split("\n2.") {
+            let Some(id_pos) = chunk.find("Property ID: 0x") else {
+                continue;
+            };
+            let id = u16::from_str_radix(&chunk[id_pos + 15..id_pos + 19], 16).unwrap_or(0);
+            let Some(ty_pos) = chunk.find("Data type: Ptyp") else {
+                continue;
+            };
+            let ty_hex = &chunk[ty_pos..];
+            let Some(ty_at) = ty_hex.find(", 0x") else {
+                continue;
+            };
+            let ty = u32::from_str_radix(&ty_hex[ty_at + 4..ty_at + 8], 16).unwrap_or(0);
+            let Some(alt_pos) = chunk.find("Alternate names:") else {
+                continue;
+            };
+            for line in chunk[alt_pos + "Alternate names:".len()..].lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with("Defining reference") {
+                    break;
+                }
+                for word in trimmed.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                    if word.starts_with("PR_") {
+                        entries.entry(word.to_string()).or_insert((id, ty));
+                    }
+                }
+                if !line.starts_with(' ') {
+                    break;
+                }
+            }
+        }
+        assert!(
+            entries.len() > 500,
+            "spec parse found only {} alternate names",
+            entries.len()
+        );
+        // (constant, expected id, expected [MS-OXPROPS] data type)
+        let expected: &[(&str, u16, u32)] = &[
+            ("PR_ATTACH_DATA_BIN", PR_ATTACH_DATA_BIN, 0x0102),
+            ("PR_ATTACH_DATA_OBJ", PR_ATTACH_DATA_OBJ, 0x000D),
+            ("PR_ATTACH_ENCODING", PR_ATTACH_ENCODING, 0x0102),
+            ("PR_ATTACH_EXTENSION", PR_ATTACH_EXTENSION, 0x001F),
+            ("PR_ATTACH_FILENAME", PR_ATTACH_FILENAME, 0x001F),
+            ("PR_ATTACH_LONG_FILENAME", PR_ATTACH_LONG_FILENAME, 0x001F),
+            ("PR_ATTACH_MIME_TAG", PR_ATTACH_MIME_TAG, 0x001F),
+            ("PR_ATTACH_METHOD", PR_ATTACH_METHOD, 0x0003),
+            ("PR_ATTACH_NUM", PR_ATTACH_NUM, 0x0003),
+            ("PR_ATTACH_SIZE", PR_ATTACH_SIZE, 0x0003),
+            ("PR_ATTACH_FLAGS", PR_ATTACH_FLAGS, 0x0003),
+            (
+                "PR_ATTACHMENT_CONTACTPHOTO",
+                PR_ATTACHMENT_CONTACTPHOTO,
+                0x000B,
+            ),
+        ];
+        for (name, id, ty) in expected {
+            let (spec_id, spec_ty) = entries
+                .get(*name)
+                .unwrap_or_else(|| panic!("{name} missing from [MS-OXPROPS]"));
+            assert_eq!(
+                *id, *spec_id,
+                "{name} constant 0x{id:04X} != [MS-OXPROPS] 0x{spec_id:04X}"
+            );
+            assert_eq!(
+                *ty, *spec_ty,
+                "{name} is 0x{ty:04X} in [MS-OXPROPS], not 0x{spec_ty:04X}"
+            );
+        }
+    }
+
+    /// Every `PR_*` property-id constant in this module is either a
+    /// [MS-OXPROPS] alternate name (so its id must equal the spec's) or a
+    /// PidLid named property (whose on-wire id is the LID, per the
+    /// named-property model in `mapi::namedprops`) — or it is listed here with
+    /// the reason it is a local alias.
+    ///
+    /// This exists because the constants had drifted badly: a whole family of
+    /// PSETID_Address LIDs (0x8013 "given name", 0x8015 "title", 0x802B
+    /// "home URL" — actually PidLidHtml, the HTML body) was being answered in
+    /// place of the PidTag ids Outlook asks for, so contact fields and the
+    /// appointment location rendered empty, and `PR_MID` held PidTagFolderId.
+    /// A constant that is neither a spec name nor a spec LID fails here.
+    #[test]
+    fn every_property_id_constant_matches_ms_oxprops_or_is_a_documented_alias() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/exchange_protocols/[MS-OXPROPS].txt"
+        );
+        let spec = std::fs::read_to_string(path).expect("in-repo [MS-OXPROPS] spec");
+
+        // name -> id, from the "Alternate names:" lines of every PidTag entry.
+        let mut by_name: std::collections::HashMap<String, u16> = std::collections::HashMap::new();
+        // PidLid canonical name -> (property-set name, LID).
+        let mut lids: std::collections::HashMap<String, (String, u32)> =
+            std::collections::HashMap::new();
+        for chunk in spec.split("\n2.") {
+            if let Some(p) = chunk.find("Property ID: 0x") {
+                let id = u16::from_str_radix(&chunk[p + 15..p + 19], 16).unwrap_or(0);
+                if let Some(ap) = chunk.find("Alternate names:") {
+                    for line in chunk[ap + "Alternate names:".len()..].lines() {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() || trimmed.starts_with("Defining reference") {
+                            break;
+                        }
+                        for word in
+                            trimmed.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        {
+                            if word.starts_with("PR_") || word.starts_with("ptag") {
+                                by_name.entry(word.to_string()).or_insert(id);
+                            }
+                        }
+                        if !line.starts_with(' ') {
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(p) = chunk.find("Property long ID (LID): 0x") {
+                let lid = u32::from_str_radix(&chunk[p + 26..p + 34], 16).unwrap_or(0);
+                if let Some(cn) = chunk.find("Canonical name: ") {
+                    let canon = chunk[cn + 16..]
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let set = chunk
+                        .find("Property set: ")
+                        .map(|ps| {
+                            chunk[ps + 14..]
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .split_whitespace()
+                                .next()
+                                .unwrap_or("")
+                                .to_string()
+                        })
+                        .unwrap_or_default();
+                    lids.entry(canon).or_insert((set, lid));
+                }
+            }
+        }
+        assert!(
+            by_name.len() > 500,
+            "spec parse found {} names",
+            by_name.len()
+        );
+        assert!(lids.len() > 300, "spec parse found {} PidLids", lids.len());
+
+        // (constant, PidLid canonical name, expected property set)
+        let lid_constants: &[(&str, &str, &str)] = &[
+            ("PR_FILE_AS", "PidLidFileUnder", "PSETID_Address"),
+            ("PR_FILE_UNDER_ID", "PidLidFileUnderId", "PSETID_Address"),
+            (
+                "PR_EMAIL1_ADDRESS",
+                "PidLidEmail1EmailAddress",
+                "PSETID_Address",
+            ),
+            (
+                "PR_EMAIL1_DISPLAY_NAME",
+                "PidLidEmail1DisplayName",
+                "PSETID_Address",
+            ),
+            (
+                "PR_EMAIL1_ORIGINAL_DISPLAY",
+                "PidLidEmail1OriginalDisplayName",
+                "PSETID_Address",
+            ),
+            ("PR_HAS_PICTURE", "PidLidHasPicture", "PSETID_Address"),
+            ("LID_LOCATION", "PidLidLocation", "PSETID_Appointment"),
+            ("PR_RECURRING", "PidLidRecurring", "PSETID_Appointment"),
+            (
+                "PR_RECURRENCE_PATTERN",
+                "PidLidAppointmentRecur",
+                "PSETID_Appointment",
+            ),
+            ("PR_BUSY_STATUS", "PidLidBusyStatus", "PSETID_Appointment"),
+            (
+                "PR_RESPONSE_STATUS",
+                "PidLidResponseStatus",
+                "PSETID_Appointment",
+            ),
+            (
+                "PR_APPOINTMENT_STATE_FLAGS",
+                "PidLidAppointmentStateFlags",
+                "PSETID_Appointment",
+            ),
+            (
+                "PR_APPOINTMENT_REPLY_TIME",
+                "PidLidAppointmentReplyTime",
+                "PSETID_Appointment",
+            ),
+            (
+                "PR_APPOINTMENT_SEQUENCE",
+                "PidLidAppointmentSequence",
+                "PSETID_Appointment",
+            ),
+            (
+                "PR_ALL_DAY",
+                "PidLidAppointmentSubType",
+                "PSETID_Appointment",
+            ),
+            ("PR_REMINDER_DELTA", "PidLidReminderDelta", "PSETID_Common"),
+            ("PR_REMINDER_TIME", "PidLidReminderTime", "PSETID_Common"),
+            ("PR_REMINDER_SET", "PidLidReminderSet", "PSETID_Common"),
+            (
+                "PR_GLOBAL_OBJECT_ID",
+                "PidLidGlobalObjectId",
+                "PSETID_Meeting",
+            ),
+            (
+                "PR_CLEAN_GLOBAL_OBJECT_ID",
+                "PidLidCleanGlobalObjectId",
+                "PSETID_Meeting",
+            ),
+            (
+                "PR_REQUIRED_ATTENDEES",
+                "PidLidRequiredAttendees",
+                "PSETID_Meeting",
+            ),
+            (
+                "PR_OPTIONAL_ATTENDEES",
+                "PidLidOptionalAttendees",
+                "PSETID_Meeting",
+            ),
+        ];
+        // (constant, the spec alternate name it is an alias FOR, or "" when
+        // MS-OXPROPS has no property at all).
+        let local_aliases: &[(&str, &str)] = &[
+            ("PR_START", "PR_START_DATE"),
+            ("PR_END", "PR_END_DATE"),
+            ("PR_ADDRESS_TYPE", "PR_ADDRTYPE"),
+            ("PR_HAS_ATTACHMENTS", "PR_HASATTACH"),
+            ("PR_SENDER_EMAIL", "PR_SENDER_EMAIL_ADDRESS"),
+            (
+                "PR_SENT_REPRESENTING_EMAIL",
+                "PR_SENT_REPRESENTING_EMAIL_ADDRESS",
+            ),
+            ("PR_ORGANIZER", "PR_SENT_REPRESENTING_NAME"),
+            ("PR_FOLDER_ID", "ptagFID"),
+            ("PR_PARENT_FOLDER_ID", "ptagParentFID"),
+            ("PR_MID", "ptagMID"),
+            ("PR_NATIVE_BODY", "PR_NATIVE_BODY_INFO"),
+            ("PR_PRIMARY_TEL", "PR_PRIMARY_TELEPHONE_NUMBER"),
+            ("PR_BUSINESS_TEL", "PR_BUSINESS_TELEPHONE_NUMBER"),
+            ("PR_HOME_TEL", "PR_HOME_TELEPHONE_NUMBER"),
+            ("PR_MOBILE", "PR_MOBILE_TELEPHONE_NUMBER"),
+            ("PR_OTHER_TEL", "PR_OTHER_TELEPHONE_NUMBER"),
+            ("PR_BUSINESS_FAX", "PR_BUSINESS_FAX_NUMBER"),
+            ("PR_HOME_FAX", "PR_HOME_FAX_NUMBER"),
+            ("PR_COMPANY_MAIN_TEL", "PR_COMPANY_MAIN_PHONE_NUMBER"),
+            ("PR_HOME_URL", "PR_PERSONAL_HOME_PAGE"),
+            ("PR_BUSINESS_ADDRESS_CITY", "PR_LOCALITY"),
+            ("PR_BUSINESS_ADDRESS_STATE", "PR_STATE_OR_PROVINCE"),
+            ("PR_BUSINESS_ADDRESS_POSTAL", "PR_POSTAL_CODE"),
+            ("PR_BUSINESS_ADDRESS_COUNTRY", "PR_COUNTRY"),
+            ("PR_BUSINESS_ADDRESS_STREET", "PR_STREET_ADDRESS"),
+            ("PR_HOME_ADDRESS_POSTAL", "PR_HOME_ADDRESS_POSTAL_CODE"),
+            ("PR_HOME_ADDRESS_STATE", "PR_HOME_ADDRESS_STATE_OR_PROVINCE"),
+            (
+                "PR_OTHER_ADDRESS_STATE",
+                "PR_OTHER_ADDRESS_STATE_OR_PROVINCE",
+            ),
+            ("PR_OTHER_ADDRESS_POSTAL", "PR_OTHER_ADDRESS_POSTAL_CODE"),
+            ("PR_CHILD_COUNT", ""),
+            ("PR_APPOINTMENT_SUB_TYPE", ""),
+        ];
+
+        // Parse this module's own constant definitions.
+        let source =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/mapi/store.rs"))
+                .expect("store.rs");
+        let mut checked = 0usize;
+        for line in source.lines() {
+            let Some(rest) = line.trim_start().strip_prefix("pub const ") else {
+                continue;
+            };
+            let Some((name, value)) = rest.split_once(':') else {
+                continue;
+            };
+            let name = name.trim();
+            if !(name.starts_with("PR_") || name.starts_with("LID_")) {
+                continue;
+            }
+            let Some(hex) = value.split_once('=').map(|(_, v)| v.trim()) else {
+                continue;
+            };
+            let Some(hex) = hex.strip_prefix("0x") else {
+                // Alias of another constant (e.g. PR_APPOINTMENT_SUB_TYPE).
+                continue;
+            };
+            let hex = hex.trim_end_matches(';').trim();
+            let id = u16::from_str_radix(hex, 16).unwrap_or_else(|_| panic!("{name} = {hex}"));
+            checked += 1;
+
+            if let Some((_, lid_name, want_set)) = lid_constants.iter().find(|e| e.0 == name) {
+                let (set, lid) = lids
+                    .get(*lid_name)
+                    .unwrap_or_else(|| panic!("{lid_name} missing from [MS-OXPROPS]"));
+                assert_eq!(set, want_set, "{lid_name} is in {set}, not {want_set}");
+                let expected = if *lid >= 0x8000 { *lid } else { 0x8000 | *lid };
+                assert_eq!(
+                    u32::from(id),
+                    expected,
+                    "{name} = 0x{id:04X} but {lid_name} (LID 0x{lid:04X}) is 0x{expected:04X}"
+                );
+                continue;
+            }
+            if let Some((_, alias)) = local_aliases.iter().find(|e| e.0 == name) {
+                if !alias.is_empty() {
+                    let want = by_name
+                        .get(*alias)
+                        .unwrap_or_else(|| panic!("{alias} missing from [MS-OXPROPS]"));
+                    assert_eq!(id, *want, "{name} = 0x{id:04X} but {alias} is 0x{want:04X}");
+                }
+                continue;
+            }
+            let want = by_name.get(name).unwrap_or_else(|| {
+                panic!(
+                    "{name} = 0x{id:04X} is not an [MS-OXPROPS] alternate name, not a \
+                     documented PidLid, and not a listed local alias"
+                )
+            });
+            assert_eq!(
+                id, *want,
+                "{name} = 0x{id:04X} but [MS-OXPROPS] says 0x{want:04X}"
+            );
+        }
+        assert!(
+            checked > 80,
+            "only {checked} property constants were checked"
+        );
+        assert_eq!(
+            PR_APPOINTMENT_SUB_TYPE, PR_ALL_DAY,
+            "the all-day bit is ONE MS-OXPROPS property"
+        );
+    }
+
+    /// A client may ask for the photo cells with PTYP_UNSPECIFIED ("whatever
+    /// type you have"); the mail attachment converter answers that, so the
+    /// contact-photo converter must too.
+    #[test]
+    fn contact_photo_to_cells_answers_unspecified_types() {
+        let cp = crate::mapi::session::ContactPhotoAttachment {
+            bytes: std::sync::Arc::new(vec![1, 2, 3]),
+            mime: "image/png".to_string(),
+            name: "ContactPicture.png".to_string(),
+        };
+        let cols = [
+            ttag(
+                PR_ATTACHMENT_CONTACTPHOTO,
+                crate::mapi::data::PropertyType::PTYP_UNSPECIFIED,
+            ),
+            ttag(
+                PR_ATTACH_METHOD,
+                crate::mapi::data::PropertyType::PTYP_UNSPECIFIED,
+            ),
+            ttag(
+                PR_ATTACH_SIZE,
+                crate::mapi::data::PropertyType::PTYP_UNSPECIFIED,
+            ),
+        ];
+        let cells = contact_photo_to_cells(&cp, 0, &cols);
+        assert!(matches!(
+            cells[0],
+            crate::mapi::data::PropertyValue::Boolean(true)
+        ));
+        assert!(matches!(
+            cells[1],
+            crate::mapi::data::PropertyValue::Integer32(1)
+        ));
+        assert!(matches!(
+            cells[2],
+            crate::mapi::data::PropertyValue::Integer32(3)
+        ));
     }
 }

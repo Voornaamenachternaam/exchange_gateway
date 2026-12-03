@@ -1648,8 +1648,7 @@ async fn execute_one_rop(
                     *column_set = req.property_tags.clone();
                     // Invalidate the per-row cached cells so the next QueryRows
                     // re-materialises against the new column set. The cached
-                    // `source` (if not yet dropped) stays put; if it was
-                    // already consumed the rows will fall back to typed NULLs.
+                    // `source` is retained for exactly that reason.
                     for r in rows.iter_mut() {
                         r.cells.clear();
                     }
@@ -1704,11 +1703,15 @@ async fn execute_one_rop(
                     for &ix in filtered.iter().skip(*cursor).take(want) {
                         let r = &mut rows[ix];
                         // Lazily materialise cells for the current column
-                        // set from the cached backend object carried on the
-                        // row, then drop the cached source to bound memory.
+                        // set from the backend object carried on the row. The
+                        // source is RETAINED (not consumed): `RopSetColumns`
+                        // clears `cells`, and a table whose source had been
+                        // dropped would then serve a row with no property
+                        // values for the new column set. The Arc is shared
+                        // with the table handle, so retention costs no copy.
                         if r.cells.is_empty()
                             && !cs.is_empty()
-                            && let Some(src) = r.source.take()
+                            && let Some(src) = r.source.as_ref()
                         {
                             if let Some(e) = src.downcast_ref::<crate::jmap::JmapEmail>() {
                                 r.cells = store::email_to_cells(e, &cs, pk, mailbox_id.as_str());
@@ -1721,6 +1724,11 @@ async fn execute_one_rop(
                                 // PR_ATTACH_NUM (a u32 reinterpreted as u64).
                                 let num = u32::try_from(r.row_id).unwrap_or(0);
                                 r.cells = store::attachment_to_cells(a, num, &cs);
+                            } else if let Some(cp) =
+                                src.downcast_ref::<crate::mapi::session::ContactPhotoAttachment>()
+                            {
+                                let num = u32::try_from(r.row_id).unwrap_or(0);
+                                r.cells = store::contact_photo_to_cells(cp, num, &cs);
                             } else if let Some(c) =
                                 src.downcast_ref::<crate::calendar::CalendarItem>()
                             {
@@ -1733,21 +1741,32 @@ async fn execute_one_rop(
                                 r.cells = crate::mapi::rules::rule_to_cells(&rr.rule, &cs);
                             } else if let Some(pm) = src.downcast_ref::<PermissionRowSource>() {
                                 r.cells = permission_row_cells(pm, &cs);
-                            } else if let Some(v) = src.downcast_ref::<String>() {
+                            } else if let Some(v) =
+                                src.downcast_ref::<crate::mapi::converters::ContactSource>()
+                            {
                                 r.cells = crate::mapi::converters::contact_to_cells(
                                     v,
                                     &cs,
                                     mailbox_id.as_str(),
+                                    r.row_id,
                                 );
                             }
                         }
-                        // Emit a StandardPropertyRow (flag=0): one flag byte
-                        // + the per-column PropertyValue bytes (no tag prefix
-                        // ŌĆö the column order echoes the SetColumns request).
-                        buf.push(0u8);
-                        let cells = r.cells.clone();
-                        for (tag, cell) in cs.iter().zip(cells) {
-                            encode_cell_for_row(&mut buf, tag, cell, r);
+                        // Emit a PropertyRow: one flag byte + the per-column
+                        // value bytes (no tag prefix — the column order echoes
+                        // the SetColumns request). A row carrying a property
+                        // ERROR (e.g. the stream-only PR_ATTACH_DATA_BIN of a
+                        // contact photo) must use the FlaggedPropertyRow
+                        // variant ([MS-OXCDATA] §2.8.1.2) so the client sees
+                        // the error instead of a zero-length value.
+                        let flagged = row_needs_flagged(&r.cells, &cs);
+                        buf.push(u8::from(flagged));
+                        for (tag, cell) in cs.iter().zip(r.cells.iter()) {
+                            if flagged {
+                                encode_flagged_cell(&mut buf, tag, cell, r);
+                            } else {
+                                encode_cell_for_row(&mut buf, tag, cell, r);
+                            }
                         }
                     }
                     *cursor += want;
@@ -1779,8 +1798,34 @@ async fn execute_one_rop(
             let _logon = cur.take_u8()?;
             let input_handle_index = cur.take_u8()?;
             let req = RopGetPropertiesSpecificRequest::decode(cur)?;
-            let (cells, row_id) =
-                materialize_handle_properties(ctx, input_handle_index, &req.property_tags).await;
+            let (mut cells, row_id) =
+                match materialize_handle_properties(ctx, input_handle_index, &req.property_tags)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(code) => {
+                        RopErrorResponse {
+                            rop_id,
+                            output_handle_index: input_handle_index,
+                            return_value: code,
+                        }
+                        .encode(out);
+                        return Ok(());
+                    }
+                };
+            // [MS-OXCPRPT] §2.2.3.1: a `PtypUnspecified` STRING property is
+            // encoded Unicode only when `WantUnicode` is nonzero; otherwise it
+            // is MBCS (`PtypString8`). The flagged-row type prefix then
+            // carries whichever form was chosen.
+            if req.want_unicode == 0 {
+                for (tag, cell) in req.property_tags.iter().zip(cells.iter_mut()) {
+                    if tag.property_type == crate::mapi::data::PropertyType::PTYP_UNSPECIFIED
+                        && let crate::mapi::data::PropertyValue::String(v) = cell
+                    {
+                        *cell = crate::mapi::data::PropertyValue::String8(std::mem::take(v));
+                    }
+                }
+            }
             let row = crate::mapi::session::TableRow {
                 row_id,
                 cells: Vec::new(),
@@ -1790,14 +1835,20 @@ async fn execute_one_rop(
             // store::email_to_cells / mailbox_to_cells emit exactly one value
             // per requested tag (typed Null for unknown/unsupported columns),
             // so zip covers the whole column set without need for backfill.
-            for (tag, cell) in req.property_tags.iter().zip(cells) {
-                encode_cell_for_row(&mut buf, tag, cell, &row);
+            let flagged = row_needs_flagged(&cells, &req.property_tags);
+            for (tag, cell) in req.property_tags.iter().zip(cells.iter()) {
+                if flagged {
+                    encode_flagged_cell(&mut buf, tag, cell, &row);
+                } else {
+                    encode_cell_for_row(&mut buf, tag, cell, &row);
+                }
             }
             crate::mapi::rops::RopGetPropertiesSuccess {
                 rop_id,
                 input_handle_index,
                 return_value: RopErrorCode::Success,
                 row_data: buf,
+                row_flag: u8::from(flagged),
             }
             .encode(out);
         }
@@ -1810,10 +1861,33 @@ async fn execute_one_rop(
             // `RopGetPropertiesSpecific` (which returns an untagged
             // StandardPropertyRow), this ROP returns `PropertyValueCount` +
             // `TaggedPropertyValue` entries because the client did not supply
-            // the tag list.
-            let tags = store::all_message_tags();
+            // the tag list. An attachment handle gets the ATTACHMENT tag set:
+            // the message tag list answers every attachment column with a
+            // typed NULL, hiding PR_ATTACH_NUM/PR_ATTACH_METHOD and the
+            // PR_ATTACHMENT_CONTACTPHOTO flag Outlook needs to render a
+            // contact picture.
+            let tags = sessions
+                .with_handle(session_id, input_handle_index, |h| {
+                    if matches!(h, crate::mapi::session::Handle::Attachment { .. }) {
+                        store::all_attachment_tags()
+                    } else {
+                        store::all_message_tags()
+                    }
+                })
+                .unwrap_or_default();
             let (cells, row_id) =
-                materialize_handle_properties(ctx, input_handle_index, &tags).await;
+                match materialize_handle_properties(ctx, input_handle_index, &tags).await {
+                    Ok(v) => v,
+                    Err(code) => {
+                        RopErrorResponse {
+                            rop_id,
+                            output_handle_index: input_handle_index,
+                            return_value: code,
+                        }
+                        .encode(out);
+                        return Ok(());
+                    }
+                };
             let row = crate::mapi::session::TableRow {
                 row_id,
                 cells: Vec::new(),
@@ -1822,7 +1896,7 @@ async fn execute_one_rop(
             let mut buf = Vec::new();
             let count = u16::try_from(tags.len()).unwrap_or(u16::MAX);
             for (tag, cell) in tags.iter().zip(cells) {
-                encode_tagged_property_value_rop_buffer(&mut buf, tag, cell, &row);
+                encode_tagged_property_value_row(&mut buf, tag, cell, &row);
             }
             crate::mapi::rops::RopGetPropertiesAllSuccess {
                 input_handle_index,
@@ -1853,6 +1927,70 @@ async fn execute_one_rop(
                     _ => (String::new(), FolderKind::Root),
                 })
                 .unwrap_or((String::new(), FolderKind::Root));
+            // Contacts: expose the contact's photo as the single attachment
+            // (PR_ATTACH_NUM 0, PR_ATTACHMENT_CONTACTPHOTO = true) so classic
+            // Outlook renders the contact picture (AUDIT.MD §28). An absent
+            // photo yields an empty table, not an error.
+            if kind == FolderKind::Contacts && !email_id.is_empty() {
+                let rows = match password {
+                    Some(pw) => {
+                        match contact_photo_by_backend_id(
+                            cfg, jmap, carddav, username, pw, &email_id,
+                        )
+                        .await
+                        {
+                            Ok(Some(cp)) => vec![crate::mapi::session::TableRow {
+                                row_id: 0,
+                                cells: Vec::new(),
+                                source: Some(std::sync::Arc::new(cp)),
+                            }],
+                            Ok(None) => Vec::new(),
+                            // A backend outage must not be reported as "this
+                            // contact has no photo": the client would cache the
+                            // empty table. Fail retryably instead.
+                            Err(e) => {
+                                tracing::warn!(
+                                    target: "mapi",
+                                    error = %e,
+                                    "contact photo lookup failed while building the attachment table"
+                                );
+                                RopErrorResponse {
+                                    rop_id,
+                                    output_handle_index: req.output_handle_index,
+                                    return_value: RopErrorCode::NetworkError,
+                                }
+                                .encode(out);
+                                return Ok(());
+                            }
+                        }
+                    }
+                    None => Vec::new(),
+                };
+                let total = rows.len() as u64;
+                sessions.with_session_mut(session_id, |s| {
+                    s.set_handle(
+                        req.output_handle_index,
+                        Handle::Table {
+                            kind: FolderKind::Contacts,
+                            parent_handle: req.input_handle_index as i16,
+                            parent_backend_id: email_id.clone(),
+                            column_set: Vec::new(),
+                            rows,
+                            cursor: 0,
+                            total,
+                            restriction: crate::mapi::restrict::SRestriction::default(),
+                            sort_orders: Vec::new(),
+                            next_bookmark: 0,
+                        },
+                    );
+                });
+                RopGetAttachmentTableSuccess {
+                    output_handle_index: req.output_handle_index,
+                    return_value: RopErrorCode::Success,
+                }
+                .encode(out);
+                return Ok(());
+            }
             if kind != FolderKind::Mail || email_id.is_empty() {
                 RopErrorResponse {
                     rop_id,
@@ -1986,6 +2124,79 @@ async fn execute_one_rop(
                     _ => (String::new(), String::new(), FolderKind::Root),
                 })
                 .unwrap_or((String::new(), String::new(), FolderKind::Root));
+            // Contacts: PR_ATTACH_NUM 0 is the contact photo. Capture its
+            // metadata on the handle so the attachment table / stream paths
+            // can serve it (AUDIT.MD §28).
+            if kind == FolderKind::Contacts && !email_id.is_empty() {
+                // Only PR_ATTACH_NUM 0 is the contact photo; a non-zero id must
+                // be rejected BEFORE the (potentially expensive) photo lookup.
+                if req.attachment_id != 0 {
+                    RopErrorResponse {
+                        rop_id,
+                        output_handle_index: h4.output_handle_index,
+                        return_value: RopErrorCode::NotFound,
+                    }
+                    .encode(out);
+                    return Ok(());
+                }
+                let photo = match password {
+                    Some(pw) => {
+                        contact_photo_by_backend_id(cfg, jmap, carddav, username, pw, &email_id)
+                            .await
+                    }
+                    None => Ok(None),
+                };
+                let photo = match photo {
+                    Ok(p) => p,
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "mapi",
+                            error = %e,
+                            "contact photo lookup failed while opening the photo attachment"
+                        );
+                        RopErrorResponse {
+                            rop_id,
+                            output_handle_index: h4.output_handle_index,
+                            return_value: RopErrorCode::NetworkError,
+                        }
+                        .encode(out);
+                        return Ok(());
+                    }
+                };
+                // A zero-byte result is not a photo: opening it would give the
+                // client an empty attachment to store.
+                let Some(cp) = photo.filter(|p| !p.bytes.is_empty()) else {
+                    RopErrorResponse {
+                        rop_id,
+                        output_handle_index: h4.output_handle_index,
+                        return_value: RopErrorCode::NotFound,
+                    }
+                    .encode(out);
+                    return Ok(());
+                };
+                sessions.with_session_mut(session_id, |s| {
+                    s.set_handle(
+                        h4.output_handle_index,
+                        Handle::Attachment {
+                            email_id: email_id.clone(),
+                            mailbox_id: mailbox_id.clone(),
+                            kind: FolderKind::Contacts,
+                            attach_num: 0,
+                            blob_id: String::new(),
+                            name: cp.name,
+                            content_type: cp.mime,
+                            size: Some(cp.bytes.len() as u64),
+                            is_new: false,
+                        },
+                    );
+                });
+                RopOpenAttachmentSuccess {
+                    output_handle_index: h4.output_handle_index,
+                    return_value: RopErrorCode::Success,
+                }
+                .encode(out);
+                return Ok(());
+            }
             if kind != FolderKind::Mail || email_id.is_empty() {
                 RopOpenAttachmentSuccess {
                     output_handle_index: h4.output_handle_index,
@@ -2113,6 +2324,48 @@ async fn execute_one_rop(
                     _ => (String::new(), FolderKind::Root),
                 })
                 .unwrap_or((String::new(), FolderKind::Root));
+            // A contact carries ONE virtual attachment: PR_ATTACH_NUM 0 is its
+            // photo. Answer with the SAME decision `RopGetAttachmentTable` and
+            // `RopOpenAttachment` use — `[0]` for a servable photo, nothing for
+            // a confirmed absence, and a retryable error when the lookup itself
+            // fails — so a client that enumerates valid ids can open what the
+            // table advertises.
+            if kind == FolderKind::Contacts && !email_id.is_empty() {
+                let photo = match password {
+                    Some(pw) => {
+                        contact_photo_by_backend_id(cfg, jmap, carddav, username, pw, &email_id)
+                            .await
+                    }
+                    None => Ok(None),
+                };
+                let ids = match photo {
+                    // A zero-byte result is not a photo (same rule as the open
+                    // path), so it is a confirmed absence, not an id to open.
+                    Ok(Some(cp)) if !cp.bytes.is_empty() => vec![0],
+                    Ok(_) => Vec::new(),
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "mapi",
+                            error = %e,
+                            "contact photo lookup failed while listing valid attachments"
+                        );
+                        RopErrorResponse {
+                            rop_id,
+                            output_handle_index: req.input_handle_index,
+                            return_value: RopErrorCode::NetworkError,
+                        }
+                        .encode(out);
+                        return Ok(());
+                    }
+                };
+                RopGetValidAttachmentsSuccess {
+                    input_handle_index: req.input_handle_index,
+                    return_value: RopErrorCode::Success,
+                    attachment_ids: ids,
+                }
+                .encode(out);
+                return Ok(());
+            }
             if kind != FolderKind::Mail || email_id.is_empty() {
                 RopErrorResponse {
                     rop_id,
@@ -2326,41 +2579,53 @@ async fn execute_one_rop(
             // None and the downstream create-email path proceeds without a body
             //  patch (the client may have supplied body in the UI or via other
             //  means).
-            let body_bytes = sessions
+            // Extract the body content staged by a dirty stream owned by this
+            // message (PR_BODY / PR_BODY_HTML / PR_HTML). The tag travels with
+            // the bytes because it selects the MIME type of the body part —
+            // writing an HTML body as `text/plain` (or vice versa) corrupts
+            // how every client renders the message.
+            let body_stream: Option<(Vec<u8>, crate::mapi::data::PropertyTag)> = sessions
                 .with_session_mut(session_id, |s| {
-                    s.handles.values().find_map(|h| {
-                        match h {
-                            Handle::Stream {
-                                source_handle_index,
-                                property_tag,
-                                is_dirty,
-                                read_only,
-                                data,
-                                ..
-                            } if *is_dirty
-                                && !*read_only
-                                && *source_handle_index == req.input_handle_index
-                                && store::is_body_stream_tag(property_tag) =>
-                            {
-                                // Return the raw stream bytes; the caller will
-                                // decode based on property type.
-                                data.clone()
-                            }
-                            _ => None,
+                    s.handles.values().find_map(|h| match h {
+                        Handle::Stream {
+                            source_handle_index,
+                            property_tag,
+                            is_dirty,
+                            read_only,
+                            data,
+                            ..
+                        } if *is_dirty
+                            && !*read_only
+                            && *source_handle_index == req.input_handle_index
+                            && store::is_body_stream_tag(property_tag) =>
+                        {
+                            data.as_ref().map(|bytes| (bytes.clone(), *property_tag))
                         }
+                        _ => None,
                     })
                 })
                 .flatten();
             let outcome: RopErrorCode;
             let saved_mid: u64;
-            if let Some(bytes) = &body_bytes {
-                // We have a dirty body stream — persist the bytes via JMAP Blob/upload,
-                //  then include the blobId in the Email/set create call so the bytes
-                //  are not dropped. This replaces the previous approach of embedding
-                //  body text directly, which could lose formatting or truncate. The
-                //  backend client, password, and account id are bound here (they are
-                //  not in scope outside this branch) so a missing backend surfaces a
-                //  meaningful ROP error instead of a panic/crash.
+            if let Some((bytes, tag)) = &body_stream {
+                // PR_RTF_COMPRESSED cannot become a JMAP body part: the bytes
+                // are a compressed RTF stream, not text, and storing them as a
+                // text body would corrupt the message. Fail closed so the
+                // client writes PR_BODY / PR_BODY_HTML instead.
+                let is_html = match tag.property_id {
+                    store::PR_BODY => false,
+                    store::PR_BODY_HTML => true,
+                    _ => {
+                        RopSaveChangesMessageSuccess {
+                            response_handle_index: req.response_handle_index,
+                            return_value: RopErrorCode::NoSupport,
+                            input_handle_index: req.input_handle_index,
+                            message_id: 0,
+                        }
+                        .encode(out);
+                        return Ok(());
+                    }
+                };
                 match (jmap, password) {
                     (Some(jc), Some(pw)) => {
                         let account_id = jc
@@ -2371,64 +2636,55 @@ async fn execute_one_rop(
                         if account_id.is_empty() {
                             outcome = RopErrorCode::NotFound;
                             saved_mid = 0;
-                        } else {
+                        } else if is_new {
+                            // Create the draft with the body inline: RFC 8621
+                            // §4.1.4 carries the text in `bodyValues` keyed by
+                            // the `partId` that `textBody`/`htmlBody` reference
+                            // (the same shape the EAS submit path uses), so the
+                            // bytes need no blob round-trip.
                             let body_value = String::from_utf8_lossy(bytes).to_string();
-                            let blob_id = match jc
-                                .upload_blob(&account_id, bytes, Some("message-body"), username, pw)
-                                .await
-                            {
-                                Ok(id) => id,
-                                Err(e) => {
-                                    tracing::warn!(
-                                        error = %e,
-                                        "Blob/upload failed for message body, falling back to text embedding"
-                                    );
-                                    // Fall back to embedding the body text directly
-                                    // (may lose some formatting but at least doesn't drop the body)
-                                    // Use empty string - the email will be created without blobId reference
-                                    "".to_string()
-                                }
+                            // A create-message handle opened on the root
+                            // folder carries no mailbox, so resolve Drafts the
+                            // same way the body-less path does — an empty
+                            // mailbox id is not a valid `mailboxIds` key.
+                            let mbox = if mailbox_id.is_empty() {
+                                resolve_drafts_mailbox(jc, &account_id, username, pw).await
+                            } else {
+                                mailbox_id.clone()
                             };
-                            // Build the Email/set create object with bodyValues referencing the blob.
-                            let email_obj = serde_json::json!({
-                                "mailboxIds": { (mailbox_id.clone()): true },
+                            let mut email_obj = serde_json::json!({
+                                "mailboxIds": { (mbox.clone()): true },
                                 "keywords": { "$draft": true },
-                                "bodyValues": {
-                                    "text": body_value.clone(),
-                                    "html": Some(body_value),
-                                    "blobId": blob_id,
-                                },
                             });
-                            // Create the email via JMAP Email/set with the body patch.
-                            let account_id_val = account_id.clone();
-                            match jc
-                                .create_email(&account_id_val, email_obj, username, pw)
-                                .await
-                            {
+                            if let (Some(obj), Some(body)) = (
+                                email_obj.as_object_mut(),
+                                store::inline_body_properties(&body_value, is_html)
+                                    .as_object()
+                                    .cloned(),
+                            ) {
+                                for (key, value) in body {
+                                    obj.insert(key, value);
+                                }
+                            }
+                            match jc.create_email(&account_id, email_obj, username, pw).await {
                                 Ok(new_id) => {
                                     saved_mid = store::message_id_from_jmap(&new_id);
-                                    // Promote the handle to a saved, non-new message.
+                                    // Promote the handle to a saved,
+                                    // non-new message.
                                     sessions.with_session_mut(session_id, |s| {
                                         if let Some(Handle::Message {
                                             backend_id: bid,
                                             mailbox_id: mid,
                                             is_new: new_flag,
                                             ..
-                                        }) = s.handles.get_mut(&req.input_handle_index)
+                                        }) = s.handle_mut(req.input_handle_index)
                                         {
                                             *bid = new_id.clone();
-                                            *mid = mailbox_id.clone();
+                                            *mid = mbox.clone();
                                             *new_flag = false;
                                         }
                                     });
-                                    RopSaveChangesMessageSuccess {
-                                        response_handle_index: req.response_handle_index,
-                                        return_value: RopErrorCode::Success,
-                                        input_handle_index: req.input_handle_index,
-                                        message_id: saved_mid,
-                                    }
-                                    .encode(out);
-                                    return Ok(());
+                                    outcome = RopErrorCode::Success;
                                 }
                                 Err(e) => {
                                     tracing::warn!(
@@ -2439,14 +2695,59 @@ async fn execute_one_rop(
                                     saved_mid = 0;
                                 }
                             }
+                        } else {
+                            // An EXISTING message with an edited body: the
+                            // bytes travel as a blob that `textBody`/`htmlBody`
+                            // reference (RFC 8621 §4.1.4 — `bodyValues` is
+                            // derived on a stored message). A refused update is
+                            // surfaced as DiskError so the client retries
+                            // instead of believing the body was saved.
+                            let parts = match jc
+                                .upload_blob(&account_id, bytes, Some("message-body"), username, pw)
+                                .await
+                            {
+                                Ok(blob_id) => store::blob_body_parts(&blob_id, is_html),
+                                Err(e) => {
+                                    tracing::warn!(
+                                        error = %e,
+                                        "Blob/upload failed for an edited message body"
+                                    );
+                                    serde_json::Value::Null
+                                }
+                            };
+                            if parts.is_null() {
+                                outcome = RopErrorCode::DiskError;
+                                saved_mid = 0;
+                            } else {
+                                let update = serde_json::json!({
+                                    backend_id.clone(): parts,
+                                });
+                                match jc
+                                    .update_email_checked(&account_id, &update, username, pw)
+                                    .await
+                                {
+                                    Ok(outcome_code) => {
+                                        outcome =
+                                            outcome_to_code(outcome_code, "Email/set body update");
+                                        saved_mid = store::message_id_from_jmap(&backend_id);
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            error = %e,
+                                            "JMAP Email/set body update failed"
+                                        );
+                                        outcome = RopErrorCode::DiskError;
+                                        saved_mid = 0;
+                                    }
+                                }
+                            }
                         }
                     }
                     (None, _) | (_, None) => {
-                        // A dirty body stream is staged but the write-back
-                        // bridge (or credentials) is unavailable, so the staged
-                        // bytes cannot be persisted: surface `NoSupport` rather
-                        // than a spurious `NotFound`, matching the documented
-                        // "dirty body -> NoSupport" contract.
+                        // The body is staged but the write-back bridge (or
+                        // credentials) is unavailable, so the bytes cannot be
+                        // persisted: surface `NoSupport` rather than a spurious
+                        // `NotFound`.
                         outcome = RopErrorCode::NoSupport;
                         saved_mid = 0;
                     }
@@ -2512,7 +2813,8 @@ async fn execute_one_rop(
                         saved_mid = 0;
                     }
                     (_, _, false) => {
-                        // Already saved: idempotent success echoing the existing id.
+                        // Already saved and nothing staged: idempotent success
+                        // echoing the existing id.
                         outcome = RopErrorCode::Success;
                         saved_mid = store::message_id_from_jmap(&backend_id);
                     }
@@ -2989,6 +3291,7 @@ async fn execute_one_rop(
                 Message {
                     backend_id: String,
                     mailbox_id: String,
+                    kind: FolderKind,
                 },
                 Attachment,
                 None,
@@ -2998,93 +3301,56 @@ async fn execute_one_rop(
                     Handle::Message {
                         backend_id,
                         mailbox_id,
+                        kind,
                         ..
                     } => SetPropsTarget::Message {
                         backend_id: backend_id.clone(),
                         mailbox_id: mailbox_id.clone(),
+                        kind: *kind,
                     },
                     Handle::Attachment { .. } => SetPropsTarget::Attachment,
                     _ => SetPropsTarget::None,
                 })
                 .unwrap_or(SetPropsTarget::None);
-            if matches!(target, SetPropsTarget::Attachment) {
-                // Attachment property write via MAPI is not directly supported;
-                //  instead, we upload the attachment blob via JMAP Blob/upload and
-                //  then reference it in the Email/set update. This enables
-                //  MAPI-compose-with-attachment scenarios (gap #3/#4).
-                let (backend_id, _mailbox_id) = match &target {
-                    SetPropsTarget::Message {
-                        backend_id,
-                        mailbox_id,
-                    } => (backend_id.clone(), mailbox_id.clone()),
-                    _ => (String::new(), String::new()),
-                };
-                // Translate the requested properties. The attachment blob is not
-                // carried by the translation patch (which handles scalar/header
-                // props for Email/set); it must be located in the raw request
-                // values, whose binary payload is what Blob/upload consumes.
-                let store::PropertyPatch { patch, problems } =
-                    store::set_values_to_patch(&req.property_values);
-                let attach = req
-                    .property_values
-                    .iter()
-                    .find(|tv| tv.tag.property_id == store::PR_ATTACH_DATA_BIN);
-                if let (Some(attach_prop), Some(jc), Some(pw)) = (attach, jmap, password)
-                    && let crate::mapi::data::PropertyValue::Binary(data) = &attach_prop.value
-                {
-                    let account_id = jc
-                        .get_account_id(username, pw)
-                        .await
-                        .ok()
-                        .unwrap_or_default();
-                    if !account_id.is_empty() {
-                        let blob_id = jc
-                            .upload_blob(&account_id, data, Some("attachment.bin"), username, pw)
-                            .await;
-                        match blob_id {
-                            Ok(blob_id) => {
-                                // Per RFC 8621, Email/set update must be keyed by
-                                // email ID; reference the uploaded blob by id so the
-                                // composed attachment is persisted.
-                                let update = serde_json::json!({
-                                    backend_id.clone(): serde_json::json!({
-                                        "blobId": blob_id,
-                                    })
-                                });
-                                match jc
-                                    .update_email_checked(&account_id, &update, username, pw)
-                                    .await
-                                {
-                                    Ok(_) => {
-                                        RopPropertyWriteSuccess {
-                                            rop_id,
-                                            handle_index: input_handle_index,
-                                            return_value: RopErrorCode::Success,
-                                            problems: vec![],
-                                        }
-                                        .encode(out);
-                                        return Ok(());
-                                    }
-                                    Err(e) => {
-                                        tracing::warn!(
-                                            error = %e,
-                                            "JMAP Email/set update after Blob/upload failed"
-                                        );
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    error = %e,
-                                    "Blob/upload failed for attachment in RopSetProperties"
-                                );
-                            }
-                        }
-                    }
+            // A Calendar/Contacts message is the gateway's mirror of a
+            // CalDAV/CardDAV/JMAP object, NOT a JMAP Email: the scalar patch
+            // below is `Email/set`-only, so applying it would address a foreign
+            // id on the wrong endpoint (a contact edit could never succeed and
+            // would surface a bogus DiskError). Answer the documented
+            // "cannot be set this way" return instead ([MS-OXCROPS] §2.2.8.6.1
+            // `MAPI_E_NO_SUPPORT`); EAS/EWS own those writes.
+            if matches!(
+                &target,
+                SetPropsTarget::Message {
+                    kind: FolderKind::Calendar | FolderKind::Contacts,
+                    ..
                 }
-                let _ = patch;
-                // If we get here, either no attach prop found or upload failed;
-                //  surface NoSupport so the client gets a meaningful error.
+            ) {
+                RopPropertyWriteSuccess {
+                    rop_id,
+                    handle_index: input_handle_index,
+                    return_value: RopErrorCode::NoSupport,
+                    problems: vec![],
+                }
+                .encode(out);
+                return Ok(());
+            }
+            if matches!(target, SetPropsTarget::Attachment) {
+                // RFC 8621 §4.1 marks the Email's `attachments` list (and the
+                // body parts) immutable, so an attachment's content cannot be
+                // added to an EXISTING message over `Email/set`: a message
+                // update only carries `keywords`/`mailboxIds`. The compliant
+                // route is composition-time — RopCreateAttachment +
+                // RopSaveChangesAttachment stage the blob and the message is
+                // created with it — so this property write answers the
+                // documented per-property `MAPI_E_NO_SUPPORT` ([MS-OXCROPS]
+                // §2.2.8.6.1) instead of uploading a blob that no `Email/set`
+                // update could attach (the previous attempt sent a top-level
+                // `blobId` update, which is not a valid Email/set patch: a
+                // lenient backend would acknowledge it while attaching
+                // nothing).
+                let store::PropertyPatch { problems, .. } =
+                    store::set_values_to_patch(&req.property_values);
                 RopPropertyWriteSuccess {
                     rop_id,
                     handle_index: input_handle_index,
@@ -3099,6 +3365,7 @@ async fn execute_one_rop(
                 SetPropsTarget::Message {
                     backend_id,
                     mailbox_id,
+                    ..
                 } => (backend_id, mailbox_id),
                 _ => (String::new(), String::new()),
             };
@@ -3658,6 +3925,103 @@ async fn execute_one_rop(
                     _ => StreamOwner::Other,
                 })
                 .unwrap_or(StreamOwner::Other);
+            // Contacts: stream the contact photo bytes directly. The photo is
+            // resolved from the contact vCard (no JMAP blob), so the bytes are
+            // materialised here and carried on the read-only Stream handle.
+            if let StreamOwner::Attachment(email_id, _mailbox_id, kind, _blob_id, _size) = &owner
+                && *kind == FolderKind::Contacts
+                && req.property_tag.property_id == store::PR_ATTACH_DATA_BIN
+                && req.property_tag.property_type == crate::mapi::data::PropertyType::PTYP_BINARY
+            {
+                // The contact photo is a read-only, in-memory stream. Opening
+                // it ReadWrite or Create would promise a writable attachment
+                // that this backend cannot store, so reject the mode BEFORE
+                // fetching the photo.
+                if req.open_mode_flags != 0x00 {
+                    RopErrorResponse {
+                        rop_id,
+                        output_handle_index: req.output_handle_index,
+                        return_value: RopErrorCode::AccessDenied,
+                    }
+                    .encode(out);
+                    return Ok(());
+                }
+                let photo = match password {
+                    Some(pw) => {
+                        contact_photo_by_backend_id(cfg, jmap, carddav, username, pw, email_id)
+                            .await
+                    }
+                    None => Ok(None),
+                };
+                let photo = match photo {
+                    Ok(p) => p,
+                    // A backend outage is retryable; answering with a
+                    // zero-length success would make the client store an empty
+                    // photo.
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "mapi",
+                            error = %e,
+                            "contact photo lookup failed while opening the photo stream"
+                        );
+                        RopErrorResponse {
+                            rop_id,
+                            output_handle_index: req.output_handle_index,
+                            return_value: RopErrorCode::NetworkError,
+                        }
+                        .encode(out);
+                        return Ok(());
+                    }
+                };
+                let Some(photo) = photo else {
+                    // The attachment handle was opened from this photo, so a
+                    // vanished lookup means the contact changed underneath the
+                    // client; report it instead of streaming zero bytes.
+                    RopErrorResponse {
+                        rop_id,
+                        output_handle_index: req.output_handle_index,
+                        return_value: RopErrorCode::NotFound,
+                    }
+                    .encode(out);
+                    return Ok(());
+                };
+                let cap = cfg.max_attachment_bytes();
+                if cap > 0 && photo.bytes.len() > cap {
+                    RopErrorResponse {
+                        rop_id,
+                        output_handle_index: req.output_handle_index,
+                        return_value: RopErrorCode::NotEnoughMemory,
+                    }
+                    .encode(out);
+                    return Ok(());
+                }
+                let bytes = (*photo.bytes).clone();
+                let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                sessions.with_session_mut(session_id, |s| {
+                    s.set_handle(
+                        req.output_handle_index,
+                        Handle::Stream {
+                            source_handle_index: req.input_handle_index,
+                            kind: FolderKind::Contacts,
+                            backend_id: email_id.clone(),
+                            mailbox_id: String::new(),
+                            property_tag: req.property_tag,
+                            data: Some(bytes),
+                            known_len: Some(u64::from(len)),
+                            cursor: 0,
+                            is_dirty: false,
+                            read_only: true,
+                        },
+                    );
+                });
+                RopOpenStreamSuccess {
+                    output_handle_index: req.output_handle_index,
+                    return_value: RopErrorCode::Success,
+                    stream_size: len,
+                }
+                .encode(out);
+                return Ok(());
+            }
             // Fast path: an Attachment handle streaming PR_ATTACH_DATA_BIN (the
             // usual New Outlook "download this attachment" flow). The handle
             // already carries the JMAP blob id (Stalwart-assigned, captured at
@@ -5096,12 +5460,12 @@ async fn execute_one_rop(
                 NotificationScope::Folder(folder_id_raw.unwrap_or(0))
             };
             // Subscribe a per-session sink keyed by the client's
-            // OutputHandleIndex. When no shared SubscriptionManager is wired
-            // (unit-test fixtures), emulate an empty-feed registration: install
-            // the sink's metadata so `RopRelease` can find it, but with a
-            // best-effort receiver. The arm echoes `Success` either way so the
-            // client believes the registration took (it will simply never fire
-            // in a fixture, exactly as the Phase-0 behaviour did).
+            // OutputHandleIndex. Without a shared SubscriptionManager (unit
+            // fixtures only — production wires the EWS manager in
+            // `models::AppState::new`) there is no event source to attach, so
+            // the registration is acknowledged WITHOUT installing a sink:
+            // `NotificationWait` then answers immediately for that session
+            // instead of long-polling for events that can never arrive.
             if let Some(mgr) = subscription_manager {
                 let receiver = mgr.subscribe_raw();
                 sessions.notifications().register(
@@ -5280,9 +5644,28 @@ async fn execute_one_rop(
             let return_value: RopErrorCode = if !src_is_msg || !dest_is_msg {
                 RopErrorCode::NoSupport
             } else {
-                let (cells, _) =
-                    materialize_handle_properties(ctx, req.source_handle_index, &req.property_tags)
-                        .await;
+                // Only the contacts-photo path of the materialiser is fallible,
+                // and this ROP requires two MESSAGE handles, so an error cannot
+                // occur here today; surface it retryably rather than copying a
+                // partial property set if that ever changes.
+                let cells = match materialize_handle_properties(
+                    ctx,
+                    req.source_handle_index,
+                    &req.property_tags,
+                )
+                .await
+                {
+                    Ok((cells, _)) => cells,
+                    Err(code) => {
+                        RopErrorResponse {
+                            rop_id,
+                            output_handle_index: req.source_handle_index,
+                            return_value: code,
+                        }
+                        .encode(out);
+                        return Ok(());
+                    }
+                };
                 let typed: Vec<crate::mapi::data::TaggedPropertyValue> = req
                     .property_tags
                     .iter()
@@ -7623,7 +8006,41 @@ async fn resolve_open_message_backend(
                 })
                 .flatten();
             if let Some(jid) = cached_jid {
-                return (jid, parent_backend_id, FolderKind::Mail);
+                // The retained source is a CACHE from the last QueryRows. The
+                // message may have been deleted or moved since, so re-check
+                // that it is still a member of this mailbox before binding a
+                // handle to it (a stale id would open a dead object). The
+                // pre-retention code always re-scanned the folder, so this is
+                // strictly cheaper. A backend failure leaves the old
+                // not-found fallback (an empty id) rather than opening blind.
+                let Some(jc) = jc else {
+                    return (String::new(), parent_backend_id, FolderKind::Mail);
+                };
+                let Some(pw) = password else {
+                    return (String::new(), parent_backend_id, FolderKind::Mail);
+                };
+                let account_id = match jc.get_account_id(username, pw).await {
+                    Ok(a) if !a.is_empty() => a,
+                    _ => return (String::new(), parent_backend_id, FolderKind::Mail),
+                };
+                return match jc
+                    .email_mailbox_membership(&account_id, &jid, &parent_backend_id, username, pw)
+                    .await
+                {
+                    Ok(crate::jmap::EmailMailboxMembership::Member) => {
+                        (jid, parent_backend_id, FolderKind::Mail)
+                    }
+                    Ok(_) => (String::new(), parent_backend_id, FolderKind::Mail),
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "mapi",
+                            email_id = %jid,
+                            error = %e,
+                            "revalidating a cached open-message id failed; reporting not found"
+                        );
+                        (String::new(), parent_backend_id, FolderKind::Mail)
+                    }
+                };
             }
             // Fall back: page the folder and match the hashed id. This is
             // only reached when the row source was already consumed by a prior
@@ -7666,11 +8083,16 @@ async fn resolve_open_message_backend(
 /// cell materialisation. Returns the ordered `PropertyValue` cells (one per
 /// `tags` entry, a typed NULL for anything the backend cannot model) and the
 /// row id used by `encode_cell_for_row`.
+///
+/// A BACKEND FAILURE on the contacts-photo path is `Err(RopErrorCode)`: the
+/// caller must answer a retryable ROP error, because typed NULLs would read as
+/// "this contact has no photo/size" and the client caches that answer. The
+/// absent-photo case is `Ok` with typed NULLs.
 async fn materialize_handle_properties(
     ctx: &RopContext<'_>,
     input_handle_index: u8,
     tags: &[crate::mapi::data::PropertyTag],
-) -> (Vec<crate::mapi::data::PropertyValue>, u64) {
+) -> Result<(Vec<crate::mapi::data::PropertyValue>, u64), RopErrorCode> {
     use crate::mapi::session::Handle;
     let RopContext {
         session_id,
@@ -7780,6 +8202,26 @@ async fn materialize_handle_properties(
                 Err(_) => store::typed_null_cells(tags),
             }
         }
+        (HandleShape::Attachment, _jmap, Some(pw))
+            if kind == FolderKind::Contacts && !backend_id.is_empty() =>
+        {
+            match contact_photo_by_backend_id(cfg, jmap, carddav, username, pw, &backend_id).await {
+                Ok(Some(cp)) => store::contact_photo_to_cells(&cp, attach_num, tags),
+                Ok(None) => store::typed_null_cells(tags),
+                // A backend outage must not be reported as "no photo": typed
+                // NULLs would tell the client this contact has no photo/size.
+                // Propagate a retryable ROP error instead (the attachment-table
+                // and OpenStream paths already do).
+                Err(e) => {
+                    tracing::warn!(
+                        target: "mapi",
+                        error = %e,
+                        "contact photo lookup failed while materialising attachment cells"
+                    );
+                    return Err(RopErrorCode::NetworkError);
+                }
+            }
+        }
         (HandleShape::Attachment, Some(jc), Some(pw))
             if kind == FolderKind::Mail && !backend_id.is_empty() =>
         {
@@ -7856,12 +8298,13 @@ async fn materialize_handle_properties(
             .find_map(|r| {
                 if r.row_id == target
                     && let Some(src) = r.source
-                    && let Some(v) = src.downcast_ref::<String>()
+                    && let Some(v) = src.downcast_ref::<crate::mapi::converters::ContactSource>()
                 {
                     Some(crate::mapi::converters::contact_to_cells(
                         v,
                         tags,
                         store::CONTACTS_BACKEND_ID,
+                        target,
                     ))
                 } else {
                     None
@@ -7895,7 +8338,7 @@ async fn materialize_handle_properties(
         }
         _ => store::typed_null_cells(tags),
     };
-    (cells, row_id)
+    Ok((cells, row_id))
 }
 
 /// Page a JMAP mailbox's email ids to locate the backend id whose
@@ -8196,38 +8639,99 @@ async fn fetch_contact_rows(
     password: &secrecy::SecretString,
     mailbox_id: &str,
 ) -> Vec<crate::mapi::session::TableRow> {
+    match try_fetch_contact_rows(cfg, jmap, carddav, username, password, mailbox_id).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!("mapi contacts contents: address book read failed: {}", e);
+            Vec::new()
+        }
+    }
+}
+
+/// Fallible [`fetch_contact_rows`]: `Err` means the address book could not be
+/// read at all (both backends failed), which callers that must distinguish a
+/// backend outage from an empty address book have to know.
+async fn try_fetch_contact_rows(
+    cfg: &Config,
+    jmap: Option<&crate::jmap::JmapClient>,
+    carddav: Option<&crate::carddav::CarddavClient>,
+    username: &str,
+    password: &secrecy::SecretString,
+    mailbox_id: &str,
+) -> anyhow::Result<Vec<crate::mapi::session::TableRow>> {
     let _ = mailbox_id; // contacts uses the per-user addressbook home, not the
     // synthetic Contacts folder id.
 
     // JMAP-first: prefer ContactCard/get when the capability is advertised.
+    let mut jmap_error: Option<anyhow::Error> = None;
     if cfg.prefer_jmap_contacts
         && let Some(jmap) = jmap
-        && jmap.supports_contacts(username, password).await
     {
-        match crate::contacts::list_contacts_jmap(jmap, username, password.expose_secret()).await {
-            Ok(contacts) => {
-                return contacts
-                    .into_iter()
-                    .map(|c| {
-                        let source: std::sync::Arc<dyn std::any::Any + Send + Sync> =
-                            std::sync::Arc::new(c.vcard);
-                        crate::mapi::session::TableRow {
-                            row_id: store::message_id_from_jmap(&c.href),
-                            cells: Vec::new(),
-                            source: Some(source),
-                        }
-                    })
-                    .collect();
+        // The capability probe is FALLIBLE: a failed session lookup must not be
+        // read as "this server has no contacts" — that would skip the JMAP
+        // branch with `jmap_error` unset and, with no CardDAV configured,
+        // answer a successful EMPTY contact list during an outage.
+        match jmap.contacts_capability(username, password).await {
+            Ok(true) => {
+                match crate::contacts::list_contacts_jmap(jmap, username, password.expose_secret())
+                    .await
+                {
+                    Ok(contacts) => {
+                        return Ok(contacts
+                            .into_iter()
+                            .map(|c| contact_table_row(&c.href, &c.vcard))
+                            .collect());
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "mapi contacts contents: JMAP list_contacts failed, falling back to CardDAV: {}",
+                            e
+                        );
+                        jmap_error = Some(e);
+                    }
+                }
             }
+            Ok(false) => {}
             Err(e) => {
                 tracing::warn!(
-                    "mapi contacts contents: JMAP list_contacts failed, falling back to CardDAV: {}",
+                    "mapi contacts contents: JMAP contacts capability probe failed: {}",
                     e
                 );
+                jmap_error = Some(e.context("JMAP contacts capability probe failed"));
             }
         }
     }
 
+    carddav_contact_rows(cfg, carddav, username, password, jmap_error).await
+}
+
+/// Build one Contacts table row from a backend contact.
+///
+/// The retained source drops the inline photo payload (see
+/// [`crate::mapi::converters::ContactSource`]), so a folder view of a large
+/// address book holds the contact data but not every avatar's base64.
+fn contact_table_row(href: &str, vcard: &str) -> crate::mapi::session::TableRow {
+    let source: std::sync::Arc<dyn std::any::Any + Send + Sync> =
+        std::sync::Arc::new(crate::mapi::converters::ContactSource::new(vcard, href));
+    crate::mapi::session::TableRow {
+        row_id: store::message_id_from_jmap(href),
+        cells: Vec::new(),
+        source: Some(source),
+    }
+}
+
+/// The CardDAV half of the contact listing.
+///
+/// Also used directly by the photo lookup: a row the Contacts table published
+/// from CardDAV must not be answered by a (now healthy) JMAP listing that
+/// cannot contain it, so the full fallback retries CardDAV on its own.
+async fn carddav_contact_rows(
+    cfg: &Config,
+    carddav: Option<&crate::carddav::CarddavClient>,
+    username: &str,
+    password: &secrecy::SecretString,
+    jmap_error: Option<anyhow::Error>,
+) -> anyhow::Result<Vec<crate::mapi::session::TableRow>> {
     // The shared client is built once at startup. The `None` arms keep the old
     // per-call contract for a caller that has no shared client (a hand-built
     // `RopContext` in a fixture): an explicitly configured `carddav_base` wins,
@@ -8242,7 +8746,7 @@ async fn fetch_contact_rows(
             }
             Err(e) => {
                 tracing::warn!("mapi contacts contents: carddav client build failed: {}", e);
-                return Vec::new();
+                return Err(e.context("carddav client build failed for the contacts address book"));
             }
         },
         None if !cfg.caldav_base.is_empty() => {
@@ -8253,7 +8757,12 @@ async fn fetch_contact_rows(
     };
     let Some(carddav) = carddav else {
         tracing::debug!("mapi contacts contents: no carddav_base configured");
-        return Vec::new();
+        return match jmap_error {
+            Some(e) => {
+                Err(e.context("no contact backend answered (JMAP failed, CardDAV unconfigured)"))
+            }
+            None => Ok(Vec::new()),
+        };
     };
     let (contacts, _token) = match carddav
         .list_contacts(username, password.expose_secret(), None)
@@ -8265,21 +8774,411 @@ async fn fetch_contact_rows(
                 "mapi contacts contents: carddav list_contacts failed: {}",
                 e
             );
-            return Vec::new();
+            return Err(match jmap_error {
+                Some(je) => e.context(format!(
+                    "CardDAV list_contacts failed; JMAP also failed: {je}"
+                )),
+                None => e.context("CardDAV list_contacts failed"),
+            });
         }
     };
-    contacts
+    Ok(contacts
         .into_iter()
-        .map(|c| {
-            let source: std::sync::Arc<dyn std::any::Any + Send + Sync> =
-                std::sync::Arc::new(c.vcard);
-            crate::mapi::session::TableRow {
-                row_id: store::message_id_from_jmap(&c.href),
-                cells: Vec::new(),
-                source: Some(source),
+        .map(|c| contact_table_row(&c.href, &c.vcard))
+        .collect())
+}
+
+/// Resolve the contact vCard behind a MAPI Contacts message handle. Such a
+/// handle's `backend_id` is the hex form of the row id (see
+/// `resolve_open_message_backend`), so the row is recovered by re-listing the
+/// address book and matching `row_id`.
+async fn contact_source_by_backend_id(
+    cfg: &Config,
+    jmap: Option<&crate::jmap::JmapClient>,
+    carddav: Option<&crate::carddav::CarddavClient>,
+    username: &str,
+    password: &secrecy::SecretString,
+    backend_id: &str,
+) -> anyhow::Result<Option<crate::mapi::converters::ContactSource>> {
+    let target = u64::from_str_radix(backend_id, 16)
+        .unwrap_or_else(|_| store::folder_id_from_backend(backend_id));
+    let find = |rows: Vec<crate::mapi::session::TableRow>| {
+        rows.into_iter().find_map(|r| {
+            if r.row_id == target {
+                r.source.and_then(|s| {
+                    s.downcast_ref::<crate::mapi::converters::ContactSource>()
+                        .cloned()
+                })
+            } else {
+                None
             }
         })
-        .collect()
+    };
+    let rows = try_fetch_contact_rows(
+        cfg,
+        jmap,
+        carddav,
+        username,
+        password,
+        store::CONTACTS_BACKEND_ID,
+    )
+    .await?;
+    if let Some(src) = find(rows) {
+        return Ok(Some(src));
+    }
+    // The shared listing is JMAP-first, so a row the table published from
+    // CardDAV is invisible to it whenever JMAP answers (a healthy JMAP address
+    // book need not contain that card). Retry the CardDAV listing on its own.
+    Ok(find(
+        carddav_contact_rows(cfg, carddav, username, password, None).await?,
+    ))
+}
+
+/// Read ONE contact by the backend identity the Contacts table published for
+/// it — never a full address-book listing.
+///
+/// A JMAP card is re-read through `ContactCard/get` with its photo inlined
+/// (`contacts::get_contact_vcard_jmap_opt`, the same rendering the listing
+/// does), so the photo classification downstream sees identical input either
+/// way.
+async fn contact_vcard_from_href(
+    jmap: Option<&crate::jmap::JmapClient>,
+    carddav: Option<&crate::carddav::CarddavClient>,
+    username: &str,
+    password: &secrecy::SecretString,
+    href: &str,
+) -> anyhow::Result<Option<String>> {
+    if href.starts_with("jmap://contacts/") {
+        let Some(jmap) = jmap else {
+            return Ok(None);
+        };
+        return crate::contacts::get_contact_vcard_jmap_opt(
+            jmap,
+            username,
+            password.expose_secret(),
+            href,
+            true,
+            crate::config::DEFAULT_MAX_ATTACHMENT_BYTES,
+        )
+        .await;
+    }
+    let Some(carddav) = carddav else {
+        return Ok(None);
+    };
+    Ok(carddav
+        .get_contact_optional(username, password.expose_secret(), href)
+        .await?
+        .map(|(vcard, _etag)| vcard))
+}
+
+/// Outcome of the targeted single-contact photo lookup.
+enum TargetedPhoto {
+    /// The contact was found and its photo decoded.
+    Found(Vec<u8>, String),
+    /// The contact is absent, has no photo, or its photo is intentionally not
+    /// served (oversized / remote reference).
+    NotFound,
+    /// Neither backend could answer a targeted lookup; the caller falls back
+    /// to the full address-book listing.
+    Unavailable,
+}
+
+/// Resolve ONE contact photo by its MAPI row id, WITHOUT re-listing every
+/// contact's payload.
+///
+/// `contact_vcard_by_backend_id` re-reads the whole address book for each
+/// photo read, and the JMAP listing downloads EVERY contact's photo blob: a
+/// folder view that materialises N avatars therefore costs O(N²) transfers.
+/// The row id is a one-way hash of the backend href, so the cheapest exact
+/// lookup is to list the identity of every card (JMAP: cards without their
+/// photo blobs; CardDAV: hrefs without `<address-data>`) and fetch just the
+/// match.
+async fn targeted_contact_photo(
+    cfg: &Config,
+    jmap: Option<&crate::jmap::JmapClient>,
+    carddav: Option<&crate::carddav::CarddavClient>,
+    username: &str,
+    password: &secrecy::SecretString,
+    row_id: u64,
+) -> anyhow::Result<TargetedPhoto> {
+    // The contact-photo ceiling is the SAME fixed constant the `has_photo`
+    // indicator (`converters::parse_vcard_line`) classifies against, so a photo
+    // the Contacts table advertises as a `HasAttachments` is exactly one this
+    // lookup can serve — for any `max_attachment_bytes` configuration. Contact
+    // photos are small, so they use this fixed ceiling independent of the mail
+    // `max_attachment_bytes` cap; keeping the two paths on one constant is what
+    // guarantees the indicator never disagrees with what is served.
+    let cap = crate::config::DEFAULT_MAX_ATTACHMENT_BYTES;
+    let mut jmap_error: Option<anyhow::Error> = None;
+    // A JMAP identity MISS is not authoritative for a row id the Contacts table
+    // published from CardDAV (the table can have been materialised while JMAP
+    // was down): fall through to the CardDAV lookup before answering NotFound.
+    let mut jmap_identity_miss = false;
+    // A CardDAV href listing that could not answer (no REPORT support, or a
+    // member/collection error) is NOT an authoritative "no photo": the caller
+    // must fall back to the full listing instead.
+    let mut carddav_unusable = false;
+    if cfg.prefer_jmap_contacts
+        && let Some(jmap) = jmap
+    {
+        match jmap.contacts_capability(username, password).await {
+            Ok(true) => match jmap.list_contact_cards(username, password).await {
+                Ok((cards, _state)) => {
+                    let mut identity_found = false;
+                    for card in cards {
+                        // The card id IS the hash input of the row id the
+                        // Contacts table publishes (`jmap://contacts/{id}`).
+                        if store::message_id_from_jmap(&format!("jmap://contacts/{}", card.id))
+                            != row_id
+                        {
+                            continue;
+                        }
+                        identity_found = true;
+                        let Some(blob) = crate::contacts::photo_blob_id(&card.card) else {
+                            return Ok(TargetedPhoto::NotFound);
+                        };
+                        let account_id = jmap.get_contacts_account_id(username, password).await?;
+                        match jmap
+                            .download_blob_capped(&account_id, &blob, username, password, cap)
+                            .await
+                        {
+                            Ok((bytes, _declared)) => {
+                                if bytes.is_empty() {
+                                    return Ok(TargetedPhoto::NotFound);
+                                }
+                                // Only advertise a servable photo for a
+                                // complete image: a non-image blob must be a
+                                // lookup failure, not a fake JPEG the client
+                                // then cannot decode.
+                                let Some(mime) = crate::contacts::validated_image_mime(&bytes)
+                                else {
+                                    return Err(anyhow::anyhow!(
+                                        "contact photo blob for card {} is not a valid image",
+                                        card.id
+                                    ));
+                                };
+                                return Ok(TargetedPhoto::Found(bytes, mime.to_string()));
+                            }
+                            // An oversized blob is intentionally not served.
+                            Err(e) if crate::jmap::is_blob_too_large(&e) => {
+                                tracing::debug!(
+                                    target: "mapi",
+                                    card_id = %card.id,
+                                    error = %e,
+                                    "contact photo exceeds the attachment ceiling; treated as absent"
+                                );
+                                return Ok(TargetedPhoto::NotFound);
+                            }
+                            // A real blob failure must NOT be reported as
+                            // "no photo" (the client caches that): remember it
+                            // and let the CardDAV fallback answer, otherwise
+                            // surface a retryable error.
+                            Err(e) => {
+                                tracing::warn!(
+                                    "mapi contacts photo: JMAP blob download failed: {}",
+                                    e
+                                );
+                                jmap_error = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if !identity_found {
+                        jmap_identity_miss = true;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "mapi contacts photo: JMAP card listing failed, falling back to CardDAV: {}",
+                        e
+                    );
+                    jmap_error = Some(e);
+                }
+            },
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(
+                    "mapi contacts photo: JMAP contacts capability probe failed: {}",
+                    e
+                );
+                jmap_error = Some(e.context("JMAP contacts capability probe failed"));
+            }
+        }
+    }
+
+    if let Some(carddav) = carddav {
+        match carddav
+            .list_contact_hrefs(username, password.expose_secret())
+            .await
+        {
+            Ok(Some(hrefs)) => {
+                let Some(href) = hrefs
+                    .iter()
+                    .find(|h| store::message_id_from_jmap(h) == row_id)
+                else {
+                    // A JMAP card may exist under this row id even though the
+                    // CardDAV book does not list it. When the JMAP lookup
+                    // FAILED, "not in CardDAV" is not authoritative: fall
+                    // through to the retryable JMAP error instead of answering
+                    // a cacheable "no photo".
+                    if jmap_error.is_some() {
+                        return Err(jmap_error
+                            .take()
+                            .expect("checked is_some")
+                            .context("CardDAV address book does not contain the hashed href"));
+                    }
+                    return Ok(TargetedPhoto::NotFound);
+                };
+                let (vcard, _etag) = match carddav
+                    .get_contact(username, password.expose_secret(), href)
+                    .await
+                {
+                    Ok(v) => v,
+                    // Preserve the original JMAP failure when CardDAV cannot
+                    // fetch the vCard either; the client sees one retryable
+                    // backend error instead of losing the JMAP context.
+                    Err(e) => {
+                        return Err(match jmap_error {
+                            Some(prior) => prior.context(format!(
+                                "CardDAV contact fetch failed ({e}) after the JMAP lookup failed"
+                            )),
+                            None => e,
+                        });
+                    }
+                };
+                let Ok(parsed) = crate::vcard::parse_vcard_from_data(&vcard) else {
+                    return Ok(TargetedPhoto::NotFound);
+                };
+                let Some(photo) = parsed.photo() else {
+                    return Ok(TargetedPhoto::NotFound);
+                };
+                return match crate::contacts::classify_carddav_photo(photo, cap) {
+                    crate::contacts::CarddavPhoto::Found(bytes, mime) => {
+                        Ok(TargetedPhoto::Found(bytes, mime))
+                    }
+                    crate::contacts::CarddavPhoto::Skip(_) => Ok(TargetedPhoto::NotFound),
+                    crate::contacts::CarddavPhoto::Malformed => Err(anyhow::anyhow!(
+                        "CardDAV contact photo for {href} is not decodable"
+                    )),
+                };
+            }
+            // A server without REPORT support (or a listing it could not
+            // answer): the caller falls back to the full listing rather than
+            // reading this as "no photo".
+            Ok(None) => carddav_unusable = true,
+            Err(e) => {
+                tracing::warn!("mapi contacts photo: CardDAV href listing failed: {}", e);
+                return match jmap_error {
+                    Some(prior) => Err(prior.context(format!("CardDAV href listing failed: {e}"))),
+                    None => Err(e.context("CardDAV href listing failed")),
+                };
+            }
+        }
+    }
+
+    match jmap_error {
+        // A JMAP outage must not veto the CardDAV fallback: when the targeted
+        // CardDAV probe could not run either (`carddav_unusable`), report
+        // `Unavailable` so the caller's FULL CardDAV listing still gets a
+        // chance — a contact that exists only in CardDAV would otherwise fail
+        // for as long as JMAP is down.
+        Some(_) if carddav_unusable => Ok(TargetedPhoto::Unavailable),
+        Some(e) => Err(e.context("no contact backend answered the photo lookup")),
+        // JMAP answered authoritatively (it knows every card) and this row id
+        // is not one of them, so no listing can find a photo either — unless
+        // the CardDAV listing was unusable, in which case the full listing may
+        // still resolve a contact published while JMAP was down.
+        None if jmap_identity_miss && !carddav_unusable => Ok(TargetedPhoto::NotFound),
+        None => Ok(TargetedPhoto::Unavailable),
+    }
+}
+
+/// Build the MAPI photo attachment from decoded bytes.
+fn contact_photo_attachment(
+    bytes: Vec<u8>,
+    mime: String,
+) -> crate::mapi::session::ContactPhotoAttachment {
+    let ext = if mime.contains("png") {
+        "png"
+    } else if mime.contains("gif") {
+        "gif"
+    } else {
+        "jpg"
+    };
+    crate::mapi::session::ContactPhotoAttachment {
+        bytes: std::sync::Arc::new(bytes),
+        mime,
+        name: format!("ContactPicture.{ext}"),
+    }
+}
+
+/// The contact photo (if any) behind a MAPI Contacts message handle, decoded
+/// into the attachment payload Outlook reads (AUDIT.MD §28).
+async fn contact_photo_by_backend_id(
+    cfg: &Config,
+    jmap: Option<&crate::jmap::JmapClient>,
+    carddav: Option<&crate::carddav::CarddavClient>,
+    username: &str,
+    password: &secrecy::SecretString,
+    backend_id: &str,
+) -> anyhow::Result<Option<crate::mapi::session::ContactPhotoAttachment>> {
+    // Targeted first: one cheap identity listing + one blob/GET instead of a
+    // full address-book transfer per photo read.
+    if let Ok(row_id) = u64::from_str_radix(backend_id, 16) {
+        match targeted_contact_photo(cfg, jmap, carddav, username, password, row_id).await {
+            Ok(TargetedPhoto::Found(bytes, mime)) => {
+                return Ok(Some(contact_photo_attachment(bytes, mime)));
+            }
+            Ok(TargetedPhoto::NotFound) => return Ok(None),
+            Ok(TargetedPhoto::Unavailable) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    // The retained row does not carry the photo payload, so resolve the row to
+    // learn WHICH object it came from and read that one object.
+    let Some(src) =
+        contact_source_by_backend_id(cfg, jmap, carddav, username, password, backend_id).await?
+    else {
+        return Ok(None);
+    };
+    if !src.has_photo {
+        return Ok(None);
+    }
+    let Some(vcard) = contact_vcard_from_href(jmap, carddav, username, password, &src.href).await?
+    else {
+        return Ok(None);
+    };
+    let Ok(parsed) = crate::vcard::parse_vcard_from_data(&vcard) else {
+        return Ok(None);
+    };
+    let Some(photo_b64) = parsed.photo() else {
+        return Ok(None);
+    };
+    // Reject an oversized photo BEFORE decoding the base64: a hostile or
+    // misconfigured contact must not make the gateway materialise an unbounded
+    // buffer per request. This is the SAME fixed contact-photo ceiling the
+    // `has_photo` indicator and `targeted_contact_photo` use, so the served set
+    // and the advertised set always match. The estimate is taken from the
+    // base64 PAYLOAD only — a `data:` URI prefix and the `=` padding both
+    // inflate the raw string and would reject a photo whose decoded size is
+    // within the cap.
+    let cap = crate::config::DEFAULT_MAX_ATTACHMENT_BYTES;
+    // Classify EXACTLY as the targeted path does: an oversized / remote photo
+    // is an intentional skip (Ok(None)), while inline data that claims to be a
+    // photo but does not decode is a backend DATA error surfaced as a retryable
+    // error (NetworkError at the caller) — never a cacheable "no photo".
+    match crate::contacts::classify_carddav_photo(photo_b64, cap) {
+        crate::contacts::CarddavPhoto::Found(bytes, mime) => {
+            Ok(Some(contact_photo_attachment(bytes, mime)))
+        }
+        crate::contacts::CarddavPhoto::Skip(reason) => {
+            tracing::warn!(target: "mapi", backend_id = %backend_id, cap, "{reason}");
+            Ok(None)
+        }
+        crate::contacts::CarddavPhoto::Malformed => Err(anyhow::anyhow!(
+            "contact photo for {backend_id} is not decodable"
+        )),
+    }
 }
 
 /// Build one of the gateway-owned virtual folder rows (Calendar / Contacts)
@@ -8436,6 +9335,63 @@ fn permission_row_cells(
         .collect()
 }
 
+/// Whether the row must use the `FlaggedPropertyRow` variant
+/// ([MS-OXCDATA] §2.8.1.2): it carries a property ERROR, or the request named
+/// a `PtypUnspecified` column, whose value must be prefixed with its type
+/// (§2.8.1.1's `TypedPropertyValue`) — a standard row has nowhere to put that
+/// prefix, so the client would misparse the value.
+fn row_needs_flagged(
+    cells: &[crate::mapi::data::PropertyValue],
+    tags: &[crate::mapi::data::PropertyTag],
+) -> bool {
+    row_has_property_errors(cells)
+        || tags
+            .iter()
+            .any(|t| t.property_type == crate::mapi::data::PropertyType::PTYP_UNSPECIFIED)
+}
+
+/// Whether any cell is a property ERROR, which forces the row to the
+/// `FlaggedPropertyRow` variant ([MS-OXCDATA] §2.8.1.2).
+fn row_has_property_errors(cells: &[crate::mapi::data::PropertyValue]) -> bool {
+    cells
+        .iter()
+        .any(|c| matches!(c, crate::mapi::data::PropertyValue::ErrorCode(_)))
+}
+
+/// Encode one column of a `FlaggedPropertyRow` ([MS-OXCDATA] §2.11.5/§2.11.6).
+///
+/// A property error travels as flag `0x0A` + the 32-bit error code; a value as
+/// flag `0x00` + the value; an absent value as flag `0x01` (no value). When
+/// the request used `PtypUnspecified` the type is prefixed (the
+/// `FlaggedPropertyValueWithType` form) so the client can decode the value.
+fn encode_flagged_cell(
+    out: &mut Vec<u8>,
+    tag: &crate::mapi::data::PropertyTag,
+    cell: &crate::mapi::data::PropertyValue,
+    row: &crate::mapi::session::TableRow,
+) {
+    use crate::mapi::data::{PropertyType, PropertyValue};
+    let unspecified = tag.property_type == PropertyType::PTYP_UNSPECIFIED;
+    if unspecified {
+        out.extend_from_slice(&cell.property_type().to_u16().to_le_bytes());
+    }
+    match cell {
+        PropertyValue::ErrorCode(code) => {
+            out.push(0x0A);
+            out.extend_from_slice(&code.to_le_bytes());
+        }
+        PropertyValue::Null if unspecified => out.push(0x01),
+        PropertyValue::Null => {
+            out.push(0x00);
+            encode_typed_null(out, tag, row);
+        }
+        other => {
+            out.push(0x00);
+            other.encode(out);
+        }
+    }
+}
+
 /// Encode a row cell: emit the materialised `PropertyValue` when present and
 /// type-compatible with the requested column, otherwise a typed NULL of the
 /// column's declared type so the row decoder skips exactly the right byte
@@ -8445,7 +9401,7 @@ fn permission_row_cells(
 fn encode_cell_for_row(
     out: &mut Vec<u8>,
     tag: &crate::mapi::data::PropertyTag,
-    cell: crate::mapi::data::PropertyValue,
+    cell: &crate::mapi::data::PropertyValue,
     row: &crate::mapi::session::TableRow,
 ) {
     use crate::mapi::data::PropertyValue;
@@ -8484,11 +9440,15 @@ fn encode_typed_null(
 /// Emit a single tagged `PropertyValue` for the `RopGetPropertiesAll`
 /// response body. Mirrors `encode_typed_null`/`encode_cell_for_row` (the same
 /// `Null` → typed-null materialisation and `PR_FOLDER_ID`/`PR_MID`/
-/// `PR_PARENT_FOLDER_ID` row-id override) but writes the `PropertyTag` prefix
-/// and the ROP-buffer value form (count-prefixed strings), matching the
-/// `TaggedPropertyValue` layout of MS-OXCDATA §2.11.4 used inside a
-/// `PropertyValueArray`.
-fn encode_tagged_property_value_rop_buffer(
+/// `PR_PARENT_FOLDER_ID` row-id override) but writes the `PropertyTag` prefix,
+/// matching the `TaggedPropertyValue` layout of MS-OXCDATA §2.11.4.
+///
+/// The value uses the §2.11.2.1 `PropertyValue` form — a `PtypString` is the
+/// UTF-16LE units plus the terminating NUL with NO character count — the SAME
+/// form `RopGetPropertiesSpecific` emits through `encode_cell_for_row`. A
+/// count-prefixed string (the `RopSetProperties` request form) would be read
+/// as an extra leading character and desynchronise every following tag.
+fn encode_tagged_property_value_row(
     out: &mut Vec<u8>,
     tag: &crate::mapi::data::PropertyTag,
     cell: crate::mapi::data::PropertyValue,
@@ -8511,8 +9471,20 @@ fn encode_tagged_property_value_rop_buffer(
         }
         v
     };
+    if let PropertyValue::ErrorCode(code) = v {
+        // [MS-OXCPRPT] §2.2.3.2: a value the server cannot return MUST be
+        // typed PtypErrorCode (0x000A), not the requested type — otherwise the
+        // 4-byte code reads as a binary length.
+        crate::mapi::data::PropertyTag::new(
+            crate::mapi::data::PropertyType::PTYP_ERROR_CODE,
+            tag.property_id,
+        )
+        .encode(out);
+        code.to_le_bytes().iter().for_each(|b| out.push(*b));
+        return;
+    }
     tag.encode(out);
-    v.encode_rop_buffer(out);
+    v.encode(out);
 }
 
 /// Build the `CellForMatcher` view over a single table row for restriction
@@ -8537,29 +9509,58 @@ fn matcher_cells(
             } else if let Some(a) = src.downcast_ref::<crate::jmap::JmapAttachment>() {
                 let num = u32::try_from(row.row_id).unwrap_or(0);
                 store::attachment_to_cells(a, num, column_set)
+            } else if let Some(cp) =
+                src.downcast_ref::<crate::mapi::session::ContactPhotoAttachment>()
+            {
+                let num = u32::try_from(row.row_id).unwrap_or(0);
+                store::contact_photo_to_cells(cp, num, column_set)
             } else if let Some(c) = src.downcast_ref::<crate::calendar::CalendarItem>() {
                 crate::mapi::converters::calendar_to_cells(c, column_set, mailbox_id)
             } else if let Some(rr) = src.downcast_ref::<RuleRowSource>() {
                 crate::mapi::rules::rule_to_cells(&rr.rule, column_set)
             } else if let Some(pm) = src.downcast_ref::<PermissionRowSource>() {
                 permission_row_cells(pm, column_set)
-            } else if let Some(v) = src.downcast_ref::<String>() {
-                crate::mapi::converters::contact_to_cells(v, column_set, mailbox_id)
+            } else if let Some(v) = src.downcast_ref::<crate::mapi::converters::ContactSource>() {
+                crate::mapi::converters::contact_to_cells(v, column_set, mailbox_id, row.row_id)
             } else {
                 Vec::new()
             }
         };
-    let cells = if !row.cells.is_empty() {
+    // `column_set` here is the UNION of the table's fixed set and every tag the
+    // restriction references, so the cached `cells` are only usable when the
+    // union added NOTHING: the cache is built from the table's set (and cleared
+    // by `RopSetColumns`), and the union starts as that set, so an equal length
+    // means every restriction tag is already in it. Otherwise the cache would
+    // mislabel cells (first N tags paired with cells of other tags) and drop
+    // the restriction's own column — a photo-only filter would exclude the
+    // photo — so the row re-materialises from its retained source.
+    let cells = if !row.cells.is_empty() && row.cells.len() == column_set.len() {
         row.cells.clone()
     } else if let Some(src) = row.source.as_ref() {
         materialise(src)
     } else {
-        Vec::new()
+        row.cells.clone()
     };
+    // An attachment row's data is REAL but never materialised: the converters
+    // emit a typed NULL for `PR_ATTACH_DATA_BIN` and `RopOpenStream` serves the
+    // bytes, so `Exist(PR_ATTACH_DATA_BIN)` must still match. The row's source
+    // is the authority (it stays attached when the cached cells are reused).
+    let streamed_data = row.source.as_ref().is_some_and(|src| {
+        src.downcast_ref::<crate::jmap::JmapAttachment>().is_some()
+            || src
+                .downcast_ref::<crate::mapi::session::ContactPhotoAttachment>()
+                .is_some()
+    });
     column_set
         .iter()
         .zip(cells)
-        .map(|(tag, value)| CellForMatcher { tag: *tag, value })
+        .map(|(tag, value)| {
+            if streamed_data && tag.property_id == store::PR_ATTACH_DATA_BIN {
+                CellForMatcher::streamed(*tag, value)
+            } else {
+                CellForMatcher::new(*tag, value)
+            }
+        })
         .collect()
 }
 
@@ -8621,13 +9622,17 @@ fn sort_rows(
         .iter()
         .map(|r| matcher_cells(r, column_set, kind, mailbox_id))
         .collect();
-    let mut idx: Vec<usize> = (0..rows.len()).collect();
-    idx.sort_by(|&a, &b| {
+    // Sort `(original index, row)` pairs and MOVE the rows back: sorting bare
+    // indices and then cloning each row in the new order deep-copied every
+    // row's cells (strings included) on every `RopQueryRows`.
+    let mut keyed: Vec<(usize, crate::mapi::session::TableRow)> =
+        rows.drain(..).enumerate().collect();
+    keyed.sort_by(|(a, _), (b, _)| {
         for so in sort_orders {
-            let ca = per_row[a]
+            let ca = per_row[*a]
                 .iter()
                 .find(|c| c.tag.property_id == so.tag.property_id);
-            let cb = per_row[b]
+            let cb = per_row[*b]
                 .iter()
                 .find(|c| c.tag.property_id == so.tag.property_id);
             let ord = match (ca, cb) {
@@ -8647,9 +9652,7 @@ fn sort_rows(
         }
         std::cmp::Ordering::Equal
     });
-    let owned: Vec<crate::mapi::session::TableRow> = idx.iter().map(|&i| rows[i].clone()).collect();
-    rows.clear();
-    rows.extend(owned);
+    rows.extend(keyed.into_iter().map(|(_, row)| row));
 }
 
 /// Order two scalar property values for sort. Falls back to Equal when the
@@ -9851,6 +10854,235 @@ async fn rop_copy_folder(
 
 #[cfg(test)]
 mod tests {
+    /// `matcher_cells` must materialise over the UNION column set (the table's
+    /// columns plus every tag the restriction references), not over the row's
+    /// cached cells: zipping the larger tag list against the shorter cached
+    /// vector mislabels cells and drops the restriction's own column, so a
+    /// photo-only filter would exclude the photo.
+    /// A tagged value the server cannot return (a streamed attachment
+    /// payload) must carry `PtypErrorCode`, not the requested type
+    /// ([MS-OXCPRPT] §2.2.3.2); otherwise the 4-byte code reads as a binary
+    /// length.
+    #[test]
+    fn tagged_property_error_is_retyped_to_ptyp_error_code() {
+        use crate::mapi::data::{PropertyTag, PropertyType, PropertyValue};
+        let tag = PropertyTag::new(
+            PropertyType::PTYP_BINARY,
+            crate::mapi::store::PR_ATTACH_DATA_BIN,
+        );
+        let row = crate::mapi::session::TableRow {
+            row_id: 0,
+            cells: Vec::new(),
+            source: None,
+        };
+        let mut out = Vec::new();
+        encode_tagged_property_value_row(
+            &mut out,
+            &tag,
+            PropertyValue::ErrorCode(0x8007_000E),
+            &row,
+        );
+        let written = u16::from_le_bytes([out[0], out[1]]);
+        assert_eq!(
+            PropertyType::from_u16(written),
+            PropertyType::PTYP_ERROR_CODE,
+            "the emitted tag must be retyped"
+        );
+        assert_eq!(
+            u16::from_le_bytes([out[2], out[3]]),
+            crate::mapi::store::PR_ATTACH_DATA_BIN,
+            "the property id is preserved"
+        );
+        assert_eq!(
+            u32::from_le_bytes([out[4], out[5], out[6], out[7]]),
+            0x8007_000E,
+            "the error code follows the tag"
+        );
+    }
+
+    /// A tagged STRING in `RopGetPropertiesAll` must be the §2.11.2.1
+    /// `PropertyValue` form (NUL-terminated, NO character count): a count
+    /// prefix is read as an extra leading character and shifts every following
+    /// tag. Decode the filename AND the next tag, not just the byte count.
+    #[test]
+    fn tagged_string_values_are_nul_terminated_without_a_count() {
+        use crate::mapi::data::{PropertyTag, PropertyType, PropertyValue};
+        use crate::mapi::store::{PR_ATTACH_LONG_FILENAME, PR_ATTACH_NUM};
+        let row = crate::mapi::session::TableRow {
+            row_id: 0,
+            cells: Vec::new(),
+            source: None,
+        };
+        let mut out = Vec::new();
+        encode_tagged_property_value_row(
+            &mut out,
+            &PropertyTag::new(PropertyType::PTYP_STRING, PR_ATTACH_LONG_FILENAME),
+            PropertyValue::String("ContactPicture.jpg".to_string()),
+            &row,
+        );
+        encode_tagged_property_value_row(
+            &mut out,
+            &PropertyTag::new(PropertyType::PTYP_INTEGER32, PR_ATTACH_NUM),
+            PropertyValue::Integer32(0),
+            &row,
+        );
+
+        let mut cur = crate::mapi::rops::Buf::new(&out);
+        let tag = PropertyTag::decode(&mut cur).expect("first tag");
+        assert_eq!(tag.property_id, PR_ATTACH_LONG_FILENAME);
+        match PropertyValue::decode_row(&mut cur, &tag).expect("filename value") {
+            PropertyValue::String(name) => assert_eq!(name, "ContactPicture.jpg"),
+            other => panic!("expected the filename string, got {other:?}"),
+        }
+        // The cursor must land EXACTLY on the next tag.
+        let next = PropertyTag::decode(&mut cur).expect("the following tag");
+        assert_eq!(next.property_id, PR_ATTACH_NUM, "the next tag must decode");
+        assert_eq!(next.property_type, PropertyType::PTYP_INTEGER32);
+        match PropertyValue::decode_row(&mut cur, &next).expect("attach num value") {
+            PropertyValue::Integer32(n) => assert_eq!(n, 0),
+            other => panic!("expected the attachment number, got {other:?}"),
+        }
+        assert_eq!(cur.remaining(), 0, "no bytes may be left over");
+    }
+
+    /// A `PtypUnspecified` column must select the `FlaggedPropertyRow`
+    /// variant: only that form prefixes the value with its real type
+    /// ([MS-OXCDATA] §2.8.1.2), which a `StandardPropertyRow` cannot carry.
+    #[test]
+    fn unspecified_columns_force_a_flagged_row_with_the_type_prefix() {
+        use crate::mapi::data::{PropertyTag, PropertyType, PropertyValue};
+        let tag = PropertyTag::new(
+            PropertyType::PTYP_UNSPECIFIED,
+            crate::mapi::store::PR_HAS_ATTACHMENTS,
+        );
+        let cells = vec![PropertyValue::Boolean(true)];
+        assert!(
+            row_needs_flagged(&cells, &[tag]),
+            "an unspecified column needs the type prefix"
+        );
+        let row = crate::mapi::session::TableRow {
+            row_id: 0,
+            cells: Vec::new(),
+            source: None,
+        };
+        let mut out = Vec::new();
+        encode_flagged_cell(&mut out, &tag, &cells[0], &row);
+        assert_eq!(
+            &out[0..2],
+            &PropertyType::PTYP_BOOLEAN.to_u16().to_le_bytes(),
+            "the value must be prefixed with its actual type"
+        );
+        assert_eq!(out[2], 0x00, "a present value uses flag 0x00");
+        let typed = PropertyTag::new(
+            PropertyType::PTYP_BOOLEAN,
+            crate::mapi::store::PR_HAS_ATTACHMENTS,
+        );
+        assert!(
+            !row_needs_flagged(&cells, &[typed]),
+            "a fully typed request keeps the standard row"
+        );
+    }
+
+    #[test]
+    fn matcher_cells_materialises_union_column_set_not_cached_cells() {
+        use crate::mapi::data::{PropertyTag, PropertyType, PropertyValue};
+        let mailbox = crate::jmap::JmapMailbox {
+            id: Some("mb1".to_string()),
+            name: Some("Inbox".to_string()),
+            parent_id: None,
+            role: None,
+            sort_order: None,
+            total_emails: Some(3),
+            unread_emails: None,
+            total_threads: None,
+            unread_threads: None,
+            is_subscribed: None,
+            share_with: None,
+        };
+        let name_tag = PropertyTag::new(
+            PropertyType::PTYP_STRING,
+            crate::mapi::store::PR_DISPLAY_NAME,
+        );
+        let count_tag = PropertyTag::new(
+            PropertyType::PTYP_INTEGER32,
+            crate::mapi::store::PR_CONTENT_COUNT,
+        );
+        // The cache was built for the table's single column.
+        let cached = crate::mapi::store::mailbox_to_cells(&mailbox, &[name_tag]);
+        let row = crate::mapi::session::TableRow {
+            row_id: 7,
+            cells: cached,
+            source: Some(std::sync::Arc::new(mailbox)),
+        };
+        let cells = matcher_cells(&row, &[name_tag, count_tag], FolderKind::Mail, "");
+        assert_eq!(cells.len(), 2);
+        assert_eq!(cells[0].tag, name_tag);
+        assert_eq!(cells[1].tag, count_tag);
+        assert!(
+            matches!(cells[1].value, PropertyValue::Integer32(_)),
+            "the restriction column must be materialised, got {:?}",
+            cells[1].value
+        );
+    }
+
+    /// `Exist(PR_ATTACH_DATA_BIN)` must match an attachment/photo row even
+    /// though the converter never materialises the data (the bytes are read
+    /// with `OpenStream`); the cell carries the "stream it" property error.
+    #[test]
+    fn exist_matches_attachment_data_bin_for_a_photo_row() {
+        use crate::mapi::data::{PropertyTag, PropertyType, PropertyValue};
+        use crate::mapi::restrict::SRestriction;
+        let photo = crate::mapi::session::ContactPhotoAttachment {
+            bytes: std::sync::Arc::new(vec![0xFF, 0xD8, 0xFF, 0x00]),
+            mime: "image/jpeg".to_string(),
+            name: "ContactPicture.jpg".to_string(),
+        };
+        let data_tag = PropertyTag::new(
+            PropertyType::PTYP_BINARY,
+            crate::mapi::store::PR_ATTACH_DATA_BIN,
+        );
+        let row = crate::mapi::session::TableRow {
+            row_id: 0,
+            cells: Vec::new(),
+            source: Some(std::sync::Arc::new(photo)),
+        };
+        let cells = matcher_cells(&row, &[data_tag], FolderKind::Mail, "");
+        assert!(
+            matches!(cells[0].value, PropertyValue::ErrorCode(0x8007_000E)),
+            "the data-bin cell is stream-only, got {:?}",
+            cells[0].value
+        );
+        assert!(
+            cells[0].present,
+            "the stream-only cell means PRESENT, stream it"
+        );
+        let exist = SRestriction::Exist { tag: data_tag };
+        assert!(exist.matches(&cells));
+
+        // A message row that simply cannot answer the tag stays ABSENT.
+        let mailbox = crate::jmap::JmapMailbox {
+            id: Some("mb1".to_string()),
+            name: Some("Inbox".to_string()),
+            parent_id: None,
+            role: None,
+            sort_order: None,
+            total_emails: None,
+            unread_emails: None,
+            total_threads: None,
+            unread_threads: None,
+            is_subscribed: None,
+            share_with: None,
+        };
+        let msg_row = crate::mapi::session::TableRow {
+            row_id: 7,
+            cells: Vec::new(),
+            source: Some(std::sync::Arc::new(mailbox)),
+        };
+        let msg_cells = matcher_cells(&msg_row, &[data_tag], FolderKind::Mail, "");
+        assert!(!msg_cells[0].present);
+        assert!(!exist.matches(&msg_cells));
+    }
+
     /// `RopCopyFolder` recreates a source subtree, so the copies must be written
     /// PARENT-first (a child cannot be created under a parent that does not exist
     /// yet) — the exact reverse of the deepest-first walk the delete ROPs use.
@@ -9921,7 +11153,7 @@ mod tests {
             username: None,
             password: None,
             cookies: Vec::new(),
-            body: Vec::new(),
+            body: Vec::new().into(),
         };
         // The handler short-circuits before parsing because mapi_enabled is
         // false; the transport layer normally rejects at parse_request first.
@@ -9945,7 +11177,7 @@ mod tests {
             username: None,
             password: None,
             cookies: Vec::new(),
-            body: Vec::new(),
+            body: Vec::new().into(),
         };
         let resp = handle(req, &state).await;
         assert_eq!(resp.code, ResponseCode::Success);
@@ -9967,7 +11199,7 @@ mod tests {
             username: None,
             password: None,
             cookies: Vec::new(),
-            body: Vec::new(),
+            body: Vec::new().into(),
         };
         let resp = handle(req, &state).await;
         assert_eq!(resp.code, ResponseCode::InvalidRequestBody);
@@ -9992,7 +11224,7 @@ mod tests {
             username: None,
             password: None,
             cookies: Vec::new(),
-            body: vec![0xFF, 7],
+            body: vec![0xFF, 7].into(),
         };
         let resp = handle(req, &state).await;
         assert_eq!(resp.code, ResponseCode::InvalidRequestBody);
@@ -10020,7 +11252,7 @@ mod tests {
             username: None,
             password: None,
             cookies: Vec::new(),
-            body,
+            body: body.into(),
         };
         let resp = handle(req, &state).await;
         assert_eq!(resp.code, ResponseCode::Success);
@@ -10030,6 +11262,57 @@ mod tests {
         assert_eq!(payload[1], 7); // echoed handle index
         let rv = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
         assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::NotFound);
+    }
+
+    /// The `tests/outlook_cloudflare_smoke.sh` Execute probe sends exactly
+    /// these 7 bytes (RopRegisterNotification, whole store, on the LOGON
+    /// handle) before it starts the NotificationWait streaming check. Pin the
+    /// wire so the smoke probe cannot silently regress into a ROP error — a
+    /// failed registration would leave no sink and make the NotificationWait
+    /// check pass on a buffered response.
+    #[tokio::test]
+    async fn execute_register_notification_on_logon_handle_succeeds() {
+        let mut cfg = Config::test_with_mail_domain("example.com");
+        cfg.mapi_enabled = true;
+        // Production always wires the shared SubscriptionManager (models.rs);
+        // a sink can only be installed when one exists.
+        let state = MapiState::with_subscription_manager(
+            cfg,
+            std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+            std::sync::Arc::new(crate::notifications::SubscriptionManager::new()),
+        );
+        let sid = state
+            .sessions
+            .create(crate::mapi::session::SessionPrincipal {
+                email: "u@example.com".into(),
+                basic_auth: true,
+            });
+        // Exactly the bytes the smoke script sends: RopId(0x29) · LogonId(0) ·
+        // InputHandle(0 = logon) · OutputHandle(1) · NotificationTypes(2 LE = 0)
+        // · WantWholeStore(1 = 1).
+        let body: Vec<u8> = vec![0x29, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01];
+        let req = MapiRequest {
+            kind: RpcKind::Mailbox(MapiRequestType::Execute),
+            request_id: "{G}:1".into(),
+            client_application: None,
+            client_info: Some(format!("{{{}}}:0", sid.as_hyphenated())),
+            username: None,
+            password: None,
+            cookies: Vec::new(),
+            body: body.into(),
+        };
+        let resp = handle(req, &state).await;
+        assert_eq!(resp.code, ResponseCode::Success);
+        let (_status, _h, _ct, body_out) = resp.render();
+        let payload = &body_out[4..];
+        assert_eq!(payload[0], 0x29);
+        assert_eq!(payload[1], 1, "the output handle index is echoed");
+        let rv = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+        assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::Success);
+        assert!(
+            state.sessions.notifications().session_has_sinks(&sid),
+            "the registration must leave a sink for NotificationWait to poll"
+        );
     }
 
     #[tokio::test]
@@ -10068,7 +11351,7 @@ mod tests {
             username: None,
             password: None,
             cookies: Vec::new(),
-            body,
+            body: body.into(),
         };
         let resp = handle(req, &state).await;
         assert_eq!(resp.code, ResponseCode::Success);
@@ -10140,9 +11423,9 @@ mod tests {
             cookies: vec![("MapiContext".into(), sid.to_string())],
             body: {
                 let mut b = Vec::new();
-                b.extend_from_slice(&0u32.to_le_bytes()); // Flags
-                b.extend_from_slice(&0u32.to_le_bytes()); // AuxBufSize
-                b
+                b.extend_from_slice(&0u32.to_le_bytes());
+                b.extend_from_slice(&0u32.to_le_bytes());
+                b.into()
             },
         };
         let wait_resp = handle(wait_req, &state).await;
@@ -10170,7 +11453,7 @@ mod tests {
             username: None,
             password: None,
             cookies: vec![("MapiContext".into(), sid.to_string())],
-            body: Vec::new(),
+            body: Vec::new().into(),
         };
         let exec_resp = handle(exec_req, &state).await;
         assert_eq!(exec_resp.code, ResponseCode::Success);
@@ -10201,7 +11484,7 @@ mod tests {
             username: None,
             password: None,
             cookies: vec![("MapiContext".into(), sid.to_string())],
-            body: Vec::new(),
+            body: Vec::new().into(),
         };
         let exec_resp2 = handle(exec_req2, &state).await;
         assert_eq!(exec_resp2.code, ResponseCode::Success);
@@ -10269,7 +11552,7 @@ mod tests {
                 let mut b = Vec::new();
                 b.extend_from_slice(&0u32.to_le_bytes());
                 b.extend_from_slice(&0u32.to_le_bytes());
-                b
+                b.into()
             },
         };
         let wait_resp = handle(wait_req, &state).await;
@@ -10291,7 +11574,7 @@ mod tests {
             username: None,
             password: None,
             cookies: vec![("MapiContext".into(), sid.to_string())],
-            body: Vec::new(),
+            body: Vec::new().into(),
         };
         let exec_resp = handle(exec_req, &state).await;
         let (_s, _h, _ct, exec_body) = exec_resp.render();
@@ -10355,7 +11638,7 @@ mod tests {
             username: None,
             password: None,
             cookies: Vec::new(), // no session cookie
-            body: Vec::new(),
+            body: Vec::new().into(),
         };
         let resp = handle(wait_req, &state).await;
         assert_eq!(resp.code, ResponseCode::Success);
@@ -10403,7 +11686,7 @@ mod tests {
             username: None,
             password: None,
             cookies: vec![("MapiContext".into(), sid.to_string())],
-            body: Vec::new(),
+            body: Vec::new().into(),
         };
         let started = std::time::Instant::now();
         let resp = handle(wait_req, &state).await;
@@ -10423,6 +11706,247 @@ mod tests {
         assert_eq!(status, 0, "known session -> StatusCode == 0");
         let event_pending = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
         assert_eq!(event_pending, 0, "no sinks -> EventPending == 0");
+    }
+
+    /// A backend OUTAGE while materialising a contact-photo attachment's cells
+    /// must be a retryable ROP error, not `Success` with typed NULLs: a client
+    /// reads NULL as "this contact has no photo/size" and caches that.
+    #[tokio::test]
+    async fn get_properties_specific_propagates_contact_photo_lookup_failure() {
+        use axum::routing::any;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new().route(
+            "/{*path}",
+            any(|| async { (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom") }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let cfg = Config {
+            mapi_enabled: true,
+            carddav_base: format!("http://127.0.0.1:{port}/dav/card"),
+            prefer_jmap_contacts: false,
+            ..Config::test_with_mail_domain("example.com")
+        };
+        let carddav = crate::carddav::CarddavClient::new(&cfg).expect("carddav client");
+        let state = MapiState::new(
+            cfg.clone(),
+            std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+        );
+        let sid = state
+            .sessions
+            .create(crate::mapi::session::SessionPrincipal {
+                email: "u@example.com".into(),
+                basic_auth: true,
+            });
+        state.sessions.with_session_mut(&sid, |s| {
+            s.set_handle(
+                3,
+                crate::mapi::session::Handle::Attachment {
+                    email_id: "contact-x".into(),
+                    mailbox_id: String::new(),
+                    kind: crate::mapi::session::FolderKind::Contacts,
+                    attach_num: 0,
+                    blob_id: String::new(),
+                    name: "ContactPicture.jpg".into(),
+                    content_type: "image/jpeg".into(),
+                    size: None,
+                    is_new: false,
+                },
+            );
+        });
+
+        // RopGetPropertiesSpecific: RopId(0x07) · LogonId(0) · InputHandle(3) ·
+        // PropertySizeLimit(2 LE) · WantUnicode(2 LE) · TagCount(2 LE) · tags.
+        // One tag: PR_ATTACH_SIZE (0x0E20) as PTYP_INTEGER32 (0x0003).
+        let mut body = vec![0x07u8, 0, 3];
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(&1u16.to_le_bytes());
+        body.extend_from_slice(&0x0003u16.to_le_bytes());
+        body.extend_from_slice(&0x0E20u16.to_le_bytes());
+        let mut cur = crate::mapi::rops::Buf::new(&body);
+        cur.take_u8().ok();
+        let mut out = Vec::new();
+        let snap = state.sessions.get(&sid).expect("session");
+        let pw = secrecy::SecretString::from("pw");
+        execute_one_rop(
+            crate::mapi::rops::RopId::ROP_GET_PROPERTIES_SPECIFIC,
+            &mut cur,
+            &mut out,
+            &RopContext {
+                session_id: &sid,
+                sessions: &state.sessions,
+                snap: &snap,
+                jmap: None,
+                caldav: None,
+                carddav: Some(&carddav),
+                cfg: &cfg,
+                username: "u@example.com",
+                password: Some(&pw),
+                logon_id: 0,
+                subscription_manager: None,
+                attachment_manager: None,
+                push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
+                storage: None,
+            },
+        )
+        .await
+        .expect("dispatch");
+
+        // RopErrorResponse: RopId · OutputHandleIndex · ReturnValue(4 LE).
+        assert_eq!(out[0], 0x07);
+        assert_eq!(out[1], 3);
+        let rv = u32::from_le_bytes([out[2], out[3], out[4], out[5]]);
+        assert_eq!(
+            crate::mapi::rops::RopErrorCode::from_u32(rv),
+            crate::mapi::rops::RopErrorCode::NetworkError,
+            "a photo-lookup outage must be retryable, not Success+NULLs"
+        );
+    }
+
+    /// Regression: a SECOND `SetColumns` on the same table must still
+    /// materialise real cells. The handler used to CONSUME the row's backend
+    /// `source` on the first QueryRows, so after a column-set change every row
+    /// fell back to typed NULLs (a table serving no property values).
+    #[tokio::test]
+    async fn set_columns_after_query_rows_rematerialises_from_retained_source() {
+        let mut cfg = Config::test_with_mail_domain("example.com");
+        cfg.mapi_enabled = true;
+        let state = MapiState::new(
+            cfg,
+            std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+        );
+        let sid = state
+            .sessions
+            .create(crate::mapi::session::SessionPrincipal {
+                email: "u@example.com".into(),
+                basic_auth: true,
+            });
+        let email = crate::jmap::JmapEmail {
+            id: Some("M1".into()),
+            subject: Some("Hello MAPI".into()),
+            ..crate::jmap::JmapEmail::default()
+        };
+        let expected_mid = crate::mapi::store::message_id_from_jmap("M1");
+        state.sessions.with_session_mut(&sid, |s| {
+            s.set_handle(
+                5,
+                crate::mapi::session::Handle::Table {
+                    kind: crate::mapi::session::FolderKind::Mail,
+                    parent_handle: -1,
+                    parent_backend_id: "I".into(),
+                    column_set: Vec::new(),
+                    rows: vec![crate::mapi::session::TableRow {
+                        row_id: expected_mid,
+                        cells: Vec::new(),
+                        source: Some(std::sync::Arc::new(email)
+                            as std::sync::Arc<dyn std::any::Any + Send + Sync>),
+                    }],
+                    cursor: 0,
+                    total: 1,
+                    restriction: crate::mapi::restrict::SRestriction::default(),
+                    sort_orders: Vec::new(),
+                    next_bookmark: 0,
+                },
+            );
+        });
+
+        let set_columns = |tag_type: u16, tag_id: u16| {
+            let mut b = vec![0x06u8, 0, 5, 0, 1, 0];
+            b.extend_from_slice(&tag_type.to_le_bytes());
+            b.extend_from_slice(&tag_id.to_le_bytes());
+            b
+        };
+        let run = |body: Vec<u8>, rop: crate::mapi::rops::RopId| {
+            let state = &state;
+            let sid = &sid;
+            async move {
+                let mut cur = crate::mapi::rops::Buf::new(&body);
+                cur.take_u8().ok();
+                let mut out = Vec::new();
+                let snap = state.sessions.get(sid).expect("session");
+                execute_one_rop(
+                    rop,
+                    &mut cur,
+                    &mut out,
+                    &RopContext {
+                        session_id: sid,
+                        sessions: &state.sessions,
+                        snap: &snap,
+                        jmap: None,
+                        caldav: None,
+                        carddav: None,
+                        cfg: &Config::default(),
+                        username: "u@example.com",
+                        password: None,
+                        logon_id: 0,
+                        subscription_manager: None,
+                        attachment_manager: None,
+                        push_registry: &std::sync::Arc::new(
+                            crate::jmap_push::PushMonitorRegistry::new(),
+                        ),
+                        storage: None,
+                    },
+                )
+                .await
+                .expect("dispatch");
+                out
+            }
+        };
+
+        // First column set: PR_SUBJECT.
+        run(
+            set_columns(
+                crate::mapi::data::PropertyType::PTYP_STRING.to_u16(),
+                0x0037,
+            ),
+            crate::mapi::rops::RopId::ROP_SET_COLUMNS,
+        )
+        .await;
+        // QueryRows: RopId(0x15) · LogonId(0) · InputHandle(5) · flags(0) ·
+        // ForwardRead(0) · RowCount(1).
+        let out = run(
+            vec![0x15, 0, 5, 0, 0, 1, 0],
+            crate::mapi::rops::RopId::ROP_QUERY_ROWS,
+        )
+        .await;
+        assert_eq!(out[0], 0x15);
+        assert_eq!(u16::from_le_bytes([out[7], out[8]]), 1, "one row served");
+        let subj: Vec<u16> = (0..10)
+            .map(|i| u16::from_le_bytes([out[10 + 2 * i], out[11 + 2 * i]]))
+            .collect();
+        assert_eq!(String::from_utf16_lossy(&subj), "Hello MAPI");
+
+        // Second column set: PR_MID only. The retained source must serve it.
+        // The client resets the table position between column sets (Outlook
+        // does the same), so emulate that with RopResetTable.
+        run(
+            set_columns(
+                crate::mapi::data::PropertyType::PTYP_INTEGER64.to_u16(),
+                store::PR_MID,
+            ),
+            crate::mapi::rops::RopId::ROP_SET_COLUMNS,
+        )
+        .await;
+        // RopResetTable: RopId(0x81) · LogonId(0) · InputHandle(5).
+        run(vec![0x81, 0, 5], crate::mapi::rops::RopId::ROP_RESET_TABLE).await;
+        let out = run(
+            vec![0x15, 0, 5, 0, 0, 1, 0],
+            crate::mapi::rops::RopId::ROP_QUERY_ROWS,
+        )
+        .await;
+        assert_eq!(u16::from_le_bytes([out[7], out[8]]), 1, "one row served");
+        let mid = i64::from_le_bytes([
+            out[10], out[11], out[12], out[13], out[14], out[15], out[16], out[17],
+        ]);
+        assert_eq!(
+            mid as u64, expected_mid,
+            "PR_MID must be materialised after a column-set change"
+        );
     }
 
     /// A `RopQueryRows` against a contents-table whose rows carry a cached
@@ -10478,7 +12002,8 @@ mod tests {
             );
         });
 
-        // Column set: PR_SUBJECT (PtypString=0x001F + id 0x0037) + PR_MID (PtypInteger64=0x0014 + id 0x6748).
+        // Column set: PR_SUBJECT (PtypString=0x001F + id 0x0037) + PR_MID
+        // (PtypInteger64=0x0014 + id 0x674A).
         // MS-OXCDATA ┬¦2.9 PropertyTag wire order is PropertyType(2 LE) THEN PropertyId(2 LE).
         let set_columns_body: Vec<u8> = {
             let mut b = Vec::new();
@@ -10496,7 +12021,7 @@ mod tests {
                     .to_u16()
                     .to_le_bytes(),
             );
-            b.extend_from_slice(&0x6748u16.to_le_bytes()); // PR_MID id
+            b.extend_from_slice(&store::PR_MID.to_le_bytes());
             b
         };
         let mut cur = crate::mapi::rops::Buf::new(&set_columns_body);
@@ -10933,7 +12458,7 @@ mod tests {
             username: None,
             password: None,
             cookies: Vec::new(),
-            body,
+            body: body.into(),
         };
         let resp = handle(req, &state).await;
         assert_eq!(resp.code, ResponseCode::Success);
@@ -11008,7 +12533,7 @@ mod tests {
             username: None,
             password: Some("pw".into()),
             cookies: Vec::new(),
-            body,
+            body: body.into(),
         };
         let resp = handle(req, &state).await;
         assert_eq!(resp.code, ResponseCode::Success);
@@ -11025,6 +12550,73 @@ mod tests {
             "no JMAP backend ŌćÆ NotFound, not silent Success"
         );
         assert_eq!(payload[6], INPUT_HANDLE, "input handle echoed");
+    }
+
+    /// `RopSetProperties` on a Contacts/Calendar message handle must answer
+    /// `MAPI_E_NO_SUPPORT` ([MS-OXCROPS] §2.2.8.6.1): those messages mirror a
+    /// CardDAV/CalDAV/JMAP object, and the scalar patch this ROP applies is
+    /// `Email/set`-only, so applying it would address a foreign (row-id)
+    /// backend id on the wrong endpoint and surface a bogus `DiskError`.
+    #[tokio::test]
+    async fn execute_rop_set_properties_rejects_contact_and_calendar_messages() {
+        for kind in [
+            crate::mapi::session::FolderKind::Contacts,
+            crate::mapi::session::FolderKind::Calendar,
+        ] {
+            let mut cfg = Config::test_with_mail_domain("example.com");
+            cfg.mapi_enabled = true;
+            let state = MapiState::new(
+                cfg,
+                std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+            );
+            let sid = state
+                .sessions
+                .create(crate::mapi::session::SessionPrincipal {
+                    email: "u@example.com".into(),
+                    basic_auth: true,
+                });
+            const INPUT_HANDLE: u8 = 3;
+            state.sessions.with_session_mut(&sid, |s| {
+                s.set_handle(
+                    INPUT_HANDLE,
+                    crate::mapi::session::Handle::Message {
+                        // A Contacts/Calendar message handle carries the HEX
+                        // row id, not a JMAP email id.
+                        backend_id: "0000000000000007".into(),
+                        mailbox_id: "contacts-mbox".into(),
+                        kind,
+                        is_new: false,
+                    },
+                );
+            });
+            // Wire: RopId(0x0A) · LogonId(0) · InputHandleIndex(3)
+            // · PropertyValueSize(2 LE = 2) · PropertyValueCount(2 LE = 0).
+            let body: Vec<u8> = vec![0x0A, 0, INPUT_HANDLE, 2, 0, 0, 0];
+            let req = MapiRequest {
+                kind: RpcKind::Mailbox(MapiRequestType::Execute),
+                request_id: "{G}:1".into(),
+                client_application: None,
+                client_info: Some(format!("{{{}}}:0", sid.as_hyphenated())),
+                username: None,
+                password: Some("pw".into()),
+                cookies: Vec::new(),
+                body: body.into(),
+            };
+            let resp = handle(req, &state).await;
+            assert_eq!(resp.code, ResponseCode::Success);
+            let (_status, _h, _ct, body_out) = resp.render();
+            let payload = &body_out[4..];
+            assert_eq!(payload[0], 0x0A, "echoed RopId ({kind:?})");
+            assert_eq!(payload[1], INPUT_HANDLE, "handle index ({kind:?})");
+            let rv = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+            assert_eq!(
+                RopErrorCode::from_u32(rv),
+                RopErrorCode::NoSupport,
+                "{kind:?} message must answer NO_SUPPORT, not attempt Email/set"
+            );
+            // The failure envelope is exactly 6 bytes: no problem array.
+            assert_eq!(payload.len(), 6, "{kind:?}");
+        }
     }
 
     /// `RopSaveChangesMessage` with a dirty body stream on the message must
@@ -11083,7 +12675,7 @@ mod tests {
             username: None,
             password: Some("pw".into()),
             cookies: Vec::new(),
-            body,
+            body: body.into(),
         };
         let resp = handle(req, &state).await;
         assert_eq!(resp.code, ResponseCode::Success);
@@ -11129,7 +12721,7 @@ mod tests {
             username: None,
             password: Some("pw".into()),
             cookies: Vec::new(),
-            body,
+            body: body.into(),
         };
         let resp = handle(req, &state).await;
         let (_status, _h, _ct, body_out) = resp.render();
@@ -11184,7 +12776,7 @@ mod tests {
             username: None,
             password: Some("pw".into()),
             cookies: Vec::new(),
-            body,
+            body: body.into(),
         };
         let resp = handle(req, &state).await;
         assert_eq!(resp.code, ResponseCode::Success);
@@ -11241,7 +12833,7 @@ mod tests {
             username: None,
             password: Some("pw".into()),
             cookies: Vec::new(),
-            body,
+            body: body.into(),
         };
         let resp = handle(req, &state).await;
         assert_eq!(resp.code, ResponseCode::Success);
@@ -11298,7 +12890,7 @@ mod tests {
             username: None,
             password: Some("pw".into()),
             cookies: Vec::new(),
-            body,
+            body: body.into(),
         };
         let resp = handle(req, &state).await;
         assert_eq!(resp.code, ResponseCode::Success);
@@ -11402,7 +12994,7 @@ mod tests {
             username: None,
             password: Some("pw".into()),
             cookies: Vec::new(),
-            body,
+            body: body.into(),
         };
         let resp = handle(req, &state).await;
         assert_eq!(resp.code, ResponseCode::Success);
@@ -11693,7 +13285,7 @@ mod tests {
                 username: None,
                 password: None,
                 cookies: Vec::new(),
-                body: full,
+                body: full.into(),
             };
             let resp = handle(req, &state).await;
             assert_eq!(
@@ -12116,7 +13708,7 @@ mod tests {
             ),
             crate::mapi::data::PropertyTag::new(
                 crate::mapi::data::PropertyType::PTYP_INTEGER64,
-                0x6748, // PR_MID
+                0x674A, // PR_MID
             ),
         ];
         let cells = crate::mapi::store::email_to_cells(&email, &cs, FolderKind::Mail, "I");
@@ -12480,7 +14072,7 @@ mod tests {
     // used to verify the walk accepts well-formed IncrSyncChg/Del/Read
     // streams and fails closed (`Err`) on a structurally malformed stream.
 
-    /// Build an FXICS message-id cell (PR_MID = 0x6748, PtypInteger64 = 0x0014)
+    /// Build an FXICS message-id cell (PR_MID = 0x674A, PtypInteger64 = 0x0014)
     /// for the IcsStreamBuilder: the 4-byte tag LE then the 8-byte LE value.
     fn pushfx_mid(b: &mut crate::mapi::fxics::IcsStreamBuilder, mid: u64) {
         let tag = ((store::PR_MID as u32) << 16)
@@ -13120,7 +14712,7 @@ mod tests {
             username: None,
             password: Some("pw".into()),
             cookies: Vec::new(),
-            body,
+            body: body.into(),
         };
         let resp = handle(req, &state).await;
         assert_eq!(resp.code, ResponseCode::Success, "Execute must succeed");
@@ -13657,7 +15249,7 @@ mod tests {
             username: None,
             password: Some("pw".into()),
             cookies: Vec::new(),
-            body,
+            body: body.into(),
         };
         let resp = handle(req, &state).await;
         assert_eq!(resp.code, ResponseCode::Success, "Execute must succeed");
@@ -13848,7 +15440,7 @@ mod tests {
                 username: None,
                 password: Some("pw".into()),
                 cookies: vec![("MapiContext".to_string(), sid.to_string())],
-                body: body.clone(),
+                body: body.clone().into(),
             };
             let resp = handle_execute(req, &state).await;
             assert_eq!(resp.code, ResponseCode::Success, "Execute {request_id}");
@@ -13878,6 +15470,431 @@ mod tests {
     /// construction is still available (hand-built configs / fixtures) and
     /// opens a fresh connection per call, which is exactly the cost the shared
     /// client removes.
+    /// The contact-photo path must resolve ONE contact per request. A full
+    /// address-book listing (which transfers every vCard, inline photos
+    /// included) for each photo read is O(N²) for a folder view that
+    /// materialises N avatars, so the handler lists hrefs only and GETs the
+    /// single match.
+    #[tokio::test]
+    async fn contact_photo_by_backend_id_targets_one_contact() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+            haystack.windows(needle.len()).position(|w| w == needle)
+        }
+        fn content_length(head: &str) -> usize {
+            head.lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0)
+        }
+
+        let multistatus = concat!(
+            r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">"#,
+            // The collection itself must be skipped.
+            r#"<D:response><D:href>/dav/card/u/</D:href><D:propstat>"#,
+            r#"<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"#,
+            // A member whose own status failed must not be offered.
+            r#"<D:response><D:href>/dav/card/u/gone.vcf</D:href><D:propstat>"#,
+            r#"<D:status>HTTP/1.1 404 Not Found</D:status></D:propstat></D:response>"#,
+            r#"<D:response><D:href>/dav/card/u/a.vcf</D:href><D:propstat>"#,
+            r#"<D:prop><D:getetag>"1"</D:getetag></D:prop>"#,
+            r#"<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"#,
+            r#"</D:multistatus>"#
+        );
+        // A COMPLETE 1x1 PNG: a signature alone is no longer served (it is not
+        // a decodable image), so the fixture must carry the whole file.
+        let vcard = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c1\r\nFN:Jane Doe\r\nEMAIL:jane@example.com\r\nPHOTO;ENCODING=b;TYPE=PNG:iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==\r\nEND:VCARD\r\n";
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        // Every REPORT body the lookup sends, so a return to downloading
+        // unrelated cards (`address-data`) is detected instead of passing on a
+        // stub that answers every REPORT the same way.
+        let reports = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let report_log = reports.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let counter = counter.clone();
+                let report_log = report_log.clone();
+                tokio::spawn(async move {
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let n = match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&chunk[..n]);
+                        while let Some(end) = find(&buf, b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                            let total = end + 4 + content_length(&head);
+                            if buf.len() < total {
+                                break;
+                            }
+                            let body = String::from_utf8_lossy(&buf[end + 4..total]).to_string();
+                            if head.starts_with("REPORT") {
+                                report_log.lock().unwrap().push(body);
+                            }
+                            buf.drain(..total);
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            let resp = if head.starts_with("REPORT") {
+                                format!(
+                                    "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{}",
+                                    multistatus.len(),
+                                    multistatus
+                                )
+                            } else if head.contains("/dav/card/u/a.vcf") {
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/vcard\r\nContent-Length: {}\r\n\r\n{}",
+                                    vcard.len(),
+                                    vcard
+                                )
+                            } else {
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
+                            };
+                            if sock.write_all(resp.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let shared = crate::carddav::CarddavClient::new(&Config {
+            carddav_base: format!("http://{addr}/dav/card"),
+            ..Config::default()
+        })
+        .unwrap();
+        let cfg = Config {
+            carddav_base: "http://127.0.0.1:1/dav/card".to_string(),
+            prefer_jmap_contacts: false,
+            ..Config::default()
+        };
+        let pw = secrecy::SecretString::from("pw");
+        // Take the identity from the REAL row pipeline: whatever the Contacts
+        // table publishes as `row_id` is what the client's PR_MID / EntryID
+        // carries, so that is what must resolve here.
+        let rows = try_fetch_contact_rows(
+            &cfg,
+            None,
+            Some(&shared),
+            "u",
+            &pw,
+            store::CONTACTS_BACKEND_ID,
+        )
+        .await
+        .expect("contact rows");
+        let row = rows
+            .iter()
+            .find(|r| {
+                r.source
+                    .as_ref()
+                    .and_then(|s| s.downcast_ref::<crate::mapi::converters::ContactSource>())
+                    .is_some_and(|v| v.vcard.contains("UID:c1"))
+            })
+            .expect("the contact row");
+        let row_id = row.row_id;
+        // The wire MID the client reads from that row, fed straight back in.
+        let vcard_source = row
+            .source
+            .as_ref()
+            .unwrap()
+            .downcast_ref::<crate::mapi::converters::ContactSource>()
+            .unwrap();
+        let cells = crate::mapi::converters::contact_to_cells(
+            vcard_source,
+            &[crate::mapi::data::PropertyTag::new(
+                crate::mapi::data::PropertyType::PTYP_INTEGER64,
+                store::PR_MID,
+            )],
+            store::CONTACTS_BACKEND_ID,
+            row_id,
+        );
+        let crate::mapi::data::PropertyValue::Integer64(mid) = cells[0] else {
+            panic!("PR_MID must be an Integer64");
+        };
+        assert_eq!(
+            mid as u64, row_id,
+            "the wire MID must be the published row id, not a hash of the vCard UID"
+        );
+        let found =
+            contact_photo_by_backend_id(&cfg, None, Some(&shared), "u", &pw, &format!("{mid:x}"))
+                .await
+                .expect("photo lookup")
+                .expect("the contact photo is found");
+        assert!(found.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(
+            found.bytes.len() > 8,
+            "the whole image is served, not only its signature"
+        );
+        assert_eq!(found.name, "ContactPicture.png");
+        let seen = reports.lock().unwrap().clone();
+        assert!(!seen.is_empty(), "the lookup must issue a REPORT");
+        // The photo lookup must end on an href-only query: the row listing
+        // that preceded it legitimately downloads address data, but re-listing
+        // every card to find ONE photo would be the regression this guards.
+        assert!(
+            !seen.last().expect("a REPORT").contains("address-data"),
+            "the targeted lookup must ask for hrefs only, never address-data: {:?}",
+            seen
+        );
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            4,
+            "the row listing (one href-only REPORT + one GET) plus the photo \
+             lookup (one href-only REPORT + one GET); a full address-book \
+             listing would transfer every vCard for each photo read"
+        );
+
+        // A handle whose contact is not in the address book is a clean miss.
+        let missing = contact_photo_by_backend_id(
+            &cfg,
+            None,
+            Some(&shared),
+            "u",
+            &pw,
+            &format!("{:x}", store::message_id_from_jmap("/dav/card/u/nope.vcf")),
+        )
+        .await
+        .expect("photo lookup");
+        assert!(missing.is_none(), "an absent contact has no photo");
+    }
+
+    /// AUDIT.MD §28 / review: a Contacts row must NOT retain the contact's
+    /// base64 photo. `list_contacts_jmap` inlines every avatar (the ChangeKey
+    /// is `sha256(vCard)`), so keeping the payload in the row would hold tens
+    /// of MiB for a large address book; the photo is served from the
+    /// attachment path, which reads that one object by href.
+    #[test]
+    fn contact_table_row_retains_no_photo_payload() {
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let vcard = format!(
+            "BEGIN:VCARD\nVERSION:3.0\nUID:c1\nFN:Jane\nPHOTO;ENCODING=b;TYPE=PNG:{png_b64}\nEND:VCARD\n"
+        );
+        let row = contact_table_row("jmap://contacts/c1", &vcard);
+        let src = row
+            .source
+            .as_ref()
+            .expect("source")
+            .downcast_ref::<crate::mapi::converters::ContactSource>()
+            .expect("a contact row carries a ContactSource");
+        assert!(
+            src.has_photo,
+            "the indicator must survive the strip, or the client never asks for the photo"
+        );
+        assert!(
+            !src.vcard.contains(&png_b64[..32]),
+            "the retained row must not carry the photo payload: {} bytes retained",
+            src.vcard.len()
+        );
+        assert_eq!(src.href, "jmap://contacts/c1");
+        assert_eq!(
+            row.row_id,
+            store::message_id_from_jmap("jmap://contacts/c1")
+        );
+    }
+
+    /// A row the Contacts table published from CardDAV must still resolve its
+    /// photo when JMAP answers the full listing: the JMAP address book need not
+    /// contain that card, so a JMAP-first fallback would report "no photo" for
+    /// a contact whose vCard CardDAV can read.
+    #[tokio::test]
+    async fn contact_photo_falls_back_to_the_source_backend_when_jmap_answers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+            haystack.windows(needle.len()).position(|w| w == needle)
+        }
+        fn content_length(head: &str) -> usize {
+            head.lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0)
+        }
+
+        // CardDAV: REPORT unsupported (the targeted href listing is unusable),
+        // PROPFIND lists the member and a GET serves its vCard.
+        let propfind = concat!(
+            r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">"#,
+            r#"<D:response><D:href>/dav/card/u/a.vcf</D:href><D:propstat>"#,
+            r#"<D:prop><D:getetag>"1"</D:getetag></D:prop>"#,
+            r#"<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"#,
+            r#"</D:multistatus>"#
+        );
+        let vcard = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c1\r\nFN:Jane Doe\r\nPHOTO;ENCODING=b;TYPE=PNG:iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==\r\nEND:VCARD\r\n";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let n = match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&chunk[..n]);
+                        while let Some(end) = find(&buf, b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                            let total = end + 4 + content_length(&head);
+                            if buf.len() < total {
+                                break;
+                            }
+                            buf.drain(..total);
+                            let resp = if head.starts_with("PROPFIND") {
+                                format!(
+                                    "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{}",
+                                    propfind.len(),
+                                    propfind
+                                )
+                            } else if head.contains("/dav/card/u/a.vcf") {
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/vcard\r\nContent-Length: {}\r\n\r\n{}",
+                                    vcard.len(),
+                                    vcard
+                                )
+                            } else {
+                                // Every REPORT (targeted getetag-only and the
+                                // multiget) is refused, so the targeted probe is
+                                // unusable and the full listing must carry it.
+                                "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n"
+                                    .to_string()
+                            };
+                            if sock.write_all(resp.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        // JMAP: healthy, advertises contacts, and lists ONE unrelated card.
+        let api_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits = api_hits.clone();
+        let jmap_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let jmap_addr = jmap_listener.local_addr().unwrap();
+        let base = format!("http://{jmap_addr}");
+        let base_for_session = base.clone();
+        let app = axum::Router::new()
+            .route(
+                "/session",
+                axum::routing::get(move || {
+                    let base = base_for_session.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "apiUrl": base,
+                            "downloadUrl": format!("{base}/download/{{accountId}}/{{blobId}}"),
+                            "uploadUrl": format!("{base}/upload/{{accountId}}"),
+                            "eventSourceUrl": format!("{base}/eventsource"),
+                            "state": "s",
+                            "username": "u",
+                            "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+                            "primaryAccounts": {"urn:ietf:params:jmap:contacts": "a"},
+                            "capabilities": {
+                                "urn:ietf:params:jmap:core": {"maxObjectsInGet": 100, "maxObjectsInSet": 100},
+                                "urn:ietf:params:jmap:contacts": {}
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/",
+                axum::routing::post(move |body: String| {
+                    let hits = hits.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let req: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                        let mut responses = Vec::new();
+                        for call in req
+                            .get("methodCalls")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default()
+                        {
+                            let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+                            let id = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
+                            let result = match name {
+                                "ContactCard/query" => serde_json::json!({
+                                    "accountId": "a", "ids": ["other"], "position": 0, "total": 1
+                                }),
+                                "ContactCard/get" => serde_json::json!({
+                                    "accountId": "a", "state": "s",
+                                    "list": [{
+                                        "id": "other", "uid": "other-uid",
+                                        "name": {"@type": "Name", "full": "Other Person"}
+                                    }]
+                                }),
+                                _ => serde_json::json!({}),
+                            };
+                            responses.push(serde_json::json!([name, result, id]));
+                        }
+                        axum::Json(serde_json::json!({
+                            "methodResponses": responses,
+                            "sessionState": "s"
+                        }))
+                    }
+                }),
+            );
+        tokio::spawn(async move {
+            axum::serve(jmap_listener, app).await.unwrap();
+        });
+
+        let jmap = crate::jmap::JmapClient::new(&base).unwrap();
+        let shared = crate::carddav::CarddavClient::new(&Config {
+            carddav_base: format!("http://{addr}/dav/card"),
+            ..Config::default()
+        })
+        .unwrap();
+        let cfg = Config {
+            jmap_base: base,
+            prefer_jmap_contacts: true,
+            carddav_base: format!("http://{addr}/dav/card"),
+            ..Config::default()
+        };
+        let pw = secrecy::SecretString::from("pw");
+        let row_id = store::message_id_from_jmap("/dav/card/u/a.vcf");
+        let found = contact_photo_by_backend_id(
+            &cfg,
+            Some(&jmap),
+            Some(&shared),
+            "u",
+            &pw,
+            &format!("{row_id:x}"),
+        )
+        .await
+        .expect("photo lookup")
+        .expect("the CardDAV-only contact photo is found even though JMAP answered");
+        assert!(found.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(
+            api_hits.load(Ordering::SeqCst) > 0,
+            "the JMAP listing ran (and missed), which is what the fallback must survive"
+        );
+    }
+
     #[tokio::test]
     async fn fetch_contact_rows_uses_the_shared_carddav_client() {
         use std::sync::atomic::{AtomicUsize, Ordering};

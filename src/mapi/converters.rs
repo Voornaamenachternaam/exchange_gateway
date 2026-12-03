@@ -22,21 +22,22 @@
 use crate::calendar::CalendarItem;
 use crate::mapi::data::{PropertyTag, PropertyType, PropertyValue};
 use crate::mapi::store::{
-    self, PR_ADDRESS_TYPE, PR_ALL_DAY, PR_APPOINTMENT_REPLY_TIME, PR_APPOINTMENT_SEQUENCE,
-    PR_APPOINTMENT_STATE_FLAGS, PR_APPOINTMENT_SUB_TYPE, PR_BUSINESS_ADDRESS_CITY,
+    self, LID_LOCATION, PR_ADDRESS_TYPE, PR_ALL_DAY, PR_APPOINTMENT_REPLY_TIME,
+    PR_APPOINTMENT_SEQUENCE, PR_APPOINTMENT_STATE_FLAGS, PR_BUSINESS_ADDRESS_CITY,
     PR_BUSINESS_ADDRESS_COUNTRY, PR_BUSINESS_ADDRESS_POSTAL, PR_BUSINESS_ADDRESS_STATE,
     PR_BUSINESS_ADDRESS_STREET, PR_BUSINESS_FAX, PR_BUSINESS_HOME_PAGE, PR_BUSINESS_TEL,
     PR_BUSY_STATUS, PR_CHANGE_KEY, PR_CLEAN_GLOBAL_OBJECT_ID, PR_COMPANY_MAIN_TEL, PR_COMPANY_NAME,
     PR_DISPLAY_NAME, PR_DISPLAY_NAME_PREFIX, PR_EMAIL_ADDRESS, PR_EMAIL1_ADDRESS,
-    PR_EMAIL1_DISPLAY, PR_END, PR_FILE_AS, PR_GENERATION, PR_GIVEN_NAME, PR_GLOBAL_OBJECT_ID,
-    PR_HOME_ADDRESS_CITY, PR_HOME_ADDRESS_COUNTRY, PR_HOME_ADDRESS_POSTAL, PR_HOME_ADDRESS_STATE,
-    PR_HOME_ADDRESS_STREET, PR_HOME_FAX, PR_HOME_TEL, PR_HOME_URL, PR_INITIALS, PR_LOCATION,
-    PR_MESSAGE_CLASS, PR_MIDDLE_NAME, PR_MOBILE, PR_NORMALIZED_SUBJECT, PR_ORGANIZER,
-    PR_OTHER_ADDRESS_CITY, PR_OTHER_ADDRESS_COUNTRY, PR_OTHER_ADDRESS_POSTAL,
-    PR_OTHER_ADDRESS_STATE, PR_OTHER_ADDRESS_STREET, PR_OTHER_TEL, PR_PREDECESSOR_CHANGE_LIST,
-    PR_PRIMARY_TEL, PR_RECORD_KEY, PR_RECURRENCE_PATTERN, PR_RECURRING, PR_REMINDER_DELTA,
-    PR_REMINDER_SET, PR_REMINDER_TIME, PR_REQUIRED_ATTENDEES, PR_RESPONSE_STATUS, PR_RESPONSE_TYPE,
-    PR_SEARCH_KEY, PR_START, PR_SUBJECT, PR_SURNAME, PR_TITLE,
+    PR_EMAIL1_DISPLAY_NAME, PR_EMAIL1_ORIGINAL_DISPLAY, PR_END, PR_FILE_AS, PR_GENERATION,
+    PR_GIVEN_NAME, PR_GLOBAL_OBJECT_ID, PR_HAS_PICTURE, PR_HOME_ADDRESS_CITY,
+    PR_HOME_ADDRESS_COUNTRY, PR_HOME_ADDRESS_POSTAL, PR_HOME_ADDRESS_STATE, PR_HOME_ADDRESS_STREET,
+    PR_HOME_FAX, PR_HOME_TEL, PR_HOME_URL, PR_INITIALS, PR_LOCATION, PR_MESSAGE_CLASS,
+    PR_MIDDLE_NAME, PR_MOBILE, PR_NORMALIZED_SUBJECT, PR_ORGANIZER, PR_OTHER_ADDRESS_CITY,
+    PR_OTHER_ADDRESS_COUNTRY, PR_OTHER_ADDRESS_POSTAL, PR_OTHER_ADDRESS_STATE,
+    PR_OTHER_ADDRESS_STREET, PR_OTHER_TEL, PR_PREDECESSOR_CHANGE_LIST, PR_PRIMARY_TEL,
+    PR_RECORD_KEY, PR_RECURRENCE_PATTERN, PR_RECURRING, PR_REMINDER_DELTA, PR_REMINDER_SET,
+    PR_REMINDER_TIME, PR_REQUIRED_ATTENDEES, PR_RESPONSE_STATUS, PR_SEARCH_KEY, PR_START,
+    PR_SUBJECT, PR_SURNAME, PR_TITLE,
 };
 use chrono::Datelike;
 
@@ -112,16 +113,20 @@ fn calendar_cell_for(item: &CalendarItem, tag: &PropertyTag, mailbox_id: &str) -
             store::message_class_for(crate::mapi::session::FolderKind::Calendar).to_string(),
             T::PTYP_STRING
         )),
-        PR_LOCATION => PropertyValue::String(or_null!(item.location.clone(), T::PTYP_STRING)),
+        // PidTagLocation and PidLidLocation are the same field in two id
+        // spaces; answer both so a client that resolved the named property
+        // (0x8208) sees the location as well as one asking the plain tag.
+        PR_LOCATION | LID_LOCATION => {
+            PropertyValue::String(or_null!(item.location.clone(), T::PTYP_STRING))
+        }
         PR_BUSY_STATUS => PropertyValue::Integer32(or_null!(
             item.busy_status.unwrap_or(2) as i32,
             T::PTYP_INTEGER32
         )),
+        // PidLidAppointmentSubType: 1 == all-day event (fSubType). MS-OXPROPS
+        // has ONE property for this bit, so `PR_ALL_DAY` and
+        // `PR_APPOINTMENT_SUB_TYPE` are the same id.
         PR_ALL_DAY => PropertyValue::Boolean(or_null!(item.all_day, T::PTYP_BOOLEAN)),
-        PR_APPOINTMENT_SUB_TYPE => {
-            // PidTagAppointmentSubType: 1 == all-day event hint (fSubType).
-            PropertyValue::Boolean(or_null!(item.all_day, T::PTYP_BOOLEAN))
-        }
         PR_RECURRING => PropertyValue::Boolean(or_null!(item.rrule.is_some(), T::PTYP_BOOLEAN)),
         PR_RECURRENCE_PATTERN => {
             if let Some(rrule) = item.rrule.as_deref() {
@@ -137,10 +142,6 @@ fn calendar_cell_for(item: &CalendarItem, tag: &PropertyTag, mailbox_id: &str) -
         PR_RESPONSE_STATUS | PR_APPOINTMENT_STATE_FLAGS => {
             PropertyValue::Integer32(or_null!(appointment_state_flags(item), T::PTYP_INTEGER32))
         }
-        PR_RESPONSE_TYPE => PropertyValue::Integer32(or_null!(
-            item.response_type.unwrap_or(0) as i32,
-            T::PTYP_INTEGER32
-        )),
         PR_APPOINTMENT_REPLY_TIME => match item.appointment_reply_time.and_then(dt_to_filetime) {
             Some(ft) => PropertyValue::Time(or_null!(ft, T::PTYP_TIME)),
             None => PropertyValue::Null,
@@ -512,22 +513,96 @@ fn parse_until(rrule: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 // vCard -> IPM.Contact cells
 // ----------------------------------------------------------------------------
 
-/// Convert a raw vCard string into the cells for the requested column set, in
-/// order. The vCard is parsed inline (a minimal RFC 6350 property extractor
+/// The retained form of a Contacts table row.
+///
+/// The vCard is kept WITHOUT its inline photo payload. `list_contacts_jmap`
+/// inlines every photo as base64 (deliberately: `sha256(vCard)` IS the
+/// ChangeKey, so the bytes cannot be deferred to render time without making the
+/// next sync report the whole address book as modified), and retaining those
+/// bytes in every table row would hold tens of MiB in a MAPI session for a
+/// large address book. The photo itself is served by the attachment path,
+/// which fetches that one object by [`Self::href`].
+///
+/// `has_photo` and `change_key` are therefore computed ONCE from the original
+/// text, so stripping the payload changes neither the advertised
+/// `HasAttachments` nor the ChangeKey a client diffs.
+#[derive(Clone)]
+pub struct ContactSource {
+    /// The vCard with its PHOTO property (and its folded continuations)
+    /// removed.
+    pub vcard: String,
+    /// Whether the ORIGINAL vCard carried a photo the gateway will serve.
+    pub has_photo: bool,
+    /// `PR_CHANGE_KEY`/`PR_RECORD_KEY` of the ORIGINAL vCard.
+    pub change_key: Vec<u8>,
+    /// The backend identity the row came from (`jmap://contacts/{id}` or a
+    /// CardDAV href), so one object can be re-read without a full listing.
+    pub href: String,
+}
+
+impl ContactSource {
+    pub fn new(vcard: &str, href: &str) -> Self {
+        let parsed = parse_vcard(vcard);
+        Self {
+            vcard: strip_photo_property(vcard),
+            has_photo: parsed.has_photo,
+            change_key: contact_change_key(&parsed.uid(), vcard),
+            href: href.to_string(),
+        }
+    }
+}
+
+/// Drop the PHOTO property, including any RFC 6350 folded continuation lines.
+fn strip_photo_property(vcard: &str) -> String {
+    let mut out = String::with_capacity(vcard.len());
+    let mut dropping = false;
+    for line in vcard.split_inclusive('\n') {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if !dropping {
+                out.push_str(line);
+            }
+            continue;
+        }
+        dropping = line
+            .split(':')
+            .next()
+            .and_then(|head| head.split(';').next())
+            .is_some_and(|name| name.trim().eq_ignore_ascii_case("PHOTO"));
+        if !dropping {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// Convert a retained contact row into the cells for the requested column set,
+/// in order. The vCard is parsed inline (a minimal RFC 6350 property extractor
 /// preserving TYPE= params) so typed phones (home/business/mobile/fax) and
 /// structured addresses (ADR) are captured — the shared `vcard::Vcard` model
 /// flattens TEL params to an enum and loses ADR, which is insufficient for
 /// the MS-OXVCARD → MAPI contact cell mapping Outlook reads.
+///
+/// `row_id` is the identity the Contacts table published for this row (the
+/// hash of the backend href); `PR_MID` and `PR_ENTRYID` carry it so the ids a
+/// client reads back resolve to the same row when it re-opens the contact.
 pub fn contact_to_cells(
-    vcard: &str,
+    src: &ContactSource,
     column_set: &[PropertyTag],
     mailbox_id: &str,
+    row_id: u64,
 ) -> Vec<PropertyValue> {
-    let parsed = parse_vcard(vcard);
-    let change_key = contact_change_key(&parsed.uid(), vcard);
+    let mut parsed = parse_vcard(&src.vcard);
+    // The payload is not retained, so the indicator comes from the original.
+    parsed.has_photo |= src.has_photo;
     let mut out = Vec::with_capacity(column_set.len());
     for tag in column_set {
-        out.push(contact_cell_for(&parsed, tag, mailbox_id, &change_key));
+        out.push(contact_cell_for(
+            &parsed,
+            tag,
+            mailbox_id,
+            &src.change_key,
+            row_id,
+        ));
     }
     out
 }
@@ -568,6 +643,7 @@ fn contact_cell_for(
     tag: &PropertyTag,
     mailbox_id: &str,
     change_key: &[u8],
+    row_id: u64,
 ) -> PropertyValue {
     use PropertyType as T;
     let id = tag.property_id;
@@ -616,7 +692,17 @@ fn contact_cell_for(
             c.primary_email().unwrap_or_default(),
             T::PTYP_STRING
         )),
-        PR_EMAIL1_DISPLAY => PropertyValue::String(or_null!(display_name(), T::PTYP_STRING)),
+        // [MS-OXOCNTC] §2.2.1.2.1: the display name belongs to
+        // PidLidEmail1DisplayName; §2.2.1.2.4 makes OriginalDisplayName the
+        // SMTP address equivalent to Email1 (equal for an "SMTP" address).
+        PR_EMAIL1_DISPLAY_NAME => PropertyValue::String(or_null!(display_name(), T::PTYP_STRING)),
+        PR_EMAIL1_ORIGINAL_DISPLAY => PropertyValue::String(or_null!(
+            c.primary_email().unwrap_or_default(),
+            T::PTYP_STRING
+        )),
+        // [MS-OXOCNTC] §2.2.1.8.1: the indicator Outlook's contact card reads
+        // before it asks for the picture attachment.
+        PR_HAS_PICTURE => PropertyValue::Boolean(or_null!(c.has_photo, T::PTYP_BOOLEAN)),
         PR_ADDRESS_TYPE => PropertyValue::String(or_null!("SMTP".to_string(), T::PTYP_STRING)),
         PR_PRIMARY_TEL | PR_BUSINESS_TEL => {
             PropertyValue::String(or_null!(c.tel("WORK").unwrap_or_default(), T::PTYP_STRING))
@@ -692,14 +778,17 @@ fn contact_cell_for(
         PR_HOME_URL => PropertyValue::String(or_null!(c.url().unwrap_or_default(), T::PTYP_STRING)),
         store::PR_ENTRYID => {
             if ttype_matches(want, T::PTYP_BINARY) {
-                PropertyValue::Binary(store::message_entry_id_for(&c.uid(), mailbox_id))
+                PropertyValue::Binary(store::message_entry_id_for_mid(row_id, mailbox_id))
             } else {
                 PropertyValue::Null
             }
         }
+        // The ROW id, not a hash of the vCard UID: a client that stores this
+        // MID and passes it back to OpenMessage must reach the same row (and
+        // through it the photo), which is keyed on the published row id.
         store::PR_MID => {
             if ttype_matches(want, T::PTYP_INTEGER64) {
-                PropertyValue::Integer64(store::message_id_from_jmap(&c.uid()) as i64)
+                PropertyValue::Integer64(row_id as i64)
             } else {
                 PropertyValue::Null
             }
@@ -722,9 +811,18 @@ fn contact_cell_for(
                 PropertyValue::Null
             }
         }
-        store::PR_HAS_ATTACHMENTS => PropertyValue::Boolean(or_null!(false, T::PTYP_BOOLEAN)),
+        store::PR_HAS_ATTACHMENTS => PropertyValue::Boolean(or_null!(c.has_photo, T::PTYP_BOOLEAN)),
         store::PR_MESSAGE_SIZE => PropertyValue::Integer32(or_null!(0, T::PTYP_INTEGER32)),
-        store::PR_MESSAGE_FLAGS => PropertyValue::Integer32(or_null!(0, T::PTYP_INTEGER32)),
+        store::PR_MESSAGE_FLAGS => PropertyValue::Integer32(or_null!(
+            if c.has_photo {
+                // mfHasAttach (PidTagMessageFlags bit 0x00000010) tells the
+                // client to fetch the virtual photo attachment.
+                0x0000_0010
+            } else {
+                0
+            },
+            T::PTYP_INTEGER32
+        )),
         // PR_DISPLAY_NAME is handled by the bare-name arm above (same constant
         // as `store::PR_DISPLAY_NAME`, the `0x3001` PidTagDisplayName).
         _ => PropertyValue::Null,
@@ -750,6 +848,9 @@ struct ParsedVcard {
     emails: Vec<(String, Vec<String>)>, // (value, TYPE labels)
     tels: Vec<(String, Vec<String>)>,
     adrs: Vec<(Address, Vec<String>)>,
+    /// An INLINE photo (data: URI or bare base64) is present, i.e. the contact
+    /// carries the single virtual attachment `RopOpenAttachment(0)` serves.
+    has_photo: bool,
 }
 
 #[derive(Default, Clone)]
@@ -958,6 +1059,24 @@ fn parse_vcard_line(line: &str, out: &mut ParsedVcard) {
         "EMAIL" => out.emails.push((unescape(value), labels)),
         "TEL" => out.tels.push((unescape(value), labels)),
         "ADR" => out.adrs.push((parse_adr(value), labels)),
+        "PHOTO" => {
+            // The virtual attachment is advertised ONLY when the photo decoder
+            // will actually serve it, using the SAME acceptance rule AND the
+            // same default size ceiling as the attachment lookup
+            // (`classify_carddav_photo`): a remote reference is skipped, an
+            // undecodable inline value is malformed and an oversized one is
+            // skipped, so none may set the indicator (a `HasAttachments` the
+            // client cannot open is worse than no attachment). The ceiling also
+            // bounds the base64 decode — a folder listing must not allocate an
+            // unbounded buffer per contact.
+            out.has_photo |= matches!(
+                crate::contacts::classify_carddav_photo(
+                    value,
+                    crate::config::DEFAULT_MAX_ATTACHMENT_BYTES
+                ),
+                crate::contacts::CarddavPhoto::Found(..)
+            );
+        }
         _ => {}
     }
 }
@@ -1018,6 +1137,55 @@ mod tests {
             property_type: ty,
             property_id: id,
         }
+    }
+
+    /// The retained form of a contact row, as the Contacts table stores it.
+    fn src(vcard: &str) -> ContactSource {
+        ContactSource::new(vcard, "jmap://contacts/c1")
+    }
+
+    /// Stripping the inline photo must not change anything a client diffs:
+    /// `HasAttachments` still advertises the photo, and the ChangeKey stays the
+    /// digest of the ORIGINAL text (a recomputed digest would make the whole
+    /// address book look modified on the next sync).
+    #[test]
+    fn contact_source_strips_the_photo_but_keeps_the_change_key() {
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let full = format!(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:urn:uuid:c1\r\nFN:Jane\r\nPHOTO;ENCODING=b;TYPE=PNG:{png_b64}\r\nTEL;TYPE=cell:+1-555\r\nEND:VCARD\r\n"
+        );
+        let stripped = src(&full);
+        assert!(
+            !stripped.vcard.contains("PHOTO"),
+            "the retained source must not carry the base64 payload: {}",
+            stripped.vcard
+        );
+        assert!(stripped.vcard.contains("TEL;TYPE=cell:+1-555"));
+        assert!(stripped.has_photo, "the photo indicator survives the strip");
+        assert_eq!(
+            stripped.change_key,
+            contact_change_key("urn:uuid:c1", &full),
+            "the ChangeKey must stay the digest of the ORIGINAL vCard"
+        );
+
+        let cs = vec![
+            ttag(store::PR_HAS_ATTACHMENTS, PropertyType::PTYP_BOOLEAN),
+            ttag(store::PR_CHANGE_KEY, PropertyType::PTYP_BINARY),
+        ];
+        let cells = contact_to_cells(&stripped, &cs, store::CONTACTS_BACKEND_ID, 7);
+        assert!(matches!(cells[0], PropertyValue::Boolean(true)));
+        assert!(matches!(&cells[1], PropertyValue::Binary(k) if *k == stripped.change_key));
+    }
+
+    /// A folded photo (RFC 6350 §3.2 continuation lines) is removed whole: a
+    /// leftover continuation would be parsed as a property of its own.
+    #[test]
+    fn contact_source_strips_a_folded_photo() {
+        let full = "BEGIN:VCARD\nVERSION:3.0\nUID:u\nFN:Jane\nPHOTO;ENCODING=b:AAAA\n BBBB\n CCCC\nEMAIL:jane@example.com\nEND:VCARD\n";
+        let stripped = src(full);
+        assert!(!stripped.vcard.contains("AAAA"), "{}", stripped.vcard);
+        assert!(!stripped.vcard.contains("BBBB"), "{}", stripped.vcard);
+        assert!(stripped.vcard.contains("EMAIL:jane@example.com"));
     }
 
     fn sample_event() -> CalendarItem {
@@ -1121,6 +1289,21 @@ mod tests {
     }
 
     #[test]
+    fn contact_email1_display_name_and_original_display_name_are_distinct() {
+        // [MS-OXOCNTC] §2.2.1.2.1/§2.2.1.2.4: 0x8080 carries the user-readable
+        // display name; 0x8084 carries the SMTP address equivalent to Email1
+        // (which MUST NOT be the contact's display name).
+        let vcard = "BEGIN:VCARD\nVERSION:3.0\nFN:Jane Doe\nN:Doe;Jane;;;\nEMAIL;TYPE=work:jane@example.com\nUID:urn:uuid:abcd\nEND:VCARD";
+        let cs = vec![
+            ttag(PR_EMAIL1_DISPLAY_NAME, PropertyType::PTYP_STRING),
+            ttag(PR_EMAIL1_ORIGINAL_DISPLAY, PropertyType::PTYP_STRING),
+        ];
+        let cells = contact_to_cells(&src(vcard), &cs, store::CONTACTS_BACKEND_ID, 7);
+        assert!(matches!(&cells[0], PropertyValue::String(s) if s == "Jane Doe"));
+        assert!(matches!(&cells[1], PropertyValue::String(s) if s == "jane@example.com"));
+    }
+
+    #[test]
     fn contact_to_cells_basic() {
         let vcard = "BEGIN:VCARD\nVERSION:3.0\nFN:Jane Doe\nN:Doe;Jane;;;Ms.\nEMAIL;TYPE=work:jane@example.com\nTEL;TYPE=work,voice:+1-555-1234\nTEL;TYPE=cell:+1-555-9999\nORG:Acme Corp;Engineering\nTITLE:Engineer\nADR;TYPE=home:;;123 Home St;Springfield;IL;62701;USA\nUID:urn:uuid:abcd\nEND:VCARD";
         let cs = vec![
@@ -1137,7 +1320,7 @@ mod tests {
             ttag(store::PR_ENTRYID, PropertyType::PTYP_BINARY),
             ttag(store::PR_MID, PropertyType::PTYP_INTEGER64),
         ];
-        let cells = contact_to_cells(vcard, &cs, store::CONTACTS_BACKEND_ID);
+        let cells = contact_to_cells(&src(vcard), &cs, store::CONTACTS_BACKEND_ID, 7);
         assert!(matches!(&cells[0], PropertyValue::String(s) if s == "Doe, Jane"));
         assert!(matches!(&cells[1], PropertyValue::String(s) if s == "Jane Doe"));
         assert!(matches!(&cells[2], PropertyValue::String(s) if s == "Jane"));
@@ -1148,15 +1331,62 @@ mod tests {
         assert!(matches!(&cells[7], PropertyValue::String(s) if s == "Acme Corp"));
         assert!(matches!(&cells[8], PropertyValue::String(s) if s == "123 Home St"));
         assert!(matches!(&cells[9], PropertyValue::String(s) if s == "Springfield"));
-        assert!(matches!(cells[10], PropertyValue::Binary(_)));
-        assert!(matches!(cells[11], PropertyValue::Integer64(_)));
+        assert!(matches!(&cells[10], PropertyValue::Binary(_)));
+        // The wire MID IS the published row id, not a hash of the vCard UID:
+        // a client that stores it and re-opens the contact must land on the
+        // same row (and so on its photo).
+        assert!(
+            matches!(cells[11], PropertyValue::Integer64(7)),
+            "PR_MID must echo the row id the table published"
+        );
+        // The entry id embeds the SAME id (offset 4 flags + 16 provider uid +
+        // 8 folder id, then the message id little-endian).
+        let PropertyValue::Binary(entry) = &cells[10] else {
+            panic!("entry id");
+        };
+        assert_eq!(
+            u64::from_le_bytes(entry[28..36].try_into().expect("8 bytes")),
+            7,
+            "the entry id must carry the row id, or opening by EntryID misses the row"
+        );
+    }
+
+    /// [MS-OXOCNTC] §2.2.1.8.1: `PidLidHasPicture` (PSETID_Address LID
+    /// 0x8015) is TRUE exactly when the contact carries a photo, and FALSE
+    /// otherwise — never absent, so Outlook's contact card can decide whether
+    /// to request the picture attachment.
+    #[test]
+    fn contact_has_picture_reflects_the_photo() {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let with = format!(
+            "BEGIN:VCARD\nVERSION:3.0\nFN:Jane\nPHOTO;ENCODING=b;TYPE=PNG:{png}\nEND:VCARD"
+        );
+        let without = "BEGIN:VCARD\nVERSION:3.0\nFN:Jane\nEND:VCARD";
+        let cs = vec![
+            ttag(PR_HAS_PICTURE, PropertyType::PTYP_BOOLEAN),
+            ttag(PR_HAS_PICTURE, PropertyType::PTYP_UNSPECIFIED),
+        ];
+        let cells = contact_to_cells(&src(&with), &cs, store::CONTACTS_BACKEND_ID, 1);
+        assert!(
+            matches!(cells[0], PropertyValue::Boolean(true)),
+            "{cells:?}"
+        );
+        assert!(
+            matches!(cells[1], PropertyValue::Boolean(true)),
+            "{cells:?}"
+        );
+        let cells = contact_to_cells(&src(without), &cs, store::CONTACTS_BACKEND_ID, 1);
+        assert!(
+            matches!(cells[0], PropertyValue::Boolean(false)),
+            "{cells:?}"
+        );
     }
 
     #[test]
     fn contact_file_as_fallback_uses_fn_when_no_n() {
         let vcard = "BEGIN:VCARD\nVERSION:3.0\nFN:Only FN\nEMAIL:a@b.com\nEND:VCARD";
         let cs = vec![ttag(PR_FILE_AS, PropertyType::PTYP_STRING)];
-        let cells = contact_to_cells(vcard, &cs, store::CONTACTS_BACKEND_ID);
+        let cells = contact_to_cells(&src(vcard), &cs, store::CONTACTS_BACKEND_ID, 7);
         assert!(matches!(&cells[0], PropertyValue::String(s) if s == "Only FN"));
     }
 
@@ -1164,8 +1394,40 @@ mod tests {
     fn contact_unknown_tag_is_null() {
         let vcard = "BEGIN:VCARD\nVERSION:3.0\nFN:Jane\nEND:VCARD";
         let cs = vec![ttag(0xFFFE, PropertyType::PTYP_STRING)];
-        let cells = contact_to_cells(vcard, &cs, store::CONTACTS_BACKEND_ID);
+        let cells = contact_to_cells(&src(vcard), &cs, store::CONTACTS_BACKEND_ID, 7);
         assert!(matches!(cells[0], PropertyValue::Null));
+    }
+
+    /// A contact with an INLINE photo must advertise the virtual attachment
+    /// (PR_HAS_ATTACHMENTS + mfHasAttach) so the client fetches it; a remote
+    /// reference must not.
+    #[test]
+    fn contact_photo_sets_has_attachments_and_flag() {
+        // A COMPLETE inline image (1x1 PNG) is the only value that advertises
+        // the virtual attachment, because only it can actually be served.
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let with_photo =
+            format!("BEGIN:VCARD\nVERSION:3.0\nFN:Jane\nPHOTO;ENCODING=b:{png_b64}\nEND:VCARD");
+        let cs = vec![
+            ttag(store::PR_HAS_ATTACHMENTS, PropertyType::PTYP_BOOLEAN),
+            ttag(store::PR_MESSAGE_FLAGS, PropertyType::PTYP_INTEGER32),
+        ];
+        let cells = contact_to_cells(&src(&with_photo), &cs, store::CONTACTS_BACKEND_ID, 7);
+        assert!(matches!(cells[0], PropertyValue::Boolean(true)));
+        assert!(matches!(cells[1], PropertyValue::Integer32(0x10)));
+
+        // An inline value that decodes but is NOT an image must not advertise
+        // an attachment the client could never read.
+        let junk = "BEGIN:VCARD\nVERSION:3.0\nFN:Jane\nPHOTO;ENCODING=b:AAAA\nEND:VCARD";
+        let cells = contact_to_cells(&src(junk), &cs, store::CONTACTS_BACKEND_ID, 7);
+        assert!(matches!(cells[0], PropertyValue::Boolean(false)));
+        assert!(matches!(cells[1], PropertyValue::Integer32(0)));
+
+        let remote =
+            "BEGIN:VCARD\nVERSION:3.0\nFN:Jane\nPHOTO:https://example.com/p.png\nEND:VCARD";
+        let cells = contact_to_cells(&src(remote), &cs, store::CONTACTS_BACKEND_ID, 7);
+        assert!(matches!(cells[0], PropertyValue::Boolean(false)));
+        assert!(matches!(cells[1], PropertyValue::Integer32(0)));
     }
 
     /// CR6: PR_CHANGE_KEY must differ when the vCard body changes, so Outlook
@@ -1178,8 +1440,8 @@ mod tests {
             ttag(store::PR_CHANGE_KEY, PropertyType::PTYP_BINARY),
             ttag(store::PR_RECORD_KEY, PropertyType::PTYP_BINARY),
         ];
-        let c1 = contact_to_cells(v1, &cs, store::CONTACTS_BACKEND_ID);
-        let c2 = contact_to_cells(v2, &cs, store::CONTACTS_BACKEND_ID);
+        let c1 = contact_to_cells(&src(v1), &cs, store::CONTACTS_BACKEND_ID, 7);
+        let c2 = contact_to_cells(&src(v2), &cs, store::CONTACTS_BACKEND_ID, 7);
         let (PropertyValue::Binary(k1), PropertyValue::Binary(k2)) = (&c1[1], &c2[1]) else {
             panic!("expected binary record key");
         };

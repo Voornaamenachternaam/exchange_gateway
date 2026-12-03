@@ -3097,6 +3097,10 @@ struct OofWireMessages {
     external_audience: crate::oof::ExternalAudience,
     internal_body_type: u8,
     external_body_type: u8,
+    /// Whether the request carried ANY `OofMessage` block. `OofMessage` is
+    /// OPTIONAL (§2.2.3.123), and an omitted block means "leave the stored
+    /// reply alone" — so the caller must merge instead of writing empties.
+    has_messages: bool,
 }
 
 /// [MS-ASCMD] §2.2.3.123: `BodyType` is 1 (plain text) or 2 (HTML); anything
@@ -3118,7 +3122,9 @@ fn oof_audience_from_oof_messages(oof_inner: &str) -> OofWireMessages {
     let mut external_body_type = 1;
     let mut has_known = false;
     let mut has_unknown = false;
-    for block in extract_all_tag_blocks(oof_inner, b"OofMessage") {
+    let blocks = extract_all_tag_blocks(oof_inner, b"OofMessage");
+    let has_messages = !blocks.is_empty();
+    for block in blocks {
         let enabled_text = extract_first_tag_text(&block, b"Enabled").unwrap_or_default();
         if enabled_text != "1" {
             continue;
@@ -3154,6 +3160,7 @@ fn oof_audience_from_oof_messages(oof_inner: &str) -> OofWireMessages {
         external_audience,
         internal_body_type,
         external_body_type,
+        has_messages,
     }
 }
 
@@ -3346,21 +3353,11 @@ async fn handle_settings(
     let has_oof = xml_body.contains("<Oof>") || xml_body.contains("<Oof/>");
     let has_device_password =
         xml_body.contains("<DevicePassword>") || xml_body.contains("<DevicePassword/>");
-    // [MS-ASCMD] §2.2.3.122: an Oof GET renders the OofState/OofMessage block,
-    // a SET answers a bare `<Oof><Status>…</Status></Oof>`. Decide from the
-    // closest enclosing section marker rather than answering Get to both.
-    let oof_is_set = match xml_body.find("<Oof>").or_else(|| xml_body.find("<Oof/>")) {
-        Some(pos) => {
-            let before = &xml_body[..pos];
-            let get_pos = before.rfind("<Get").unwrap_or(0);
-            let set_pos = before.rfind("<Set").unwrap_or(0);
-            set_pos > get_pos
-        }
-        None => false,
-    };
-    let mut oof_set_status: Option<u8> = None;
-
-    // Handle Set - OOF operations if present.
+    let has_device_information =
+        xml_body.contains("<DeviceInformation>") || xml_body.contains("<DeviceInformation/>");
+    // [MS-ASCMD] §2.2.3.122: the Oof section carries either `<Get/>` or
+    // `<Set>…</Set>`. A GET renders the OofState/OofMessage block and must not
+    // write; a SET answers a bare `<Oof><Status>…</Status></Oof>`.
     let oof_inner = {
         if let Some(start) = xml_body.find("<Oof>") {
             let start_idx = start + 5; // after "<Oof>"
@@ -3373,7 +3370,14 @@ async fn handle_settings(
             ""
         }
     };
-    if !oof_inner.is_empty() {
+    // The Set marker lives INSIDE the Oof block (`<Oof><Set>`), so it has to
+    // be looked for there. Testing the text before `<Oof>` made every request
+    // read as a Get, which sent an Oof GET down the write path (parsing an
+    // absent OofState as 0 and disabling the user's auto-reply).
+    let oof_is_set = oof_inner.contains("<Set");
+    let mut oof_set_status: Option<u8> = None;
+
+    if !oof_inner.is_empty() && oof_is_set {
         // A Settings command Oof Set request carries OofState, optional
         // StartTime/EndTime (when OofState is 2), and one OofMessage node
         // per audience ([MS-ASCMD] §2.2.3.122).
@@ -3394,7 +3398,39 @@ async fn handle_settings(
         // Audience-specific messages arrive as OofMessage nodes, each naming
         // its audience with exactly one of the AppliesTo* elements
         // ([MS-ASCMD] §2.2.3.123).
-        let wire = oof_audience_from_oof_messages(oof_inner);
+        let mut wire = oof_audience_from_oof_messages(oof_inner);
+        // OofMessage is OPTIONAL ([MS-ASCMD] §2.2.3.123), and an omitted
+        // message means "leave the reply alone", not "clear it": a bare
+        // `<Set><OofState>0</OofState></Set>` must not erase the message the
+        // user will want when re-enabling OOF. Merge the stored reply (and
+        // audience/body types) before writing, so the write carries the full
+        // desired state and an explicit clear (an OofMessage with an empty
+        // ReplyMessage) still clears.
+        let mut merge_failed = false;
+        if !wire.has_messages
+            && let Some(oof_mgr) = &state.oof_manager
+        {
+            match oof_mgr.get_oof_settings(username, password).await {
+                Ok(current) => {
+                    wire.internal_reply = current.internal_reply;
+                    wire.external_reply = current.external_reply;
+                    wire.external_audience = current.external_audience;
+                    wire.internal_body_type = current.internal_body_type;
+                    wire.external_body_type = current.external_body_type;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        target: "eas",
+                        user = %username,
+                        error = %e,
+                        "Failed to read the current OOF settings before a partial Set"
+                    );
+                    // Failing the Set is safer than writing an empty reply:
+                    // that would silently erase the user's stored message.
+                    merge_failed = true;
+                }
+            }
+        }
 
         let settings = crate::oof::OofSettings {
             enabled,
@@ -3410,19 +3446,32 @@ async fn handle_settings(
         // [MS-ASCMD] §2.2.3.122: Status 1 only when the settings were stored,
         // Status 6 otherwise. Swallowing the failure made EAS report success
         // while nothing was ever written (AUDIT.md §3).
-        oof_set_status = Some(match &state.oof_manager {
-            Some(oof_mgr) => match oof_mgr.set_oof_settings(username, password, settings).await {
-                Ok(_) => 1,
-                Err(e) => {
-                    tracing::warn!(target: "eas", user = %username, error = %e, "Failed to set OOF settings");
-                    6
-                }
-            },
-            None => 6,
+        oof_set_status = Some(if merge_failed {
+            6
+        } else {
+            match &state.oof_manager {
+                Some(oof_mgr) => match oof_mgr.set_oof_settings(username, password, settings).await
+                {
+                    Ok(_) => 1,
+                    Err(e) => {
+                        tracing::warn!(target: "eas", user = %username, error = %e, "Failed to set OOF settings");
+                        6
+                    }
+                },
+                None => 6,
+            }
         });
     }
 
-    if has_user_info || (!has_oof && !has_device_password) {
+    if has_device_information {
+        // [MS-ASCMD] §2.2.3.45: the Settings response echoes the
+        // DeviceInformation container with a Status child (device
+        // information is write-only, so there is no Get form). The section is
+        // accepted and acknowledged; leaving it out made a client that
+        // requires the echo loop on Settings.
+        sections.push_str("<DeviceInformation><Status>1</Status></DeviceInformation>");
+    }
+    if has_user_info || (!has_oof && !has_device_password && !has_device_information) {
         // [MS-ASCMD] §2.2.3.192/§2.2.3.5: for 16.1 clients the addresses are
         // returned under UserInformation/Get/Accounts/Account, with a single
         // EmailAddresses container holding one SMTPAddress per address plus
@@ -18615,6 +18664,66 @@ mod tests {
             .expect("initial Provision response must encode without unknown tags");
     }
 
+    /// [MS-ASPROV] §2.2.2.1.1 / [MS-ASCMD] §2.2.3.46: the advertised policy
+    /// must impose NO device-password / encryption friction. Both target
+    /// clients (New Outlook for Windows and Outlook Android) consume this same
+    /// EASProvisionDoc, so decode the real WBXML Provision response and pin the
+    /// all-off matrix — a future edit that flips a bit would make Android or
+    /// Outlook enforce (or refuse over) a local PIN.
+    #[test]
+    fn provision_policy_document_imposes_no_device_password_friction() {
+        let response = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<Provision xmlns="Provision:" xmlns:Settings="Settings:">
+  <Settings:DeviceInformation>
+    <Settings:Status>1</Settings:Status>
+  </Settings:DeviceInformation>
+  <Status>1</Status>
+  <Policies>
+    <Policy>
+      <PolicyType>MS-EAS-Provisioning-WBXML</PolicyType>
+      <Status>1</Status>
+      <PolicyKey>0</PolicyKey>
+      <Data>
+        {doc}
+      </Data>
+    </Policy>
+  </Policies>
+</Provision>"#,
+            doc = eas_provision_doc_xml()
+        );
+        let wbxml = Wbxml::new()
+            .encode(&response)
+            .expect("Provision response must encode");
+        let decoded = Wbxml::new()
+            .decode(&wbxml)
+            .expect("Provision response must decode");
+
+        for (tag, want) in [
+            ("DevicePasswordEnabled", "0"),
+            ("AlphanumericDevicePasswordRequired", "0"),
+            ("PasswordRecoveryEnabled", "0"),
+            ("RequireStorageCardEncryption", "0"),
+            ("RequireDeviceEncryption", "0"),
+            ("DevicePasswordHistory", "0"),
+            ("RequireSignedSMIMEMessages", "0"),
+            ("RequireEncryptedSMIMEMessages", "0"),
+        ] {
+            assert_eq!(
+                extract_first_tag_text(&decoded, tag.as_bytes()).as_deref(),
+                Some(want),
+                "policy {tag} must be {want}: {decoded}"
+            );
+        }
+        // Empty MinDevicePasswordLength means "no minimum"; any value would let
+        // the client enforce a PIN length locally.
+        let min_len = extract_first_tag_text(&decoded, b"MinDevicePasswordLength");
+        assert!(
+            min_len.as_deref().is_none_or(str::is_empty),
+            "MinDevicePasswordLength must be empty, got {min_len:?}: {decoded}"
+        );
+    }
+
     /// [MS-ASCMD] §2.2.3.125.4: an ItemOperations Fetch without its own
     /// `<Options>` reuses the sticky block the previous Sync established
     /// for that collection. Sync persists under the device-scoped key
@@ -19567,6 +19676,455 @@ mod tests {
         assert_eq!(wire.external_body_type, 1, "unknown values degrade to text");
         assert_eq!(wire.internal_reply.as_deref(), Some("<b>away</b>"));
         assert_eq!(wire.external_audience, crate::oof::ExternalAudience::All);
+    }
+
+    /// [MS-ASCMD] §2.2.3.122: the Oof section carries `<Get/>` or `<Set>`.
+    /// Detecting the marker outside the Oof block made every request look like
+    /// a Get, so a Settings Oof GET ran the SET path (absent OofState → 0) and
+    /// silently DISABLED the user's auto-reply; a real SET was answered with
+    /// the Get form instead of a bare Status. Both halves are pinned against a
+    /// recording JMAP stub so the backend writes are observable.
+    #[tokio::test]
+    async fn settings_oof_get_never_writes_and_set_answers_bare_status() {
+        use crate::models::AppState;
+        use axum::routing::{get, post};
+        use serde_json::{Value, json};
+        use std::sync::Arc as StdArc;
+
+        #[derive(Clone)]
+        struct Ctl {
+            base: String,
+            calls: StdArc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        async fn session(axum::Extension(ctl): axum::Extension<Ctl>) -> axum::Json<Value> {
+            axum::Json(json!({
+                "apiUrl": ctl.base,
+                "downloadUrl": format!("{}/download/{{accountId}}/{{blobId}}", ctl.base),
+                "uploadUrl": format!("{}/upload/{{accountId}}", ctl.base),
+                "eventSourceUrl": format!("{}/eventsource", ctl.base),
+                "state": "s",
+                "username": "u",
+                "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+                "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+                "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500}}
+            }))
+        }
+
+        async fn api(
+            axum::Extension(ctl): axum::Extension<Ctl>,
+            body: String,
+        ) -> axum::response::Response {
+            let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let mut responses = Vec::new();
+            for call in req
+                .get("methodCalls")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default()
+            {
+                let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+                let cid = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
+                ctl.calls.lock().unwrap().push(name.to_string());
+                let result = match name {
+                    "VacationResponse/get" => json!({
+                        "accountId": "a",
+                        "state": "v1",
+                        "list": [{"id": "singleton", "isEnabled": true, "textBody": "away"}]
+                    }),
+                    "VacationResponse/set" => {
+                        json!({"accountId": "a", "updated": {"singleton": null}})
+                    }
+                    _ => json!({"accountId": "a"}),
+                };
+                responses.push(json!([name, result, cid]));
+            }
+            let resp = json!({"methodResponses": responses, "sessionState": "s"});
+            axum::response::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(serde_json::to_vec(&resp).unwrap()))
+                .unwrap()
+        }
+
+        let calls = StdArc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let ctl = Ctl {
+            base: base.clone(),
+            calls: calls.clone(),
+        };
+        let app = axum::Router::new()
+            .route("/session", get(session))
+            .route("/", post(api))
+            .layer(axum::Extension(ctl));
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let storage = crate::storage::Storage::new("sqlite::memory:")
+            .await
+            .expect("in-memory storage");
+        storage.init_schema().await.expect("schema init");
+        let cfg = crate::config::Config {
+            jmap_base: base,
+            email_enabled: true,
+            mail_domain: "example.com".to_string(),
+            hmac_secret: SecretString::from("a".repeat(32)),
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::new(cfg, Arc::new(storage)));
+        let pw = SecretString::from("pw");
+
+        // GET: renders the stored settings and issues NO write.
+        let get_body = r#"<?xml version="1.0" encoding="utf-8"?>
+<Settings xmlns="Settings:"><Oof><Get/></Oof></Settings>"#;
+        let text = response_text(
+            handle_settings(
+                &state,
+                "user@example.com",
+                &pw,
+                &Wbxml::new(),
+                false,
+                "rid",
+                get_body,
+            )
+            .await,
+        )
+        .await;
+        assert!(text.contains("<Oof>"), "{text}");
+        assert!(text.contains("<Get>"), "{text}");
+        assert!(text.contains("<OofState>1</OofState>"), "{text}");
+        assert!(
+            !calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == "VacationResponse/set"),
+            "an Oof GET must never write settings"
+        );
+
+        // SET: writes once and answers a bare Status block (no Get form).
+        let set_body = r#"<?xml version="1.0" encoding="utf-8"?>
+<Settings xmlns="Settings:"><Oof><Set><OofState>1</OofState><OofMessage><AppliesToInternal/><Enabled>1</Enabled><ReplyMessage>away</ReplyMessage><BodyType>1</BodyType></OofMessage></Set></Oof></Settings>"#;
+        let text = response_text(
+            handle_settings(
+                &state,
+                "user@example.com",
+                &pw,
+                &Wbxml::new(),
+                false,
+                "rid",
+                set_body,
+            )
+            .await,
+        )
+        .await;
+        assert!(
+            text.contains("<Oof><Status>1</Status></Oof>"),
+            "a Set answers a bare Status: {text}"
+        );
+        assert!(
+            !text.contains("<Get>"),
+            "a Set must not render a Get: {text}"
+        );
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| *c == "VacationResponse/set")
+                .count(),
+            1,
+            "a Set writes exactly once"
+        );
+    }
+
+    /// Stub JMAP backend for the OOF merge tests: serves `/session`, answers
+    /// `VacationResponse/get` with `get_result`, `VacationResponse/set` with a
+    /// success, and records every `POST /` body so the written arguments are
+    /// observable.
+    async fn spawn_oof_stub(
+        get_result: serde_json::Value,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    ) {
+        use axum::routing::{get, post};
+        use serde_json::{Value, json};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct OofStubCtl {
+            get_result: Arc<Mutex<Value>>,
+            recorded: Arc<Mutex<Vec<Value>>>,
+        }
+
+        async fn session(axum::Extension(base): axum::Extension<String>) -> axum::Json<Value> {
+            axum::Json(json!({
+                "apiUrl": base,
+                "downloadUrl": format!("{}/download/{{accountId}}/{{blobId}}", base),
+                "uploadUrl": format!("{}/upload/{{accountId}}", base),
+                "eventSourceUrl": format!("{}/eventsource", base),
+                "state": "s",
+                "username": "u",
+                "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+                "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+                "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500}}
+            }))
+        }
+
+        async fn api(
+            axum::Extension(ctl): axum::Extension<OofStubCtl>,
+            body: String,
+        ) -> axum::response::Response {
+            let request: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            ctl.recorded.lock().unwrap().push(request.clone());
+            let mut responses = Vec::new();
+            for call in request
+                .get("methodCalls")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default()
+            {
+                let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+                let cid = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
+                let result = match name {
+                    "VacationResponse/get" => ctl.get_result.lock().unwrap().clone(),
+                    "VacationResponse/set" => {
+                        json!({"accountId": "a", "updated": {"singleton": null}})
+                    }
+                    _ => json!({"accountId": "a"}),
+                };
+                responses.push(json!([name, result, cid]));
+            }
+            let resp = json!({"methodResponses": responses, "sessionState": "s"});
+            axum::response::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(serde_json::to_vec(&resp).unwrap()))
+                .unwrap()
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let ctl = OofStubCtl {
+            get_result: Arc::new(Mutex::new(get_result)),
+            recorded: recorded.clone(),
+        };
+        let app = axum::Router::new()
+            .route("/session", get(session))
+            .route("/", post(api))
+            .layer(axum::Extension(ctl))
+            .layer(axum::Extension(base.clone()));
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (base, recorded)
+    }
+
+    async fn oof_state_with_jmap(base: String) -> std::sync::Arc<crate::models::AppState> {
+        use secrecy::SecretString;
+        let storage = crate::storage::Storage::new("sqlite::memory:")
+            .await
+            .expect("in-memory storage");
+        storage.init_schema().await.expect("schema init");
+        let cfg = crate::config::Config {
+            jmap_base: base,
+            email_enabled: true,
+            mail_domain: "example.com".to_string(),
+            hmac_secret: SecretString::from("a".repeat(32)),
+            ..Default::default()
+        };
+        std::sync::Arc::new(crate::models::AppState::new(
+            cfg,
+            std::sync::Arc::new(storage),
+        ))
+    }
+
+    /// [MS-ASCMD] §2.2.3.123: `OofMessage` is OPTIONAL, and an omitted message
+    /// means "leave the reply alone". A bare `<Set><OofState>0</OofState></Set>`
+    /// (the shape Outlook sends to switch auto-reply off) must not erase the
+    /// stored reply: the gateway merges the stored settings before writing.
+    #[tokio::test]
+    async fn settings_oof_set_without_messages_preserves_stored_reply() {
+        let (base, recorded) = spawn_oof_stub(serde_json::json!({
+            "accountId": "a",
+            "state": "v1",
+            "list": [{"id": "singleton", "isEnabled": true, "textBody": "away"}]
+        }))
+        .await;
+        let state = oof_state_with_jmap(base).await;
+        let pw = SecretString::from("pw");
+        let body = r#"<?xml version="1.0" encoding="utf-8"?>
+<Settings xmlns="Settings:"><Oof><Set><OofState>0</OofState></Set></Oof></Settings>"#;
+        let text = response_text(
+            handle_settings(
+                &state,
+                "user@example.com",
+                &pw,
+                &Wbxml::new(),
+                false,
+                "rid",
+                body,
+            )
+            .await,
+        )
+        .await;
+        assert!(text.contains("<Oof><Status>1</Status></Oof>"), "{text}");
+        let rec = recorded.lock().unwrap().clone();
+        let set_args = rec
+            .iter()
+            .flat_map(|r| {
+                r.get("methodCalls")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .find(|c| c.get(0).and_then(|v| v.as_str()) == Some("VacationResponse/set"))
+            .map(|c| c[1].clone())
+            .expect("a Set must write");
+        let update = &set_args["update"]["singleton"];
+        assert_eq!(update["isEnabled"], serde_json::json!(false));
+        assert_eq!(
+            update["textBody"],
+            serde_json::json!("away"),
+            "the stored reply must survive a bare disable: {update}"
+        );
+    }
+
+    /// A read failure during the merge must FAIL the Set (Status 6) rather than
+    /// write an empty reply, which would silently erase the user's message.
+    #[tokio::test]
+    async fn settings_oof_set_without_messages_fails_closed_on_read_error() {
+        let (base, recorded) =
+            spawn_oof_stub(serde_json::json!({"type": "serverFail", "description": "boom"})).await;
+        let state = oof_state_with_jmap(base).await;
+        let pw = SecretString::from("pw");
+        let body = r#"<?xml version="1.0" encoding="utf-8"?>
+<Settings xmlns="Settings:"><Oof><Set><OofState>1</OofState></Set></Oof></Settings>"#;
+        let text = response_text(
+            handle_settings(
+                &state,
+                "user@example.com",
+                &pw,
+                &Wbxml::new(),
+                false,
+                "rid",
+                body,
+            )
+            .await,
+        )
+        .await;
+        assert!(text.contains("<Oof><Status>6</Status></Oof>"), "{text}");
+        assert!(
+            !recorded.lock().unwrap().iter().any(|r| {
+                r.get("methodCalls")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|calls| {
+                        calls.iter().any(|c| {
+                            c.get(0).and_then(|v| v.as_str()) == Some("VacationResponse/set")
+                        })
+                    })
+            }),
+            "a failed merge must not write settings"
+        );
+    }
+
+    /// [MS-ASCMD] §2.2.3.45 / §2.2.3.46: Settings echoes a `Status` for BOTH
+    /// the `DeviceInformation` and `DevicePassword` sections, and a
+    /// DeviceInformation-only request must not be answered with an unsolicited
+    /// `UserInformation` block. No `WWW-Authenticate` challenge and no global
+    /// `Status` 142 is ever emitted for the no-op policy.
+    #[tokio::test]
+    async fn settings_echoes_device_information_and_device_password_status_one() {
+        let state = test_ping_state().await;
+        let request = r#"<?xml version="1.0" encoding="utf-8"?>
+<Settings xmlns="Settings:">
+  <DeviceInformation>
+    <Set>
+      <FriendlyName>Phone</FriendlyName>
+      <Model>Pixel</Model>
+      <OS>Android</OS>
+    </Set>
+  </DeviceInformation>
+  <DevicePassword>
+    <Set>
+      <Password>secret</Password>
+    </Set>
+  </DevicePassword>
+</Settings>"#;
+        let response = handle_settings(
+            &state,
+            "user@example.com",
+            &SecretString::from("pw"),
+            &Wbxml::new(),
+            false,
+            "rid",
+            request,
+        )
+        .await;
+        assert!(
+            response.headers().get("www-authenticate").is_none(),
+            "Settings must never challenge for a no-op policy"
+        );
+        let text = response_text(response).await;
+        assert!(
+            text.contains("<DeviceInformation><Status>1</Status></DeviceInformation>"),
+            "DeviceInformation must be echoed with Status 1: {text}"
+        );
+        assert!(
+            text.contains("<DevicePassword><Status>1</Status></DevicePassword>"),
+            "DevicePassword must answer Status 1: {text}"
+        );
+        assert!(
+            !text.contains("<UserInformation>"),
+            "a DeviceInformation-only request must not gain a UserInformation block: {text}"
+        );
+        assert!(
+            !text.contains(">142<"),
+            "no global 142 for a no-op policy: {text}"
+        );
+
+        // DeviceInformation WITHOUT DevicePassword: the `!has_device_information`
+        // half of the unsolicited-UserInformation condition is what suppresses
+        // the fallback here, so it needs its own case.
+        let only_device_information = r#"<?xml version="1.0" encoding="utf-8"?>
+<Settings xmlns="Settings:">
+  <DeviceInformation>
+    <Set>
+      <FriendlyName>Phone</FriendlyName>
+      <Model>Pixel</Model>
+      <OS>Android</OS>
+    </Set>
+  </DeviceInformation>
+</Settings>"#;
+        let response = handle_settings(
+            &state,
+            "user@example.com",
+            &SecretString::from("pw"),
+            &Wbxml::new(),
+            false,
+            "rid",
+            only_device_information,
+        )
+        .await;
+        let text = response_text(response).await;
+        assert!(
+            text.contains("<DeviceInformation><Status>1</Status></DeviceInformation>"),
+            "DeviceInformation must be echoed with Status 1: {text}"
+        );
+        assert!(
+            !text.contains("<UserInformation>"),
+            "DeviceInformation alone must not gain a UserInformation block: {text}"
+        );
+        assert!(
+            !text.contains("<DevicePassword>"),
+            "no DevicePassword block was requested: {text}"
+        );
     }
 
     /// [MS-ASCMD] §2.2.1.11 / §6.25: a MeetingResponse with no `<Request>`

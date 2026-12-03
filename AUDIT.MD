@@ -838,6 +838,20 @@ Throttle a client to 2 Mbit/s and send a 20 MiB attachment: it completes.
 > wrapper. Single-body backend limit: Stalwart has one text/HTML pair, so
 > per-audience *different* reply texts cannot be stored; both audiences
 > return the same representation.
+>
+> **Get/Set detection (follow-up).** The `Oof` section's `<Get/>` vs `<Set>`
+> marker was searched for in the text *before* `<Oof>`, but the marker lives
+> inside the block (`<Oof><Set>`), so every request read as a Get. Two
+> consequences: a Settings Oof **GET** ran the write path (an absent
+> `OofState` parses as `0`) and silently **disabled the user's auto-reply**,
+> and a real **SET** was answered with the Get form instead of the bare
+> `<Oof><Status>N</Status></Oof>` block [MS-ASCMD] §2.2.3.122 specifies.
+> `oof_is_set` is now derived from the Oof block's own content and gates the
+> write path. Pinned by
+> `settings_oof_get_never_writes_and_set_answers_bare_status`, which drives
+> both request forms against a recording JMAP stub and asserts the GET issues
+> no `VacationResponse/set`, the SET issues exactly one, and only the SET
+> answers a bare Status.
 
 **Where**
 * `src/eas.rs:3408`, `:3449`–`3453` — every `OofMessage` is rendered with
@@ -1281,6 +1295,18 @@ compose keys (no env file), consistent with the deployment rules.
 **Verify** — the container starts, `/health/ready` is 200, a send + sync works,
 and `docker inspect` shows `ReadonlyRootfs: true`.
 
+**Status (delivered).** `docker-compose.yml` sets `user: "10001:10001"`,
+`read_only: true`, `security_opt: ["no-new-privileges:true"]`,
+`cap_drop: ["ALL"]`, `tmpfs: ["/tmp:size=64m"]`, and a `logging:` block
+(`max-size: "10m"`, `max-file: "3"`). No env file is used; every key is inline.
+The `/tmp` tmpfs is size-bounded: production code writes only the SQLite
+database (the only `temp_dir()` users are `#[cfg(test)]`), so 64 MiB is ample
+and a runaway temp write cannot consume host RAM. The Compose healthcheck is
+`/health/ready`, which stays reachable on the read-only rootfs because the
+gateway writes only to the `exchange-gateway-data` volume — that host
+directory must be owned by UID 10001 (documented in `docker-compose.yml` and
+`DEPLOY_RUNBOOK.md`), or the container crash-loops on `SQLITE_CANTOPEN`.
+
 ---
 
 ## 27. Compose volume comment references a non-existent `user:` field
@@ -1293,6 +1319,11 @@ incomplete (or adds `user: 10001:10001`, which is harmless but redundant).
 
 **Fix** — reword to "the image sets `USER gateway` (UID 10001); `chown 10001`
 the host directory", or add the explicit `user: "10001:10001"` key.
+
+**Status (delivered).** The volume comment now states that the image sets
+`USER gateway` (UID 10001) and that the host directory must be
+`chown 10001:10001`; the service also pins `user: "10001:10001"` explicitly, so
+the referenced key exists.
 
 ---
 
@@ -1326,6 +1357,131 @@ the same bytes as `PR_ATTACHMENT_CONTACTPHOTO` for MAPI.
 **Verify** — a contact with a photo shows it in both clients after a sync; a
 photo set through `SetUserPhoto` survives a gateway restart.
 
+**Status (delivered).** Three write paths populate photos. (a)
+`handle_get_user_photo` lazily resolves a contact photo through
+`contacts::resolve_contact_photo` (JMAP `ContactCard` media blob via the
+CAPPED `JmapClient::download_blob_capped`, CardDAV fallback with the same
+pre-decode ceiling), caches it in `storage::user_photo` (owner only), and
+serves it; `SetUserPhoto` validates the SMTP address, decodes the base64
+`Content` (size-capped), and stores it locally so it survives a restart. (b) `render_ews_contact` emits
+`<t:HasPicture>true</t:HasPicture>` for every shape and the base64 `<t:Photo>`
+for `AllProperties`. (c) MAPI exposes the photo as `PR_ATTACH_NUM 0` with
+`PR_ATTACHMENT_CONTACTPHOTO = true` and `PR_ATTACH_METHOD = 1` (attByValue):
+`RopGetAttachmentTable`, `RopOpenAttachment`, and
+`RopOpenStream(PR_ATTACH_DATA_BIN)` on a Contacts message resolve the vCard
+photo (`contact_photo_to_cells`, `ContactPhotoAttachment`). Tests:
+`render_ews_contact_exposes_picture_for_all_properties_only`,
+`set_user_photo_round_trips_through_get_user_photo`,
+`set_user_photo_rejects_malformed_input`,
+`contact_photo_to_cells_marks_contact_photo_and_by_value`.
+
+> **Follow-up hardening.** Four gaps behind the same surface.
+> (a) The MAPI attachment property IDs are the ones the whole photo path
+> keys on, and several `PR_ATTACH_*` constants were wrong
+> (`PR_ATTACH_DATA_BIN` 0x3702 instead of 0x3701, `PR_ATTACH_ENCODING`
+> 0x3703→0x3702, `PR_ATTACH_EXTENSION` 0x370B→0x3703, `PR_ATTACH_MIME_TAG`
+> 0x3712→0x370E, `PR_ATTACH_FLAGS` 0x3710→0x3714), so a client asking for
+> the photo stream tag received nothing. They are now spec-grounded:
+> `attachment_property_ids_and_types_match_ms_oxprops` parses the in-repo
+> `[MS-OXPROPS]` text and asserts both the ID and the data type of every
+> exported attachment constant.
+> (b) `contact_photo_to_cells` answered only the exact property types, so a
+> client asking with PTYP_UNSPECIFIED got nulls while mail attachments
+> answer it; it now follows the same rule
+> (`contact_photo_to_cells_answers_unspecified_types`).
+> (c) A photo resolved from the *requester's* address book is private
+> contact data: `GetUserPhoto` served it but also persisted it under the
+> target address, publishing one user's contact photo to everyone and
+> bypassing `SetUserPhoto`'s owner-only rule. Only the owner seeds the shared
+> store now, and the write is `set_user_photo_if_absent` so a lazy seed can
+> never clobber an uploaded photo
+> (`get_user_photo_does_not_publish_another_users_contact_photo`,
+> `user_photo_insert_if_absent_and_contact_cleanup_queue`).
+> (d) The MAPI photo lookup was infallible, so a backend outage read as
+> "this contact has no photo" (the client then caches an empty table);
+> `try_fetch_contact_rows`/`contact_photo_by_backend_id` are fallible and BOTH
+> the `RopOpenStream` and `RopGetPropertiesSpecific` paths answer a retryable
+> `NetworkError` instead of a zero-length success or typed NULLs, and the
+> photo is size-capped by `max_attachment_bytes` before the base64 is decoded
+> (the pre-check estimates the payload only, so a `data:` prefix or `=`
+> padding cannot reject a photo at the cap).
+> (e) `SetUserPhoto` with an explicitly EMPTY `Content` — including the
+> self-closing `<Content/>` form — now clears the stored photo (a missing
+> element stays `ErrorInvalidRequest`), and the clear persists a TOMBSTONE row
+> so the lazy contact-photo seed cannot resurrect it on the next
+> `GetUserPhoto`; an explicit upload replaces the tombstone (all three steps
+> pinned by `set_user_photo_clears_on_empty_content`).
+> (f) Both photo responses use the `[MS-OXWSCONT]` DIRECT schema shape — the
+> response element IS the response message type, with `ResponseClass` on the
+> root and `ResponseCode` directly beneath it, no `ResponseMessages` wrapper
+> (a strict client could not read the old nested error code):
+> `photo_responses_use_the_direct_schema_shape`.
+> (g) `SetUserPhoto` rejects a payload that is not a raster image instead of
+> storing it under a sniffed `image/jpeg` label (`contacts::detect_image_mime`
+> recognises PNG/JPEG/GIF/WebP/BMP/TIFF/HEIC/AVIF magic bytes and returns
+> `None` otherwise); the previously stored photo survives the rejected write
+> (`set_user_photo_rejects_non_image_content`). The JMAP photo lookup is also
+> gated on the advertised RFC 9610 contacts capability, so a server without it
+> no longer fails every lookup with "No primary contacts account" and CardDAV
+> still answers (`jmap_contact_photo`).
+> (h) The MAPI photo read was O(N²): `contact_photo_by_backend_id` re-listed
+> the whole address book per read, and the JMAP listing downloads EVERY
+> contact's photo blob, so a folder view that materialises N avatars
+> transferred O(N²) data. `targeted_contact_photo` now lists only the
+> identity of every card (JMAP `ContactCard/get` without the photo blobs;
+> CardDAV `list_contact_hrefs`, an `addressbook-query` carrying just
+> `getetag`) and fetches the single match whose href hash IS the MAPI row id;
+> a backend failure still propagates (never "no photo"), a missing backend
+> answer falls back to the full listing, and a CardDAV server without REPORT
+> support (`list_contact_hrefs` → `None`) does the same
+> (`contact_photo_by_backend_id_targets_one_contact` — the counting stub
+> asserts exactly one REPORT plus one GET). `CarddavClient::get_contact`
+> resolves its href through `Url::join`, so a REPORT that answers an absolute
+> path (RFC 4918 §9.1 allows both forms) no longer doubles the path.
+> (i) `render_ews_contact` now honours an explicit
+> `<t:AdditionalProperties><t:FieldURI FieldURI="contacts:Photo"/>` for ANY
+> base shape ([MS-OXWSXPROP] allows additional properties beside `IdOnly` or
+> `Default`), while a plain `IdOnly` response stays photo-free
+> (`render_ews_contact_exposes_picture_for_all_properties_only`,
+> `requested_contact_photo_matches_the_field_uri`).
+> (j) `GetUserPhotoResponseMessageType` is the sequence `HasChanged`,
+> `PictureData`, `ContentType` ([MS-OXWSCONT] §3.1.4.7.3.2). The response
+> emitted the first two only and carried a comment claiming `ContentType` is
+> not a response element — so the client never learned how to render the
+> bytes. The stored MIME type is now reported (still optional per the schema,
+> and omitted when unknown), and the test pins the child ORDER rather than
+> mere presence, since a schema-validating client rejects a different one
+> (`set_user_photo_round_trips_through_get_user_photo`).
+> (k) `ContactItemType` is an `xs:sequence` ([MS-OXWSCONT] §3.1.4.1.3.1:
+> DisplayName, CompanyName, EmailAddresses, PhoneNumbers, JobTitle,
+> HasPicture, Notes, Photo), and the renderer emitted `CompanyName` AFTER
+> `EmailAddresses`/`PhoneNumbers` — schema-invalid. The order is now canonical
+> and pinned by the same test. The MAPI contact also answers
+> `PidLidHasPicture` (PSETID_Address LID 0x8015, [MS-OXOCNTC] §2.2.1.8.1),
+> the indicator Outlook's contact card reads before it asks for the picture
+> attachment; it is TRUE only when the photo is actually servable (the same
+> `classify_carddav_photo` rule `HasAttachments` uses)
+> (`contact_has_picture_reflects_the_photo`, and the constant is covered by
+> `every_property_id_constant_matches_ms_oxprops_or_is_a_documented_alias`).
+> (l) The EAS `Picture` element has a hard ceiling: [MS-ASCNTC] §2.2.2.58
+> limits its base64 value to 48 KB and says the server MUST answer an
+> oversized value with status 6. The renderer emitted the photo unbounded (a
+> 25 MiB contact photo became a ~33 MiB Sync response) and the mutation path
+> stored any size. Both directions now enforce the ceiling:
+> `render_eas_contact` omits an oversized `Picture`, and
+> `apply_contacts_mutations` answers an Add/Change carrying one with status 6
+> before any backend is touched (`eas_contact_picture_is_capped_at_the_spec_limit`).
+> (m) `RopSetProperties` addressed a Contacts/Calendar message handle the
+> same way as a mail message: the handle's `backend_id` is the HEX MAPI row
+> id (not a JMAP email id), and the scalar patch this ROP applies is
+> `Email/set`-only, so a contact edit reached the wrong endpoint with a
+> foreign id and surfaced as a bogus `DiskError` (retryable-looking, so
+> Outlook kept retrying). Those handles now answer `MAPI_E_NO_SUPPORT`
+> ([MS-OXCROPS] §2.2.8.6.1 — the property cannot be set this way) in the
+> 6-byte failure envelope, before any translation or backend call; EAS/EWS
+> own contact and calendar writes
+> (`execute_rop_set_properties_rejects_contact_and_calendar_messages`).
+
 ---
 
 ## 29. `ContactCard` writes must read back and reject silently dropped fields
@@ -1353,6 +1509,88 @@ server's map.
 **Verify** — create a contact with name/emails/phones/address/notes/birthday →
 read back → every field present.
 
+**Status (delivered).** `verify_contact_round_trip` re-reads every
+`ContactCard/set` create and update and compares the semantic leaves of the
+sent card with the stored card; a divergence fails the operation. The create
+path destroys the half-written card before returning the error, and the update
+path reports the failure instead of mirroring a card the server did not store.
+`addressBookIds` is preserved from the server's map, never rewritten.
+
+> **Follow-up hardening.** (a) The read-back comparison is broader — it now
+> covers `onlineServices` (URLs) and `personalInfo` (spouse/other), and it
+> rejects a backend that IGNORES an explicit `null` removal (the sent `null`
+> must leave no stale value behind):
+> `contact_round_trip_guard_covers_urls_personal_info_and_null_outs`.
+> (b) A failed create whose compensating destroy ALSO fails used to leave an
+> orphaned card in Stalwart with nothing recording it. `rollback_contact_create`
+> now enqueues the id in the durable `contact_cleanup` table
+> (`sqlite_schema.sql`) and
+> `sweep_contact_cleanup` retries the destroy at the start of the next
+> create/update, so the orphan is reclaimed after a restart instead of
+> lingering forever (`user_photo_insert_if_absent_and_contact_cleanup_queue`
+> covers the queue's idempotence, ordering and scoping).
+> (c) Anniversaries/birthdays are JSCalendar `PartialDate` objects, so a
+> string-only comparison would retain `"PartialDate"` and discard the date:
+> the guard now compares the numeric `year`/`month`/`day` components
+> (`contact_round_trip_guard_detects_dropped_fields_only`).
+> (d) A queued cleanup whose card is already gone answers `notFound`
+> (RFC 8620 §5.3), which the sweep treats as COMPLETED and keeps walking —
+> stopping there would strand every later queued id
+> (`sweep_contact_cleanup_drops_already_gone_cards_and_continues`).
+> (e) A REFUSED destroy stays queued but is rotated to the back
+> (`storage::rotate_contact_cleanup`), so a permanently refused record cannot
+> monopolise the oldest-`SWEEP_LIMIT` window and starve every later one
+> (`rotate_contact_cleanup_moves_a_refused_id_to_the_back`).
+> (e.1) The queued destroy is CONDITIONAL: the record carries the backend
+> identity of the abandoned card (its ETag, or a content hash when the server
+> issues none — `contact_cleanup.fingerprint`, PRAGMA-probed ALTER for older
+> DBs) and the sweep re-reads the card, destroying it only while that identity
+> still matches. The address-book listing makes an orphan reachable, so a card
+> a client has adopted and edited is live data: it is KEPT and only its queue
+> row is dropped (`sweep_contact_cleanup_keeps_a_card_that_changed_since_the_rollback`).
+> **The re-read NARROWS the window but does not CLOSE it:** the destroy is a
+> plain `ContactCard/set` `destroy` with no revision precondition, so an edit
+> that lands AFTER the re-read and BEFORE the destroy is still removed with the
+> card. Closing the race fully needs a conditional destroy (`ifInState`,
+> RFC 8620 §5.3) that an RFC 9610 backend is not guaranteed to honour, so the
+> guarantee is "kept when the edit is visible to the re-read", not absolute.
+> (f) The name comparison is kind-AWARE: each sent non-empty component must
+> come back with the same `kind` AND `value`, so a server that swaps given and
+> surname (same value set, different roles) fails the guard
+> (`contact_round_trip_guard_detects_dropped_fields_only`).
+> (g) The backend is chosen BEFORE the write: a JMAP write or read-back
+> verification failure now fails the mutation (Status 6) instead of falling
+> back to CardDAV, which would create the contact under a different identity
+> than the JMAP-backed read path reports (and could leave a second card behind
+> when the JMAP rollback also failed).
+> (h) `keywords` is the one JSContact property the gateway writes that a client
+> also owns: FileAs rides in it as `file-as:<value>`, but Stalwart persists the
+> map as vCard `CATEGORIES`. An EAS/EWS contact write is a FULL replacement and
+> models no categories, so nulling the property dropped them on the first edit
+> from Outlook. `jscard::preserve_foreign_keywords` now carries the existing
+> non-FileAs entries into the replacement card (the FileAs marker still follows
+> the client: kept when the change does not touch it, replaced when it does)
+> — `update_contact_jmap_keeps_foreign_keywords`,
+> `foreign_keywords_survive_a_replacement_that_only_rewrites_file_as`.
+> **Residual:** categories are preserved but not SURFACED — neither EAS
+> `Contacts:Categories` nor EWS `Categories` is rendered from `keywords`, so a
+> client sees an empty category list. Round-tripping them needs a category
+> class in `field_class`/`merge_vcards` and is out of scope for this change.
+> (i) **Accepted deviation — ghosting ([MS-ASCMD] §2.2.3.179).** The spec makes
+> an omitted ghostable element mean "delete" by default (a client that sends no
+> `<Supported>` element is treated as "nothing is ghosted") and "preserve" only
+> for elements it listed. The gateway does not interpret `<Supported>` (it is
+> accepted by the Sync grammar and ignored) and always PRESERVES an omitted
+> field class — i.e. it treats every element as ghosted. This is deliberate and
+> fail-safe: these clients send complete contact items, and the destructive
+> reading of an ambiguous partial payload would wipe fields the client still
+> holds. [MS-ASCNTC] §3.1.5.4 independently requires the preserve behaviour for
+> an omitted `airsyncbase:Body` (the contact Notes), which is the element most
+> at risk. Implementing per-folder ghosting needs a cached `<Supported>` list
+> keyed by (device, collection) and is tracked as future work; until then the
+> deviation is one-directional (values survive that Exchange would clear, never
+> the reverse).
+
 ---
 
 ## 30. Tasks/Notes are CalDAV-only — document as accepted deviation, verify collections
@@ -1374,6 +1612,19 @@ should confirm both collections appear in Stalwart's CalDAV listing.
 **Verify** — create a task in Outlook Android → a VTODO appears in the `Tasks`
 collection; complete it → `STATUS:COMPLETED` + `COMPLETED:` set.
 
+**Status (delivered).** The accepted deviation is documented in
+`DEPLOY_RUNBOOK.md`: Tasks/Notes use CalDAV `VTODO`/`VJOURNAL` in
+`/{dav}/cal/{user}/Tasks/` and `.../Notes/` (MKCALENDAR on the FIRST SYNC OF
+ITS OWN CLASS — a Tasks sync creates only `/Tasks/`), the operator is asked to
+confirm each collection after that class's first sync, and the degraded mode is
+stated precisely: reads serve the last mirrored state with Sync Status 1, a
+NEW Add is REJECTED with Status 6 (recording it locally would diverge and a
+client retry after recovery would duplicate it), a WRITE to an already-synced
+item (one with a CalDAV href) is REJECTED with Status 6 too, and both must be
+retried after the backend returns; only a pre-backend (legacy) row that already
+exists in the local store with no CalDAV href stays local for the next
+reconcile.
+
 ---
 
 
@@ -1394,6 +1645,11 @@ behaviour change.
 **Verify** — `benches/` shows no regression and the copy disappears from the
 profile.
 
+**Status (delivered).** `mapi::transport::parse_request` takes
+`impl Into<bytes::Bytes>` and `parse_request_with_limit` slices that buffer; the
+`MAX_MAPI_BODY_BYTES` check runs on the borrowed bytes. `main.rs` passes the
+axum `Bytes` straight through, so the full-body `to_vec()` copy is gone.
+
 ---
 
 ## 32. MAPI body cap (128 MiB) exceeds the Cloudflare 100 MB request limit
@@ -1406,6 +1662,11 @@ transport failure.
 
 **Fix** — clamp to ≤ 90 MB (configurable), and document the edge limit in the
 compose next to `GATEWAY_MAX_ATTACHMENT_BYTES`.
+
+**Status (delivered).** `MAX_MAPI_BODY_BYTES` is 90 MiB (below Cloudflare's
+100 MB), `Config::max_mapi_body_bytes` clamps `GATEWAY_MAPI_MAX_BODY_BYTES` to
+the 90 MiB ceiling at startup, and `docker-compose.yml` documents the knob next
+to `GATEWAY_MAX_ATTACHMENT_BYTES`.
 
 ---
 
@@ -1428,6 +1689,15 @@ when the request carried a `Set`, and assert in a test that both sections answer
 `Status 1` and that no `WWW-Authenticate`/142 is emitted
 (`GATEWAY_EAS_REQUIRE_POLICY_KEY=0`).
 
+**Status (delivered).** `handle_settings` echoes
+`<DeviceInformation><Status>1</Status></DeviceInformation>` when the request
+carried `DeviceInformation`, and keeps `DevicePassword` at Status 1. The
+`settings_echoes_device_information_and_device_password_status_one` test
+asserts both sections answer Status 1 and that no 142/`WWW-Authenticate` is
+emitted. It also covers a `DeviceInformation`-ONLY request (the
+`!has_device_information` half of the unsolicited-`UserInformation`
+condition), asserting no `UserInformation`/`DevicePassword` block appears.
+
 ---
 
 ## 34. Provisioning policy document must not impose device-password friction
@@ -1444,6 +1714,11 @@ device-level evidence that neither client enforces anything.
 **Fix** — keep every `DevicePasswordEnabled`/`AlphanumericDevicePasswordRequired`/
 `RequireStorageCardEncryption` bit at 0 and pin it with a test that decodes the
 WBXML `Provision` response and asserts the all-off matrix for both clients.
+
+**Status (delivered).** `provision_policy_document_imposes_no_device_password_friction`
+decodes the WBXML `Provision` response and asserts the all-off matrix
+(`DevicePasswordEnabled`, `AlphanumericDevicePasswordRequired`,
+`RequireStorageCardEncryption`, and the rest) for the advertised policy.
 
 ---
 
@@ -1465,6 +1740,45 @@ not confirmed" case explicitly.
 
 **Verify** — a forced SMTP fallback after a confirmed JMAP submission produces
 exactly one Sent copy and one delivery.
+
+**Status (delivered).** The SMTP fallback's Sent import probes the Sent
+mailbox for the outbound `Message-ID`
+(`JmapClient::sent_copy_by_message_id`) and skips the import when a copy
+already exists; a failed probe imports anyway so the copy is not lost. The
+`SubmissionUnconfirmed` guard now covers "Email/set created but submission
+unconfirmed", so a retry cannot deliver or store the message twice.
+
+> **Exactness (follow-up).** The JMAP `header` filter (RFC 8621 §4.4.1) is a
+> CASE-INSENSITIVE **SUBSTRING** match, so a hit did not prove the same
+> message: a Sent copy whose `Message-ID` merely contained the outbound id
+> suppressed the import, and a case-different id counted as a match. The probe
+> now reads each candidate's own `messageId` back (via an `#ids`
+> back-reference to `Email/query`, so still no message body is downloaded) and
+> compares it exactly, ignoring only the RFC 5322 angle brackets and
+> surrounding whitespace (`SentCopyMatch::{Exact, Unconfirmed, None}`). A
+> server that exposes no `messageId` stays conservative (`Unconfirmed`) — a
+> duplicate Sent copy is worse than none. Pinned by
+> `sent_copy_by_message_id_requires_an_exact_match`.
+>
+> **Scan bounds and accounting (follow-up).** `limit` bounds a PAGE, not the
+> result set, so the scan walks pages (`position`) up to
+> `SENT_CANDIDATE_MAX_PAGES`; exhausting that cap is a DISTINCT answer,
+> `SentCopyMatch::Capped` — every readable candidate carried a different
+> `Message-ID`, so there is no evidence of delivery: the SMTP-import path
+> treats it as "no copy" (import, never lose the copy) while
+> `reconcile_sent_copy` returns an error so the ClientId stays pending
+> (`sent_copy_by_message_id_reports_capped_after_max_pages`). The page size is
+> `min(SENT_CANDIDATE_PAGE, session_max_objects_in_get)` so the back-referenced
+> `Email/get` cannot exceed the server's advertised cap
+> (`sent_copy_by_message_id_bounds_the_page_by_max_objects_in_get`), the
+> end-of-set test uses the limit the server ACTUALLY applied (RFC 8620 §5.5
+> `limit` in the response) so a clamped page is not mistaken for the last one
+> (`sent_copy_by_message_id_honours_the_effective_limit`), and every queried
+> id must be hydrated or `notFound` before an absence is reported — a missing
+> `Email/get` or an unaccounted id fails the probe instead of reading as "not
+> delivered"
+> (`sent_copy_by_message_id_fails_without_a_get_response`,
+> `sent_copy_by_message_id_fails_when_a_queried_id_is_unaccounted`).
 
 ---
 
@@ -1493,6 +1807,11 @@ API) before rule 4.
 its heartbeat completes with no worker starvation, and the process creates
 exactly one Tokio runtime.
 
+**Status (delivered).** `OofManager` is an `async_trait` trait;
+`get_oof_settings`/`set_oof_settings` await the `JmapClient` calls directly and
+the private `Runtime::new()`/`block_on` bridge is gone, so no EAS/EWS handler
+parks a Tokio worker on an OOF/rules round trip.
+
 ---
 
 ## Tier D (P3) — polish and documentation
@@ -1519,6 +1838,57 @@ recipient), `Settings` OOF set/get/disable, `ItemOperations` Fetch, EWS
 and `/health/ready`, MAPI `Connect` (expect 401 then 200 once finding 5 lands),
 and a `NotificationWait` chunked read (finding 6).
 
+**Status (delivered).** `tests/outlook_cloudflare_smoke.sh` now also probes
+`/health/live`, `/health/ready`, EAS `Sync` prime + delta, EAS
+`ItemOperations` `Fetch`, EWS `ResolveNames`, EWS `GetUserOofSettings`,
+unauthenticated MAPI `401`, and a non-buffered MAPI `NotificationWait` (fails
+on a 524); under `RUN_MUTATION_PROBE=1` it adds EAS `Settings` OOF
+set/get/disable and EWS `CreateItem`+`SendItem`. The companion
+`tests/OUTLOOK_CLOUDFLARE_SMOKE.md` lists the coverage.
+
+> **Follow-up: the probes now prove what they claim.** (a) The
+> `NotificationWait` probe was a false negative: a wait without a session
+> answers immediately, so "PROCESSING arrived" passed without streaming. The
+> script now opens a real MAPI session (`RopLogon` as a `Connect` request),
+> takes the `MapiContext` cookie, and asserts the poll is still running after
+> 3 s AND has already written a `PROCESSING` chunk — which is only possible
+> for a chunked, non-buffered response. (b) The OOF probe sent a wire shape no
+> client sends (nested `AppliesToInternal>BodyType>Body`); it now sends
+> `[MS-ASCMD] §2.2.1.14.2` (`AppliesToInternal`/`Enabled`/`ReplyMessage`/
+> `BodyType`), reads the settings back and requires the reply text and
+> `OofState`, and restores the operator's pre-run OOF settings through an
+> `EXIT` trap (also on failure). (c) Section statuses are matched with a
+> whitespace-tolerant `<Section><Status>N</Status>` helper instead of a bare
+> `<Status>1</Status>`, and the `Fetch` probe additionally requires
+> `<Properties>`.
+
+> **Follow-up: the mutation probe cannot leave the mailbox changed.** (a) The
+> Sieve snapshot now distinguishes "no script is active" from "the lookup
+> failed": `SieveScript/get` must answer for the intended account (a method
+> error, an empty `list` or a missing response is a FAILED snapshot), and only
+> a confirmed empty result restores to "nothing active". (b) The restore
+> reads `isActive` back and compares it with the snapshot — Stalwart drops an
+> activation target that no longer exists without a method error — and a
+> mismatch is a restoration failure. (c) A failed restore now FAILS the run
+> (exit status 1) instead of warning, and the snapshot directory is kept so
+> the restore can be retried; an earlier probe failure is preserved. (d) The
+> EAS `Settings` Get cannot express `subject`/`textBody`/`htmlBody`/
+> `fromDate`/`toDate`, so replaying it left the smoke text (or a cleared
+> schedule) behind: the script snapshots the COMPLETE JMAP
+> `VacationResponse` and restores it with explicit nulls for the optional
+> fields (RFC 8621 §8.1), and the mutation probe is SKIPPED unless BOTH the
+> Sieve and the vacation snapshots are available. (e) Runs are serialized per
+> mailbox with a `flock` lock file held until the trap finishes, so two
+> overlapping runs cannot capture each other's smoke reply. (f) The
+> `NotificationWait` check is skipped when
+> `GATEWAY_MAPI_NOTIFICATION_WAIT_SECS` is shorter than its observation
+> window (a short budget ends the poll on its own), the session is closed with
+> an explicit `Disconnect`, the `Fetch` request uses the client wire shape
+> (`<Store>Mailbox</Store>` plus sibling `AirSync:CollectionId`/
+> `AirSync:ServerId`, [MS-ASCMD] §2.2.3.67.1), `ResolveNames` must actually
+> resolve the address (an empty `ResolutionSet` is reported as skipped), and
+> `STALWART_JMAP_URL` accepts a bare origin or the `/jmap` base.
+
 ## 38. `README.md` contradicts the compose on `GATEWAY_SMTP_HOST`
 
 **Where** — `README.md:35`–`39` vs `docker-compose.yml:141`.
@@ -1530,6 +1900,101 @@ TLS) — both are wrong today (finding 2).
 **Fix** — after finding 2 lands, document the final contract in both places:
 "connect to `stalwart:465`, verify as `GATEWAY_SMTP_TLS_SERVER_NAME`
 (default `GATEWAY_MAIL_HOST`)".
+
+**Status (delivered).** `README.md` documents the final SMTP contract:
+connect to the bridge service `stalwart:465` and verify TLS as
+`GATEWAY_SMTP_TLS_SERVER_NAME` (default `GATEWAY_MAIL_HOST`); setting
+`GATEWAY_SMTP_HOST` to the public MX name breaks the bridge path.
+
+---
+
+## 39. Residual findings closed during PR #2069 review
+
+**Where** — `src/ews.rs`, `src/autodiscover.rs`, `src/main.rs`,
+`src/mapi/{store,handler,restrict}.rs`, `src/jmap.rs`, `src/oof.rs`.
+
+**Evidence** — the PR audit left four gaps where a documented behaviour was
+either unreachable from the wire or contradicted the protocol it cites.
+
+**Status (delivered).**
+
+> (R1) **REST `GetUserPhoto` ([MS-OXWSPHOTO] §3.1.5.1.1) is now served.**
+> `GET /EWS/Exchange.asmx/s/GetUserPhoto?email=…&size=HR48x48` answers the
+> §3.1.5 status table: `200` with the image bytes and a strong `ETag`
+> (SHA-256, RFC 7232 §2.3), `304` when `If-None-Match` matches (weak
+> comparison, list and `*` forms — RFC 7232 §3.2), `400` for a malformed
+> address, `401` without credentials, `404` when no image is available. The
+> address is matched on syntax only, so `404` is also the answer for an
+> address with no mailbox (no account enumeration), and a backend outage is a
+> retryable `503` (never a `401`, which would discard the cached credential).
+> The SOAP operation and the REST resource share ONE lookup
+> (`lookup_user_photo`), so the tombstone (explicit clear) and the
+> owner-only contact-photo seeding behave identically on both. The path is
+> case-folded and trailing-slash-tolerant by `protocol_path_rewrite`, matching
+> IIS (other EWS sub-resources such as `/EWS/Services.wsdl` stay
+> case-sensitive), and Autodiscover now advertises `InternalPhotosUrl` /
+> `ExternalPhotosUrl` — without them a client never asks for a photo at all.
+> Tests: `rest_get_user_photo_serves_image_with_etag_and_revalidates`,
+> `rest_get_user_photo_absent_and_malformed`,
+> `photo_etag_changes_only_with_the_bytes`,
+> `photo_path_is_canonicalised_case_insensitively`,
+> `photo_rest_route_answers_401_without_credentials`,
+> `test_soap_response_advertises_user_photo_urls`.
+>
+> (R2) **Restriction matching keeps named and fixed properties apart.**
+> `PropertyTag::equivalent` is exact on the property ID: a named property
+> (`>= 0x8000`, a LID) is a different property from the fixed PidTag that
+> shares its low 15 bits, so a restriction on a named property can no longer
+> match a fixed one. `exist_compatible` distinguishes the type-sensitive
+> `EXIST` cases — `PR_ATTACH_DATA_BIN` (`PtypBinary`) versus
+> `PR_ATTACH_DATA_OBJ` (`PtypObject`) share ID `0x3701` and differ only by
+> type ([MS-OXPROPS] §2.589/§2.590). `Property`/`Content`/`BitMask`/`Size`
+> comparisons stay exact-ID. Tests: the `matcher_exist_*` matrix plus the
+> named-vs-fixed equivalence cases in `src/mapi/restrict.rs`.
+>
+> (R3) **A MAPI/OOF edit can no longer erase a custom vacation subject.**
+> `JmapClient::set_vacation_response` takes no `clear_subject` flag: every
+> optional field a front door can express travels as an explicit `null`
+> (RFC 8621 §8.1 defines an omitted property as "unchanged", so a cleared
+> reply or schedule must be nulled), but `subject` is written only when the
+> caller supplies one — neither EAS `OofMessage` ([MS-ASCMD] §2.2.3.122) nor
+> EWS `UserOofSettings` ([MS-OXWOOF] §3.1.4.1) carries a subject, so the
+> gateway cannot ask for it to be cleared. Test:
+> `set_vacation_response_clears_omitted_fields_with_explicit_null` (absent
+> subject omitted, supplied subject written).
+>
+> (R4) **MAPI property writes match what JMAP can express.**
+> `RopSetProperties` now writes the read state: `PR_READ`
+> ([MS-OXCMSG] §2.2.1.53) and the `mfRead` bit of `PR_MESSAGE_FLAGS`
+> (§2.2.1.6) map to the `$seen` keyword (the other message flags are
+> server-owned and accepted without a problem, so Outlook is not told the
+> write failed). Body properties stay `MAPI_E_NO_SUPPORT` in this ROP — RFC
+> 8621 §4.1 marks `textBody`/`htmlBody`/`bodyValues` immutable and the body is
+> streamable ([MS-OXCMSG] §2.2.1.58), so it is committed by
+> `RopSaveChangesMessage`, whose bridge was BROKEN and is now fixed:
+> (i) the create payload used `bodyValues` as a flat string map with a stray
+> top-level `blobId`, which is not an RFC 8621 §4.1.4 `EmailBodyValue` — the
+> body is now sent as `bodyValues` keyed by the `partId` that
+> `textBody`/`htmlBody` reference (`store::inline_body_properties`), with the
+> part type chosen from the stream tag so an HTML body is never stored as
+> `text/plain`; (ii) an EXISTING message with an edited body was answered with
+> an idempotent success and the staged bytes were DISCARDED — the edit now
+> travels as an uploaded blob the part list names
+> (`store::blob_body_parts`) and a refusal is a retryable `DiskError`, never a
+> fake success; (iii) `PR_RTF_COMPRESSED` is `NoSupport` (compressed RTF is
+> not text; storing it would corrupt the message). An ATTACHMENT property
+> write answers the documented per-property `MAPI_E_NO_SUPPORT`
+> ([MS-OXCROPS] §2.2.8.6.1) without touching the backend: RFC 8621 §4.1 marks
+> `attachments` immutable, so the old `Blob/upload` + top-level-`blobId`
+> update could never attach anything (a lenient backend would acknowledge it
+> and the attachment would be lost); attachments are attached at create time
+> by `RopCreateAttachment`/`RopSaveChangesAttachment`. The `subject` mapping
+> remains a documented deviation (RFC 8621 marks it immutable) that relies on
+> the backend's in-place content update and fails closed on refusal. Tests:
+> `set_values_read_maps_to_dollar_seen`,
+> `set_values_message_flags_maps_only_the_read_bit`,
+> `inline_body_properties_match_rfc8621_body_part_shape`,
+> `blob_body_parts_reference_the_uploaded_blob`.
 
 ---
 

@@ -153,6 +153,46 @@ containers share `my-bridge-network`.
 The gateway answers the initial Provision (PolicyKey `0`) with a fresh policy
 key and an all-off policy document; Android then proceeds to FolderSync/Sync.
 
+### Tasks and Notes backend (CalDAV)
+
+Stalwart v1.1.0 has no JMAP Task or Note object type, so Tasks and Notes are
+backed by CalDAV `VTODO`/`VJOURNAL` objects in two per-user collections
+(`/{dav}/cal/{user}/Tasks/` and `.../Notes/`). Each collection is created with
+`MKCALENDAR` on the FIRST SYNC OF ITS OWN CLASS: after a Tasks sync only
+`/Tasks/` exists, and `/Notes/` appears after the first Notes sync (the reverse
+holds too). If the CalDAV backend is unreachable the gateway serves its local
+mirror (Sync Status 1) and reconciles once the backend returns. This is an
+accepted deviation from the JMAP-first design, not a defect.
+
+Reads and writes behave differently during such an outage, by design:
+
+- **Reads** serve the last mirrored state, so the client keeps working — BUT
+  only once the request is AUTHENTICATED. If Stalwart is down and the positive
+  authentication caches have expired, the EAS authentication gate answers HTTP
+  503 before Sync can read the mirror, so the client cannot use the fallback
+  until JMAP (or a cached credential) answers. Mirror reads therefore require
+  successful authentication, e.g. while JMAP remains available.
+- **Writes to an already-synced Task or Note** (one that has a CalDAV href) are
+  REJECTED with Sync Status 6. The edit is not kept locally and is not
+  acknowledged as accepted; the client must retry after the backend returns.
+  Failing closed keeps the client and Stalwart from diverging.
+- **New Task/Note Adds** are REJECTED with Sync Status 6 too: with the backend
+  configured but unreachable, recording the add locally would diverge and a
+  client retry after recovery would create a duplicate. The client must retry
+  once the backend returns.
+- **Writes to an item that was never pushed** — only possible for a pre-backend
+  (legacy) row that already exists in the local store with no CalDAV href — are
+  kept locally, and the next reconciliation ATTEMPTS the upload. The upload is
+  not guaranteed on the first successful reconcile: a failed PUT is logged and
+  the item stays local, so it can take another sync round before Stalwart holds
+  it.
+- **Deleting an item that was never pushed** removes its local row and uploads
+  nothing: there is no backend object to delete. When the upload's commit is
+  certain (the object was never sent, or its PUT clearly failed), recovery does
+  not recreate it. The exception is an UNCERTAIN upload: if CalDAV committed the
+  PUT but its response was lost, the local row keeps no href, and recovery can
+  import that backend object again.
+
 ### PolicyKey enforcement (optional)
 
 By default the gateway does **not** enforce the PolicyKey on non-Provision

@@ -600,6 +600,52 @@ CREATE TABLE IF NOT EXISTS contact_map (
 CREATE INDEX IF NOT EXISTS idx_contact_map_owner ON contact_map(owner);
 CREATE INDEX IF NOT EXISTS idx_contact_map_href ON contact_map(owner, carddav_href);
 
+-- Durable cleanup queue for a JMAP ContactCard whose create was rolled back
+-- but whose `ContactCard/set destroy` also failed (the backend went away
+-- between the create and the rollback). Without this the card id is lost and
+-- a client retry creates a second contact (AUDIT.MD §29). The next contact
+-- create/update for the owner runs a BOUNDED sweep, which may leave a record
+-- queued when the card still exists and the create supplied no fingerprint;
+-- such a record is RETAINED for reconciliation and is never destroyed on
+-- suspicion. This queue does not itself prevent a duplicate Add — that is
+-- `contact_add_map`'s job (the retried Add adopts the recorded card).
+-- `fingerprint` is the ETag (or, without a server-issued ETag, the content
+-- hash) of the abandoned card as the backend stored it when the create was
+-- rolled back. The sweep re-reads the card and destroys it ONLY while the
+-- fingerprint still matches: a card someone edited since is live data, not an
+-- abandoned orphan.
+CREATE TABLE IF NOT EXISTS contact_cleanup (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner TEXT NOT NULL,
+    card_id TEXT NOT NULL,
+    fingerprint TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(owner, card_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_contact_cleanup_owner ON contact_cleanup(owner);
+
+-- EAS `Add` idempotence ledger (MS-ASCMD §2.2.3.7.1 ClientId). A contact Add
+-- creates a NEW backend card, so a retried Add would create a SECOND contact
+-- whenever the first attempt's outcome could not be confirmed (the create
+-- committed, then the read-back/rollback both failed — the abandoned card
+-- survives as live data because an unverified fingerprint is never deleted).
+-- The ledger records the card a ClientId produced so the retry ADOPTS that
+-- card instead of minting a duplicate. `card_uid` is the vCard UID we created,
+-- re-checked against the live card before adoption so a ClientId the client
+-- later reuses for a different contact can never rewrite an unrelated card.
+CREATE TABLE IF NOT EXISTS contact_add_map (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    card_id TEXT NOT NULL,
+    card_uid TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(owner, client_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_contact_add_map_owner ON contact_add_map(owner);
+
 
 -- Tasks: mirror cache for EAS Tasks. Stalwart is the system of record: each
 -- task is a CalDAV VTODO (RFC 5545 §3.6.2) in the user's Tasks collection
