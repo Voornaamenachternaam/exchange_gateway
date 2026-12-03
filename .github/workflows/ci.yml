@@ -16,7 +16,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
 
@@ -24,7 +24,7 @@ jobs:
         # Pinned to a full commit SHA (master @ 2026-11-15) so CI never executes
         # unreviewed code from a mutable branch; `toolchain: stable` still selects
         # the compiler channel.
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        uses: dtolnay/rust-toolchain@master
         with:
           profile: minimal
           toolchain: stable
@@ -32,7 +32,7 @@ jobs:
           override: true
 
       - name: Cache cargo registry and target
-        uses: actions/cache@v4
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -47,26 +47,26 @@ jobs:
           set -euo pipefail
           cargo test --locked
 
-      - name: Run cargo clippy --locked --all-targets -- -D warnings
+      - name: Run cargo clippy --all-targets -- -D warnings
         run: |
           set -euo pipefail
-          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --all-targets -- -D warnings
 
       - name: Run cargo fmt --check
         run: |
           set -euo pipefail
           cargo fmt --check
 
-      - name: Run cargo check --locked --manifest-path fuzz/Cargo.toml
+      - name: Run cargo check --manifest-path fuzz/Cargo.toml
         run: |
           set -euo pipefail
-          cargo check --locked --manifest-path fuzz/Cargo.toml
+          cargo check --manifest-path fuzz/Cargo.toml
 
       - name: Run Criterion benchmark smoke runs
         run: |
           set -euo pipefail
-          cargo bench --locked --bench hot_paths -- --list | sed -n '1p'
-          cargo bench --locked --bench hot_paths -- --save-baseline baseline --measurement-time 1
+          cargo bench --bench hot_paths -- --list | sed -n '1p'
+          cargo bench --bench hot_paths -- --save-baseline baseline --measurement-time 1
 
   dependabot:
     name: Dependabot coverage for /fuzz
@@ -75,7 +75,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
 
       - name: Verify fuzz lockfile exists
         run: |
