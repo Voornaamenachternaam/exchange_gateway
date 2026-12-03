@@ -42,10 +42,10 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      - name: Run cargo test --locked
+      - name: Run cargo test --offline
         run: |
           set -euo pipefail
-          cargo test --locked
+          cargo test --offline
 
       - name: Run cargo clippy --all-targets -- -D warnings
         run: |
