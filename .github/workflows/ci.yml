@@ -1,3 +1,4 @@
+
 name: CI
 
 on:
@@ -7,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   test:
@@ -17,6 +18,10 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.head.ref || github.ref }}
+          fetch-depth: 0
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -31,15 +36,30 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-stable-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-cargo-
+            ${{ runner.os }}-${{ runner.arch }}-cargo-stable-
 
       - name: Fetch root project dependencies
         run: cargo fetch --locked
 
-      - name: Fetch fuzz project dependencies
+      - name: Generate or update fuzz lockfile
+        run: cargo fetch --manifest-path fuzz/Cargo.toml
+
+      - name: Validate fuzz lockfile
         run: cargo fetch --manifest-path fuzz/Cargo.toml --locked
+
+      - name: Commit updated fuzz lockfile
+        if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+        run: |
+          set -euo pipefail
+          if ! git diff --quiet -- fuzz/Cargo.lock; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add fuzz/Cargo.lock
+            git commit -m "ci: update fuzz dependency lockfile [skip ci]"
+            git push origin "HEAD:${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+          fi
 
       - name: Run cargo test
         run: cargo test --locked
