@@ -321,7 +321,7 @@ jobs:
           PY
 
       - name: Upload NDJSON.gz artifact
-        uses: actions/upload-artifact@v7.0.0
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: exchange-protocols-ndjson
           path: Exchange_Protocols_pages.ndjson.gz
