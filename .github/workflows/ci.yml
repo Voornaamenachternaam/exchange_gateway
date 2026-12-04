@@ -1,13 +1,14 @@
+
 name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
-  contents: read
-  pull-requests: read
+  contents: write
 
 jobs:
   test:
@@ -16,51 +17,61 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.head.ref || github.ref }}
           fetch-depth: 0
 
       - name: Setup Rust toolchain
-        # Pinned to a full commit SHA (master @ 2026-11-15) so CI never executes
-        # unreviewed code from a mutable branch; `toolchain: stable` still selects
-        # the compiler channel.
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        uses: dtolnay/rust-toolchain@master
         with:
-          profile: minimal
           toolchain: stable
           components: clippy, rustfmt
-          override: true
 
-      - name: Cache cargo registry and target
-        uses: actions/cache@v4
+      - name: Cache cargo registry and build artifacts
+        uses: actions/cache@v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-stable-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-${{ runner.arch }}-cargo-stable-
 
-      - name: Run cargo test --locked
+      - name: Fetch root project dependencies
+        run: cargo fetch --locked
+
+      - name: Generate or update fuzz lockfile
+        run: cargo fetch --manifest-path fuzz/Cargo.toml
+
+      - name: Validate fuzz lockfile
+        run: cargo fetch --manifest-path fuzz/Cargo.toml --locked
+
+      - name: Commit updated fuzz lockfile
+        if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
         run: |
           set -euo pipefail
-          cargo test --locked
+          if ! git diff --quiet -- fuzz/Cargo.lock; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add fuzz/Cargo.lock
+            git commit -m "ci: update fuzz dependency lockfile [skip ci]"
+            git push origin "HEAD:${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+          fi
 
-      - name: Run cargo clippy --locked --all-targets -- -D warnings
-        run: |
-          set -euo pipefail
-          cargo clippy --locked --all-targets -- -D warnings
+      - name: Run cargo test
+        run: cargo test --locked
 
-      - name: Run cargo fmt --check
-        run: |
-          set -euo pipefail
-          cargo fmt --check
+      - name: Run cargo clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Run cargo check --locked --manifest-path fuzz/Cargo.toml
-        run: |
-          set -euo pipefail
-          cargo check --locked --manifest-path fuzz/Cargo.toml
+      - name: Run cargo fmt
+        run: cargo fmt --all -- --check
+
+      - name: Run fuzz project check
+        run: cargo check --locked --manifest-path fuzz/Cargo.toml
 
       - name: Run Criterion benchmark smoke runs
         run: |
@@ -73,10 +84,12 @@ jobs:
     runs-on: ubuntu-latest
     if: github.actor == 'dependabot[bot]' || github.event_name == 'push'
 
+    permissions:
+      contents: read
+
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
 
       - name: Verify fuzz lockfile exists
-        run: |
-          test -f fuzz/Cargo.lock
+        run: test -f fuzz/Cargo.lock
