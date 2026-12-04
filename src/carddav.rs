@@ -24,6 +24,11 @@ pub struct Contact {
     pub vcard: String,
 }
 
+/// The numeric status of a DAV `<status>` line (`HTTP/1.1 200 OK` → 200).
+fn dav_status_code(text: &str) -> Option<u16> {
+    text.split_whitespace().find_map(|t| t.parse::<u16>().ok())
+}
+
 impl CarddavClient {
     /// Construct a new CardDAV client from configuration.
     pub fn new(cfg: &Config) -> Result<Self> {
@@ -157,21 +162,63 @@ impl CarddavClient {
         }
     }
 
-    /// Fetch a single contact vCard by its href (relative to addressbook home).
+    /// Fetch a single contact vCard by its href.
+    ///
+    /// RFC 4918 §9.1 lets a REPORT answer a bare leaf name OR an absolute
+    /// path; `Url::join` resolves either form against the addressbook home,
+    /// where plain concatenation would double an absolute path
+    /// (`<home>/dav/card/u/x.vcf`).
     pub async fn get_contact(
         &self,
         username: &str,
         password: &str,
         href: &str,
     ) -> Result<(String, Option<String>)> {
+        self.get_contact_optional(username, password, href)
+            .await?
+            .ok_or_else(|| anyhow!("CardDAV GET failed: 404 Not Found"))
+    }
+
+    /// [`Self::get_contact`], but a 404 is `Ok(None)`: the member the server
+    /// listed has vanished (a deletion race), which a caller may skip. Any
+    /// other failure is still an error — a listing that silently dropped an
+    /// unreadable member would read as "this contact has no photo".
+    pub async fn get_contact_optional(
+        &self,
+        username: &str,
+        password: &str,
+        href: &str,
+    ) -> Result<Option<(String, Option<String>)>> {
         let home = self.addressbook_home(username);
-        let url = format!("{}{}", home, href);
+        let base_url = reqwest::Url::parse(&home)
+            .map_err(|e| anyhow!("invalid CardDAV base URL {}: {}", home, e))?;
+        let url = base_url
+            .join(href)
+            .map_err(|e| anyhow!("invalid CardDAV href {}: {}", href, e))?;
+        // The href comes from the backend's multistatus and is joined into an
+        // absolute URL that then carries the user's Basic credentials. A
+        // relative path or a same-origin absolute reference is fine; anything
+        // else (another host/scheme/port, or embedded userinfo) must be
+        // rejected so the credentials are never sent off-origin.
+        if url.origin() != base_url.origin()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(anyhow!(
+                "refusing off-origin CardDAV href {} (configured origin {})",
+                url,
+                base_url.origin().ascii_serialization()
+            ));
+        }
         let resp = self
             .client
-            .get(&url)
+            .get(url)
             .basic_auth(username, Some(password))
             .send()
             .await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
         if !resp.status().is_success() {
             return Err(anyhow!("CardDAV GET failed: {}", resp.status()));
         }
@@ -180,7 +227,7 @@ impl CarddavClient {
             .get("ETag")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
-        Ok((resp.text().await?, etag))
+        Ok(Some((resp.text().await?, etag)))
     }
 
     /// Create or update a contact.
@@ -291,6 +338,116 @@ impl CarddavClient {
         Ok((href, etag))
     }
 
+    /// Hrefs of every contact in the addressbook, WITHOUT `<address-data>`.
+    ///
+    /// The MAPI contact-photo path needs exactly ONE contact per request; a
+    /// full [`Self::list_contacts`] re-transfers every vCard (inline photos
+    /// included) for each read, so a folder view that materialises N avatars
+    /// costs O(N²) transfers. This listing carries only the hrefs, whose hash
+    /// IS the MAPI row id.
+    ///
+    /// `Ok(None)` means the server did not answer the REPORT with a
+    /// multistatus (a server without CardDAV REPORT support): the caller falls
+    /// back to the full listing instead of treating the address book as empty.
+    pub async fn list_contact_hrefs(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<Option<Vec<String>>> {
+        let home = self.addressbook_home(username);
+        // RFC 6352 §8.6: `CARDDAV:filter` is REQUIRED in an addressbook-query
+        // (an empty filter matches every contact). A server that validates the
+        // REPORT body rejects a filter-less query, which would make the caller
+        // give up the targeted lookup.
+        let query_body = r#"<?xml version="1.0"?>
+<C:addressbook-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">
+  <D:prop><D:getetag/></D:prop>
+  <C:filter/>
+</C:addressbook-query>"#;
+        let resp = self
+            .client
+            .request(reqwest::Method::from_bytes(b"REPORT")?, &home)
+            .basic_auth(username, Some(password))
+            .header("Depth", "1")
+            .header("Content-Type", "text/xml")
+            .body(query_body)
+            .send()
+            .await?;
+        if resp.status() != reqwest::StatusCode::MULTI_STATUS {
+            return Ok(None);
+        }
+        let xml = resp.text().await?;
+        let doc =
+            roxmltree::Document::parse(&xml).map_err(|e| anyhow!("XML parse error: {}", e))?;
+        let mut hrefs = Vec::new();
+        let mut member_failed = false;
+        for resp_elem in doc.descendants().filter(|n| n.has_tag_name("response")) {
+            let Some(href_node) = resp_elem.descendants().find(|n| n.has_tag_name("href")) else {
+                continue;
+            };
+            let href = href_node.text().unwrap_or("").trim();
+            // EVERY response status must be 2xx (except a member the server
+            // reports GONE): a 4xx/5xx means the server could not answer for
+            // that href, so the listing cannot be trusted to be complete.
+            // Dropping the href would turn a backend failure into a clean
+            // "no photo". This is checked BEFORE excluding the empty/collection
+            // href: RFC 6352 §8.6.2 permits a truncated multistatus with a
+            // collection-level 507, and that href ends in '/'.
+            // RFC 4918 §13.1.2 distinguishes the RESOURCE status (a direct
+            // `<status>` child of `<response>`) from a PROPSTAT status (nested
+            // inside `<propstat>`). Only a response-level 404/410 means the
+            // contact is absent; a propstat 404 just says the requested
+            // property (here `getetag`) is missing while the contact is live.
+            let mut gone = false;
+            for st in resp_elem.children().filter(|n| n.has_tag_name("status")) {
+                let Some(code) = st.text().and_then(dav_status_code) else {
+                    continue;
+                };
+                if (200..300).contains(&code) {
+                    continue;
+                }
+                if code == 404 || code == 410 {
+                    gone = true;
+                } else {
+                    member_failed = true;
+                }
+                break;
+            }
+            // A non-2xx PROPSTAT status is a per-PROPERTY failure, not resource
+            // absence. A 404 (property missing) keeps the href; anything else
+            // (e.g. a 507 collection truncation, RFC 6352 §8.6.2) makes the
+            // listing unusable.
+            for ps in resp_elem.children().filter(|n| n.has_tag_name("propstat")) {
+                for st in ps.children().filter(|n| n.has_tag_name("status")) {
+                    let Some(code) = st.text().and_then(dav_status_code) else {
+                        continue;
+                    };
+                    if (200..300).contains(&code) || code == 404 {
+                        continue;
+                    }
+                    member_failed = true;
+                    break;
+                }
+                if member_failed {
+                    break;
+                }
+            }
+            // The collection itself is not a member (trailing slash).
+            if href.is_empty() || href.ends_with('/') || gone {
+                continue;
+            }
+            hrefs.push(href.to_string());
+        }
+        if member_failed {
+            tracing::warn!(
+                target: "carddav",
+                "addressbook-query answered a per-member error; reporting the listing as unusable"
+            );
+            return Ok(None);
+        }
+        Ok(Some(hrefs))
+    }
+
     /// List contacts from the addressbook.
     /// Returns (contacts vec, sync_token). sync_token can be used for later sync queries.
     /// Fetch all contacts from the addressbook using a single addressbook-query REPORT.
@@ -364,19 +521,19 @@ impl CarddavClient {
                     let vcard = if let Some(vc) = vcard {
                         vc
                     } else {
-                        // Fallback: GET the vCard (rare)
-                        let contact_url = format!("{}{}", home, href);
-                        match self
-                            .client
-                            .get(&contact_url)
-                            .basic_auth(username, Some(password))
-                            .send()
-                            .await
-                        {
-                            Ok(resp) if resp.status().is_success() => {
-                                resp.text().await.unwrap_or_default()
+                        // Fallback: GET the vCard (rare). A member that
+                        // vanished between the REPORT and the GET is skipped;
+                        // any other failure aborts the listing, because a
+                        // silently dropped member is indistinguishable from
+                        // "this contact does not exist".
+                        match self.get_contact_optional(username, password, &href).await {
+                            Ok(Some((vc, _))) => vc,
+                            Ok(None) => continue,
+                            Err(e) => {
+                                return Err(
+                                    e.context(format!("CardDAV member GET for {href} failed"))
+                                );
                             }
-                            _ => continue,
                         }
                     };
 
@@ -591,6 +748,106 @@ mod tests {
         assert_eq!(client.base, "http://stalwart:8080/dav/card");
     }
 
+    /// A per-member error must NOT be reported as a clean listing (the caller
+    /// would answer "no photo"): the whole listing is unusable, while a member
+    /// the server reports GONE is legitimately dropped.
+    #[tokio::test]
+    async fn list_contact_hrefs_fails_closed_on_member_errors() {
+        // A member whose PROPSTAT carries the status (a property outcome).
+        let member = |href: &str, status: &str| {
+            format!(
+                "<D:response><D:href>{href}</D:href><D:propstat><D:prop><D:getetag>\"1\"</D:getetag></D:prop><D:status>HTTP/1.1 {status}</D:status></D:propstat></D:response>"
+            )
+        };
+        // A member whose RESOURCE status is a direct child of <response>
+        // (RFC 4918 §13.1.2 — the resource itself is gone).
+        let resource = |href: &str, status: &str| {
+            format!(
+                "<D:response><D:href>{href}</D:href><D:status>HTTP/1.1 {status}</D:status></D:response>"
+            )
+        };
+        let listing = |members: &[String]| {
+            format!(
+                "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\">{}</D:multistatus>",
+                members.join("")
+            )
+        };
+        let server = wiremock::MockServer::start().await;
+        let client = CarddavClient {
+            base: format!("{}/dav/card", server.uri()),
+            client: Client::new(),
+        };
+
+        // Healthy listing with: a live member, a RESOURCE-level GONE member
+        // (dropped), and a member whose getetag PROPSTAT is 404 (a missing
+        // property, NOT a gone contact — its href must survive).
+        wiremock::Mock::given(wiremock::matchers::method("REPORT"))
+            .and(wiremock::matchers::body_string_contains("<C:filter/>"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(207).set_body_string(listing(&[
+                    member("/dav/card/u/a.vcf", "200 OK"),
+                    resource("/dav/card/u/gone.vcf", "404 Not Found"),
+                    member("/dav/card/u/no-etag.vcf", "404 Not Found"),
+                ])),
+            )
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client
+                .list_contact_hrefs("u@example.com", "p")
+                .await
+                .unwrap(),
+            Some(vec![
+                "/dav/card/u/a.vcf".to_string(),
+                "/dav/card/u/no-etag.vcf".to_string(),
+            ]),
+            "a propstat 404 is a missing property, not resource absence"
+        );
+
+        // A member the server could not answer makes the listing unusable.
+        server.reset().await;
+        wiremock::Mock::given(wiremock::matchers::method("REPORT"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(207).set_body_string(listing(&[
+                    member("/dav/card/u/a.vcf", "200 OK"),
+                    member("/dav/card/u/b.vcf", "503 Service Unavailable"),
+                ])),
+            )
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client
+                .list_contact_hrefs("u@example.com", "p")
+                .await
+                .unwrap(),
+            None,
+            "a member error must not read as a clean listing"
+        );
+
+        // A COLLECTION-level error (RFC 6352 §8.6.2 truncated multistatus, the
+        // href ending in '/') must also make the listing unusable: skipping the
+        // collection href before checking its status would report the partial
+        // member list as complete.
+        server.reset().await;
+        wiremock::Mock::given(wiremock::matchers::method("REPORT"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(207).set_body_string(listing(&[
+                    member("/dav/card/u/", "507 Insufficient Storage"),
+                    member("/dav/card/u/a.vcf", "200 OK"),
+                ])),
+            )
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client
+                .list_contact_hrefs("u@example.com", "p")
+                .await
+                .unwrap(),
+            None,
+            "a collection-level error must not read as a complete listing"
+        );
+    }
+
     #[test]
     fn addressbook_home_matches_stalwart_layout() {
         let client = CarddavClient {
@@ -601,5 +858,48 @@ mod tests {
             client.addressbook_home("testuser@redacted.com"),
             "http://stalwart:8080/dav/card/testuser@redacted.com/"
         );
+    }
+
+    /// A backend-supplied href is resolved and then carries the user's Basic
+    /// credentials, so only relative paths and same-origin absolute references
+    /// may be followed; an off-origin reference (or embedded userinfo) is
+    /// rejected before any request is made.
+    #[tokio::test]
+    async fn get_contact_rejects_off_origin_hrefs() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("BEGIN:VCARD"))
+            .mount(&server)
+            .await;
+        let client = CarddavClient {
+            base: format!("{}/dav/card", server.uri()),
+            client: Client::new(),
+        };
+
+        let (body, _) = client
+            .get_contact("u@example.com", "p", "/dav/card/u/a.vcf")
+            .await
+            .expect("relative href resolves on-origin");
+        assert_eq!(body, "BEGIN:VCARD");
+
+        let absolute = format!("{}/dav/card/u/a.vcf", server.uri());
+        client
+            .get_contact("u@example.com", "p", &absolute)
+            .await
+            .expect("same-origin absolute href is allowed");
+
+        for href in [
+            "http://evil.example/dav/card/u/a.vcf",
+            "https://evil.example/dav/card/u/a.vcf",
+            "http://user:pass@evil.example/dav/card/u/a.vcf",
+        ] {
+            assert!(
+                client
+                    .get_contact("u@example.com", "p", href)
+                    .await
+                    .is_err(),
+                "off-origin href {href} must be rejected"
+            );
+        }
     }
 }

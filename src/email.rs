@@ -1862,10 +1862,24 @@ pub async fn reconcile_sent_copy(
     let Some(sent_id) = sent.first() else {
         return Err(anyhow!("no Sent mailbox to reconcile a SendMail retry"));
     };
-    let ids = jmap
-        .email_ids_matching_message_id(&account_id, sent_id, message_id, username, password)
+    let found = jmap
+        .sent_copy_by_message_id(&account_id, sent_id, message_id, username, password)
         .await?;
-    Ok(!ids.is_empty())
+    match found {
+        // No evidence of an earlier delivery: a resend is safe.
+        crate::jmap::SentCopyMatch::None => Ok(false),
+        // `Unconfirmed` = a candidate matched but exposed no Message-ID;
+        // treating it as delivered is the documented conservative choice (a
+        // duplicate Sent copy is worse than a missing duplicate).
+        crate::jmap::SentCopyMatch::Exact(_) | crate::jmap::SentCopyMatch::Unconfirmed => Ok(true),
+        // Cap exhaustion is NOT evidence of delivery: every readable candidate
+        // carried a different Message-ID. Return an error so the ClientId stays
+        // pending instead of telling the client the message was already sent.
+        crate::jmap::SentCopyMatch::Capped => Err(anyhow!(
+            "Sent-copy Message-ID scan hit its page cap without an exact match; \
+             the earlier attempt is unconfirmed"
+        )),
+    }
 }
 
 /// Copy an email to another folder by re-importing its raw blob through JMAP
@@ -3358,27 +3372,68 @@ pub async fn send_eas_mime_message(
         // The message is already delivered; failing the command here would
         // make the client retry and send duplicates, so import errors are
         // logged and not propagated.
+        //
+        // AUDIT.MD §35: deduplicate by `Message-ID` before importing. A retry
+        // whose earlier attempt DID deliver and import (but whose response was
+        // lost) must not append a second Sent copy; the existing copy is the
+        // evidence that the earlier attempt completed.
         let import_result = async {
             let account_id = jmap.get_account_id(username, password).await?;
             let sent_ids = jmap
                 .get_mailbox_ids_for_role(&account_id, "sent", username, password)
                 .await?;
+            if let (Some(sent_id), Some(message_id)) = (sent_ids.first(), mime_message_id(raw_mime))
+            {
+                match jmap
+                    .sent_copy_by_message_id(&account_id, sent_id, &message_id, username, password)
+                    .await
+                {
+                    // `Exact` is the same message; `Unconfirmed` matched the
+                    // server's substring filter but the server exposed no
+                    // Message-ID to confirm it, and skipping is the safe answer
+                    // for a Sent copy (a duplicate is worse than a missing
+                    // duplicate).
+                    Ok(crate::jmap::SentCopyMatch::Exact(_))
+                    | Ok(crate::jmap::SentCopyMatch::Unconfirmed) => {
+                        info!(
+                            target: "email",
+                            message_id = %message_id,
+                            "Sent copy already present for this Message-ID; skipping import"
+                        );
+                        return Ok(None);
+                    }
+                    // `None` = no copy; `Capped` = the scan cap was hit with no
+                    // exact match, which is also "no copy found" — import so a
+                    // delivered message never loses its Sent copy.
+                    Ok(crate::jmap::SentCopyMatch::None)
+                    | Ok(crate::jmap::SentCopyMatch::Capped) => {}
+                    // A failed dedup probe must not lose the Sent copy; import
+                    // anyway and let the next retry's probe dedupe.
+                    Err(e) => tracing::warn!(
+                        target: "email",
+                        error = %e,
+                        "Sent-copy Message-ID dedup probe failed; importing the copy"
+                    ),
+                }
+            }
             let blob_id = jmap
                 .upload_blob(&account_id, raw_mime, None, username, password)
                 .await?;
             jmap.import_email(&account_id, &blob_id, &sent_ids, username, password)
                 .await
+                .map(Some)
         }
         .await;
 
         match import_result {
-            Ok(email_id) => {
+            Ok(Some(email_id)) => {
                 info!(
                     target: "email",
                     email_id = %email_id,
                     "Sent copy imported into Sent mailbox via JMAP Email/import"
                 );
             }
+            Ok(None) => {}
             Err(e) => {
                 tracing::error!(
                     error = %e,

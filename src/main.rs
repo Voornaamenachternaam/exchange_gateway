@@ -188,6 +188,17 @@ fn protocol_path_rewrite(path: &str) -> Option<String> {
             return Some((*canonical).to_string());
         }
     }
+    // [MS-OXWSPHOTO] §3.1.5.1.1 — the REST `GetUserPhoto` resource lives under
+    // the EWS virtual directory, and IIS (the real Exchange front end) matches
+    // it case-insensitively. Only this one sub-resource is case-folded:
+    // `/EWS/Services.wsdl` and friends stay case-sensitive by contract.
+    const PHOTO_PATH: &str = "/EWS/Exchange.asmx/s/GetUserPhoto";
+    if trimmed.eq_ignore_ascii_case(PHOTO_PATH) {
+        // Rewrite when the spelling differs OR a trailing slash must be
+        // stripped; an already-canonical path passes through untouched.
+        return (trimmed != PHOTO_PATH || trimmed.len() != path.len())
+            .then(|| PHOTO_PATH.to_string());
+    }
     const V2_PREFIX: &str = "/autodiscover/autodiscover.json/v1.0/";
     if let Some(head) = trimmed.get(..V2_PREFIX.len())
         && head.eq_ignore_ascii_case(V2_PREFIX)
@@ -791,7 +802,7 @@ async fn mapi_http_path(
     };
     let mut req = match exchange_gateway::mapi::transport::parse_request_with_limit(
         &headers,
-        body.to_vec(),
+        body,
         enabled,
         state.cfg.max_mapi_body_bytes(),
     ) {
@@ -1309,6 +1320,14 @@ fn build_router(app_state: Arc<AppState>) -> Router {
         .route(
             "/EWS/Exchange.asmx/",
             post(ews::handle).layer(RequestBodyLimitLayer::new(max_body_bytes)),
+        )
+        // [MS-OXWSPHOTO] §3.1.5.1.1 — the REST form of `GetUserPhoto`, the
+        // target of Autodiscover's `InternalPhotosUrl`/`ExternalPhotosUrl`.
+        // Other casings and a trailing slash are canonicalised by
+        // `normalize_protocol_path` before routing.
+        .route(
+            "/EWS/Exchange.asmx/s/GetUserPhoto",
+            get(ews::handle_user_photo_http),
         )
         .route(
             "/EWS/{*path}",
@@ -2087,6 +2106,59 @@ mod tests {
         Arc::new(AppState::new(cfg, Arc::new(storage)))
     }
 
+    /// [MS-OXWSPHOTO] §3.1.5.1.1 — the REST `GetUserPhoto` resource is part of
+    /// the EWS virtual directory, which IIS matches case-insensitively and
+    /// with a tolerated trailing slash. Other EWS sub-resources stay
+    /// case-sensitive by contract.
+    #[test]
+    fn photo_path_is_canonicalised_case_insensitively() {
+        assert_eq!(
+            protocol_path_rewrite("/EWS/Exchange.asmx/s/GetUserPhoto").as_deref(),
+            None,
+            "the canonical spelling is not rewritten"
+        );
+        assert_eq!(
+            protocol_path_rewrite("/ews/exchange.asmx/s/getuserphoto").as_deref(),
+            Some("/EWS/Exchange.asmx/s/GetUserPhoto")
+        );
+        assert_eq!(
+            protocol_path_rewrite("/EWS/Exchange.asmx/s/GetUserPhoto/").as_deref(),
+            Some("/EWS/Exchange.asmx/s/GetUserPhoto")
+        );
+        assert_eq!(
+            protocol_path_rewrite("/EWS/Services.wsdl").as_deref(),
+            None,
+            "the WSDL sub-resource is case-sensitive by contract"
+        );
+    }
+
+    /// The REST photo route must exist on GET: an unauthenticated request is
+    /// answered 401 (not 404/405), and the lowercase spelling Autodiscover
+    /// clients may follow reaches it through the path normaliser.
+    #[tokio::test]
+    async fn photo_rest_route_answers_401_without_credentials() {
+        use tower::ServiceExt;
+
+        let state = state_with_backends("http://127.0.0.1:1", "").await;
+        let service = middleware::from_fn(normalize_protocol_path).layer(build_router(state));
+        for path in [
+            "/EWS/Exchange.asmx/s/GetUserPhoto?email=user@example.com&size=HR48x48",
+            "/ews/exchange.asmx/s/getuserphoto?email=user@example.com",
+        ] {
+            let request = Request::builder()
+                .method("GET")
+                .uri(path)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let resp = service.clone().oneshot(request).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "GET {path} must reach the photo handler"
+            );
+        }
+    }
+
     /// Liveness is process-only: it MUST answer 200 regardless of any
     /// dependency state and must never probe the backend.
     #[tokio::test]
@@ -2331,7 +2403,7 @@ mod tests {
             cookies: Vec::new(),
             password: None,
             username: None,
-            body: Vec::new(),
+            body: Vec::new().into(),
         };
         let resp = mapi_notification_wait_chunked(req, mapi_state);
         assert_eq!(resp.status(), StatusCode::OK);

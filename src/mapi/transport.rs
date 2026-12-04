@@ -300,8 +300,10 @@ pub struct MapiRequest {
     /// the GAL/ResolveNames access and synthesise the caller's own mailbox
     /// entry in a directory-less stub. Set by the router before dispatch.
     pub username: Option<String>,
-    /// Raw request body bytes (already length-bounded by the router).
-    pub body: Vec<u8>,
+    /// Raw request body bytes (already length-bounded by the router). Held as
+    /// `bytes::Bytes` — the type axum hands the handler — so the transport
+    /// layer borrows the buffer instead of copying it (AUDIT.MD §31).
+    pub body: bytes::Bytes,
 }
 
 /// Header-parse failure reasons, mapped 1:1 to a transport `ResponseCode`.
@@ -341,7 +343,7 @@ fn header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 /// returns code 16 deterministically.
 pub fn parse_request(
     headers: &HeaderMap,
-    body: Vec<u8>,
+    body: impl Into<bytes::Bytes>,
     endpoint_enabled: bool,
 ) -> Result<MapiRequest, HeaderError> {
     parse_request_with_limit(headers, body, endpoint_enabled, MAX_MAPI_BODY_BYTES)
@@ -351,10 +353,11 @@ pub fn parse_request(
 /// (`GATEWAY_MAPI_MAX_BODY_BYTES`, validated ≤ 90 MiB at startup).
 pub fn parse_request_with_limit(
     headers: &HeaderMap,
-    body: Vec<u8>,
+    body: impl Into<bytes::Bytes>,
     endpoint_enabled: bool,
     max_body_bytes: usize,
 ) -> Result<MapiRequest, HeaderError> {
+    let body = body.into();
     if !endpoint_enabled {
         return Err(HeaderError::Disabled);
     }

@@ -2064,7 +2064,7 @@ mod tests {
             username: None,
             password: None,
             cookies: Vec::new(),
-            body: Vec::new(),
+            body: Vec::new().into(),
         };
         let resp = handle_address_book(AddressBookRpc::Bind, req, &state).await;
         assert_eq!(resp.code, ResponseCode::NoPrivilege);

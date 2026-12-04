@@ -8,16 +8,55 @@
 // work/home contexts), structured addresses, organizations with units, job
 // titles, nicknames, notes, birthdays and anniversaries, photos (as JMAP
 // blob references), URLs, spouse/children (personalInfo), department
-// (organization units), and FileAs (vendor-prefixed extension property).
+// (organization units), and FileAs (keyword entry).
 
 use crate::vcard::{self, Adr, Email, Name, Parameter, Tel, Vcard};
 use serde_json::{Map, Value, json};
 
-/// Vendor-prefixed JSContact extension (RFC 9553 §3.3) under which the EAS
-/// FileAs value is stored. JSContact has no built-in FileAs field.
+/// Vendor-prefixed extension used by builds before the keyword carrier.
+///
+/// It is read for compatibility but never written: Stalwart v1.1.0 parses a
+/// key containing `/` as a JSON Pointer (RFC 8620 §5.3), so a create fails
+/// with `invalidProperties` ("Patch operation failed") and an update with
+/// `invalidPatch`. An escaped (`~1`) key is not a known JSContact property
+/// and is rejected as "Invalid property."; JSContact itself has no FileAs.
 const FILE_AS_EXTENSION: &str = "io.exchange-gateway/fileAs";
-/// Legacy keyword prefix used by earlier builds, still accepted on read.
-const FILE_AS_KEYWORD_PREFIX: &str = "file-as:";
+/// Keyword prefix under which FileAs is stored. `keywords` is a native
+/// JSContact property (RFC 9553 §2.8.5) that Stalwart persists (as vCard
+/// `CATEGORIES`), so it survives the backend's vCard round trip.
+pub(crate) const FILE_AS_KEYWORD_PREFIX: &str = "file-as:";
+
+/// Carry the existing card's non-FileAs `keywords` into a replacement card.
+///
+/// `keywords` is the only JSContact property this gateway writes that a client
+/// can also own: it holds the FileAs marker AND the user's vCard `CATEGORIES`
+/// (Stalwart persists the map as CATEGORIES). An EAS/EWS contact write sends a
+/// FULL replacement and models no categories, so without this the first edit
+/// from Outlook would null the whole property and silently delete them.
+pub(crate) fn preserve_foreign_keywords(
+    card: &mut serde_json::Value,
+    existing: &serde_json::Value,
+) {
+    let Some(existing_keywords) = existing.get("keywords").and_then(|k| k.as_object()) else {
+        return;
+    };
+    let foreign: Vec<(&String, &serde_json::Value)> = existing_keywords
+        .iter()
+        .filter(|(k, _)| !k.starts_with(FILE_AS_KEYWORD_PREFIX))
+        .collect();
+    if foreign.is_empty() {
+        return;
+    }
+    let mut merged = card
+        .get("keywords")
+        .and_then(|k| k.as_object())
+        .cloned()
+        .unwrap_or_default();
+    for (k, v) in foreign {
+        merged.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    card["keywords"] = serde_json::Value::Object(merged);
+}
 
 /// Convert a parsed vCard into a JSCard object (RFC 9553).
 ///
@@ -30,9 +69,14 @@ pub fn vcard_to_jscard(v: &Vcard, uid: &str, photo_blob_id: Option<&str>) -> Val
     card.insert("version".into(), json!("1.0"));
     card.insert("uid".into(), json!(uid));
 
-    // Name: structured components.
+    // Name: structured components plus the formatted name. JSContact has no
+    // top-level `fullName`; the full name is `name/full` (RFC 9553 §2.2.1).
+    // Stalwart rejects an unknown top-level property outright, so sending
+    // `fullName` failed EVERY contact write that carried a formatted name.
+    let mut name_obj = Map::new();
+    name_obj.insert("@type".into(), json!("Name"));
+    let mut comps = Vec::new();
     if let Some(n) = v.structured_name() {
-        let mut comps = Vec::new();
         let mut push_comp = |kind: &str, value: &str| {
             if !value.is_empty() {
                 comps.push(json!({
@@ -47,19 +91,17 @@ pub fn vcard_to_jscard(v: &Vcard, uid: &str, photo_blob_id: Option<&str>) -> Val
         push_comp("given2", &n.additional);
         push_comp("surname", &n.family);
         push_comp("credential", &n.suffix);
-        card.insert(
-            "name".into(),
-            json!({
-                "@type": "Name",
-                "components": comps,
-                "isOrdered": true,
-            }),
-        );
     }
+    let has_components = !comps.is_empty();
+    name_obj.insert("components".into(), Value::Array(comps));
+    name_obj.insert("isOrdered".into(), json!(true));
     if let Some(fn_val) = v.full_name()
         && !fn_val.is_empty()
     {
-        card.insert("fullName".into(), json!(fn_val));
+        name_obj.insert("full".into(), json!(fn_val));
+    }
+    if has_components || name_obj.contains_key("full") {
+        card.insert("name".into(), Value::Object(name_obj));
     }
 
     // Emails
@@ -279,14 +321,15 @@ pub fn vcard_to_jscard(v: &Vcard, uid: &str, photo_blob_id: Option<&str>) -> Val
         );
     }
 
-    // FileAs has no JSContact counterpart; keep it in a vendor-prefix
-    // extension property (RFC 9553 §3.3: extension names are prefixed with a
-    // domain). `keywords` is deliberately not used: it is a keyword set, not
-    // a FileAs carrier.
+    // FileAs has no JSContact counterpart, so it rides in a `keywords` entry.
+    // `keywords` is a native property Stalwart persists (vCard CATEGORIES),
+    // unlike an extension name, which the backend rejects outright.
     if let Some(fa) = v.file_as()
         && !fa.is_empty()
     {
-        card.insert(FILE_AS_EXTENSION.into(), json!(fa));
+        let mut keywords = Map::new();
+        keywords.insert(format!("{FILE_AS_KEYWORD_PREFIX}{fa}"), json!(true));
+        card.insert("keywords".into(), Value::Object(keywords));
     }
 
     // Spouse / children via personalInfo (RFC 9553 §1.4.8).
@@ -328,7 +371,13 @@ pub fn jscard_to_vcard(card: &Value, uid: &str) -> Vcard {
         v.properties.push(card_uid_prop(uid));
     }
 
-    if let Some(full) = card.get("fullName").and_then(|f| f.as_str())
+    let full = card
+        .get("name")
+        .and_then(|n| n.get("full"))
+        .and_then(|f| f.as_str())
+        // Legacy rows (and other backends) may carry the old top-level key.
+        .or_else(|| card.get("fullName").and_then(|f| f.as_str()));
+    if let Some(full) = full
         && !full.is_empty()
     {
         v.properties.push(vcard::Property::Fn(vcard::Fn {
@@ -595,24 +644,37 @@ pub fn jscard_to_vcard(card: &Value, uid: &str) -> Vcard {
         }
     }
 
-    // FileAs: RFC-conformant vendor extension first; the legacy keyword
-    // encoding is accepted on read for migration.
-    if let Some(fa) = card.get(FILE_AS_EXTENSION).and_then(|v| v.as_str())
-        && !fa.is_empty()
-    {
-        v.properties.push(vcard::Property::FileAs(fa.to_string()));
-    } else if let Some(keywords) = card.get("keywords").and_then(|k| k.as_object()) {
-        for (k, enabled) in keywords {
-            if enabled.as_bool() == Some(true)
-                && let Some(fa) = k.strip_prefix(FILE_AS_KEYWORD_PREFIX)
-            {
-                v.properties.push(vcard::Property::FileAs(fa.to_string()));
-                break;
-            }
-        }
+    if let Some(fa) = jscard_file_as(card) {
+        v.properties.push(vcard::Property::FileAs(fa));
     }
 
     v
+}
+
+/// The EAS `FileAs` a JSCard carries, if any.
+///
+/// JSContact has no built-in FileAs, so the producer writes it as a
+/// `file-as:<value>` keyword entry (persisted by Stalwart as vCard
+/// `CATEGORIES`). The pre-keyword vendor extension is still accepted on read.
+/// Shared with the round-trip guard so a write that the backend silently drops
+/// cannot pass verification.
+pub(crate) fn jscard_file_as(card: &Value) -> Option<String> {
+    if let Some(keywords) = card.get("keywords").and_then(|k| k.as_object())
+        && let Some(fa) = keywords.iter().find_map(|(k, enabled)| {
+            if enabled.as_bool() != Some(true) {
+                return None;
+            }
+            k.strip_prefix(FILE_AS_KEYWORD_PREFIX)
+                .filter(|fa| !fa.is_empty())
+                .map(str::to_string)
+        })
+    {
+        return Some(fa);
+    }
+    card.get(FILE_AS_EXTENSION)
+        .and_then(|v| v.as_str())
+        .filter(|fa| !fa.is_empty())
+        .map(str::to_string)
 }
 
 fn card_uid_prop(uid: &str) -> vcard::Property {
@@ -860,24 +922,78 @@ mod tests {
     }
 
     #[test]
-    fn file_as_uses_vendor_extension_not_keywords() {
+    fn file_as_uses_a_native_keyword_not_an_extension_name() {
         let mut v = Vcard::default();
         v.properties
             .push(vcard::Property::FileAs("Smith, John".into()));
         let card = vcard_to_jscard(&v, "contact-f", None);
-        assert_eq!(card["io.exchange-gateway/fileAs"], "Smith, John");
-        assert!(card.get("keywords").is_none());
+        assert_eq!(card["keywords"]["file-as:Smith, John"], true);
+        assert!(
+            card.get("io.exchange-gateway/fileAs").is_none(),
+            "an extension property is rejected by Stalwart v1.1.0"
+        );
         assert!(card.get("keyboardText").is_none());
 
         let back = jscard_to_vcard(&card, "contact-f");
         assert_eq!(back.file_as(), Some("Smith, John"));
 
-        // Legacy keyword encoding still accepted on read.
+        // The pre-keyword extension is still accepted on read.
         let legacy = json!({
             "@type": "Card", "version": "1.0", "uid": "u",
-            "keywords": {"file-as:Doe, Jane": true}
+            "io.exchange-gateway/fileAs": "Doe, Jane"
         });
         assert_eq!(jscard_to_vcard(&legacy, "u").file_as(), Some("Doe, Jane"));
+    }
+
+    #[test]
+    fn foreign_keywords_survive_a_replacement_that_only_rewrites_file_as() {
+        let existing = json!({
+            "keywords": {"file-as:Old, Name": true, "work": true, "friend": true}
+        });
+
+        // No FileAs in the new card: the stale marker goes, the client's own
+        // categories stay (the property must NOT be nulled).
+        let mut card = json!({"@type": "Card", "version": "1.0", "uid": "u"});
+        preserve_foreign_keywords(&mut card, &existing);
+        assert_eq!(card["keywords"], json!({"work": true, "friend": true}));
+
+        // FileAs rewritten: the new marker wins, the categories still stay.
+        let mut card = json!({"keywords": {"file-as:New, Name": true}});
+        preserve_foreign_keywords(&mut card, &existing);
+        assert_eq!(
+            card["keywords"],
+            json!({"file-as:New, Name": true, "work": true, "friend": true})
+        );
+
+        // A card with no foreign keywords is left untouched.
+        let only_marker = json!({"keywords": {"file-as:Old, Name": true}});
+        let mut card = json!({"@type": "Card"});
+        preserve_foreign_keywords(&mut card, &only_marker);
+        assert!(card.get("keywords").is_none());
+    }
+
+    #[test]
+    fn full_name_is_stored_at_name_full() {
+        let mut v = Vcard::default();
+        v.properties.push(vcard::Property::Fn(vcard::Fn {
+            value: "Only Name".into(),
+        }));
+        let card = vcard_to_jscard(&v, "contact-n", None);
+        assert_eq!(card["name"]["full"], "Only Name");
+        assert!(
+            card.get("fullName").is_none(),
+            "`fullName` is not a JSContact property; Stalwart rejects the whole write"
+        );
+        assert_eq!(
+            jscard_to_vcard(&card, "contact-n").full_name(),
+            Some("Only Name")
+        );
+
+        // Legacy top-level key still reads.
+        let legacy = json!({
+            "@type": "Card", "version": "1.0", "uid": "u", "fullName": "Jane Doe"
+        });
+        assert_eq!(jscard_to_vcard(&legacy, "u").full_name(), Some("Jane Doe"));
     }
 
     #[test]

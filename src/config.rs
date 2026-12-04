@@ -4,7 +4,7 @@ use serde::Deserialize;
 use std::env;
 use std::fs;
 
-const DEFAULT_MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
 const DEFAULT_AUTH_CACHE_TTL_SECS: u64 = 300;
 const DEFAULT_AUTH_CACHE_NEGATIVE_TTL_SECS: u64 = 30;
 const DEFAULT_AUTH_CACHE_MAX_ENTRIES: usize = 10000;

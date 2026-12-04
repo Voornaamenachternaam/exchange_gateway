@@ -31,6 +31,39 @@ services:
     container_name: exchange-gateway
     hostname: exchange-gateway
     restart: unless-stopped
+    # The image sets `USER gateway` (UID 10001); repeat it here so the
+    # container is unambiguous even if the image ever drops the USER line,
+    # and so the host volume can be `chown 10001:10001`ed to match.
+    user: "10001:10001"
+    # --- Hardening (AUDIT.MD §26) --------------------------------------
+    # The gateway writes only to /var/lib/exchange-gateway (the mounted
+    # volume) and needs no Linux capabilities, so the root filesystem can be
+    # immutable and every capability can be dropped. `no-new-privileges`
+    # prevents any setuid escalation; `/tmp` is a bounded in-memory scratch
+    # space (the gateway itself writes only its SQLite database, so 64 MiB is
+    # generous — the cap exists so a runaway temp write cannot consume host
+    # RAM). The process serves HTTP only (TLS is terminated by Cloudflare).
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:size=64m
+    # Bound log growth so a noisy or attack-driven request stream cannot fill
+    # the host disk. This PINS the `json-file` driver: when the Docker daemon
+    # defaults to `journald`, the override means gateway output lands in the
+    # container's JSON log instead of the host journal, so `docker logs` (and
+    # Portainer's log view) keeps working but `journalctl` will NOT show it.
+    # To collect it through journald instead, change `driver: journald` and
+    # drop the `max-size`/`max-file` options (journald applies its own
+    # SystemMaxUse/rate limits); keep only ONE of the two drivers so the
+    # stream is not written twice.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       - TZ=UTC
 
@@ -293,7 +326,9 @@ services:
       # Host path the operator creates (per the deployment scenario):
       #   /armblock/exchange-gateway-data  (must be writable by UID 10001;
       #   run `chown 10001:10001 /armblock/exchange-gateway-data` before
-      #   first start — the container runs as user 10001, see `user:`).
+      #   first start — the image sets `USER gateway` (UID 10001) and this
+      #   service pins `user: "10001:10001"` above, so the host directory
+      #   must be owned by that same numeric id).
       - /armblock/exchange-gateway-data:/var/lib/exchange-gateway
       # OPTIONAL operator-seeded S/MIME certificate store for the GAL. Create
       # the host directory (or remove this line) before first start.

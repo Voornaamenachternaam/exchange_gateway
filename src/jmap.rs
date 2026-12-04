@@ -119,6 +119,11 @@ fn dedupe_ids(ids: Vec<String>) -> Vec<String> {
     out
 }
 
+/// Upper bound on `ContactCard/query` pages walked by
+/// [`JmapClient::list_contact_cards`]; a server that ignores `position` would
+/// otherwise loop forever.
+const CONTACT_LIST_MAX_PAGES: usize = 200;
+
 /// The server-advertised `maxObjectsInGet` for this session (RFC 8620 §2).
 ///
 /// Falls back to [`DEFAULT_MAX_OBJECTS_IN_GET`] when the core capability is
@@ -256,6 +261,56 @@ where
     }
 }
 
+/// Exact `Message-ID` comparison. RFC 5322 §3.6.4 wraps the value in angle
+/// brackets, while RFC 8621 §4.1.1 models it bare, and servers differ on which
+/// form they return; the brackets and surrounding whitespace are therefore
+/// ignored. The comparison itself is case-SENSITIVE: the JMAP `header` filter
+/// already matched case-insensitively, and the whole point of this check is to
+/// reject a different message that merely contained the id as a substring.
+fn message_id_eq(a: &str, b: &str) -> bool {
+    fn bare(raw: &str) -> &str {
+        let t = raw.trim();
+        t.strip_prefix('<')
+            .and_then(|r| r.strip_suffix('>'))
+            .unwrap_or(t)
+            .trim()
+    }
+    bare(a) == bare(b)
+}
+
+/// Page size of the Sent-copy candidate scan
+/// ([`JmapClient::sent_copy_by_message_id`]). One page is one JMAP batch
+/// (`Email/query` + `Email/get`), so the common case — zero or one candidate —
+/// costs exactly one round trip.
+const SENT_CANDIDATE_PAGE: usize = 50;
+
+/// Hard page cap for one Sent-copy reconciliation (500 candidates). Past it the
+/// answer degrades to `Capped` rather than walking an unbounded result set.
+const SENT_CANDIDATE_MAX_PAGES: usize = 10;
+
+/// Outcome of the Sent-copy `Message-ID` reconciliation
+/// ([`JmapClient::sent_copy_by_message_id`]).
+///
+/// The JMAP `header` filter (RFC 8621 §4.4.1) is a CASE-INSENSITIVE SUBSTRING
+/// match, so a hit alone does not prove the same message; the candidate's own
+/// `Message-ID` is read back and compared exactly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SentCopyMatch {
+    /// A candidate's `Message-ID` equals the requested id exactly.
+    Exact(String),
+    /// Candidates matched the server's substring filter but the server exposed
+    /// no `Message-ID` to confirm an exact match. Treated as a match so a retry
+    /// cannot append a duplicate Sent copy.
+    Unconfirmed,
+    /// No candidate matched at all.
+    None,
+    /// The page cap was reached without an exact match. This is NOT
+    /// `Unconfirmed`: every readable candidate carried a DIFFERENT
+    /// `Message-ID`, so no evidence of the earlier attempt exists. Callers
+    /// that must decide whether to resend treat it as "unknown", not "sent".
+    Capped,
+}
+
 /// JMAP session object (RFC 8621 §2.1)
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -348,6 +403,29 @@ impl std::fmt::Display for BlobFetchError {
 }
 
 impl std::error::Error for BlobFetchError {}
+
+/// Typed size-cap rejection from [`JmapClient::download_blob_capped`].
+///
+/// Callers that treat "too large" as "not served" (contact photos) must be
+/// able to tell it apart from a real backend failure, which stays retryable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlobTooLarge {
+    pub limit: usize,
+}
+
+impl std::fmt::Display for BlobTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "JMAP blob exceeds the {}-byte budget", self.limit)
+    }
+}
+
+impl std::error::Error for BlobTooLarge {}
+
+/// Whether an error from [`JmapClient::download_blob_capped`] is the size-cap
+/// rejection (as opposed to a transport/backend failure).
+pub fn is_blob_too_large(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<BlobTooLarge>().is_some()
+}
 
 /// JMAP API request (RFC 8621 §3.1)
 #[derive(Clone, Debug, Serialize)]
@@ -751,6 +829,32 @@ impl MailboxDestroyOutcome {
     /// Whether the desired backend end state — the mailbox being absent — is
     /// known to hold. A transport/method error has no outcome value and must
     /// not be treated as gone by callers.
+    pub const fn is_gone(self) -> bool {
+        matches!(self, Self::Destroyed | Self::AlreadyGone)
+    }
+}
+
+/// Outcome of a `ContactCard/set` destroy (RFC 9610 §3 / RFC 8620 §5.3).
+///
+/// Mirrors [`MailboxDestroyOutcome`]: an already-absent card is the desired end
+/// state, so a queued cleanup must be dropped rather than retried forever.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContactCardDestroyOutcome {
+    /// The backend confirmed the destroy in `destroyed`.
+    Destroyed,
+    /// The backend answered `notFound` — the card is already absent.
+    AlreadyGone,
+    /// The backend refused, or the result was ambiguous: the card may exist.
+    Refused,
+    /// The `ifInState` guard was rejected with `stateMismatch` (RFC 8620
+    /// §5.3): the card (or the collection) changed since the state the caller
+    /// pinned, so the destroy was NOT applied and the card must be kept.
+    Changed,
+}
+
+impl ContactCardDestroyOutcome {
+    /// Whether the desired backend end state — the card being absent — is known
+    /// to hold.
     pub const fn is_gone(self) -> bool {
         matches!(self, Self::Destroyed | Self::AlreadyGone)
     }
@@ -2001,11 +2105,7 @@ impl JmapClient {
         if let Some(len) = resp.content_length()
             && len > max_bytes as u64
         {
-            return Err(anyhow!(
-                "JMAP blob too large: Content-Length {} exceeds max {} bytes",
-                len,
-                max_bytes
-            ));
+            return Err(anyhow::Error::new(BlobTooLarge { limit: max_bytes }));
         }
 
         let mut buf = Vec::with_capacity(
@@ -2016,10 +2116,7 @@ impl JmapClient {
         while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
             let chunk = chunk.map_err(|e| anyhow!("JMAP blob download stream failed: {}", e))?;
             if buf.len() + chunk.len() > max_bytes {
-                return Err(anyhow!(
-                    "JMAP blob download aborted: size exceeds max {} bytes",
-                    max_bytes
-                ));
+                return Err(anyhow::Error::new(BlobTooLarge { limit: max_bytes }));
             }
             buf.extend_from_slice(&chunk);
         }
@@ -2826,57 +2923,257 @@ impl JmapClient {
         })
     }
 
-    /// Ids in `mailbox_id` whose raw `Message-ID` header contains
-    /// `message_id` (RFC 8621 §4.4.1 `header` filter: case-insensitive
-    /// substring match). Used to reconcile a SendMail retry whose earlier
+    /// Whether a Sent copy carrying `message_id` already exists in
+    /// `mailbox_id`. Used to reconcile a SendMail retry whose earlier
     /// attempt's outcome was lost, without fetching any message body.
-    pub async fn email_ids_matching_message_id(
+    ///
+    /// The `header` filter is a SUBSTRING match, so the exact candidate can sit
+    /// behind false positives; `limit` bounds a PAGE, not the result set, so
+    /// the scan walks pages until it either finds an exact match, exhausts the
+    /// result, or hits `SENT_CANDIDATE_MAX_PAGES` (then the answer is
+    /// `Capped`: an unbounded walk would cost O(Sent) requests).
+    pub async fn sent_copy_by_message_id(
         &self,
         account_id: &str,
         mailbox_id: &str,
         message_id: &str,
         username: &str,
         password: &SecretString,
-    ) -> Result<Vec<String>> {
+    ) -> Result<SentCopyMatch> {
         let session = self.get_session(username, password).await?;
-        let response = self
-            .api_call(
-                &session.api_url,
-                &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
-                vec![(
-                    "Email/query",
-                    json!({
-                        "accountId": account_id,
-                        "filter": { "inMailbox": mailbox_id, "header": ["Message-ID", message_id] },
-                        "limit": 1,
-                    }),
-                    "q0",
-                )],
-                username,
-                password,
-            )
-            .await?;
-        for (method, data, _) in response.method_responses {
-            if method == "error" {
-                return Err(anyhow!("Email/query (Message-ID) failed: {}", data));
+        // The back-referenced `Email/get` resolves as many ids as the query
+        // returned, so the page must also respect the server's
+        // `maxObjectsInGet` or a large page is rejected with `requestTooLarge`.
+        let page_limit = SENT_CANDIDATE_PAGE.min(session_max_objects_in_get(&session));
+        let mut unconfirmed = false;
+        let mut first_query_state: Option<String> = None;
+        let mut position = 0usize;
+        for _ in 0..SENT_CANDIDATE_MAX_PAGES {
+            let response = self
+                .api_call(
+                    &session.api_url,
+                    &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+                    vec![
+                        (
+                            "Email/query",
+                            json!({
+                                "accountId": account_id,
+                                "filter": { "inMailbox": mailbox_id, "header": ["Message-ID", message_id] },
+                                "limit": page_limit,
+                                "position": position,
+                            }),
+                            "q0",
+                        ),
+                        (
+                            "Email/get",
+                            json!({
+                                "accountId": account_id,
+                                "#ids": {
+                                    "resultOf": "q0",
+                                    "name": "Email/query",
+                                    "path": "/ids",
+                                },
+                                "properties": ["messageId"],
+                            }),
+                            "g0",
+                        ),
+                    ],
+                    username,
+                    password,
+                )
+                .await?;
+            let mut query_ids: Option<Vec<String>> = None;
+            // RFC 8620 §5.5: `position` is an OFFSET into the result set, so a
+            // mailbox that changes between pages shifts every later page and a
+            // short page would then look like the end of the set ("no copy",
+            // which lets the caller resend a delivered message). `queryState`
+            // pins the snapshot; a different value means the scan cannot
+            // conclude absence.
+            let mut query_state: Option<String> = None;
+            let mut hydrated: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut not_found: std::collections::HashSet<String> = std::collections::HashSet::new();
+            // Rows whose Message-ID matched, validated against the query page
+            // AFTER the loop: an Email/get row that the query did not return is
+            // not evidence of the copy (a malformed/over-broad response must not
+            // let the caller skip a resend).
+            let mut exact_candidates: Vec<String> = Vec::new();
+            let mut saw_get = false;
+            // RFC 8621 §5.5: the server reports the limit it ACTUALLY applied
+            // when it differs from the request. A page shorter than the
+            // requested limit may therefore be a clamped page, not the end.
+            let mut effective_limit = page_limit;
+            for (method, data, _) in response.method_responses {
+                match method.as_str() {
+                    "error" => return Err(anyhow!("Sent-copy Message-ID probe failed: {}", data)),
+                    "Email/query" => {
+                        let Some(ids) = data.get("ids").and_then(|v| v.as_array()) else {
+                            return Err(anyhow!(
+                                "Email/query (Message-ID) returned no usable ids: {}",
+                                data
+                            ));
+                        };
+                        query_ids = Some(
+                            ids.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect(),
+                        );
+                        if let Some(limit) = data.get("limit").and_then(|v| v.as_u64()) {
+                            effective_limit = (limit as usize).max(1);
+                        }
+                        // RFC 8620 §5.5: a page without a `queryState` cannot
+                        // be pinned to a snapshot, so a short page could be the
+                        // tail of a result set that shifted under the cursor (a
+                        // deletion moving the exact match behind `position`).
+                        // Reject it rather than concluding absence — a false
+                        // absence lets the caller resend a delivered message.
+                        query_state = Some(
+                            data.get("queryState")
+                                .and_then(|v| v.as_str())
+                                .ok_or_else(|| {
+                                    anyhow!(
+                                        "Email/query (Message-ID) page returned no queryState: {data}"
+                                    )
+                                })?
+                                .to_string(),
+                        );
+                    }
+                    "Email/get" => {
+                        let Some(list) = data.get("list").and_then(|v| v.as_array()) else {
+                            return Err(anyhow!(
+                                "Email/get (Message-ID) returned no usable list: {}",
+                                data
+                            ));
+                        };
+                        saw_get = true;
+                        // Only a row the SENT QUERY returned can prove anything
+                        // about the copy; a foreign row the get includes must
+                        // never raise `unconfirmed` (it would make the caller
+                        // treat an unrelated email as a delivered copy).
+                        let queried: std::collections::HashSet<&str> = query_ids
+                            .as_ref()
+                            .map(|q| q.iter().map(String::as_str).collect())
+                            .unwrap_or_default();
+                        for email in list {
+                            let Some(id) = email.get("id").and_then(|v| v.as_str()) else {
+                                continue;
+                            };
+                            let in_query = queried.contains(id);
+                            hydrated.insert(id.to_string());
+                            match email.get("messageId") {
+                                Some(Value::Array(values)) => {
+                                    let mut any_value = false;
+                                    for value in values.iter().filter_map(|v| v.as_str()) {
+                                        any_value = true;
+                                        if message_id_eq(value, message_id) {
+                                            exact_candidates.push(id.to_string());
+                                            break;
+                                        }
+                                    }
+                                    // An EMPTY (or non-string) array cannot
+                                    // rule the queried candidate out: treating
+                                    // it as a differing Message-ID would report
+                                    // a false absence and let the caller resend.
+                                    if !any_value && in_query {
+                                        unconfirmed = true;
+                                    }
+                                }
+                                Some(Value::String(value)) => {
+                                    if message_id_eq(value, message_id) {
+                                        exact_candidates.push(id.to_string());
+                                    }
+                                }
+                                // A server that omits `messageId` cannot confirm
+                                // a QUERIED candidate; keep the conservative
+                                // answer, but ignore a foreign row.
+                                _ => {
+                                    if in_query {
+                                        unconfirmed = true;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(nf) = data.get("notFound").and_then(|v| v.as_array()) {
+                            not_found
+                                .extend(nf.iter().filter_map(|v| v.as_str().map(str::to_string)));
+                        }
+                    }
+                    _ => {}
+                }
             }
-            if method == "Email/query" {
-                let Some(ids) = data.get("ids").and_then(|v| v.as_array()) else {
+            // A missing `Email/query` response leaves the page size unknown;
+            // guessing "0" would report a false absence and let the caller
+            // resend a delivered message.
+            let Some(ids) = query_ids else {
+                return Err(anyhow!(
+                    "Sent-copy Message-ID probe returned no Email/query response"
+                ));
+            };
+            if !ids.is_empty() {
+                // Every queried id must be accounted for: hydrated by
+                // `Email/get` or explicitly `notFound`. A missing/truncated get
+                // would otherwise look like "the candidate is absent".
+                if !saw_get {
                     return Err(anyhow!(
-                        "Email/query (Message-ID) returned no usable ids: {}",
-                        data
+                        "Sent-copy Message-ID probe returned no Email/get response for {} queried id(s)",
+                        ids.len()
                     ));
-                };
-                return Ok(ids
+                }
+                if let Some(id) = ids
                     .iter()
-                    .filter_map(|v| v.as_str())
-                    .map(str::to_string)
-                    .collect());
+                    .find(|id| !hydrated.contains(*id) && !not_found.contains(*id))
+                {
+                    return Err(anyhow!(
+                        "Email/get did not account for queried id {id} ({} queried, {} hydrated, {} notFound); retrying",
+                        ids.len(),
+                        hydrated.len(),
+                        not_found.len()
+                    ));
+                }
+                // Only a row the QUERY actually returned may prove the copy
+                // exists: an Email/get row outside the page is not evidence.
+                if let Some(id) = exact_candidates.iter().find(|id| ids.contains(id)) {
+                    return Ok(SentCopyMatch::Exact(id.clone()));
+                }
+                // The query FOUND a candidate but `Email/get` could not return
+                // it: the copy may exist and be unreadable (or have just been
+                // expunged), so this is not a confirmed absence.
+                if ids.iter().any(|id| not_found.contains(id)) {
+                    unconfirmed = true;
+                }
+                // Candidates are page-scoped: one not returned by THIS page's
+                // query is discarded rather than re-checked against a later one.
+                exact_candidates.clear();
             }
+            match &first_query_state {
+                None => first_query_state = query_state.clone(),
+                Some(first) => {
+                    if query_state.as_deref() != Some(first.as_str()) {
+                        let state = query_state.as_deref().unwrap_or("");
+                        return Err(anyhow!(
+                            "Sent-copy Message-ID scan: the result set changed between pages \
+                             (queryState {first} -> {state}); the earlier attempt cannot be ruled out"
+                        ));
+                    }
+                }
+            }
+            // A page shorter than the effective limit is the last page.
+            if ids.len() < effective_limit {
+                return Ok(if unconfirmed {
+                    SentCopyMatch::Unconfirmed
+                } else {
+                    SentCopyMatch::None
+                });
+            }
+            position += ids.len();
         }
-        Err(anyhow!(
-            "Email/query (Message-ID) returned no method response"
-        ))
+        // The cap was reached, but a candidate whose `messageId` the server
+        // never exposed is still unexplained: prefer the conservative
+        // "cannot rule it out" answer over "no evidence of a copy".
+        Ok(if unconfirmed {
+            SentCopyMatch::Unconfirmed
+        } else {
+            SentCopyMatch::Capped
+        })
     }
 
     /// Query only the message ids in a mailbox (no `Email/get`).
@@ -5516,6 +5813,20 @@ impl JmapClient {
     }
 
     /// Write the account's vacation response / OOF singleton (RFC 8621 §8).
+    ///
+    /// The caller supplies the COMPLETE desired state for every field a
+    /// protocol front door can express. RFC 8621 §8.1 defines an OMITTED
+    /// property as "unchanged", so an absent optional field travels as an
+    /// explicit `null` — dropping the key kept a stale reply or schedule alive
+    /// after the client cleared it.
+    ///
+    /// `subject` is the one exception. Neither EAS `OofMessage`
+    /// ([MS-ASCMD] §2.2.3.122) nor EWS `UserOofSettings` ([MS-OXWOOF]
+    /// §3.1.4.1) carries a subject, so no front door can ask for it to be
+    /// cleared: an absent subject is written as "unchanged" and only a value
+    /// the caller actually supplies replaces it. Clearing a custom subject set
+    /// in another client would otherwise be an unavoidable side effect of
+    /// every OOF edit.
     pub async fn set_vacation_response(
         &self,
         account_id: &str,
@@ -5525,11 +5836,8 @@ impl JmapClient {
     ) -> Result<()> {
         let mut patch = serde_json::to_value(settings)?;
         if let Some(obj) = patch.as_object_mut() {
-            // Clearing the schedule must remove the properties, not null them.
-            for key in ["fromDate", "toDate", "subject", "textBody", "htmlBody"] {
-                if obj.get(key).is_some_and(|v| v.is_null()) {
-                    obj.remove(key);
-                }
+            for key in ["fromDate", "toDate", "textBody", "htmlBody"] {
+                obj.entry(key).or_insert(serde_json::Value::Null);
             }
         }
         let resp = self
@@ -5548,10 +5856,21 @@ impl JmapClient {
                 password,
             )
             .await?;
-        let (_name, value, _id) = resp
+        let (name, value, _id) = resp
             .method_responses
             .first()
             .ok_or_else(|| anyhow!("VacationResponse/set returned no method response"))?;
+        // A method-level error (`["error", {"type":"serverFail"}, "vs0"]`) has
+        // NO `notUpdated`/`updated` payload, so the checks below would all pass
+        // and the OOF manager would report the settings as saved. Reject it
+        // explicitly before inspecting the (absent) response payload.
+        if name == "error" {
+            let desc = value
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("VacationResponse/set rejected");
+            return Err(anyhow!("VacationResponse/set rejected: {desc}"));
+        }
         if let Some(err) = value.get("error").filter(|v| !v.is_null()) {
             let desc = err
                 .get("description")
@@ -5569,6 +5888,18 @@ impl JmapClient {
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown");
             return Err(anyhow!("VacationResponse/set failed: {desc}"));
+        }
+        // Success MUST be acknowledged by an `updated.singleton` entry (its
+        // value is `null` when nothing changed, RFC 8621 §8): a bare response
+        // that names neither `updated` nor `notUpdated` proves nothing.
+        let acknowledged = value
+            .get("updated")
+            .and_then(|v| v.as_object())
+            .is_some_and(|o| o.contains_key("singleton"));
+        if !acknowledged {
+            return Err(anyhow!(
+                "VacationResponse/set did not acknowledge the singleton update"
+            ));
         }
         Ok(())
     }
@@ -8567,6 +8898,14 @@ impl JmapClient {
 
     /// List all contact cards for the user via ContactCard/get (RFC 9610 §4).
     ///
+    /// No `sinceState` is sent, so the server answers the WHOLE address book
+    /// and the returned token is the account-wide ContactCard `state`. Per
+    /// RFC 8620 §5.5 that state IS a valid `sinceState` for a later
+    /// `ContactCard/changes` — reading every card does not make it a different
+    /// kind of token. The gateway nonetheless derives contact changes by FULL
+    /// DIFF and does not consume the token for deltas; callers use it only to
+    /// tell whether anything changed.
+    ///
     /// Returns the cards plus the server state token for change detection.
     pub async fn list_contact_cards(
         &self,
@@ -8580,50 +8919,128 @@ impl JmapClient {
             .get(JMAP_CONTACTS_CAPABILITY)
             .ok_or_else(|| anyhow!("No primary contacts account found in JMAP session"))?;
 
-        let method_calls = vec![("ContactCard/get", json!({ "accountId": account_id }), "cg0")];
-
-        let response = self
-            .api_call(
-                api_url,
-                &["urn:ietf:params:jmap:core", JMAP_CONTACTS_CAPABILITY],
-                method_calls,
-                username,
-                password,
-            )
-            .await?;
-
-        for (method, data, _) in response.method_responses {
-            if method == "ContactCard/get" {
-                let state = data
-                    .get("state")
-                    .and_then(|v| v.as_str().map(|s| s.to_string()))
-                    .unwrap_or_default();
-                let list: Vec<Value> = data
-                    .get("list")
-                    .and_then(|v| v.as_array().cloned())
-                    .unwrap_or_default();
-                let mut cards = Vec::with_capacity(list.len());
-                for item in list {
-                    let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
-                        continue;
-                    };
-                    let etag = item
-                        .get("@etag")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.trim_matches('"').to_string());
-                    cards.push(JmapContactCard {
-                        id: id.to_string(),
-                        etag,
-                        card: item,
-                    });
-                }
-                return Ok((cards, state));
+        // An id-less `ContactCard/get` is only legal while the address book
+        // fits in `maxObjectsInGet` (RFC 8620 §5.1); Stalwart answers
+        // `requestTooLarge` past it, which would kill EVERY contact listing
+        // (EWS, MAPI, EAS) for a large address book. Page the ids through
+        // `ContactCard/query` (which honours `position`/`limit`) and fetch
+        // each page with an explicit `ids` list bounded by the same limit.
+        let page = session_max_objects_in_get(&session).max(1);
+        let mut cards: Vec<JmapContactCard> = Vec::new();
+        let mut state = String::new();
+        let mut position: i64 = 0;
+        let mut pages = 0usize;
+        loop {
+            pages += 1;
+            if pages > CONTACT_LIST_MAX_PAGES {
+                return Err(anyhow!(
+                    "ContactCard/query did not advance past {CONTACT_LIST_MAX_PAGES} pages"
+                ));
             }
-        }
+            let query = self
+                .api_call(
+                    api_url,
+                    &["urn:ietf:params:jmap:core", JMAP_CONTACTS_CAPABILITY],
+                    vec![(
+                        "ContactCard/query",
+                        json!({
+                            "accountId": account_id,
+                            "position": position,
+                            "limit": page,
+                        }),
+                        "cq0",
+                    )],
+                    username,
+                    password,
+                )
+                .await?;
+            let mut ids: Vec<String> = Vec::new();
+            let mut query_answered = false;
+            for (method, data, _) in query.method_responses {
+                if method == "ContactCard/query" {
+                    // A response without a usable `ids` array is not an empty
+                    // address book: treating it as one would silently hide
+                    // every card behind a backend fault.
+                    let list = data.get("ids").and_then(|v| v.as_array()).ok_or_else(|| {
+                        anyhow!("ContactCard/query returned no usable ids: {data}")
+                    })?;
+                    ids = list
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect();
+                    query_answered = true;
+                } else if method == "error" {
+                    return Err(anyhow!("ContactCard/query failed: {data}"));
+                }
+            }
+            if !query_answered {
+                return Err(anyhow!(
+                    "Unexpected JMAP response structure for ContactCard/query"
+                ));
+            }
+            if ids.is_empty() {
+                break;
+            }
+            let fetched = ids.len();
 
-        Err(anyhow!(
-            "Unexpected JMAP response structure for ContactCard/get"
-        ))
+            let response = self
+                .api_call(
+                    api_url,
+                    &["urn:ietf:params:jmap:core", JMAP_CONTACTS_CAPABILITY],
+                    vec![(
+                        "ContactCard/get",
+                        json!({ "accountId": account_id, "ids": ids }),
+                        "cg0",
+                    )],
+                    username,
+                    password,
+                )
+                .await?;
+
+            let mut get_answered = false;
+            for (method, data, _) in response.method_responses {
+                if method == "ContactCard/get" {
+                    if state.is_empty() {
+                        state = data
+                            .get("state")
+                            .and_then(|v| v.as_str().map(|s| s.to_string()))
+                            .unwrap_or_default();
+                    }
+                    let list = data.get("list").and_then(|v| v.as_array()).ok_or_else(|| {
+                        anyhow!("ContactCard/get returned no usable list: {data}")
+                    })?;
+                    cards.reserve(list.len());
+                    for item in list {
+                        let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let etag = item
+                            .get("@etag")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim_matches('"').to_string());
+                        cards.push(JmapContactCard {
+                            id: id.to_string(),
+                            etag,
+                            card: item.clone(),
+                        });
+                    }
+                    get_answered = true;
+                } else if method == "error" {
+                    return Err(anyhow!("ContactCard/get failed: {data}"));
+                }
+            }
+            if !get_answered {
+                return Err(anyhow!(
+                    "Unexpected JMAP response structure for ContactCard/get"
+                ));
+            }
+
+            if fetched < page {
+                break;
+            }
+            position += fetched as i64;
+        }
+        Ok((cards, state))
     }
 
     /// Get a single contact card by id via `ContactCard/get` (RFC 9610 §4).
@@ -8661,17 +9078,34 @@ impl JmapClient {
 
         for (method, data, _) in response.method_responses {
             if method == "ContactCard/get" {
+                // An explicit `notFound` for the requested id IS an
+                // authoritative absence.
                 if let Some(not_found) = data.get("notFound").and_then(|v| v.as_array())
                     && not_found.iter().any(|v| v.as_str() == Some(id))
                 {
                     return Ok(None);
                 }
-                let list = data
-                    .get("list")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                return Ok(list.into_iter().next());
+                // Otherwise the response must contain the REQUESTED card. An
+                // absent `list`, or a `list` holding only a DIFFERENT card,
+                // does not establish what happened to the requested id — a
+                // create verifier must not treat that as "the card is gone"
+                // and start a rollback on an indeterminate read.
+                let Some(list) = data.get("list").and_then(|v| v.as_array()) else {
+                    return Err(anyhow!(
+                        "ContactCard/get returned neither the requested card {id} nor an explicit notFound"
+                    ));
+                };
+                match list
+                    .iter()
+                    .find(|card| card.get("id").and_then(|v| v.as_str()) == Some(id))
+                {
+                    Some(card) => return Ok(Some(card.clone())),
+                    None => {
+                        return Err(anyhow!(
+                            "ContactCard/get did not return the requested card {id} or an explicit notFound"
+                        ));
+                    }
+                }
             }
         }
 
@@ -8689,7 +9123,7 @@ impl JmapClient {
         username: &str,
         password: &SecretString,
         card: &Value,
-    ) -> Result<(String, Option<String>)> {
+    ) -> Result<(String, Option<String>, Option<String>)> {
         let session = self.get_session(username, password).await?;
         let api_url = &session.api_url;
         let account_id = session
@@ -8735,7 +9169,14 @@ impl JmapClient {
                         .get("@etag")
                         .and_then(|v| v.as_str())
                         .map(|s| s.trim_matches('"').to_string());
-                    return Ok((id, etag));
+                    // The collection state AFTER this create. A rollback that
+                    // pins it as `ifInState` can never destroy a card that
+                    // changed since (RFC 8620 §5.3).
+                    let new_state = data
+                        .get("newState")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    return Ok((id, etag, new_state));
                 }
             }
         }
@@ -8814,13 +9255,17 @@ impl JmapClient {
         ))
     }
 
-    /// Destroy a contact card via ContactCard/set.
-    pub async fn destroy_contact_card(
+    /// Destroy one `ContactCard` (RFC 9610 §3 `ContactCard/set`) and report a
+    /// typed [`ContactCardDestroyOutcome`] so a caller can tell an already-absent
+    /// card (RFC 8620 §5.3 `notFound` SetError — the desired end state) from a
+    /// refusal or an ambiguous result.
+    pub async fn destroy_contact_card_outcome(
         &self,
         username: &str,
         password: &SecretString,
         id: &str,
-    ) -> Result<()> {
+        if_in_state: Option<&str>,
+    ) -> Result<ContactCardDestroyOutcome> {
         let session = self.get_session(username, password).await?;
         let api_url = &session.api_url;
         let account_id = session
@@ -8828,14 +9273,17 @@ impl JmapClient {
             .get(JMAP_CONTACTS_CAPABILITY)
             .ok_or_else(|| anyhow!("No primary contacts account found in JMAP session"))?;
 
-        let method_calls = vec![(
-            "ContactCard/set",
-            json!({
-                "accountId": account_id,
-                "destroy": [id],
-            }),
-            "cs0",
-        )];
+        let mut set_args = json!({
+            "accountId": account_id,
+            "destroy": [id],
+        });
+        // RFC 8620 §5.3: `ifInState` makes the destroy conditional on the
+        // collection state, so a card (or sibling) changed since the caller
+        // observed `if_in_state` is never destroyed on stale information.
+        if let Some(state) = if_in_state {
+            set_args["ifInState"] = json!(state);
+        }
+        let method_calls = vec![("ContactCard/set", set_args, "cs0")];
 
         let response = self
             .api_call(
@@ -8848,15 +9296,23 @@ impl JmapClient {
             .await?;
 
         for (method, data, _) in response.method_responses {
+            if method == "error" {
+                // RFC 8620 §5.3: a failed `ifInState` check answers
+                // `stateMismatch` and applies NOTHING.
+                if data.get("type").and_then(|v| v.as_str()) == Some("stateMismatch") {
+                    return Ok(ContactCardDestroyOutcome::Changed);
+                }
+                continue;
+            }
             if method == "ContactCard/set" {
-                if let Some(not_destroyed) = data.get("notDestroyed")
-                    && let Some(err) = not_destroyed.get(id)
-                {
-                    return Err(anyhow!(
-                        "ContactCard/set destroy failed for {}: {}",
-                        id,
-                        err
-                    ));
+                if let Some(err) = data.get("notDestroyed").and_then(|d| d.get(id)) {
+                    // RFC 8620 §5.3: a `notFound` SetError means the id is
+                    // already absent — the destroy's desired end state.
+                    let kind = err.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if kind == "notFound" {
+                        return Ok(ContactCardDestroyOutcome::AlreadyGone);
+                    }
+                    return Ok(ContactCardDestroyOutcome::Refused);
                 }
                 // Success only if the id is confirmed in `destroyed`.
                 if data
@@ -8865,18 +9321,45 @@ impl JmapClient {
                     .map(|list| list.iter().any(|v| v.as_str() == Some(id)))
                     .unwrap_or(false)
                 {
-                    return Ok(());
+                    return Ok(ContactCardDestroyOutcome::Destroyed);
                 }
-                return Err(anyhow!(
-                    "ContactCard/set: id {} absent from both destroyed and notDestroyed",
-                    id
-                ));
+                // Absent from both arrays: the outcome is ambiguous, so the card
+                // may still exist — never report it as gone.
+                return Ok(ContactCardDestroyOutcome::Refused);
             }
         }
 
         Err(anyhow!(
             "Unexpected JMAP response structure for ContactCard/set (destroy)"
         ))
+    }
+
+    /// Destroy a contact card, reporting success when the card is known to be
+    /// gone (`Destroyed` or already `notFound`). Callers that need to
+    /// distinguish the two use [`JmapClient::destroy_contact_card_outcome`].
+    pub async fn destroy_contact_card(
+        &self,
+        username: &str,
+        password: &SecretString,
+        id: &str,
+    ) -> Result<()> {
+        match self
+            .destroy_contact_card_outcome(username, password, id, None)
+            .await?
+        {
+            ContactCardDestroyOutcome::Destroyed | ContactCardDestroyOutcome::AlreadyGone => Ok(()),
+            ContactCardDestroyOutcome::Refused => Err(anyhow!(
+                "ContactCard/set destroy refused for {}: the card may still exist",
+                id
+            )),
+            // Only reachable with an `ifInState` guard, which this helper
+            // never passes; treat it as "not destroyed" so a caller cannot
+            // mistake it for success.
+            ContactCardDestroyOutcome::Changed => Err(anyhow!(
+                "ContactCard/set destroy of {} was skipped: the collection state changed",
+                id
+            )),
+        }
     }
 
     /// Resolve the Principal `id` for `account_id` (the caller's own
@@ -10325,7 +10808,7 @@ mod tests {
             .download_blob_capped("a", "long-6000000", "u", &pw, 1024)
             .await
             .expect_err("must reject when Content-Length exceeds cap");
-        assert!(err.to_string().contains("Content-Length"));
+        assert!(super::is_blob_too_large(&err));
     }
 
     #[tokio::test]
@@ -10337,7 +10820,7 @@ mod tests {
             .download_blob_capped("a", "chunked-6000000", "u", &pw, 272_144)
             .await
             .expect_err("must abort mid-stream once cap exceeded");
-        assert!(err.to_string().contains("exceeds"));
+        assert!(super::is_blob_too_large(&err));
     }
 
     // --- download_blob_range ([MS-ASCMD] §2.2.3.143.2 byte ranges) ---
@@ -11214,6 +11697,236 @@ mod tests {
          DTSTAMP:20260301T000000Z\r\nDTSTART:20260401T090000Z\r\nDTEND:20260401T100000Z\r\n\
          SUMMARY:Kept\r\nDESCRIPTION:body\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
             .to_string()
+    }
+
+    /// RFC 8621 §8.1: an OMITTED property is left UNCHANGED. The caller passes
+    /// the COMPLETE desired state, so an absent optional field must travel as
+    /// an explicit null — dropping the key (the previous behaviour) kept a
+    /// stale reply or schedule alive after the client cleared it. `subject` is
+    /// the exception: no EAS/EWS front door can express it, so an absent
+    /// subject is omitted (unchanged) and a supplied one is written.
+    #[tokio::test]
+    async fn set_vacation_response_clears_omitted_fields_with_explicit_null() {
+        let ok = json!({ "methodResponses": [
+            ["VacationResponse/set", { "accountId": "acct", "updated": { "singleton": null } }, "s0"]
+        ]});
+        let (base, recorded) = spawn_recording_stub(vec![ok.clone(), ok]).await;
+        let client = JmapClient::new(&base).unwrap();
+        let pw = SecretString::from("pw");
+        let vr = VacationResponse {
+            is_enabled: false,
+            from_date: None,
+            to_date: None,
+            subject: None,
+            text_body: None,
+            html_body: None,
+        };
+        client
+            .set_vacation_response("acct", &vr, "u", &pw)
+            .await
+            .expect("set");
+        let rec = recorded.lock().unwrap().clone();
+        assert_eq!(rec[0]["methodCalls"][0][0], json!("VacationResponse/set"));
+        let args = &rec[0]["methodCalls"][0][1]["update"]["singleton"];
+        for key in ["fromDate", "toDate", "textBody", "htmlBody"] {
+            assert!(
+                args.get(key).is_some_and(serde_json::Value::is_null),
+                "{key} must be an explicit null to clear it: {args}"
+            );
+        }
+        assert!(
+            args.get("subject").is_none(),
+            "an absent subject must stay omitted so a custom one survives: {args}"
+        );
+        assert_eq!(args["isEnabled"], json!(false));
+
+        // A subject the caller DOES supply replaces the stored one.
+        let with_subject = VacationResponse {
+            subject: Some("Out of office".to_string()),
+            ..vr
+        };
+        client
+            .set_vacation_response("acct", &with_subject, "u", &pw)
+            .await
+            .expect("set");
+        let rec = recorded.lock().unwrap().clone();
+        assert_eq!(
+            rec[1]["methodCalls"][0][1]["update"]["singleton"]["subject"],
+            json!("Out of office")
+        );
+    }
+
+    /// A method-level `error` response (`["error", {...}, "s0"]`) carries NO
+    /// `updated`/`notUpdated` payload, and a bare `VacationResponse/set` with
+    /// neither is not proof of success: both must be reported as failures so
+    /// the OOF manager never claims the settings were saved.
+    #[tokio::test]
+    async fn set_vacation_response_rejects_method_error_and_unacknowledged_success() {
+        let vr = VacationResponse {
+            is_enabled: true,
+            from_date: None,
+            to_date: None,
+            subject: None,
+            text_body: Some("away".into()),
+            html_body: None,
+        };
+        let pw = SecretString::from("pw");
+
+        let method_error = json!({ "methodResponses": [
+            ["error", { "type": "serverFail", "description": "boom" }, "s0"]
+        ]});
+        let (base, _) = spawn_recording_stub(vec![method_error]).await;
+        let client = JmapClient::new(&base).unwrap();
+        assert!(
+            client
+                .set_vacation_response("acct", &vr, "u", &pw)
+                .await
+                .is_err(),
+            "a method-level error must fail the set"
+        );
+
+        let unacknowledged = json!({ "methodResponses": [
+            ["VacationResponse/set", { "accountId": "acct" }, "s0"]
+        ]});
+        let (base, _) = spawn_recording_stub(vec![unacknowledged]).await;
+        let client = JmapClient::new(&base).unwrap();
+        assert!(
+            client
+                .set_vacation_response("acct", &vr, "u", &pw)
+                .await
+                .is_err(),
+            "a set that acknowledges no singleton update must fail"
+        );
+    }
+
+    /// Spawn a stub JMAP server whose session advertises a contacts account and
+    /// whose only method response is the given `ContactCard/get` payload.
+    async fn spawn_contacts_card_get_stub(payload: Value) -> String {
+        use axum::routing::{get, post};
+        async fn session(axum::Extension(base): axum::Extension<String>) -> axum::Json<Value> {
+            axum::Json(json!({
+                "apiUrl": base,
+                "downloadUrl": format!("{base}/download/{{accountId}}/{{blobId}}"),
+                "uploadUrl": format!("{base}/upload/{{accountId}}"),
+                "eventSourceUrl": format!("{base}/eventsource"),
+                "state": "s",
+                "username": "u",
+                "accounts": {},
+                "primaryAccounts": { crate::jmap::JMAP_CONTACTS_CAPABILITY: "acct" },
+                "capabilities": { crate::jmap::JMAP_CONTACTS_CAPABILITY: {} }
+            }))
+        }
+        async fn api(axum::Extension(payload): axum::Extension<Value>) -> axum::Json<Value> {
+            axum::Json(json!({
+                "methodResponses": [["ContactCard/get", payload, "cg0"]],
+                "sessionState": "s"
+            }))
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let app = axum::Router::new()
+            .route("/session", get(session))
+            .route("/", post(api))
+            .layer(axum::Extension(payload))
+            .layer(axum::Extension(base.clone()));
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        base
+    }
+
+    /// `get_contact_card` must prove what happened to the REQUESTED id: an
+    /// explicit `notFound` is an authoritative absence, the requested card is a
+    /// hit, but a `list` holding only a DIFFERENT card (or no `list` at all) is
+    /// indeterminate and must be an error — never a silent wrong-card answer
+    /// that a create verifier would read as "the created card vanished".
+    #[tokio::test]
+    async fn get_contact_card_requires_the_requested_card_or_explicit_notfound() {
+        let pw = SecretString::from("pw");
+
+        let base = spawn_contacts_card_get_stub(json!({
+            "accountId": "acct", "list": [], "notFound": ["c1"]
+        }))
+        .await;
+        let client = JmapClient::new(&base).unwrap();
+        assert!(
+            client
+                .get_contact_card("u", &pw, "c1")
+                .await
+                .unwrap()
+                .is_none(),
+            "an explicit notFound is an authoritative absence"
+        );
+
+        let base = spawn_contacts_card_get_stub(json!({
+            "accountId": "acct", "list": [{"id": "c2"}], "notFound": []
+        }))
+        .await;
+        let client = JmapClient::new(&base).unwrap();
+        assert!(
+            client.get_contact_card("u", &pw, "c1").await.is_err(),
+            "a list with only a different card is indeterminate"
+        );
+
+        let base =
+            spawn_contacts_card_get_stub(json!({ "accountId": "acct", "notFound": [] })).await;
+        let client = JmapClient::new(&base).unwrap();
+        assert!(
+            client.get_contact_card("u", &pw, "c1").await.is_err(),
+            "a response without a list does not establish absence"
+        );
+
+        let base = spawn_contacts_card_get_stub(json!({
+            "accountId": "acct",
+            "list": [{"id": "c2"}, {"id": "c1", "fullName": "X"}],
+            "notFound": []
+        }))
+        .await;
+        let client = JmapClient::new(&base).unwrap();
+        let got = client
+            .get_contact_card("u", &pw, "c1")
+            .await
+            .unwrap()
+            .expect("the requested card is present");
+        assert_eq!(got["fullName"], json!("X"));
+    }
+
+    /// A value the caller DOES provide must survive as-is, and only the absent
+    /// optional fields become nulls.
+    #[tokio::test]
+    async fn set_vacation_response_keeps_provided_values() {
+        let ok = json!({ "methodResponses": [
+            ["VacationResponse/set", { "accountId": "acct", "updated": { "singleton": null } }, "s0"]
+        ]});
+        let (base, recorded) = spawn_recording_stub(vec![ok]).await;
+        let client = JmapClient::new(&base).unwrap();
+        let pw = SecretString::from("pw");
+        let vr = VacationResponse {
+            is_enabled: true,
+            from_date: Some("2026-01-01T00:00:00Z".to_string()),
+            to_date: Some("2026-01-05T00:00:00Z".to_string()),
+            subject: None,
+            text_body: Some("away".to_string()),
+            html_body: None,
+        };
+        client
+            .set_vacation_response("acct", &vr, "u", &pw)
+            .await
+            .expect("set");
+        let rec = recorded.lock().unwrap().clone();
+        let args = &rec[0]["methodCalls"][0][1]["update"]["singleton"];
+        assert_eq!(args["isEnabled"], json!(true));
+        assert_eq!(args["fromDate"], json!("2026-01-01T00:00:00Z"));
+        assert_eq!(args["toDate"], json!("2026-01-05T00:00:00Z"));
+        assert_eq!(args["textBody"], json!("away"));
+        // An OOF edit cannot express a subject, so it must be OMITTED (leave
+        // any custom subject unchanged), not nulled.
+        assert!(
+            args.get("subject").is_none(),
+            "subject must be omitted to preserve a custom one: {args}"
+        );
+        assert!(args.get("htmlBody").is_some_and(serde_json::Value::is_null));
     }
 
     /// A create whose read-back is missing AND whose orphan cannot be removed
@@ -12931,6 +13644,538 @@ mod tests {
         assert!(
             serde_json::from_value::<JmapEmail>(json!({"id": "m1", "messageId": 7})).is_err(),
             "a non-string messageId must fail loudly"
+        );
+    }
+
+    /// The JMAP `header` filter is a case-insensitive SUBSTRING match, so a
+    /// Sent-copy reconciliation must read each candidate's `Message-ID` back
+    /// and compare it exactly; a server that hides `messageId` stays
+    /// conservative (a duplicate Sent copy is worse than none).
+    #[tokio::test]
+    async fn sent_copy_by_message_id_requires_an_exact_match() {
+        let pw = SecretString::from("pw");
+        let cases = [
+            (
+                json!({ "methodResponses": [
+                    ["Email/query", { "queryState": "s1", "ids": ["e1"] }, "q0"],
+                    ["Email/get", { "list": [ { "id": "e1", "messageId": ["<abc@example.com>"] } ] }, "g0"]
+                ]}),
+                SentCopyMatch::Exact("e1".into()),
+            ),
+            (
+                // Filter hit, but a DIFFERENT message id (case differs).
+                json!({ "methodResponses": [
+                    ["Email/query", { "queryState": "s1", "ids": ["e2"] }, "q0"],
+                    ["Email/get", { "list": [ { "id": "e2", "messageId": ["<ABC@example.com>"] } ] }, "g0"]
+                ]}),
+                SentCopyMatch::None,
+            ),
+            (
+                // A bare (bracket-less) id still matches exactly.
+                json!({ "methodResponses": [
+                    ["Email/query", { "queryState": "s1", "ids": ["e4"] }, "q0"],
+                    ["Email/get", { "list": [ { "id": "e4", "messageId": "abc@example.com" } ] }, "g0"]
+                ]}),
+                SentCopyMatch::Exact("e4".into()),
+            ),
+            (
+                // The server exposes no messageId: cannot confirm, so keep the
+                // duplicate-avoiding answer.
+                json!({ "methodResponses": [
+                    ["Email/query", { "queryState": "s1", "ids": ["e3"] }, "q0"],
+                    ["Email/get", { "list": [ { "id": "e3" } ] }, "g0"]
+                ]}),
+                SentCopyMatch::Unconfirmed,
+            ),
+            (
+                // An EMPTY `messageId` array is not a differing id: the
+                // candidate cannot be ruled out, so the answer stays
+                // conservative.
+                json!({ "methodResponses": [
+                    ["Email/query", { "queryState": "s1", "ids": ["e5"] }, "q0"],
+                    ["Email/get", { "list": [ { "id": "e5", "messageId": [] } ] }, "g0"]
+                ]}),
+                SentCopyMatch::Unconfirmed,
+            ),
+            (
+                // A FOREIGN row the get includes (e2, not returned by the
+                // query) must NOT raise `unconfirmed`: only a queried
+                // candidate can prove anything about the copy, else an
+                // unrelated unreadable email would read as a delivered copy.
+                json!({ "methodResponses": [
+                    ["Email/query", { "queryState": "s1", "ids": ["e1"] }, "q0"],
+                    ["Email/get", { "list": [
+                        { "id": "e1", "messageId": ["<other@example.com>"] },
+                        { "id": "e2", "messageId": [] }
+                    ] }, "g0"]
+                ]}),
+                SentCopyMatch::None,
+            ),
+            (
+                json!({ "methodResponses": [
+                    ["Email/query", { "queryState": "s1", "ids": [] }, "q0"],
+                    ["Email/get", { "list": [] }, "g0"]
+                ]}),
+                SentCopyMatch::None,
+            ),
+        ];
+        for (response, want) in cases {
+            let (base, recorded) = spawn_recording_stub(vec![response]).await;
+            let client = JmapClient::new(&base).unwrap();
+            let got = client
+                .sent_copy_by_message_id("acct", "sent", "<abc@example.com>", "u", &pw)
+                .await
+                .expect("probe");
+            assert_eq!(got, want);
+            // The probe asks for `messageId` through an `#ids` back-reference
+            // so it never downloads a message body.
+            let body = recorded.lock().unwrap()[0].clone();
+            let calls = body["methodCalls"].as_array().expect("methodCalls");
+            let get = &calls[1];
+            assert_eq!(get[0], "Email/get");
+            assert_eq!(get[1]["#ids"]["resultOf"], "q0");
+            assert_eq!(get[1]["properties"], json!(["messageId"]));
+        }
+    }
+
+    /// The `header` filter is a SUBSTRING match, so a page full of
+    /// non-matching candidates must not end the scan: the exact candidate can
+    /// sit behind it. The scan walks pages (RFC 8620 §5.5 `position`) until the
+    /// result set is exhausted.
+    #[tokio::test]
+    async fn sent_copy_by_message_id_pages_past_substring_false_positives() {
+        let pw = SecretString::from("pw");
+        let page = SENT_CANDIDATE_PAGE;
+        let filler_ids: Vec<String> = (0..page).map(|i| format!("f{i}")).collect();
+        let filler_list: Vec<Value> = (0..page)
+            .map(|i| json!({ "id": format!("f{i}"), "messageId": "<abc@example.com>.extra" }))
+            .collect();
+        let first_page = json!({ "methodResponses": [
+            ["Email/query", { "queryState": "s1", "ids": filler_ids }, "q0"],
+            ["Email/get", { "list": filler_list }, "g0"]
+        ]});
+        let second_page = json!({ "methodResponses": [
+            ["Email/query", { "queryState": "s1", "ids": ["m2"] }, "q0"],
+            ["Email/get", { "list": [ { "id": "m2", "messageId": "abc@example.com" } ] }, "g0"]
+        ]});
+        let (base, recorded) = spawn_recording_stub(vec![first_page, second_page]).await;
+        let client = JmapClient::new(&base).unwrap();
+        let got = client
+            .sent_copy_by_message_id("acct", "sent", "<abc@example.com>", "u", &pw)
+            .await
+            .expect("probe");
+        assert_eq!(got, SentCopyMatch::Exact("m2".into()));
+
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 2, "the scan must page, not stop at page 1");
+        let calls = recorded[1]["methodCalls"].as_array().expect("methodCalls");
+        assert_eq!(calls[0][0], "Email/query");
+        assert_eq!(calls[0][1]["position"], json!(page));
+    }
+
+    /// Exhausting the page cap without an exact match is NOT "no copy": the
+    /// scan never read the rest of the result set, so the answer is `Capped`
+    /// and a retrying SendMail must not treat it as either "delivered" or
+    /// "absent".
+    #[tokio::test]
+    async fn sent_copy_by_message_id_reports_capped_after_max_pages() {
+        let pw = SecretString::from("pw");
+        let page = SENT_CANDIDATE_PAGE;
+        let ids: Vec<String> = (0..page).map(|i| format!("f{i}")).collect();
+        let list: Vec<Value> = (0..page)
+            .map(|i| json!({ "id": format!("f{i}"), "messageId": format!("<other{i}@example.com>") }))
+            .collect();
+        let full_page = json!({ "methodResponses": [
+            ["Email/query", { "queryState": "s1", "ids": ids }, "q0"],
+            ["Email/get", { "list": list }, "g0"]
+        ]});
+        // The stub repeats its last response, so every page is full.
+        let (base, recorded) = spawn_recording_stub(vec![full_page]).await;
+        let client = JmapClient::new(&base).unwrap();
+        let got = client
+            .sent_copy_by_message_id("acct", "sent", "<abc@example.com>", "u", &pw)
+            .await
+            .expect("probe");
+        assert_eq!(got, SentCopyMatch::Capped);
+        assert_eq!(
+            recorded.lock().unwrap().len(),
+            SENT_CANDIDATE_MAX_PAGES,
+            "the walk must stop at the page cap"
+        );
+    }
+
+    /// RFC 8620 §5.5: `position` is an offset, so a mailbox that changes
+    /// between pages shifts the remaining candidates. A short page then means
+    /// "the set moved", not "the set ended": reporting `None` would let a
+    /// delivered message be resent. A changed `queryState` must be an error.
+    #[tokio::test]
+    async fn sent_copy_by_message_id_rejects_a_result_set_that_changes_between_pages() {
+        let pw = SecretString::from("pw");
+        let page = SENT_CANDIDATE_PAGE;
+        let ids: Vec<String> = (0..page).map(|i| format!("f{i}")).collect();
+        let list: Vec<Value> = (0..page)
+            .map(|i| json!({ "id": format!("f{i}"), "messageId": format!("<other{i}@example.com>") }))
+            .collect();
+        let page_one = json!({ "methodResponses": [
+            ["Email/query", { "ids": ids, "queryState": "s1" }, "q0"],
+            ["Email/get", { "list": list }, "g0"]
+        ]});
+        let page_two = json!({ "methodResponses": [
+            ["Email/query", { "ids": ids, "queryState": "s2" }, "q0"],
+            ["Email/get", { "list": list }, "g0"]
+        ]});
+        let (base, _recorded) = spawn_recording_stub(vec![page_one, page_two]).await;
+        let client = JmapClient::new(&base).unwrap();
+        let err = client
+            .sent_copy_by_message_id("acct", "sent", "<abc@example.com>", "u", &pw)
+            .await
+            .expect_err("a shifting result set must not be reported as absent");
+        assert!(format!("{err}").contains("queryState"), "{err}");
+    }
+
+    /// RFC 8620 §5.5 makes `queryState` a REQUIRED `Email/query` response
+    /// argument. A page without it cannot be pinned to a snapshot, so a short
+    /// page could be the tail of a set that shifted under the cursor. The scan
+    /// must reject such a page rather than conclude absence (which would let a
+    /// delivered message be resent).
+    #[tokio::test]
+    async fn sent_copy_by_message_id_rejects_a_page_without_query_state() {
+        let pw = SecretString::from("pw");
+        let response = json!({ "methodResponses": [
+            ["Email/query", { "ids": [] }, "q0"],
+            ["Email/get", { "list": [] }, "g0"]
+        ]});
+        let (base, _recorded) = spawn_recording_stub(vec![response]).await;
+        let client = JmapClient::new(&base).unwrap();
+        let err = client
+            .sent_copy_by_message_id("acct", "sent", "<abc@example.com>", "u", &pw)
+            .await
+            .expect_err("a page without queryState must not be reported as absent");
+        assert!(format!("{err}").contains("queryState"), "{err}");
+    }
+
+    /// A candidate whose `messageId` the server never exposed is still
+    /// UNEXPLAINED when the page cap is reached: the answer must be the
+    /// duplicate-avoiding `Unconfirmed`, not `Capped` ("no evidence of a copy").
+    #[tokio::test]
+    async fn sent_copy_by_message_id_reports_unconfirmed_when_capped_with_unreadable_candidate() {
+        let pw = SecretString::from("pw");
+        let page = SENT_CANDIDATE_PAGE;
+        let ids: Vec<String> = (0..page).map(|i| format!("f{i}")).collect();
+        let mut list: Vec<Value> = (0..page)
+            .map(|i| json!({ "id": format!("f{i}"), "messageId": format!("<other{i}@example.com>") }))
+            .collect();
+        // One candidate exposes no Message-ID at all.
+        list[0] = json!({ "id": "f0" });
+        let full_page = json!({ "methodResponses": [
+            ["Email/query", { "queryState": "s1", "ids": ids }, "q0"],
+            ["Email/get", { "list": list }, "g0"]
+        ]});
+        let (base, _recorded) = spawn_recording_stub(vec![full_page]).await;
+        let client = JmapClient::new(&base).unwrap();
+        let got = client
+            .sent_copy_by_message_id("acct", "sent", "<abc@example.com>", "u", &pw)
+            .await
+            .expect("probe");
+        assert_eq!(got, SentCopyMatch::Unconfirmed);
+    }
+
+    /// RFC 8620 §5.5: a server reports the limit it ACTUALLY applied. A page
+    /// shorter than the REQUESTED limit can therefore be a clamped page, not
+    /// the end of the result set — stopping there would miss an exact match
+    /// sitting on the next page and let a delivered message be resent.
+    #[tokio::test]
+    async fn sent_copy_by_message_id_honours_the_effective_limit() {
+        let pw = SecretString::from("pw");
+        let clamped: Vec<String> = (0..10).map(|i| format!("f{i}")).collect();
+        let clamped_list: Vec<Value> = (0..10)
+            .map(|i| json!({ "id": format!("f{i}"), "messageId": format!("<other{i}@example.com>") }))
+            .collect();
+        let first = json!({ "methodResponses": [
+            ["Email/query", { "queryState": "s1", "ids": clamped, "limit": 10 }, "q0"],
+            ["Email/get", { "list": clamped_list }, "g0"]
+        ]});
+        let second = json!({ "methodResponses": [
+            ["Email/query", { "queryState": "s1", "ids": ["m9"] }, "q0"],
+            ["Email/get", { "list": [ { "id": "m9", "messageId": "<abc@example.com>" } ] }, "g0"]
+        ]});
+        let (base, recorded) = spawn_recording_stub(vec![first, second]).await;
+        let client = JmapClient::new(&base).unwrap();
+        let got = client
+            .sent_copy_by_message_id("acct", "sent", "<abc@example.com>", "u", &pw)
+            .await
+            .expect("probe");
+        assert_eq!(got, SentCopyMatch::Exact("m9".into()));
+        let rec = recorded.lock().unwrap();
+        assert_eq!(rec.len(), 2, "a clamped page is not the last page");
+        assert_eq!(rec[1]["methodCalls"][0][1]["position"], json!(10));
+    }
+
+    /// A queried id that the `Email/get` response neither hydrated nor listed
+    /// in `notFound` is UNKNOWN, not absent: reporting `None` would let a
+    /// retrying SendMail resend an already-delivered message.
+    #[tokio::test]
+    async fn sent_copy_by_message_id_fails_when_a_queried_id_is_unaccounted() {
+        let pw = SecretString::from("pw");
+        let response = json!({ "methodResponses": [
+            ["Email/query", { "queryState": "s1", "ids": ["e1", "e2"] }, "q0"],
+            ["Email/get", { "list": [ { "id": "e1", "messageId": "<other@example.com>" } ] }, "g0"]
+        ]});
+        let (base, _recorded) = spawn_recording_stub(vec![response]).await;
+        let client = JmapClient::new(&base).unwrap();
+        let err = client
+            .sent_copy_by_message_id("acct", "sent", "<abc@example.com>", "u", &pw)
+            .await
+            .expect_err("an unaccounted queried id must fail the probe");
+        assert!(err.to_string().contains("did not account"), "{err}");
+    }
+
+    /// A missing `Email/get` response leaves every candidate unknown; guessing
+    /// "absent" would report a false absence.
+    #[tokio::test]
+    async fn sent_copy_by_message_id_fails_without_a_get_response() {
+        let pw = SecretString::from("pw");
+        let response = json!({ "methodResponses": [
+            ["Email/query", { "queryState": "s1", "ids": ["e1"] }, "q0"]
+        ]});
+        let (base, _recorded) = spawn_recording_stub(vec![response]).await;
+        let client = JmapClient::new(&base).unwrap();
+        let err = client
+            .sent_copy_by_message_id("acct", "sent", "<abc@example.com>", "u", &pw)
+            .await
+            .expect_err("a missing get response must fail the probe");
+        assert!(err.to_string().contains("no Email/get response"), "{err}");
+    }
+
+    /// The `Email/get` back-reference resolves every queried id, so the page
+    /// must respect the server's advertised `maxObjectsInGet` — an over-cap
+    /// batch is answered with `requestTooLarge` and would block a pending
+    /// SendMail on every retry.
+    #[tokio::test]
+    async fn sent_copy_by_message_id_bounds_the_page_by_max_objects_in_get() {
+        use axum::routing::{get, post};
+
+        #[derive(Clone)]
+        struct CapStub {
+            recorded: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+        }
+
+        async fn session(axum::Extension(base): axum::Extension<String>) -> axum::Json<Value> {
+            let mut s = session_json(&base);
+            s["capabilities"] = json!({ JMAP_CORE_CAPABILITY: { "maxObjectsInGet": 3 } });
+            axum::Json(s)
+        }
+
+        async fn api(
+            axum::Extension(ctl): axum::Extension<CapStub>,
+            axum::Json(body): axum::Json<Value>,
+        ) -> axum::Json<Value> {
+            ctl.recorded.lock().unwrap().push(body.clone());
+            let query = &body["methodCalls"][0];
+            let limit = query[1]["limit"].as_u64().unwrap_or(0) as usize;
+            let position = query[1]["position"].as_u64().unwrap_or(0) as usize;
+            let ids: Vec<Value> = (0..limit)
+                .map(|i| json!(format!("p{position}-{i}")))
+                .collect();
+            let list: Vec<Value> = (0..limit)
+                .map(|i| {
+                    json!({
+                        "id": format!("p{position}-{i}"),
+                        "messageId": format!("<other{position}-{i}@example.com>")
+                    })
+                })
+                .collect();
+            axum::Json(json!({ "methodResponses": [
+                ["Email/query", { "queryState": "s1", "ids": ids, "limit": limit }, "q0"],
+                ["Email/get", { "list": list }, "g0"]
+            ]}))
+        }
+
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let app = axum::Router::new()
+            .route("/session", get(session))
+            .route("/", post(api))
+            .layer(axum::Extension(CapStub {
+                recorded: recorded.clone(),
+            }))
+            .layer(axum::Extension(base.clone()));
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = JmapClient::new(&base).unwrap();
+        let pw = SecretString::from("pw");
+        let got = client
+            .sent_copy_by_message_id("acct", "sent", "<abc@example.com>", "u", &pw)
+            .await
+            .expect("probe");
+        assert_eq!(got, SentCopyMatch::Capped);
+        let rec = recorded.lock().unwrap();
+        assert_eq!(rec.len(), SENT_CANDIDATE_MAX_PAGES);
+        for body in rec.iter() {
+            assert_eq!(
+                body["methodCalls"][0][1]["limit"],
+                json!(3),
+                "the query page must not exceed maxObjectsInGet"
+            );
+        }
+    }
+
+    /// A `ContactCard/set` destroy must classify an already-absent card
+    /// (RFC 8620 §5.3 `notFound`) as the desired end state, and only a real
+    /// refusal as a failure.
+    #[tokio::test]
+    async fn destroy_contact_card_outcome_classifies_not_found_as_already_gone() {
+        /// Stub JMAP server whose session advertises the RFC 9610 contacts
+        /// capability (the destroy resolves its account from that map) and
+        /// whose `/` answers the canned `ContactCard/set` response.
+        async fn spawn(api_response: Value) -> String {
+            use axum::routing::{get, post};
+
+            async fn session(axum::Extension(base): axum::Extension<String>) -> axum::Json<Value> {
+                axum::Json(json!({
+                    "apiUrl": base,
+                    "downloadUrl": format!("{base}/download/{{accountId}}/{{blobId}}"),
+                    "uploadUrl": format!("{base}/upload/{{accountId}}"),
+                    "eventSourceUrl": format!("{base}/eventsource"),
+                    "state": "s",
+                    "username": "u",
+                    "accounts": {},
+                    "primaryAccounts": { JMAP_CONTACTS_CAPABILITY: "acct" },
+                    "capabilities": { JMAP_CONTACTS_CAPABILITY: {} }
+                }))
+            }
+            async fn api(axum::Extension(response): axum::Extension<Value>) -> axum::Json<Value> {
+                axum::Json(response)
+            }
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let base = format!("http://127.0.0.1:{port}");
+            let app = axum::Router::new()
+                .route("/session", get(session))
+                .route("/", post(api))
+                .layer(axum::Extension(api_response))
+                .layer(axum::Extension(base.clone()));
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            base
+        }
+
+        let pw = SecretString::from("pw");
+
+        let not_found = json!({ "methodResponses": [
+            ["ContactCard/set", { "notDestroyed": { "c9": { "type": "notFound" } } }, "s"]
+        ]});
+        let base = spawn(not_found).await;
+        let client = JmapClient::new(&base).unwrap();
+        assert_eq!(
+            client
+                .destroy_contact_card_outcome("u", &pw, "c9", None)
+                .await
+                .expect("probe"),
+            ContactCardDestroyOutcome::AlreadyGone
+        );
+        // The thin wrapper treats "already gone" as success.
+        client
+            .destroy_contact_card("u", &pw, "c9")
+            .await
+            .expect("already-gone destroy is a success");
+
+        let refused = json!({ "methodResponses": [
+            ["ContactCard/set", { "notDestroyed": { "c9": { "type": "forbidden" } } }, "s"]
+        ]});
+        let base = spawn(refused).await;
+        let client = JmapClient::new(&base).unwrap();
+        assert_eq!(
+            client
+                .destroy_contact_card_outcome("u", &pw, "c9", None)
+                .await
+                .expect("probe"),
+            ContactCardDestroyOutcome::Refused
+        );
+        assert!(
+            client.destroy_contact_card("u", &pw, "c9").await.is_err(),
+            "a refused destroy must not be reported as success"
+        );
+
+        // Neither array: ambiguous, so the card may still exist.
+        let ambiguous = json!({ "methodResponses": [["ContactCard/set", {}, "s"]] });
+        let base = spawn(ambiguous).await;
+        let client = JmapClient::new(&base).unwrap();
+        assert_eq!(
+            client
+                .destroy_contact_card_outcome("u", &pw, "c9", None)
+                .await
+                .expect("probe"),
+            ContactCardDestroyOutcome::Refused
+        );
+    }
+
+    /// RFC 8620 §5.3: an `ifInState` that no longer matches answers
+    /// `stateMismatch` and applies NOTHING. The caller must see `Changed` (the
+    /// card was kept), never `Refused`/`Destroyed`.
+    #[tokio::test]
+    async fn destroy_contact_card_outcome_reports_state_mismatch_as_changed() {
+        use axum::routing::{get, post};
+
+        async fn session(axum::Extension(base): axum::Extension<String>) -> axum::Json<Value> {
+            axum::Json(json!({
+                "apiUrl": base,
+                "downloadUrl": format!("{base}/download/{{accountId}}/{{blobId}}"),
+                "uploadUrl": format!("{base}/upload/{{accountId}}"),
+                "eventSourceUrl": format!("{base}/eventsource"),
+                "state": "s",
+                "username": "u",
+                "accounts": {},
+                "primaryAccounts": { JMAP_CONTACTS_CAPABILITY: "acct" },
+                "capabilities": { JMAP_CONTACTS_CAPABILITY: {} }
+            }))
+        }
+        async fn api(
+            axum::Extension(recorded): axum::Extension<
+                std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+            >,
+            axum::Json(body): axum::Json<Value>,
+        ) -> axum::Json<Value> {
+            recorded.lock().unwrap().push(body);
+            axum::Json(json!({ "methodResponses": [
+                ["error", { "type": "stateMismatch" }, "cs0"]
+            ]}))
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let recorded: std::sync::Arc<std::sync::Mutex<Vec<Value>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = axum::Router::new()
+            .route("/session", get(session))
+            .route("/", post(api))
+            .layer(axum::Extension(recorded.clone()))
+            .layer(axum::Extension(base.clone()));
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = JmapClient::new(&base).unwrap();
+        let pw = SecretString::from("pw");
+        assert_eq!(
+            client
+                .destroy_contact_card_outcome("u", &pw, "c9", Some("st-1"))
+                .await
+                .expect("probe"),
+            ContactCardDestroyOutcome::Changed
+        );
+        let sent = recorded.lock().unwrap();
+        assert_eq!(
+            sent[0]["methodCalls"][0][1]["ifInState"],
+            json!("st-1"),
+            "the guard must travel as ifInState: {sent:?}"
         );
     }
 }

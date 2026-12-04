@@ -594,6 +594,14 @@ fn is_uri(p: &str) -> bool {
 }
 
 impl Vcard {
+    /// The UID property value, when the card carries one.
+    pub fn uid(&self) -> Option<&str> {
+        self.properties.iter().find_map(|p| match p {
+            Property::Uid(u) if !u.value.is_empty() => Some(u.value.as_str()),
+            _ => None,
+        })
+    }
+
     /// Extract full name from FN property.
     pub fn full_name(&self) -> Option<&str> {
         for prop in &self.properties {

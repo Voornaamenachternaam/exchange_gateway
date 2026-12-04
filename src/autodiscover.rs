@@ -852,6 +852,8 @@ pub fn handle_autodiscover_soap(host: &str, body: &str) -> AdResponse {
               <a:UserSetting><a:Name>InternalEmwsUrl</a:Name><a:Value>https://{host}/EWS/Exchange.asmx</a:Value></a:UserSetting>
               <a:UserSetting><a:Name>ExternalEcpUrl</a:Name><a:Value>{ecp_url}</a:Value></a:UserSetting>
               <a:UserSetting><a:Name>InternalEcpUrl</a:Name><a:Value>{ecp_url}</a:Value></a:UserSetting>
+              <a:UserSetting><a:Name>ExternalPhotosUrl</a:Name><a:Value>https://{host}/EWS/Exchange.asmx/s/GetUserPhoto</a:Value></a:UserSetting>
+              <a:UserSetting><a:Name>InternalPhotosUrl</a:Name><a:Value>https://{host}/EWS/Exchange.asmx/s/GetUserPhoto</a:Value></a:UserSetting>
               <a:UserSetting><a:Name>OABUrl</a:Name><a:Value>{oab_url}</a:Value></a:UserSetting>
               <a:UserSetting><a:Name>ExternalOABUrl</a:Name><a:Value>{oab_url}</a:Value></a:UserSetting>
               <a:UserSetting><a:Name>InternalOABUrl</a:Name><a:Value>{oab_url}</a:Value></a:UserSetting>
@@ -1373,6 +1375,29 @@ mod tests {
         assert!(out.contains("<a:Name>ExternalOABUrl</a:Name>"));
         assert!(out.contains("<a:Name>InternalOABUrl</a:Name>"));
         assert!(out.contains(&oab_url("mail.example.com")));
+    }
+
+    /// [MS-OXWSADISC] `InternalPhotosUrl` / `ExternalPhotosUrl` name the REST
+    /// `GetUserPhoto` resource ([MS-OXWSPHOTO] §3.1.5.1.1). A client that gets
+    /// no value never asks for a photo, so the setting must be present and
+    /// point at the served route.
+    #[test]
+    fn test_soap_response_advertises_user_photo_urls() {
+        let body = "<Autodiscover xmlns=\"http://schemas.microsoft.com/exchange/autodiscover/outlook/requestschema/2006\"><Request><EMailAddress>user@example.com</EMailAddress></Request></Autodiscover>";
+        let (status, _hdrs, out) = handle_autodiscover_soap("mail.example.com", body);
+        assert_eq!(status, StatusCode::OK);
+        for name in ["InternalPhotosUrl", "ExternalPhotosUrl"] {
+            assert!(
+                out.contains(&format!("<a:Name>{name}</a:Name>")),
+                "{name} is missing: {out}"
+            );
+        }
+        assert_eq!(
+            out.matches("https://mail.example.com/EWS/Exchange.asmx/s/GetUserPhoto")
+                .count(),
+            2,
+            "both photo settings carry the served REST resource: {out}"
+        );
     }
 
     #[test]

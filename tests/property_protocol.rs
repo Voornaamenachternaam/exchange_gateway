@@ -286,7 +286,10 @@ fn arbitrary_derived_raw_inputs_exercise_all_three_parsers_without_panics() {
         }));
         assert!(result.is_ok(), "derived adversarial input caused a panic");
     }
-    assert!(derived > 0, "no adversarial input was derived; the test proved nothing");
+    assert!(
+        derived > 0,
+        "no adversarial input was derived; the test proved nothing"
+    );
 }
 
 #[test]
