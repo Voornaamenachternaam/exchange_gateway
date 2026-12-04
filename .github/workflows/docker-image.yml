@@ -70,7 +70,7 @@ jobs:
           echo "Info: will publish ${IMAGE_NAME}:${RELEASE_TAG} and ${IMAGE_NAME}:latest"
 
       - name: Setup QEMU (for cross-arch emulation)
-        uses: docker/setup-qemu-action@v4.0.0
+        uses: docker/setup-qemu-action@v4.4.0
 
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@v4.4.1
