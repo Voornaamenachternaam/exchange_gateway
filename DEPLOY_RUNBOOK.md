@@ -1,9 +1,16 @@
 # DEPLOY_RUNBOOK.md — End-to-end runbook for the target use-case
 
 This is the single page that maps the target use-case onto concrete steps:
-mailbox domain → DNS → cloudflared → Android "Exchange" account → New Outlook
-for Windows. It assumes the gateway image is already published to a registry
-and Stalwart Mailserver v1.1.0 is running.
+mailbox domain → DNS → cloudflared → Android "Exchange" account →
+**Classic Outlook for Windows Version 2408 Build 16.0.17932.21056 (64-bit)**.
+It assumes the gateway image is already published to a registry and Stalwart
+Mailserver v1.1.0 is running.
+
+> **Client requirement:** use Classic Outlook, not New Outlook for Windows.
+> New Outlook does not support the required native Stalwart/on-premises
+> Exchange account architecture. Classic Outlook uses POX Autodiscover,
+> MAPI/HTTP, EWS, NSPI, and OAB; it does not use EAS or the mobilesync
+> Autodiscover response for its Windows mailbox profile.
 
 > Configuration lives **inline in `docker-compose.yml`**. There is no `.env`
 > file. See `CLOUDFLARED_SETUP.md` for the tunnel details; the meaning of every
@@ -60,7 +67,9 @@ and Stalwart Mailserver v1.1.0 is running.
 | Gateway image | `<registry>/exchange-gateway:0.1.0` (multi-arch: amd64 + arm64) |
 | Stalwart | `stalwartlabs/stalwart` pinned to the **v1.1.0** digest |
 | Docker network | `my-bridge-network` (external) — shared by Stalwart and the gateway |
-| Public EAS host | `calendar.example.com` *(placeholder for `calendar.<your real domain>`)* → `GATEWAY_HOST` |
+| Public Exchange host | `calendar.example.com` *(placeholder for `calendar.<your real domain>`)* → `GATEWAY_HOST`; serves MAPI/HTTP, EWS, NSPI, OAB, Autodiscover, and EAS |
+| Windows client | **Classic Outlook Version 2408 Build 16.0.17932.21056, 64-bit**, with MAPI/HTTP enabled (the normal default); New Outlook is unsupported |
+| Android clients | **Outlook Android 5.2645.1** plus the Android system **Exchange** account wizard; EAS 16.1 |
 | Mail domain | `example.com` *(placeholder for your real root / mail domain)* → `GATEWAY_MAIL_DOMAIN` |
 | Mailserver hostname (MX) | `mail.example.com` *(placeholder for your real MX host)* → `GATEWAY_MAIL_HOST` |
 | Tunnel | cloudflared on the Ubuntu host, TLS terminated at Cloudflare |
@@ -80,8 +89,8 @@ against.
 
 Both records must be **Proxied**. A tunnel only routes hostnames that exist
 in DNS; `autodiscover` in particular needs the record even though the
-dashboard public hostname is configured — otherwise the Android wizard's
-first probe resolves nowhere.
+dashboard public hostname is configured — otherwise the Android wizard and
+Classic Outlook's POX Autodiscover lookup fail.
 
 > **Do not create a record or tunnel route for the bare root domain**
 > (`example.com` = your real root domain). It already has A/AAAA records
@@ -90,10 +99,12 @@ first probe resolves nowhere.
 > (`autodiscover.example.com`, placeholder for `autodiscover.` + your
 > real domain) is served by the `autodiscover` record above.
 
-Android's Exchange wizard probes
+Android's Exchange wizard and Classic Outlook use
 `https://autodiscover.<GATEWAY_MAIL_DOMAIN>/autodiscover/autodiscover.xml`
-first (MS-OXDSCLI §2.2.3), so the `autodiscover` record is **required**, not
-optional.
+as an Autodiscover candidate (MS-OXDSCLI §2.2.3), so the `autodiscover`
+record is **required**, not optional. Classic Outlook's initial root-domain
+POX attempt may fail normally and fall through to this hostname; no
+calendar-host route for mail.example.com is required.
 
 ---
 
@@ -206,20 +217,59 @@ bootstrap.
 
 ---
 
-## 5. Add the account in New Outlook for Windows
+## 5. Add the account in Classic Outlook for Windows
 
-1. Add account → enter `user@example.com` *(placeholder for your real address)*.
-2. New Outlook discovers the service via Autodiscover
-   (`https://autodiscover.example.com/autodiscover/autodiscover.json/v1.0/…`
-   *(placeholder for `autodiscover.<your real domain>`)* and the XML/`.svc`
-   endpoints). The gateway serves the `mobilesync` response pointing at
-   `https://calendar.example.com/Microsoft-Server-ActiveSync` *(placeholder
-   for `calendar.<your real domain>`)*.
-3. **Microsoft cloud sync path:** for a non-Microsoft (Stalwart) account, New
-   Outlook and Outlook Android may sync through Microsoft's cloud sync service
-   rather than directly from the device. The credentials you enter transit that
-   service. If this is unacceptable, use an account/flow that syncs directly.
-   This is a property of the clients, not the gateway.
+Use **Classic Outlook Version 2408 Build 16.0.17932.21056 (64-bit)** on
+Windows 11. Confirm the build under **File → Office Account → About Outlook**.
+If New Outlook opens instead, switch back to Classic Outlook or launch the
+Classic executable directly; do not attempt this deployment in New Outlook.
+
+1. In Classic Outlook, choose **File → Add Account** (or use **Control Panel →
+   Mail → Email Accounts → New** to create a separate test profile).
+2. Enter `user@example.com` *(placeholder for the real mailbox address)* and
+   connect using the **Exchange** account path. If the UI offers account types,
+   select **Exchange/Office 365**, never IMAP/POP or ActiveSync. Use **Manual
+   setup** only if the simplified wizard does not offer the Exchange path.
+3. When prompted, enter the Stalwart account password. The shipped gateway
+   advertises Basic authentication (`GATEWAY_MAPI_HMA_ENABLED=0`); use an
+   app-specific password if that is how the Stalwart account is configured.
+4. Classic Outlook performs **POX Outlook Autodiscover**, not mobile EAS
+   discovery. Its successful path uses
+   `https://autodiscover.example.com/autodiscover/autodiscover.xml` and the
+   `/autodiscover/autodiscover.xml` route on
+   `https://calendar.example.com` *(both hostnames are placeholders)*. It must
+   receive EXCH/EXPR protocol settings including:
+   - MAPI/HTTP mailbox: `/mapi/emsmdb`;
+   - NSPI address book: `/mapi/nspi`;
+   - EWS supporting services: `/EWS/Exchange.asmx`;
+   - OAB virtual directory: `/OAB/{b4b87a6e-…}/`.
+5. Leave **Use Cached Exchange Mode** enabled for the normal acceptance test
+   and complete one run with it disabled as well. Do not disable MAPI/HTTP in
+   registry or policy: Microsoft identifies MAPI/HTTP as **HTTP** in the
+   **Connection Status** dialog.
+6. After profile creation, open **File → Account Settings → Server
+   Settings/Connection Status** as applicable and verify the mailbox protocol
+   is **HTTP**, not RPC/HTTP or IMAP. Send a message, receive a reply, create
+   an event with attendees, and resolve a directory recipient before calling
+   the profile working.
+7. Record the exact build and every result in
+   [`tests/CLASSIC_OUTLOOK_ACCEPTANCE.md`](tests/CLASSIC_OUTLOOK_ACCEPTANCE.md).
+   A successful `curl` or EAS sync is not proof that Classic Outlook works.
+
+### Explicitly unsupported Windows path
+
+**New Outlook for Windows must not be used for this account.** Microsoft
+limits its on-premises Exchange account support to IMAP and does not provide
+the required native MAPI/HTTP account architecture. IMAP cannot meet the full
+native calendar requirement. Switching to Classic Outlook is mandatory.
+
+### Android remains a separate EAS path
+
+Outlook Android 5.2645.1 and Android Settings' **Exchange** account wizard use
+mobile Autodiscover and EAS 16.1. Their `mobilesync` response points to
+`https://calendar.example.com/Microsoft-Server-ActiveSync` *(placeholder)*.
+Do not infer Classic Outlook compatibility from an Android success, or Android
+compatibility from a Classic Outlook success.
 
 ---
 
@@ -238,9 +288,14 @@ export GATEWAY_PASS
 tests/outlook_cloudflare_smoke.sh
 ```
 
-Then confirm in each client: send/receive mail, create/move an event, add a
-contact, create a task and a note, and check that a change made in Stalwart
-webmail shows up (push via Ping) within ~one heartbeat.
+For Classic Outlook, also run every required row in
+[`tests/CLASSIC_OUTLOOK_ACCEPTANCE.md`](tests/CLASSIC_OUTLOOK_ACCEPTANCE.md):
+POX profile creation, MAPI/HTTP `Connect`/`Execute`, cached and online modes,
+NSPI/OAB, mail and calendar CRUD, attachments, offline resume, and reconnect.
+The smoke script checks representative wire paths but cannot drive the Outlook
+UI. For Android, confirm send/receive, event/contact/task/note changes, and
+Ping delivery separately. Production acceptance requires evidence for both
+platforms; do not mark unexecuted client tests as passed.
 
 ---
 

@@ -6,7 +6,7 @@
 // Closes audit gap §2d ("GAL / Address Book / user photo — BLOCKING for
 // recipient resolution"). Previously the entire NSPI surface was rejected at
 // the transport layer (any address-book `X-RequestType` ⇒
-// `InvalidRequestType`), so New Outlook for Windows could not resolve
+// `InvalidRequestType`), so Classic Outlook for Windows could not resolve
 // sender/recipient display names against anything other than the user's own
 // contacts, "Check Names" failed, and the OAB download URL had no backing
 // server. This module serves the address-book RPCs Outlook actually issues over

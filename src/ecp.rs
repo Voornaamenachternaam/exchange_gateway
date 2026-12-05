@@ -5,7 +5,7 @@
 //
 // Autodiscover advertises `<EcpUrl>` (see `autodiscover::ecp_url`) as the
 // *base URL* of the Exchange Control Panel — a virtual directory that
-// Outlook / New Outlook for Windows deep-links into for the Hosted Settings
+// Classic Outlook for Windows deep-links into for the Hosted Settings
 // panes it surfaces inside the client: Out-of-Office + signature, telemetry
 // OptIn, and Regional (timezone / working hours) settings. Advertising the
 // EWS SOAP endpoint there (the old behaviour) made those panel links
@@ -15,7 +15,7 @@
 // advertised value points at a real, directory-authenticated surface:
 //
 //   * `/ecp`  and `/ecp/`            → the ECP landing / settings summary.
-//   * `/ecp/{*path}`                 → any deep-link New Outlook constructs
+//   * `/ecp/{*path}`                 → any deep-link Classic Outlook constructs
 //                                      by appending segments + `?rfr=…&exsc=…`
 //                                      to the base is answered with the same
 //                                      authenticated landing page plus a
@@ -127,7 +127,7 @@ fn html_escape(s: &str) -> String {
 ///
 /// `email` is the authenticated principal's address (from the Basic auth
 /// username once verified) and `deep_link` is the optional trailing path
-/// New Outlook appended to the advertised `<EcpUrl>` base (e.g.
+/// Classic Outlook appended to the advertised `<EcpUrl>` base (e.g.
 /// `?rfr=ool&exsc=1`, `Options/`, `PersonalSettings/`). The deep-link is
 /// rendered into a context section so the client panel sees a 200 with a
 /// meaningful, non-404 body rather than a SOAP fault.
@@ -146,7 +146,7 @@ fn render_ecp_page(host: &str, email: &str, deep_link: Option<&str>) -> String {
     let host_h = html_escape(host);
     let deep_h = html_escape(deep_link.unwrap_or(""));
 
-    // Deep-link context section: only rendered when New Outlook appended a
+    // Deep-link context section: only rendered when Classic Outlook appended a
     // suffix to the base URL. Keeps the bare landing page clean.
     let deep_section = if deep_link.is_some_and(|d| !d.is_empty()) {
         format!(

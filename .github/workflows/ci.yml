@@ -40,6 +40,9 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-cargo-stable-
 
+      - name: Run supported-client policy check
+        run: bash tests/client_support_policy.sh
+
       - name: Fetch root project dependencies
         run: cargo fetch --locked
 

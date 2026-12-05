@@ -11834,7 +11834,7 @@ async fn handle_find_people(state: &Arc<AppState>, auth: &AuthContext, body: &st
 
 /// Handle EWS GetConversationItems (MS-OXWSCONV §3.1.4.1).
 ///
-/// New Outlook requests the contents of one or more conversations so the
+/// Classic Outlook requests the contents of one or more conversations so the
 /// message-list "Conversation" grouping can be expanded into its constituent
 /// messages. The gateway's `FindItem` already surfaces each email's
 /// `<t:ConversationId>` as the JMAP `threadId`, so a `ConversationId` in this
@@ -12751,7 +12751,7 @@ fn is_valid_smtp_address(email: &str) -> bool {
 
 /// Handle EWS MarkAsJunk (MS-OXWSJUNK §3.1.4.1).
 ///
-/// New Outlook's "report as junk / block sender" moves the selected emails to
+/// Classic Outlook's "report as junk / block sender" moves the selected emails to
 /// the Junk Email mailbox (and optionally adds the sender to the Blocked senders
 /// list). The gateway performs the actual move via JMAP `Email/set` (moving the
 /// messages into the `junk`-role mailbox), then returns the moved item ids in
@@ -13882,7 +13882,7 @@ async fn handle_delete_attachment(
 
 /// Handle EWS GetUserConfiguration operation (MS-OXWSUSRCFG §3.1.4.3).
 ///
-/// New Outlook reads several per-user "Options" objects through this operation,
+/// Classic Outlook reads several per-user "Options" objects through this operation,
 /// most notably the calendar **working hours** (`Name="WorkHours"`) and the
 /// master category list (`Name="CategoryList"`). The gateway has no Stalwart-side
 /// store for arbitrary user-configuration blobs, so it derives the values it

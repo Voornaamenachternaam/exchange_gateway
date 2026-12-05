@@ -1,6 +1,6 @@
 //! EWS folder-management and user-configuration operations.
 //!
-//! Implements the folder-mutation and folder/config operations New Outlook
+//! Implements the folder-mutation and folder/config operations Classic Outlook
 //! issues over EWS: `CreateFolder`, `UpdateFolder`, `MoveFolder`,
 //! `CopyFolder`, `DeleteFolder`, `EmptyFolder`, `MarkAllItemsAsRead`,
 //! `FindConversation`, `ExpandDL`, `GetUserRetentionPolicyTags`,
@@ -2315,7 +2315,7 @@ pub(crate) async fn handle_find_conversation(
 // ExpandDL (MS-OXWSDLIST §3.1.4.2)
 //
 // Stalwart has no distribution lists. Return an Expansion that carries the
-// requested mailbox on its own: the shape New Outlook expects for "this
+// requested mailbox on its own: the shape Classic Outlook expects for "this
 // address is not actually a DL", without producing a UI error.
 // ---------------------------------------------------------------------------
 
@@ -2362,7 +2362,7 @@ pub(crate) async fn handle_get_searchable_mailboxes(
     _body: &str,
 ) -> Response {
     // Single-mailbox gateway: the searchable set is exactly the caller's own
-    // mailbox. New Outlook uses this for its search-scope selector.
+    // mailbox. Classic Outlook uses this for its search-scope selector.
     let email = xml_escape(&auth.username);
     let inner = format!(
         "<m:SearchableMailboxes>\
@@ -2417,7 +2417,7 @@ pub(crate) async fn handle_get_message_tracking_report(_auth: &AuthContext) -> R
 }
 
 pub(crate) async fn handle_upload_items(_auth: &AuthContext) -> Response {
-    // UploadItems is a streaming operation New Outlook does not use
+    // UploadItems is a streaming operation Classic Outlook does not use
     // interactively; it is only exercised by mailbox-migration tooling.
     operation_error_response(
         &EwsAction::UploadItems,

@@ -53,8 +53,8 @@ tunnel: <YOUR-TUNNEL-UUID>
 credentials-file: ~/.cloudflared/<YOUR-TUNNEL-UUID>.json
 
 ingress:
-  # Autodiscover — the Android "Exchange" wizard and Microsoft AutoDetect
-  # (used by Outlook Android / New Outlook for Windows) probe
+  # Autodiscover — the Android "Exchange" wizard, Outlook Android, and
+  # Classic Outlook POX discovery probe
   # https://autodiscover.example.com/autodiscover/autodiscover.xml per
   # MS-OXDSCLI §2.2.3 before anything else, where example.com is the
   # placeholder for your real root / mail domain and the mail-domain is the

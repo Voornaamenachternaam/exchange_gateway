@@ -3,7 +3,7 @@
 //! These tests replace the shallow string-containment fixtures in
 //! `tests/protocol_fixtures.rs`. They drive the **real production handlers**
 //! (through `build_router`) against **wiremock backends** that emulate Stalwart,
-//! asserting the full EAS/EWS/Autodiscover/MAPI wire shapes that New Outlook
+//! asserting the full EAS/EWS/Autodiscover/MAPI wire shapes that Classic Outlook
 //! for Windows and Outlook Android actually send.
 
 use std::sync::Arc;

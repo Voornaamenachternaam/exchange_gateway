@@ -3,7 +3,7 @@
 //! These tests replace the shallow string-containment fixtures. They drive the
 //! **real production handlers** through `build_router` against wiremock
 //! backends emulating Stalwart, asserting the full EAS/EWS/Autodiscover/MAPI
-//! wire shapes that New Outlook for Windows and Outlook Android actually send.
+//! wire shapes that Classic Outlook for Windows and Outlook Android actually send.
 //!
 //! The heavyweight HTTP-backed tests live in `src/recorded_client_contract.rs`.
 //! This file retains only compile-time shape assertions that document the

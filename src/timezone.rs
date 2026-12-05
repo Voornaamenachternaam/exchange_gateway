@@ -1683,7 +1683,7 @@ mod tests {
 
     #[test]
     fn eas_blob_with_registry_names_decodes_to_matching_iana_zone() {
-        // A registry-name blob (the form New Outlook / Outlook Android emit
+        // A registry-name blob (the form Classic Outlook / Outlook Android emit
         // for their Windows zones) must resolve to the zone whose DST rules
         // the blob actually carries.
         let blob = build_tzi_blob(

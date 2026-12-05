@@ -6,7 +6,7 @@
 //! `X-Forwarded-For` entry), with a shared global bucket as the final
 //! fallback. A single global bucket can not be used: all traffic arrives
 //! from Cloudflare edge / Microsoft datacenter IPs, so a global limiter
-//! would make the target clients (New Outlook for Windows, Outlook Android)
+//! would make the target clients (Classic Outlook for Windows, Outlook Android)
 //! throttle each other's Ping/Sync streams into random 429s and self-DoS.
 //!
 //! The bucket key is deliberately *not* the Basic-auth username:

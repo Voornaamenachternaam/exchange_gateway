@@ -96,7 +96,7 @@ pub struct MapiState {
     pub sessions: SessionManager,
     /// Optional shared subscription manager. When present (production wires
     /// the same `Arc<SubscriptionManager>` the EWS path uses), the property-
-    /// write arms publish `ItemModified` events so New Outlook's MAPI
+    /// write arms publish `ItemModified` events so Classic Outlook's MAPI
     /// `NotificationWait` long-poll sees the change ŌĆö closing the EWS-only
     /// notification gap where a MAPI-triggered property write raised no event
     /// and the client aggressively re-polled (qodo #9, cubic #30, audit ┬¦2e).
@@ -549,7 +549,7 @@ fn resolve_session_id(req: &MapiRequest) -> Option<uuid::Uuid> {
 /// `RopNotify` responses. This implementation reads from the per-session
 /// notification registry (audit §2e): the broadcast feed the shared
 /// `SubscriptionManager` publishes into — fed by the MAPI property-write arms
-/// AND the EWS handlers — reaches the long-poll, so New Outlook's new-mail /
+/// AND the EWS handlers — reaches the long-poll, so Classic Outlook's new-mail /
 /// change push fires in real time and the client no longer spins re-polling.
 ///
 /// When no `SubscriptionManager` is wired (unit-test fixtures), or the session
@@ -1417,7 +1417,7 @@ async fn execute_one_rop(
             // envelope (`RopId · OutputHandleIndex · ReturnValue`) rather than
             // the success buffer carrying `HasNamedProperties`, and the output
             // handle is left untouched (no dead `Handle::Message` is bound).
-            // This keeps the client's ROP-chain cursor aligned and lets New
+            // This keeps the client's ROP-chain cursor aligned and lets Classic
             // Outlook re-sync the folder instead of pinning on a stale read.
             if backend_id.is_empty() && kind == FolderKind::Mail {
                 RopErrorResponse {
@@ -4023,7 +4023,7 @@ async fn execute_one_rop(
                 return Ok(());
             }
             // Fast path: an Attachment handle streaming PR_ATTACH_DATA_BIN (the
-            // usual New Outlook "download this attachment" flow). The handle
+            // usual Classic Outlook "download this attachment" flow). The handle
             // already carries the JMAP blob id (Stalwart-assigned, captured at
             // `RopOpenAttachment`), so we install a read-only Stream resolved
             // to that specific blob without re-reading the message body. The
@@ -5616,7 +5616,7 @@ async fn execute_one_rop(
             // model this reads the requested tags from the source message,
             // runs them through the same `set_values_to_patch` translator used
             // by RopSetProperties, and applies the resulting Email/set update
-            // to the destination message (a cross-folder "copy item" in New
+            // to the destination message (a cross-folder "copy item" in Classic
             // Outlook). Cross-object copies that are not message→message are a
             // typed NoSupport.
             let req = RopCopyPropertiesRequest::decode(cur)?;
@@ -6620,7 +6620,7 @@ async fn execute_one_rop(
         // Each arm below decodes the documented header + body so the ROP-chain
         // loop stays byte-aligned, then returns a typed `NoSupport`
         // (MAPI_E_NO_SUPPORT) instead of falling through to the generic
-        // `NotFound` (MAPI_E_NOT_FOUND). New Outlook tolerates a typed
+        // `NotFound` (MAPI_E_NOT_FOUND). Classic Outlook tolerates a typed
         // "feature unsupported" far better than a spurious "object not found",
         // which would otherwise degrade rules/delegation/permission/search
         // surfaces. (Audit gap #9.)
@@ -6645,7 +6645,7 @@ async fn execute_one_rop(
 
         RopId::ROP_SET_SEARCH_CRITERIA => {
             // MS-OXCROPS §2.2.4.4.1: establish a search folder's criteria. The
-            // gateway persists no server-side search folder — a New Outlook
+            // gateway persists no server-side search folder — a Classic Outlook
             // search is served client-side over the already-restricted+sorted
             // contents table — so the criteria are accepted and acknowledged
             // (rather than NoSupport) to keep the search UI from hard-erroring.
@@ -6903,7 +6903,7 @@ async fn execute_one_rop(
                         }
                         // Add or modify. On modify the client identifies the
                         // rule by PR_RULE_ID; on add the server assigns one
-                        // (spec: the client MUST NOT set it on adds, but New
+                        // (spec: the client MUST NOT set it on adds, but Classic
                         // Outlook still sends a value, which we honour only
                         // when it does not collide).
                         let supplied_id = entry
@@ -7148,7 +7148,7 @@ async fn execute_one_rop(
             // Email/set create (RopSaveChangesMessage) and submitted
             // synchronously via EmailSubmission/set (RopSubmitMessage) — so
             // there are never outstanding deferred-action messages to flush.
-            // A typed Success (rather than NoSupport) confirms to New Outlook
+            // A typed Success (rather than NoSupport) confirms to Classic Outlook
             // that the draft→send transition has already been serviced, which
             // is the outcome the audit's "confirm draft flow" fix requests.
             let req = RopUpdateDeferredActionMessagesRequest::decode(cur)?;
@@ -7577,7 +7577,7 @@ async fn execute_one_rop(
             // Email/destroy after resolving each MAPI id back to a JMAP id via
             // the folder that `idx` binds (mirroring RopDeleteMessages, which
             // enumerates the source folder rather than relying on open
-            // message handles — New Outlook issues HardDelete from a contents
+            // message handles — Classic Outlook issues HardDelete from a contents
             // table without opening a Handle::Message per id).
             let (_, idx) = decode_header3(cur)?;
             let _want_async = cur.take_u8()?;
@@ -7759,7 +7759,7 @@ async fn execute_one_rop(
         // DestHandleIndex (1) + ByteCount (8). Copies `byte_count` bytes from
         // the source stream buffer (advancing its cursor) into the destination
         // stream buffer at its cursor (advancing too, marking it dirty) — the
-        // stream-copy primitive New Outlook uses when duplicating a body.
+        // stream-copy primitive Classic Outlook uses when duplicating a body.
         RopId::ROP_COPY_TO_STREAM => {
             let (_, src_idx) = decode_header3(cur)?;
             let dest_idx = cur.take_u8()?;
@@ -9676,7 +9676,7 @@ fn scalar_ord_for_sort(
 ///   per message: `IncrSyncMessage` marker + `propValue`* cells
 ///   `IncrSyncEnd` marker
 ///
-/// Only the mail-folder case is exercised by New Outlook's primary sync; for
+/// Only the mail-folder case is exercised by Classic Outlook's primary sync; for
 /// calendar/contacts tables the row `.source` carries a backend object the
 /// materialiser converts via `email_to_cells` (mail) / `mailbox_to_cells`
 /// (hierarchy). Cells use the FXICS `propValue` wire shape (tag-led), so the
@@ -13146,7 +13146,7 @@ mod tests {
 
     /// Regression for audit gap #9: recognised-but-unimplemented ROPs must
     /// return a typed `NoSupport` (MAPI_E_NO_SUPPORT) rather than the generic
-    /// `NotFound` (MAPI_E_NOT_FOUND) fallthrough, so New Outlook tolerates the
+    /// `NotFound` (MAPI_E_NOT_FOUND) fallthrough, so Classic Outlook tolerates the
     /// "feature unsupported" signal for rules/delegation/permission/search
     /// surfaces instead of surfacing a spurious object-not-found.
     ///

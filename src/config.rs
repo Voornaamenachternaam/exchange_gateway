@@ -300,8 +300,9 @@ pub struct Config {
     #[serde(default = "default_eas_require_policy_key")]
     pub eas_require_policy_key: bool,
     // MAPI over HTTP (MS-OXCMAPIHTTP) server surface. Enabled by default
-    // because New Outlook for Windows (20251205004.10) and Outlook Android
-    // connect over MAPI/HTTP rather than EWS; operators may still opt out
+    // because Classic Outlook for Windows 2408 (16.0.17932.21056, 64-bit)
+    // uses MAPI/HTTP for mailbox work. Android uses EAS instead. Operators
+    // may still opt out
     // with GATEWAY_MAPI_ENABLED=0. The HMA bearer validator (oidc.rs) is
     // enabled separately by GATEWAY_MAPI_HMA_ENABLED and requires an OAuth
     // issuer URL + audience; without it the MAPI/HTTP route validates
@@ -554,11 +555,10 @@ fn default_allow_insecure_http() -> bool {
     false
 }
 
-/// MAPI/HTTP (MS-OXCMAPIHTTP) is enabled by default: New Outlook for Windows
-/// and Outlook Android connect over MAPI/HTTP, not EWS, so the gateway must
-/// serve the surface out of the box. Operators can still opt out with
-/// `GATEWAY_MAPI_ENABLED=0` (or `mapi_enabled = false` in the TOML) when the
-/// legacy EWS/EAS-only posture is required.
+/// MAPI/HTTP (MS-OXCMAPIHTTP) is enabled by default for Classic Outlook for
+/// Windows. Android uses the separate EAS surface. Operators can opt out with
+/// `GATEWAY_MAPI_ENABLED=0` (or `mapi_enabled = false` in the TOML) only for a
+/// deliberately EAS-only deployment, not for the supported Windows use-case.
 fn default_mapi_enabled() -> bool {
     true
 }
