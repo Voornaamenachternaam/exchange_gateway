@@ -1,0 +1,163 @@
+# Exchange Gateway Full Audit
+
+**Audited revision:** `b06fe688aaa1b4124a6a930e738e174c7e9789b5`<br>
+**Audit date:** 2026-12-05<br>
+**Backend target:** Stalwart Mailserver v1.1.0<br>
+**Rust target:** 1.100.1
+
+## 1. Verdict
+
+**The requested use-case is not ready for deployment.**
+
+The primary blocker is architectural: Microsoft does not support the required
+direct, native Stalwart/on-premises Exchange workflow in **New Outlook for
+Windows**. Independently, the gateway contains confirmed data-loss,
+incomplete-write, synchronization, resource-lifecycle, and deployment defects.
+
+This document records outstanding work only; it does not change production
+source, deployment placeholders, redacted values, or the read-only
+`Performance.md` file. Findings are ordered by priority and grouped by root
+cause where several symptoms share one repair. Optional Exchange features that
+are not required by the target clients are not listed merely for completeness.
+
+## 2. Verification evidence
+
+| Check | Observed result |
+| --- | --- |
+| Rust toolchain | `rustc`/`cargo` **1.100.1** |
+| `cargo test --locked --no-fail-fast` | **1,810 passed, 0 failed, 0 ignored** |
+| `cargo clippy --locked --all-targets -- -D warnings` | No Rust-code lint failures; Cargo reports unused `headers` dependency |
+| `cargo build --release --locked` | Successful, with the same Cargo manifest warning |
+| `docker compose -f docker-compose.yml config --no-interpolate` | Valid Compose model |
+| Live Stalwart tests | Nine tests returned early because no `STALWART_*` credentials were supplied |
+| Real-client acceptance tests | None for the requested New Outlook or Android versions |
+| Repository CI | CircleCI currently runs only `echo Hello, World!` |
+
+The passing suite establishes substantial internal consistency, not production
+compatibility. The nine live-backend tests must not be counted as live
+verification when their environment gate is absent.
+
+## 3. Resolution conventions
+
+Apply the requested implementation order to every gap:
+
+1. **E — existing dependencies:** reuse code and crates already in the tree.
+2. **N — new high-quality dependencies:** add a maintained, fit-for-purpose
+   crate only where existing dependencies do not solve the problem.
+3. **R — Rust 1.100.1 API:** use the standard library and zero-cost idioms.
+4. **C — custom code:** reserve bespoke protocol or infrastructure code for
+   what the preceding options cannot provide.
+
+JMAP as implemented by Stalwart v1.1.0 remains the preferred backend protocol
+wherever it can represent the required behavior. CalDAV remains appropriate
+for Tasks/Notes and for explicitly verified fallback cases; CardDAV is a
+contacts fallback. A fallback must not silently change object identity or
+acknowledge a different outcome from the primary path.
+
+## 4. Prioritized outstanding gaps
+
+| # | Priority | Outstanding gap and evidence | Required resolution | Tests to add |
+| ---: | --- | --- | --- | --- |
+| **1** | **P0 — use-case blocker** | **New Outlook for Windows cannot provide the stated native Exchange account workflow.** Microsoft's current feature matrix supports on-premises Exchange through **IMAP with limited functionality**, and lists MAPI integration as unsupported in New Outlook. It is not a generic EAS/MAPI/HTTP client for arbitrary third-party Exchange gateways. The repository nevertheless instructs users to add the account through New Outlook EAS Autodiscover (`DEPLOY_RUNBOOK.md:209-221`; `README.md:3-8`). | Establish a supported product/client architecture before more protocol work. For full native Exchange behavior, use **classic Outlook** as the Windows acceptance client. New Outlook/IMAP cannot meet the full calendar requirement. Do not imply that implementing more Exchange ROPs changes Microsoft's account support. | Mandatory Windows account-provisioning acceptance test proving the exact client/account path; publish a supported-client matrix and explicitly reject unsupported New Outlook flows. |
+| **2** | **P0 — send correctness** | **MAPI submission can acknowledge an unconfirmed send and retry an ambiguous one.** `submit_existing_email` accepts any response without `notCreated`, without requiring `created.s0`, and uses ordinary `api_call` rather than unconfirmed-transport classification (`src/jmap.rs:6068-6147`). `outcome_to_code` also treats empty `updated` plus empty `notUpdated` as success (`src/mapi/handler.rs:7884-7906`). | Reuse the existing `submit_email` acknowledgment and `SubmissionUnconfirmed` machinery (**E**). Require positive submission acknowledgment; distinguish definite rejection from unknown commit outcome; make retries idempotent before allowing MAPI send success. | Wire tests for `created.s0`, `notCreated`, method-level `error`, missing response, empty `created`, malformed 2xx, 5xx, timeout, and disconnect-after-write; assert no false success and no duplicate submission. |
+| **3** | **P0 — incomplete mail composition** | **MAPI attachment write-back is unfinished.** `RopCreateAttachment` and `RopDeleteAttachment` return `NoSupport` (`src/mapi/handler.rs:3654-3739`). A dormant `RopSaveChangesAttachment` branch uploads a blob and then attempts an invalid top-level Email `blobId` update, treating a parsed outcome without `notUpdated` as success (`:3775-3876`). | Stage attachments during message composition and create the complete MIME/JMAP message with its attachments. Use existing blob upload/import helpers (**E**); never acknowledge attachment persistence until backend read-back proves it. | Full create/edit/delete/open-attachment ROP-chain tests; multiple attachments, filenames, inline CID, Unicode, binary data, retry-after-lost-response, and live Stalwart MIME read-back. |
+| **4** | **P0 — silent mutation loss** | **FastTransfer upload explicitly skips untranslatable work.** New messages are best-effort, and failures are logged and counted as skipped rather than aborting (`src/mapi/handler.rs:9817-9838`, `:10312-10317`, `:10442-10539`). This can acknowledge a synchronization upload that did not fully reach Stalwart. | Implement complete FXICS create/change/delete/move semantics or fail the operation before acknowledging it. Reuse the existing FXICS parser and JMAP checked writes (**E**); preserve per-item replay state for retries. | Stateful FXICS model tests containing every supported marker/property class; inject per-item backend rejection and verify explicit failure, no skipped changes, and identical replay. |
+| **5** | **P0 — calendar data loss** | **EAS calendar attachments can fail while the mutation returns Status 1.** Add marks the ClientId complete **before** attachment writes and treats those writes as best-effort (`src/sync.rs:567-630`). Change also logs attachment add/delete failures and then returns success (`:754-820`). | Make event content and attachment changes one fail-closed logical mutation. Persist replay state only after all required parts are durable; use existing attachment/JMAP/CalDAV helpers (**E**), with deterministic rollback or resumable completion. | Add/Change/Delete attachment failure-injection tests; crash after every persistence step; assert no Status 1 for incomplete content and no duplicate attachment on retry. |
+| **6** | **P0 — mailbox content loss** | **MAPI returns partial or empty folder tables as successful snapshots.** `fetch_email_rows` breaks on query failure and returns collected rows, then the caller reports success; results silently stop at `mapi_max_contents_rows` (`src/mapi/handler.rs:8498-8575`, `:1586-1637`). Hierarchy query errors similarly become an empty table (`:1537-1549`). | Return a typed backend failure instead of a partial success. Replace hard truncation with resumable server-side paging/windowing that does not silently omit messages (**E/R**). | Query failure on pages 1 and N; folders with 10,000, 10,001, and >100,000 messages; concurrent inserts/deletes during paging; prove complete counts and stable identities. |
+| **7** | **P0 — protocol correctness** | **RTF is emitted with the wrong representation.** `PR_RTF_COMPRESSED` returns UTF-16LE HTML rather than MS-OXRTFCP-compressed RTF (`src/mapi/store.rs:621-637`). Dirty RTF streams are rejected during save, so classic rich-text compose is not reliable. | Implement the MS-OXRTFCP codec and MS-OXBBODY best-value selection. Prefer a maintained codec dependency (**N**) over a handwritten compressor; round-trip original rich content instead of returning HTML under an RTF property tag. | MS-OXRTFCP vectors, literal and compressed runs, malformed streams, Unicode/HTML/RTF best-value tests, and real classic Outlook compose/read-back. |
+| **8** | **P0 — resource exhaustion** | **OAB responses leak header strings permanently.** Full responses leak `Content-Length`; ranged responses additionally leak `Content-Range` (`src/oab.rs:324-330`, `:380-397`). Every authenticated OAB poll adds process-lifetime allocations. | Construct `Response` with owned `HeaderValue`s or valid static header names plus dynamic values; no `Box::leak` (**R/E**). | Repeated full and range downloads under a memory sampler or ASan; assert bounded RSS and correct headers for empty, normal, suffix, and unsatisfiable ranges. |
+| **9** | **P0 — background-task leak** | **Abandoned MAPI sessions leak JMAP EventSource monitors and credentials.** Individual `RopRelease` decrements the registry reference, but `SessionManager::remove` and `sweep_idle` only clear sinks (`src/mapi/session.rs:590-630`; `src/mapi/handler.rs:1455-1467`). Disconnect has the same omission. | Drain removed sinks and release each matching push-monitor reference on Disconnect and idle expiry. Use an RAII session/subscription owner so cancellation cannot bypass cleanup (**E/R**). | Disconnect, crash, cancellation, and idle-expiry lifecycle tests; assert monitor count, open connections, task count, and credential retention return to baseline. |
+| **10** | **P0 — GAL corruption risk** | **A directory outage is converted into a valid empty OAB.** Search failures return an empty header-only address book (`src/oab.rs:437-463`), allowing Outlook to replace a good cached GAL with an outage artifact. Directory data is also capped at 5,000 entries. | Return retryable failure, preserve the last known-good OAB, and change its version only after a complete directory snapshot (**E**). Add explicit support for directories above the cap or reject them visibly. | Backend outage during manifest/data download; empty versus failed directory; >5,000 entries; ETag/version stability and last-known-good behavior. |
+| **11** | **P1 — MAPI feature completeness** | **Core ROP families remain unimplemented or falsely acknowledged.** Examples include `ROP_SYNCHRONIZATION_OPEN_COLLECTOR` and `ROP_SYNCHRONIZATION_GET_TRANSFER_STATE` returning `NoSupport`, recipient modification returning `NoSupport`, and search criteria being acknowledged without persistence (`src/mapi/handler.rs:6646-6671`, `:7133-7140`, `:7836-7856`). Other recipient, stream, long-term-ID, and table ROPs are also rejected. | Derive the required ROP inventory from **captured classic Outlook 2408 traces**, then implement every exercised operation with exact response shapes. Reuse existing session/table/property machinery (**E**). | Golden request/response ROP-chain tests from the real client; online and cached-mode logon, sync, search, compose, reconnect, and offline resume. |
+| **12** | **P1 — EAS surface completeness** | **EAS does not exhaustively implement the protocol surface.** Examples: `ValidateCert` always returns success without validating a certificate; `Find` remains a compatibility implementation; commands outside the dispatcher return unsupported. | Build a command/element/status matrix against the EAS 16.1 specifications and actual Android traces. Implement certificate-chain validation using a maintained X.509/CMS stack (**E/N**), and implement or explicitly scope each command without fake success. | Positive/negative certificate-chain tests; every EAS command with WBXML and XML, malformed payloads, namespace errors, required fields, and exact status tables. |
+| **13** | **P1 — EWS fidelity and false success** | **EWS still has lossy or stub behavior.** `IncludeMimeContent` is explicitly ignored (`src/ews.rs:233-249`), streaming `UploadItems`/`ExportItems` is rejected (`src/ews_folder_ops.rs:2419-2437`), and `InstallApp`/`UninstallApp` return success without changing anything (`src/ews.rs:12974-12999`). | Honor MIME shape requests where clients depend on them; implement required streaming/migration operations; return truthful unsupported errors for add-in operations instead of success. | MIME round-trip including attachments and S/MIME; Upload/Export partial failures; schema tests proving no state-free operation reports mutation success. |
+| **14** | **P1 — synchronization scalability** | **Per-user state is not consistently reclaimed.** `ews_delta_locks` entries are intentionally left forever (`src/models.rs:80-87`; insertion at `src/ews.rs:5717-5722`). JMAP `session_cache` and `identity_cache` check TTL but retain stale `DashMap` entries indefinitely (`src/jmap.rs:1649-1689`, `:5706-5744`). | Reuse the same safe lock-guard cleanup pattern as `folder_locks`, or use bounded Moka caches with expiry/capacity (**E**). | High-cardinality user/folder churn tests; inspect entry counts after expiry; concurrent lock-identity and cancellation tests to ensure cleanup never creates a second mutex. |
+| **15** | **P1 — deployment connectivity** | **The Compose binding conflicts with the stated cloudflared targets.** Compose publishes only `127.0.0.1:8134:8134` (`docker-compose.yml:319-324`), while the stated routes target port 8134 on the Ubuntu server's **LAN IP**. The runbook instead assumes `http://localhost:8134` (`DEPLOY_RUNBOOK.md:100-110`). | Preferred: change both existing Cloudflare service URLs to `http://localhost:8134`. Alternative: publish to the **specific host LAN IP**, not `0.0.0.0`, and keep the routes on that address. No new hostname or root-domain route is needed. | Docker-level connectivity test through the exact host address cloudflared uses; external HTTPS test for both hosts; assert no wildcard host exposure. |
+| **16** | **P1 — production backend qualification** | **Stalwart v1.1.0 is not actually exercised by the green suite.** The nine live tests skip without credentials. Calendar/contact/send tests primarily use stubs, so backend acceptance, version drift, permissions, and real MIME/JSCalendar behavior remain unproven. The supplied Stalwart Compose also uses `:latest`. | Pin Stalwart to the **v1.1.0 digest** and add an isolated live-backend test deployment. Test JMAP first; CalDAV/CardDAV only for Tasks/Notes and measured fallback cases. | Live mail/calendar/contact CRUD, recurrence exceptions, attachments, identities, submission, ETag/state changes, >500 objects, permissions, restarts, and fault recovery. |
+| **17** | **P1 — deployment defaults do not meet full behavior** | Compose leaves `GATEWAY_ADMIN_USERNAME/PASSWORD` empty (`docker-compose.yml:301-311`), intentionally degrading GAL/NSPI/OAB. `GATEWAY_CALENDAR_CAPABILITY_CHECK=warn` can skip startup verification without those credentials. | Provision a least-privilege Stalwart admin identity for directory JMAP calls, set both values, and require capability verification in preproduction. Use Docker secrets if Portainer supports them in the deployment; inline Compose remains supported where required. | Readiness must fail or clearly block acceptance when required GAL/calendar capabilities are absent; verify only intended directory permissions are granted. |
+| **18** | **P1 — request/backend resource bounds** | General JMAP and DAV responses are read with `.text()`/`.json()` without an explicit response-size ceiling, unlike the bounded attachment downloader. MAPI/FXICS processing can also materialize large in-memory buffers. | Add bounded response readers with content-length prechecks and mid-stream aborts (**E**), separate limits for JSON, XML, MIME, and blobs, plus backpressure instead of whole-document buffering where practical. | Oversized declared/chunked responses, infinite streams, truncated JSON/XML, memory ceilings under concurrent large mailboxes and attachments. |
+| **19** | **P1 — settings correctness** | Some configuration values are fabricated rather than mailbox-owned. `WorkHours` is hard-coded to Monday–Friday 08:00–17:00 UTC (`src/ews.rs:14085-14107`); the master category list samples at most 200 messages and turns backend failures into an empty list. | Persist settings as user-owned state or report them as unavailable, never as authoritative defaults. Enumerate complete category state using JMAP metadata where supported (**E**). | Non-UTC/DST working hours, cross-client persistence, categories beyond the first 200 messages, and backend-error-versus-empty distinction. |
+| **20** | **P2 — documentation and compatibility claims** | Repository files name outdated client builds, contradict one another about New Outlook, and imply complete compatibility without production evidence. `config.rs:557-559` incorrectly states that Outlook Android connects over MAPI/HTTP; its Exchange account path is EAS. | Align README, runbook, Cloudflare guide, configuration comments, and acceptance evidence with the exact supported clients and feature limitations. Keep placeholders unchanged. | Documentation lint for unsupported client/version claims and Compose/documented-environment parity; operator walkthrough on a clean host. |
+| **21** | **P2 — security/operations surface** | `/metrics` is publicly reachable on the same wildcard routes as Outlook and is unauthenticated and unmetered (`src/main.rs:1312`, `:1748-1768`). This unnecessarily exposes operational metadata. | Bind metrics/health administration separately or restrict it at the origin; do not rely on Cloudflare Access breaking native Basic/MAPI authentication. | Public-route tests asserting metrics are not exposed, while liveness/readiness and protocol authentication still work. |
+| **22** | **P2 — build/performance gate** | `Performance.md` records many delivered optimizations, but there is no current allocation/RSS/load gate. Release output is not warning-free because `headers` is unused. CircleCI runs no Rust or deployment tests. | Remove the unused dependency (**E**); add CI for tests, Clippy, release, Compose validation, benchmarks, RSS, and live-client acceptance. Reuse existing Criterion/proptest/Loom infrastructure before adding custom tooling. | Comparative benchmarks with retained result tables, latency/throughput/RSS budgets, concurrent Ping/Sync/MAPI load, dependency-audit checks, and container smoke tests. |
+
+## 5. Required Cloudflare changes
+
+1. Change the two existing service URLs to:
+   - `calendar.example.com/*` → `http://localhost:8134`
+   - `autodiscover.example.com/*` → `http://localhost:8134`
+
+   This matches the Compose loopback publication. Alternatively, retain the
+   LAN-IP routes but change the Compose publication to that **specific LAN IP**.
+
+2. No additional route is required for EWS, MAPI, OAB, or ECP; all are served
+   on the canonical `calendar` host.
+
+3. Do not create a root-domain tunnel route.
+
+4. Ensure `calendar` and `autodiscover` resolve through the tunnel and are
+   proxied. Do not place browser-oriented Cloudflare Access authentication in
+   front of native Exchange clients.
+
+5. Keep HTTP on the gateway and TLS termination at Cloudflare, as requested.
+
+Every hostname above follows the repository placeholder convention and must be
+replaced only in the operator's own deployment copy.
+
+## 6. Required Stalwart and host changes
+
+1. Replace `stalwartlabs/stalwart:latest` with the **v1.1.0 image pinned by
+   digest**; `latest` can silently move to another release.
+2. Ensure the HTTP listener provides `/jmap`, `/dav/cal`, and `/dav/card` on
+   the shared bridge network.
+3. Configure a least-privilege admin identity with the required
+   account/mailing-list directory JMAP permissions and populate the gateway
+   admin variables.
+4. Verify JMAP upload/request/message limits against the gateway's 25 MiB
+   attachment policy and SMTP submission TLS certificate for the real MX
+   hostname.
+5. If Stalwart was upgraded to v1.1.0, follow its release-note requirement to
+   add the new passkey permissions to existing default roles—manually or with
+   the documented one-time `STALWART_UPDATE_ROLE_PERMISSIONS=true` restart.
+   Remove that variable afterward.
+6. Prepare the host directory with:
+   ```bash
+   mkdir -p /armblock/exchange-gateway-data
+   chown 10001:10001 /armblock/exchange-gateway-data
+   ```
+7. In the **operator copy only**, replace the registry image reference, HMAC
+   placeholder, domain placeholders, and required credentials. Do not alter the
+   repository placeholders or redacted content. No `.env` file exists in the
+   audited tree, and none is needed.
+
+## 7. Minimum acceptance gate
+
+Do not treat the gateway as production-ready until:
+
+- the Windows client architecture is corrected;
+- gaps **1–10** are closed and covered by regression tests;
+- classic Outlook 2408 completes account setup, initial sync, recurring delta
+  sync, mail/calendar CRUD, attachments, send/retry, and reconnect without data
+  loss;
+- Outlook Android 5.2645.1 and the native Android “Exchange” account flow are
+  tested separately;
+- the exact Stalwart v1.1.0 container and Cloudflare route shape pass live
+  tests;
+- repeated restarts, abandoned sessions, backend outages, and large-mailbox
+  tests show no lost changes or unbounded resource growth.
+
+## 8. External compatibility references
+
+- [Microsoft: Feature comparison between New Outlook and classic Outlook](https://support.microsoft.com/en-us/outlook/getstarted/feature-comparison-between-new-outlook-and-classic-outlook)
+- [Microsoft: Supported accounts in New Outlook for Windows](https://learn.microsoft.com/en-us/microsoft-365-apps/outlook/get-started/supported-account-types)
+- [Microsoft: Sync your account in Outlook to the Microsoft Cloud](https://support.microsoft.com/en-us/outlook/getstarted/sync-your-account-in-outlook-to-the-microsoft-cloud)
+- [Microsoft: Set up email in Outlook for Android](https://support.microsoft.com/en-us/outlook/install-mobile/set-up-email-in-the-outlook-for-android-app)
+- [Stalwart: JMAP capabilities](https://stalw.art/docs/http/jmap/capabilities)
+- [Stalwart: JMAP message and mailbox limits](https://stalw.art/docs/email/settings/jmap)
+- [Stalwart: Upgrade guidance](https://stalw.art/docs/install/upgrade)
+
+**Bottom line:** the code has a substantial protocol and test base, but the
+current green suite masks several explicit best-effort and placeholder paths.
+The named New Outlook requirement needs a product-level correction, while
+classic Outlook and Android still require the implementation and validation
+work above.
