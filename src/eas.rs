@@ -9638,10 +9638,8 @@ fn route_email_sync(incoming_sync_key: &str, cursor_present: bool) -> EmailSyncR
 /// connector, and Android's own Exchange account wizard talks EAS directly;
 /// both request large window sizes during the first sync of a big mailbox,
 /// so without this windowing the first page would be the *only* page ever
-/// delivered. (New Outlook for Windows, by contrast, is not an EAS client
-/// at all for third-party accounts — Microsoft documents no EAS account
-/// type and no on-premises Exchange support for it — so it never reaches
-/// this path.)
+/// delivered. Classic Outlook for Windows uses MAPI/HTTP, EWS, NSPI, and
+/// OAB rather than EAS, so it never reaches this path.
 /// Apply the Email-class client mutations carried by one `<Collection>`
 /// ([MS-ASEMAIL] 3.2.5.4.2 flag/read changes, [MS-ASCMD] 2.2.3.42.2
 /// Delete) and render their `<Responses>` block.
@@ -18666,8 +18664,9 @@ mod tests {
 
     /// [MS-ASPROV] §2.2.2.1.1 / [MS-ASCMD] §2.2.3.46: the advertised policy
     /// must impose NO device-password / encryption friction. Both target
-    /// clients (New Outlook for Windows and Outlook Android) consume this same
-    /// EASProvisionDoc, so decode the real WBXML Provision response and pin the
+    /// clients (the Android Exchange wizard and Outlook Android) consume
+    /// this same EASProvisionDoc, so decode the real WBXML Provision response
+    /// and pin the
     /// all-off matrix — a future edit that flips a bit would make Android or
     /// Outlook enforce (or refuse over) a local PIN.
     #[test]

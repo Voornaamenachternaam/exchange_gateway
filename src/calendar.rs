@@ -4545,7 +4545,7 @@ END:VTIMEZONE";
     /// `render_ews_recurrence_xml` (ews.rs) and `parse_ews_recurrence` (here)
     /// are the two halves of the Outlook-for-Windows recurrence path. A series
     /// whose `FREQ`/`INTERVAL`/`BYDAY`/`COUNT` survive this hop unchanged is the
-    /// fidelity contract New Outlook relies on when it re-reads a series it just
+    /// fidelity contract Classic Outlook relies on when it re-reads a series it just
     /// created. UNTIL is excluded from the strict set because the two renderers
     /// normalise the UTC instant to a date differently (byte drift only); the
     /// recurrence *pattern* is what must not drift.

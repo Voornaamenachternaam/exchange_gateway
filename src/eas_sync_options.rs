@@ -897,7 +897,7 @@ mod tests {
 
     #[test]
     fn parse_outlook_android_option_matrix() {
-        // The exact Options matrix Outlook for Android (5.2634.2) sends for
+        // The exact Options matrix recorded from Outlook for Android 5.2634.2 for
         // the Inbox on a 16.1 prime: date filter, HTML body preference with a
         // 20 KiB truncation, plain-text fallback, and a 255-char preview.
         let xml = r#"<Collection><Class>Email</Class><SyncKey>0</SyncKey><CollectionId>2</CollectionId>
@@ -948,15 +948,16 @@ mod tests {
         );
         // ConversationMode in this sample sits inside Options (some client
         // builds nest it there); the collection-level position is exercised
-        // in parse_new_outlook_windows_option_matrix.
+        // in parse_collection_level_conversation_and_body_part_options.
     }
 
     #[test]
-    fn parse_new_outlook_windows_option_matrix() {
-        // New Outlook for Windows (20251205004.10) Sync prime: 16.1
-        // conversation mode with Partial, collection-level ConversationMode
-        // (its spec position, [MS-ASCMD] §2.2.3.36.2) and BodyPartPreference
-        // for message parts.
+    fn parse_collection_level_conversation_and_body_part_options() {
+        // [MS-ASCMD] §2.2.3.36.2 ConversationMode is collection-scoped,
+        // outside Options. Exercise that placement together with Partial,
+        // BodyPartPreference, and RightsManagementSupport. Classic Outlook
+        // uses MAPI/HTTP, so this is protocol coverage, not a Windows EAS
+        // client trace.
         let xml = r#"<Collection><Class>Email</Class><SyncKey>0</SyncKey><CollectionId>2</CollectionId>
             <ConversationMode>1</ConversationMode>
             <WindowSize>100</WindowSize>

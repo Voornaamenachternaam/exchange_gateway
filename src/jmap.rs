@@ -2745,7 +2745,7 @@ impl JmapClient {
                     // returns body values for text/plain parts. Requesting both
                     // text and HTML values lets the gateway serve Type 2 (HTML)
                     // bodies natively for clients whose BodyPreference chain
-                    // starts with HTML — Outlook for Android and New Outlook
+                    // starts with HTML — Outlook for Android and Classic Outlook
                     // both request HTML first.
                     "fetchTextBodyValues": true,
                     "fetchHTMLBodyValues": true,
@@ -4382,7 +4382,7 @@ impl JmapClient {
     /// the server-assigned email id. `email_obj` is the full Email object;
     /// the caller supplies the draft `mailboxIds`, `keywords`, headers and
     /// bodyValues. This is the backend op `RopCreateMessage`/
-    /// `RopSaveChangesMessage` use to persist a New Outlook compose.
+    /// `RopSaveChangesMessage` use to persist a Classic Outlook compose.
     pub async fn create_email(
         &self,
         account_id: &str,

@@ -192,7 +192,7 @@ pub const PR_HAS_NAMED_PROPERTIES: u16 = 0x664A;
 // ---------------------------------------------------------------------------
 // IPM.Appointment properties (MS-OXPROPS). Two id spaces appear here:
 //   * PidTag* — fixed tags a client asks for directly (e.g. PidTagLocation
-//     0x3A0D). These are what New Outlook's calendar item reads.
+//     0x3A0D). These are what Classic Outlook's calendar item reads.
 //   * PidLid* — named properties in PSETID_Appointment / PSETID_Meeting /
 //     PSETID_Common. The gateway's named-property table returns the LID itself
 //     as the property id (src/mapi/namedprops.rs), so these are the on-wire ids
@@ -622,7 +622,7 @@ pub fn email_body_stream_bytes(
             // PTYP_BINARY; use compressed-rtf crate to compress/decompress RTF per MS-OXRTFCP.
             // The compressed-rtf crate implements the RTF compression algorithm as described
             // in MS-OXRTFCP to compress and decompress RTF data. This provides proper RTF
-            // handling for clients like New Outlook and Outlook Android while maintaining
+            // handling for clients like Classic Outlook and Outlook Android while maintaining
             // backward compatibility with the best-value fallback rule.
             if !ttype_matches(property_tag.property_type, T::PTYP_BINARY) {
                 return None;
@@ -1864,7 +1864,7 @@ pub fn all_message_tags() -> Vec<PropertyTag> {
 ///
 /// The message tag list answers every attachment column with a typed NULL, so
 /// the client never learns the attachment number, the attach method, or (for a
-/// contact photo) `PR_ATTACHMENT_CONTACTPHOTO` — the flag classic Outlook uses
+/// contact photo) `PR_ATTACHMENT_CONTACTPHOTO` — the flag Classic Outlook uses
 /// to render a contact picture. `PR_ATTACH_DATA_BIN` is included even though
 /// the payload is streamed: [MS-OXCPRPT] §2.2.3.2 requires a value that
 /// cannot be returned to travel as `PtypErrorCode`/NotEnoughMemory, which is

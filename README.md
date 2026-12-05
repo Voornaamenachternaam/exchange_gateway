@@ -1,15 +1,37 @@
 # exchange_gateway
 
 Microsoft Exchange protocol gateway that fronts a Stalwart Mailserver
-v1.1.0 backend. Outlook clients (New Outlook for Windows 20251205004.10
-and Outlook Android 5.2641.1) connect to the gateway over HTTPS via a
-Cloudflare Tunnel; the gateway speaks EAS (WBXML), EWS, Autodiscover,
-MAPI/HTTP and SMTP to the clients and translates to JMAP / CalDAV /
-CardDAV against Stalwart.
+v1.1.0 backend. **Classic Outlook for Windows Version 2408 Build
+16.0.17932.21056 (64-bit)** and **Outlook Android 5.2645.1** are the target
+clients. Classic Outlook connects through POX Autodiscover, MAPI/HTTP, EWS,
+and NSPI/OAB; Android connects through EAS (WBXML) and mobile Autodiscover.
+The gateway translates those client-facing Exchange protocols to JMAP-first
+Stalwart APIs, with CalDAV/CardDAV only for verified fallback paths.
+
+> **New Outlook for Windows is not a supported account path for this
+> deployment.** Do not substitute it for Classic Outlook: Microsoft limits
+> its on-premises Exchange support to IMAP, which cannot satisfy the native
+> calendar requirement. See the [supported client matrix](#supported-clients).
 
 Building the container image is out of scope for the operator task. The
 published image is pulled from the container registry the operator uses;
 the operator only runs the container.
+
+## Supported clients
+
+| Client and version | Supported connection path | Status |
+|---|---|---|
+| **Classic Outlook for Windows, Version 2408, Build 16.0.17932.21056, 64-bit** | POX Autodiscover → MAPI/HTTP mailbox + NSPI address book + EWS services + OAB | Required Windows target; run the [acceptance matrix](tests/CLASSIC_OUTLOOK_ACCEPTANCE.md) before release |
+| **Outlook Android 5.2645.1** | Mobile Autodiscover → EAS 16.1 | Required app target |
+| Android system Settings → **Exchange** account | Mobile Autodiscover → direct EAS 16.1 | Required native Android path |
+| New Outlook for Windows | Not a supported Stalwart/on-premises Exchange account path | **Unsupported; use Classic Outlook** |
+| Older Outlook, Mac, generic IMAP/POP, EAS older than 16.1 | Outside this deployment contract | Not validated or supported |
+
+The [Classic Outlook acceptance checklist](tests/CLASSIC_OUTLOOK_ACCEPTANCE.md)
+defines the production evidence required for the Windows path. The
+[Cloudflare smoke script](tests/OUTLOOK_CLOUDFLARE_SMOKE.md) verifies protocol
+reachability and representative transactions; it is not a substitute for a
+real Classic Outlook profile and UI test.
 
 ## Deployment
 

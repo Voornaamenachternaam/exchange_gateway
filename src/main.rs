@@ -305,7 +305,7 @@ fn query_map(query: &str) -> HashMap<String, String> {
 /// renders in its EXCH/EXPR `<Protocol>` blocks. When MAPI/HTTP HMA is
 /// configured (`GATEWAY_MAPI_HMA_ENABLED` with a populated
 /// `GATEWAY_MAPI_OIDC_ISSUER`) the gateway advertises Modern Auth
-/// (`OAuth2/CertificateBased` + `<OauthUrl>` + `<CompactDomain>`) so New
+/// (`OAuth2/CertificateBased` + `<OauthUrl>` + `<CompactDomain>`) so Classic
 /// Outlook for Windows provisions the account via Modern Auth; otherwise it
 /// advertises Basic auth (backwards-compatible).
 fn autodiscover_auth_advert(cfg: &Config) -> autodiscover::AuthAdvert {
@@ -454,7 +454,7 @@ async fn autodiscover_xml(
         // enabled. The shipped compose (MAPI on, HMA off) deliberately
         // advertises it: the endpoint accepts Basic credentials without HMA
         // (mapi/logon.rs verifies Basic via the AuthVerifier; the HMA
-        // bearer gate is an additional path, not a requirement), and New
+        // bearer gate is an additional path, not a requirement), and Classic
         // Outlook for Windows uses MAPI/HTTP rather than EWS for the
         // mailbox, so omitting the block would leave Basic-capable clients
         // without the only working transport (there is no Outlook Anywhere
@@ -700,7 +700,7 @@ async fn ecp_root(State(state): State<Arc<AppState>>, headers: axum::http::Heade
     ecp::handle_ecp(State(state), None, headers).await
 }
 
-/// ECP deep-link handler: New Outlook appends path segments + query strings
+/// ECP deep-link handler: Classic Outlook appends path segments + query strings
 /// to the advertised `<EcpUrl>` base, producing requests like `/ecp/Options/`
 /// or `/ecp/?rfr=ool&exsc=1`. The trailing-path capture is opaque to the
 /// gateway; it is recorded as page context so the panel never 404s.
@@ -778,7 +778,7 @@ async fn mapi_http_path(
     // authentication failures (401 + challenge), redirects, or exceptional
     // conditions. A 200 carrying a ROP-level logon error is treated by
     // Outlook as a permanent protocol error and the credential prompt never
-    // appears, so New Outlook for Windows cannot authenticate (AUDIT.md §5).
+    // appears, so Classic Outlook for Windows cannot authenticate (AUDIT.md §5).
     // Probe once here, before any ROP work:
     //   absent/unparseable creds  → 401 + WWW-Authenticate
     //   authoritative rejection   → 401 + WWW-Authenticate

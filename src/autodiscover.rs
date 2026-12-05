@@ -47,7 +47,7 @@ pub fn oab_url(host: &str) -> String {
 ///
 /// `<EcpUrl>` is the **base URL** of the Exchange Control Panel settings
 /// surface — a virtual directory, not a single SOAP endpoint. Outlook and
-/// New Outlook for Windows append suffixes to this base to deep-link into
+/// Classic Outlook for Windows append suffixes to this base to deep-link into
 /// specific settings panels (Out-of-Office / signature, telemetry OptIn,
 /// Regional/timezone and working-hours settings). Advertising the EWS SOAP
 /// endpoint (`/EWS/Exchange.asmx`) here is wrong: those panel links then
@@ -73,9 +73,10 @@ pub fn ecp_url(host: &str) -> String {
 /// For Hybrid Modern Auth (HMA) the well-known advertisement Exchange uses is
 /// `OAuth2/CertificateBased` together with a sibling `<OauthUrl>` (the OAuth2
 /// authorization-server URL) and a `<CompactDomain>` (the issuer/tenant host).
-/// New Outlook for Windows prefers Modern Auth when it is advertised and only
-/// falls back to Basic when it is the sole scheme — advertising `Basic` alone
-/// forces the legacy basic prompt and, in some tenants, refuses provisioning.
+/// Classic Outlook for Windows can use HMA when the deployment explicitly
+/// configures it. The shipped Basic-only posture deliberately advertises
+/// `Basic`; operators must not enable the OAuth advertisement without also
+/// configuring a functioning issuer and token-to-mailbox mapping.
 ///
 /// The gateway remains backwards-compatible: when HMA is not configured we keep
 /// advertising `Basic` exactly as before.
@@ -1166,7 +1167,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         // The mapiHttp Protocol element carries the `Type` and `Version` XML
         // *attributes* (not a `<Type>` child element) per MS-OXDSCLI
-        // §2.2.4.1.1.2.6 — New Outlook for Windows matches on this exact form
+        // §2.2.4.1.1.2.6 — Classic Outlook for Windows matches on this exact form
         // and treats a `<Type>mapiHttp</Type>` child element as an unavailable
         // MAPI/HTTP endpoint. The canonical MS-OXDSCLI §4.4 example is
         // `<Protocol Type="mapiHttp" Version="1">`.
@@ -1218,7 +1219,7 @@ mod tests {
     fn test_outlook_response_includes_oab_url() {
         // Both EXCH and EXPR Protocol blocks MUST advertise `<OABUrl>` per
         // MS-OXDSCLI §2.2.4.1.1.2.4 so Outlook can download the offline address
-        // book; without it New Outlook shows an empty GAL and broken recipient
+        // book; without it Classic Outlook shows an empty GAL and broken recipient
         // resolution.
         let (status, _hdrs, body) = handle_outlook_xml(
             "mail.example.com",
@@ -1241,7 +1242,7 @@ mod tests {
     #[test]
     fn test_ecp_url_helper_format() {
         // The EcpUrl is a virtual-directory base URL: it MUST end with a
-        // trailing slash because Outlook / New Outlook append relative path
+        // trailing slash because Outlook / Classic Outlook append relative path
         // segments and query strings (e.g. `?rfr=ool&exsc=1`, `Options/`) to
         // it directly. It MUST NOT point at the EWS SOAP endpoint.
         let url = ecp_url("mail.example.com");
@@ -1290,9 +1291,9 @@ mod tests {
     fn test_outlook_response_advertises_modern_auth_when_configured() {
         // When HMA is configured the EXCH/EXPR blocks MUST advertise
         // `<AuthPackage>OAuth2/CertificateBased</AuthPackage>` together with
-        // `<OauthUrl>` and `<CompactDomain>` so New Outlook for Windows
+        // `<OauthUrl>` and `<CompactDomain>` so Classic Outlook for Windows
         // provisions the account via Modern Auth instead of forcing the
-        // legacy Basic prompt (audit §1.2). Without this advertisement New
+        // legacy Basic prompt (audit §1.2). Without this advertisement Classic
         // Outlook refuses native account provisioning in HMA-only tenants.
         let advert = AuthAdvert::Modern {
             oauth_url: "https://login.example.com/".to_string(),

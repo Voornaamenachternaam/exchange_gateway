@@ -1,18 +1,23 @@
 # exchange_gateway — agent memory
 
 ## Project
-Rust gateway (~96k LOC) translating Microsoft Exchange/Outlook protocols (EAS via
+Rust gateway translating Microsoft Exchange/Outlook protocols (EAS via
 WBXML, EWS, MAPI/HTTP, Autodiscover, SMTP) to a Stalwart Mailserver v1.1.0
-backend (JMAP-first, CalDAV fallback for calendar). Target clients ONLY:
-New Outlook for Windows (20251205004.10), Outlook Android (5.2641.1).
-Specs: `exchange_protocols/` (v20250520 .txt docs). Toolchain: Rust 1.99.1.
+backend (JMAP-first, CalDAV fallback for Tasks/Notes and measured calendar
+fallbacks). Target clients ONLY:
+Classic Outlook for Windows Version 2408 Build 16.0.17932.21056 (64-bit) and
+Outlook Android 5.2645.1. Classic Outlook uses POX Autodiscover, MAPI/HTTP,
+EWS, NSPI/OAB; it is NOT an EAS Windows client. New Outlook for Windows is NOT
+a supported account path for this Stalwart/on-premises use-case. Keep its name
+only in explicit unsupported-client guidance and historical audit records.
+Specs: `exchange_protocols/` (v20250520 .txt docs). Toolchain: Rust 1.100.1.
 EAS specs v20250520 (16.1); older EAS compat NOT needed.
 
 ## Build / test
 - `cargo test` — lib + integration suites (`main.rs` bin tests, `protocol_fixtures`, `snapshots`, `jmap_calendar_deploy`, doc). All must pass. (Run it for the current count; exact numbers are not pinned here.)
 - `cargo clippy --all-targets` — must be 0 warnings. `#[allow(clippy::too_many_arguments)]` is the accepted escape for irreducible request params (email.rs, jmap.rs, eas.rs handle_email_sync).
 - `cargo build --release` — ~5min, must be warning-free.
-- Precedence for gaps: existing deps → new quality deps → Rust 1.99.1 std → custom code.
+- Precedence for gaps: existing deps → new quality deps → Rust 1.100.1 std → custom code.
 
 ## Hard-won conventions
 - **WBXML decode namespace rule (src/wbxml.rs)**: a document's ROOT code page
@@ -90,8 +95,9 @@ EAS specs v20250520 (16.1); older EAS compat NOT needed.
   (scoped key `{collection_id}::{device_id}`), surviving gateway restarts.
 - src/eas_sync_options.rs: `EasSyncCollectionOptions`, negotiate_body
   (AllOrNone fall-through, Type chain 2→1), UTF-8-safe truncation, preview;
-  tests `parse_outlook_android_option_matrix` / `parse_new_outlook_windows_option_matrix`
-  pin both clients' exact option matrices.
+  tests `parse_outlook_android_option_matrix` pin Outlook Android's recorded
+  option matrix; `parse_collection_level_conversation_and_body_part_options`
+  covers the spec's collection-level ConversationMode placement.
 - Renderers: email `render_jmap_email_as_eas_application_data_with_options`
   (Body + BodyPart per [MS-ASCON]); calendar
   `render_calendar_app_data_with_options` (sync.rs, Body prefix per [MS-ASAIRS]).
@@ -126,9 +132,9 @@ EAS specs v20250520 (16.1); older EAS compat NOT needed.
   for gateway-managed calendar attachments. Budget = `max_attachment_bytes`
   (default 5 MiB, floor 1024).
 
-## AUDIT.MD §1–§11 (delivered)
-- Every section carries a `**Status (delivered).**` paragraph; keep those
-  accurate when touching the relevant code.
+## Current audit
+- Root `AUDIT.md` (2026-12-05) is the current prioritized gap register. Keep its
+  findings and evidence accurate when touching the relevant code.
 - Backend contract suites: `tests/stalwart_v1_1_contract.rs` (stub, asserts the
   REQUEST wire shape) and `tests/stalwart_live_contract.rs` (live, gated on
   `STALWART_JMAP_URL`/`_USER`/`_PASS`). `JmapClient::api_call_impl` now fetches
@@ -142,8 +148,8 @@ EAS specs v20250520 (16.1); older EAS compat NOT needed.
   `Blob`), always with the USER's credentials; `GATEWAY_ADMIN_*` is needed only
   for GAL (NSPI/OAB), where startup WARNs and `/health/ready` sends
   `X-Degraded-Surfaces` when it is empty.
-- `calcard 1.1.x` is not published on crates.io (latest 0.3.14; `calcard-next`
-  3.0.1 is a fork), so the hand-rolled `src/jscalendar.rs` bridge stays.
+- The `src/jscalendar.rs` bridge uses `calcard` for iCalendar⇄JSCalendar
+  conversion and retains custom preservation logic for backend-specific data.
 
 ## Session notes
 - AUDIT5.MD §2 (EAS folder-management commands) is COMPLETE and its section
@@ -623,7 +629,7 @@ EAS specs v20250520 (16.1); older EAS compat NOT needed.
   `serde_json::from_value::<Vec<_>>` fail for the WHOLE list → `.ok()
   .unwrap_or_default()` yields ZERO events. Kills every JMAP calendar read
   (EAS Sync, EWS Find/Get, free/busy, MAPI). Confirmed by live probe (8/17
-  events return a dict) and a Rust 1.99.1 repro ("invalid type: map, expected
+  events return a dict) and a Rust 1.100.1 repro ("invalid type: map, expected
   a string"). (2) JMAP `CalendarEvent/set` with an ICS `iCalendar` string is
   ACCEPTED but the payload is DISCARDED (empty event stored) — the code's own
   WARNING documents this; the guard (`probe_write_paths`→`ics_round_trip_ok`)

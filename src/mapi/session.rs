@@ -676,7 +676,7 @@ pub struct SessionSnapshot {
 // and the requested folder scope (`WantWholeStore` or a single folder id). This
 // closes the EWS-only notification gap (audit Â§2e): events raised by EWS handlers
 // â€” and by the MAPI property-write arms that publish into the broadcast â€” reach
-// New Outlook's MAPI `NotificationWait` long-poll, so the client no longer
+// Classic Outlook's MAPI `NotificationWait` long-poll, so the client no longer
 // aggressively re-polls and new-mail / change toasts fire in real time.
 // ---------------------------------------------------------------------------
 

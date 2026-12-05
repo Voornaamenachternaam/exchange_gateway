@@ -3,7 +3,7 @@
 // MAPI over HTTP (MS-OXCMAPIHTTP) server-side implementation.
 //
 // This module implements the MS-OXCMAPIHTTP transport: the RPC channel that
-// New Outlook for Windows (and classic Outlook for Windows) uses to read and
+// Classic Outlook for Windows uses to read and
 // synchronise mailbox data. The MAPI/HTTP surface is layered on top of:
 //   * MS-OXCMAPIHTTP — the HTTP transport (Connect, Disconnect, Execute RPCs,
 //     X-RequestType / X-ClientInfo headers, application/mapi-http framing).
@@ -24,7 +24,7 @@
 //   * `RopLogon`, `RopGetContentsTable`, `RopGetHierarchyTable`, `RopQueryRows`,
 //     `RopOpenMessage`, `RopGetProps`, and `RopSetReadFlags` backed by the
 //     existing JMAP/CalDAV/CardDAV backends — the mail read + calendar/
-//     contacts enumeration surface classic Outlook uses over MAPI/HTTP.
+//     contacts enumeration surface Classic Outlook uses over MAPI/HTTP.
 //
 // All untrusted input is length-checked and parsed with fail-closed bounds;
 // integer conversions on attacker-controlled lengths use `u32::try_from` and

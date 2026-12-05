@@ -9,15 +9,21 @@
 
 **The requested use-case is not ready for deployment.**
 
-The primary blocker is architectural: Microsoft does not support the required
-direct, native Stalwart/on-premises Exchange workflow in **New Outlook for
-Windows**. Independently, the gateway contains confirmed data-loss,
-incomplete-write, synchronization, resource-lifecycle, and deployment defects.
+The original client-architecture blocker has been removed by selecting
+**Classic Outlook for Windows Version 2408 Build 16.0.17932.21056 (64-bit)** as
+the only supported Windows client and explicitly rejecting New Outlook for this
+account. The repository now documents the actual POX Autodiscover →
+MAPI/HTTP/EWS/NSPI/OAB path and provides a production acceptance matrix.
+Independently, the gateway still contains confirmed data-loss, incomplete-write,
+synchronization, resource-lifecycle, and deployment defects. A client switch
+does not resolve those defects or constitute a real-client acceptance pass.
 
-This document records outstanding work only; it does not change production
-source, deployment placeholders, redacted values, or the read-only
-`Performance.md` file. Findings are ordered by priority and grouped by root
-cause where several symptoms share one repair. Optional Exchange features that
+The initial read-only audit did not change production source, deployment
+placeholders, redacted values, or the read-only `Performance.md` file. The
+subsequent Classic Outlook migration changed only client guidance, comments,
+acceptance procedures, and CI policy checks; it did not alter protocol
+behavior or deployment placeholders. Findings are ordered by priority and
+grouped by root cause where several symptoms share one repair. Optional Exchange features that
 are not required by the target clients are not listed merely for completeness.
 
 ## 2. Verification evidence
@@ -30,8 +36,8 @@ are not required by the target clients are not listed merely for completeness.
 | `cargo build --release --locked` | Successful, with the same Cargo manifest warning |
 | `docker compose -f docker-compose.yml config --no-interpolate` | Valid Compose model |
 | Live Stalwart tests | Nine tests returned early because no `STALWART_*` credentials were supplied |
-| Real-client acceptance tests | None for the requested New Outlook or Android versions |
-| Repository CI | CircleCI currently runs only `echo Hello, World!` |
+| Real-client acceptance tests | None executed for Classic Outlook 2408 or Android 5.2645.1; `tests/CLASSIC_OUTLOOK_ACCEPTANCE.md` is the mandatory Windows matrix and starts NOT RUN |
+| Repository CI | GitHub Actions runs the Rust/test/benchmark jobs plus the Classic client-support policy; the separate legacy CircleCI config remains a placeholder |
 
 The passing suite establishes substantial internal consistency, not production
 compatibility. The nine live-backend tests must not be counted as live
@@ -54,11 +60,41 @@ for Tasks/Notes and for explicitly verified fallback cases; CardDAV is a
 contacts fallback. A fallback must not silently change object identity or
 acknowledge a different outcome from the primary path.
 
-## 4. Prioritized outstanding gaps
+## 4. Delivered client-architecture resolution
+
+**Status (implemented; real-client acceptance evidence remains required).**
+
+The P0 use-case blocker is resolved as follows:
+
+- Classic Outlook for Windows Version 2408 Build 16.0.17932.21056 (64-bit)
+  is the only supported Windows client. New Outlook is explicitly unsupported
+  for this Stalwart/on-premises Exchange account.
+- `DEPLOY_RUNBOOK.md` now describes the correct Classic Outlook POX
+  Autodiscover/MAPI/HTTP/EWS/NSPI/OAB onboarding path instead of the invalid
+  New Outlook mobile-EAS instructions.
+- `README.md`, `CLOUDFLARED_SETUP.md`, `docker-compose.yml`, `AGENTS.md`, and
+  production comments use the same client/protocol matrix.
+- `tests/CLASSIC_OUTLOOK_ACCEPTANCE.md` defines mandatory cached/online,
+  MAPI/NSPI/OAB, mail/calendar, offline/reconnect, and resource-lifecycle
+  acceptance evidence. It deliberately starts **NOT RUN** and **NOT
+  PRODUCTION-APPROVED** because this environment has no Windows/Outlook UI.
+- `tests/client_support_policy.sh` runs in GitHub Actions and fails if the
+  supported-client contract is removed or New Outlook is presented as a
+  supported deployment path.
+
+Verification after the migration: 1,810 tests passed, `cargo fmt --check`,
+strict Clippy, client policy, shell syntax, local documentation links, Compose
+rendering, and the release build passed. The pre-existing unused `headers`
+manifest warning remains unchanged. No real Windows client was available.
+
+The table below retains gap 1 as the historical finding and its resolution.
+All other gaps remain independent release blockers until separately fixed.
+
+## 5. Prioritized outstanding gaps
 
 | # | Priority | Outstanding gap and evidence | Required resolution | Tests to add |
 | ---: | --- | --- | --- | --- |
-| **1** | **P0 — use-case blocker** | **New Outlook for Windows cannot provide the stated native Exchange account workflow.** Microsoft's current feature matrix supports on-premises Exchange through **IMAP with limited functionality**, and lists MAPI integration as unsupported in New Outlook. It is not a generic EAS/MAPI/HTTP client for arbitrary third-party Exchange gateways. The repository nevertheless instructs users to add the account through New Outlook EAS Autodiscover (`DEPLOY_RUNBOOK.md:209-221`; `README.md:3-8`). | Establish a supported product/client architecture before more protocol work. For full native Exchange behavior, use **classic Outlook** as the Windows acceptance client. New Outlook/IMAP cannot meet the full calendar requirement. Do not imply that implementing more Exchange ROPs changes Microsoft's account support. | Mandatory Windows account-provisioning acceptance test proving the exact client/account path; publish a supported-client matrix and explicitly reject unsupported New Outlook flows. |
+| **1** | **RESOLVED — use-case blocker** | **Original finding:** New Outlook could not provide the required native Stalwart/on-premises Exchange account workflow. **Resolution delivered:** Classic Outlook Version 2408 Build 16.0.17932.21056 (64-bit) is now the sole Windows target; New Outlook is explicitly rejected and the previous mobile-EAS Windows instructions are removed. | Delivered through the supported-client matrix, Classic POX/MAPI/HTTP/EWS/NSPI/OAB runbook, production comments, CI client-support policy, and `tests/CLASSIC_OUTLOOK_ACCEPTANCE.md`. No protocol behavior was changed because the blocker was client architecture. | Mandatory matrix exists and is CI-linked. **Real Classic Outlook acceptance is still NOT RUN and must be supplied by the operator before production approval.** |
 | **2** | **P0 — send correctness** | **MAPI submission can acknowledge an unconfirmed send and retry an ambiguous one.** `submit_existing_email` accepts any response without `notCreated`, without requiring `created.s0`, and uses ordinary `api_call` rather than unconfirmed-transport classification (`src/jmap.rs:6068-6147`). `outcome_to_code` also treats empty `updated` plus empty `notUpdated` as success (`src/mapi/handler.rs:7884-7906`). | Reuse the existing `submit_email` acknowledgment and `SubmissionUnconfirmed` machinery (**E**). Require positive submission acknowledgment; distinguish definite rejection from unknown commit outcome; make retries idempotent before allowing MAPI send success. | Wire tests for `created.s0`, `notCreated`, method-level `error`, missing response, empty `created`, malformed 2xx, 5xx, timeout, and disconnect-after-write; assert no false success and no duplicate submission. |
 | **3** | **P0 — incomplete mail composition** | **MAPI attachment write-back is unfinished.** `RopCreateAttachment` and `RopDeleteAttachment` return `NoSupport` (`src/mapi/handler.rs:3654-3739`). A dormant `RopSaveChangesAttachment` branch uploads a blob and then attempts an invalid top-level Email `blobId` update, treating a parsed outcome without `notUpdated` as success (`:3775-3876`). | Stage attachments during message composition and create the complete MIME/JMAP message with its attachments. Use existing blob upload/import helpers (**E**); never acknowledge attachment persistence until backend read-back proves it. | Full create/edit/delete/open-attachment ROP-chain tests; multiple attachments, filenames, inline CID, Unicode, binary data, retry-after-lost-response, and live Stalwart MIME read-back. |
 | **4** | **P0 — silent mutation loss** | **FastTransfer upload explicitly skips untranslatable work.** New messages are best-effort, and failures are logged and counted as skipped rather than aborting (`src/mapi/handler.rs:9817-9838`, `:10312-10317`, `:10442-10539`). This can acknowledge a synchronization upload that did not fully reach Stalwart. | Implement complete FXICS create/change/delete/move semantics or fail the operation before acknowledging it. Reuse the existing FXICS parser and JMAP checked writes (**E**); preserve per-item replay state for retries. | Stateful FXICS model tests containing every supported marker/property class; inject per-item backend rejection and verify explicit failure, no skipped changes, and identical replay. |
@@ -77,11 +113,11 @@ acknowledge a different outcome from the primary path.
 | **17** | **P1 — deployment defaults do not meet full behavior** | Compose leaves `GATEWAY_ADMIN_USERNAME/PASSWORD` empty (`docker-compose.yml:301-311`), intentionally degrading GAL/NSPI/OAB. `GATEWAY_CALENDAR_CAPABILITY_CHECK=warn` can skip startup verification without those credentials. | Provision a least-privilege Stalwart admin identity for directory JMAP calls, set both values, and require capability verification in preproduction. Use Docker secrets if Portainer supports them in the deployment; inline Compose remains supported where required. | Readiness must fail or clearly block acceptance when required GAL/calendar capabilities are absent; verify only intended directory permissions are granted. |
 | **18** | **P1 — request/backend resource bounds** | General JMAP and DAV responses are read with `.text()`/`.json()` without an explicit response-size ceiling, unlike the bounded attachment downloader. MAPI/FXICS processing can also materialize large in-memory buffers. | Add bounded response readers with content-length prechecks and mid-stream aborts (**E**), separate limits for JSON, XML, MIME, and blobs, plus backpressure instead of whole-document buffering where practical. | Oversized declared/chunked responses, infinite streams, truncated JSON/XML, memory ceilings under concurrent large mailboxes and attachments. |
 | **19** | **P1 — settings correctness** | Some configuration values are fabricated rather than mailbox-owned. `WorkHours` is hard-coded to Monday–Friday 08:00–17:00 UTC (`src/ews.rs:14085-14107`); the master category list samples at most 200 messages and turns backend failures into an empty list. | Persist settings as user-owned state or report them as unavailable, never as authoritative defaults. Enumerate complete category state using JMAP metadata where supported (**E**). | Non-UTC/DST working hours, cross-client persistence, categories beyond the first 200 messages, and backend-error-versus-empty distinction. |
-| **20** | **P2 — documentation and compatibility claims** | Repository files name outdated client builds, contradict one another about New Outlook, and imply complete compatibility without production evidence. `config.rs:557-559` incorrectly states that Outlook Android connects over MAPI/HTTP; its Exchange account path is EAS. | Align README, runbook, Cloudflare guide, configuration comments, and acceptance evidence with the exact supported clients and feature limitations. Keep placeholders unchanged. | Documentation lint for unsupported client/version claims and Compose/documented-environment parity; operator walkthrough on a clean host. |
+| **20** | **RESOLVED — documentation and compatibility claims** | The outdated Windows client, contradictory New Outlook guidance, and incorrect Android MAPI/HTTP comments have been replaced. New Outlook now appears only as explicit unsupported-client guidance or in this historical audit. `Performance.md` remains unchanged as required. | Delivered across README, runbook, Cloudflare guide, Compose comments, production comments, and the acceptance matrix; placeholders were preserved. | `tests/client_support_policy.sh` enforces the supported-client matrix and rejects New Outlook as a supported path. |
 | **21** | **P2 — security/operations surface** | `/metrics` is publicly reachable on the same wildcard routes as Outlook and is unauthenticated and unmetered (`src/main.rs:1312`, `:1748-1768`). This unnecessarily exposes operational metadata. | Bind metrics/health administration separately or restrict it at the origin; do not rely on Cloudflare Access breaking native Basic/MAPI authentication. | Public-route tests asserting metrics are not exposed, while liveness/readiness and protocol authentication still work. |
 | **22** | **P2 — build/performance gate** | `Performance.md` records many delivered optimizations, but there is no current allocation/RSS/load gate. Release output is not warning-free because `headers` is unused. CircleCI runs no Rust or deployment tests. | Remove the unused dependency (**E**); add CI for tests, Clippy, release, Compose validation, benchmarks, RSS, and live-client acceptance. Reuse existing Criterion/proptest/Loom infrastructure before adding custom tooling. | Comparative benchmarks with retained result tables, latency/throughput/RSS budgets, concurrent Ping/Sync/MAPI load, dependency-audit checks, and container smoke tests. |
 
-## 5. Required Cloudflare changes
+## 6. Required Cloudflare changes
 
 1. Change the two existing service URLs to:
    - `calendar.example.com/*` → `http://localhost:8134`
@@ -104,7 +140,7 @@ acknowledge a different outcome from the primary path.
 Every hostname above follows the repository placeholder convention and must be
 replaced only in the operator's own deployment copy.
 
-## 6. Required Stalwart and host changes
+## 7. Required Stalwart and host changes
 
 1. Replace `stalwartlabs/stalwart:latest` with the **v1.1.0 image pinned by
    digest**; `latest` can silently move to another release.
@@ -130,15 +166,16 @@ replaced only in the operator's own deployment copy.
    repository placeholders or redacted content. No `.env` file exists in the
    audited tree, and none is needed.
 
-## 7. Minimum acceptance gate
+## 8. Minimum acceptance gate
 
 Do not treat the gateway as production-ready until:
 
-- the Windows client architecture is corrected;
-- gaps **1–10** are closed and covered by regression tests;
-- classic Outlook 2408 completes account setup, initial sync, recurring delta
-  sync, mail/calendar CRUD, attachments, send/retry, and reconnect without data
-  loss;
+- the Windows client architecture is now corrected and locked to Classic Outlook;
+- gaps **2–10** are closed and covered by regression tests;
+- Classic Outlook Version 2408 Build 16.0.17932.21056 (64-bit) passes every
+  required row in `tests/CLASSIC_OUTLOOK_ACCEPTANCE.md`, including POX account
+  setup, MAPI/HTTP cached/online sync, NSPI/OAB, mail/calendar CRUD,
+  attachments, send/retry, offline operation, and reconnect without data loss;
 - Outlook Android 5.2645.1 and the native Android “Exchange” account flow are
   tested separately;
 - the exact Stalwart v1.1.0 container and Cloudflare route shape pass live
@@ -146,18 +183,19 @@ Do not treat the gateway as production-ready until:
 - repeated restarts, abandoned sessions, backend outages, and large-mailbox
   tests show no lost changes or unbounded resource growth.
 
-## 8. External compatibility references
+## 9. External compatibility references
 
 - [Microsoft: Feature comparison between New Outlook and classic Outlook](https://support.microsoft.com/en-us/outlook/getstarted/feature-comparison-between-new-outlook-and-classic-outlook)
 - [Microsoft: Supported accounts in New Outlook for Windows](https://learn.microsoft.com/en-us/microsoft-365-apps/outlook/get-started/supported-account-types)
 - [Microsoft: Sync your account in Outlook to the Microsoft Cloud](https://support.microsoft.com/en-us/outlook/getstarted/sync-your-account-in-outlook-to-the-microsoft-cloud)
 - [Microsoft: Set up email in Outlook for Android](https://support.microsoft.com/en-us/outlook/install-mobile/set-up-email-in-the-outlook-for-android-app)
+- [Microsoft: Add an email account to Classic Outlook](https://support.microsoft.com/en-us/office/add-an-email-account-to-outlook-6e27792a-9267-4aa4-8bb6-c84ef146101b)
+- [Microsoft: MAPI over HTTP supportability](https://learn.microsoft.com/en-us/exchange/clients/mapi-over-http/mapi-over-http)
 - [Stalwart: JMAP capabilities](https://stalw.art/docs/http/jmap/capabilities)
 - [Stalwart: JMAP message and mailbox limits](https://stalw.art/docs/email/settings/jmap)
 - [Stalwart: Upgrade guidance](https://stalw.art/docs/install/upgrade)
 
 **Bottom line:** the code has a substantial protocol and test base, but the
 current green suite masks several explicit best-effort and placeholder paths.
-The named New Outlook requirement needs a product-level correction, while
-classic Outlook and Android still require the implementation and validation
-work above.
+The client product has been corrected to Classic Outlook. The remaining
+protocol, robustness, and production-acceptance work above is unchanged.

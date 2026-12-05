@@ -5,7 +5,7 @@
 // The gateway's email-change detection historically relied on *client-driven*
 // polling: a mailbox only learned about new mail when a client issued an
 // `Email/changes`-backed Sync / Ping. That leaves the MAPI `NotificationWait`
-// / `RopNotify` path (New Outlook) and EAS `Ping` dependent on the client's
+// / `RopNotify` path (Classic Outlook) and EAS `Ping` dependent on the client's
 // poll cadence, so "new mail" can lag by the poll interval (audit gap #11).
 //
 // This module replaces that reliance with a live `text/event-stream` (SSE)

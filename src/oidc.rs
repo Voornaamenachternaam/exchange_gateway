@@ -17,7 +17,7 @@
 //
 // The validator never falls back to silent-acceptance: a JWKS fetch error or
 // an unknown `kid` is a 401, not a defer. This is the correct HMA posture —
-// New Outlook for Windows does not fall back to Basic auth when HMA is
+// Classic Outlook for Windows does not fall back to Basic auth when HMA is
 // configured, so a verification failure must surface as a definitive
 // authentication error.
 //

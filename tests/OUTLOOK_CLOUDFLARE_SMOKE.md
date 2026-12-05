@@ -7,11 +7,16 @@ This repository now includes a live-environment smoke script for the specific de
 - **free Cloudflare services** in front,
 - Ubuntu Server 24 LTS host,
 - `cloudflared` already present on the host,
-- native Outlook calendar access through EWS / EAS / Autodiscover.
+- **Classic Outlook for Windows 2408 (16.0.17932.21056, 64-bit)** through
+  POX Autodiscover / MAPI/HTTP / EWS / NSPI / OAB;
+- Android Exchange accounts and Outlook Android 5.2645.1 through EAS 16.1.
 
 ## Purpose
 
-The script is not a substitute for real Outlook desktop/mobile testing, but it gives the repository a repeatable probe that validates the same externally published gateway surface Outlook depends on:
+The script is not a substitute for real Classic Outlook desktop or Android
+testing. Complete [CLASSIC_OUTLOOK_ACCEPTANCE.md](CLASSIC_OUTLOOK_ACCEPTANCE.md)
+before claiming Windows production support. The script provides a repeatable
+probe for the externally published protocol surfaces:
 
 - ActiveSync `OPTIONS`,
 - ActiveSync `FolderSync` bootstrap and invalid `SyncKey` rejection,
@@ -34,9 +39,9 @@ The script is not a substitute for real Outlook desktop/mobile testing, but it g
 ## Usage
 
 ```bash
-export GATEWAY_BASE_URL="https://mail.example.com"
+export GATEWAY_BASE_URL="https://calendar.example.com"
 export GATEWAY_USER="user@example.com"
-export GATEWAY_PASS="password"
+read -rsp 'Gateway password: ' GATEWAY_PASS; echo; export GATEWAY_PASS
 bash tests/outlook_cloudflare_smoke.sh
 ```
 

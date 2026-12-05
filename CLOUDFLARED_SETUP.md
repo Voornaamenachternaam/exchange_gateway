@@ -67,19 +67,23 @@ Cloudflare terminates TLS at the edge. The tunnel provides encrypted transport f
 
 ---
 
-## Step 2: Configure Public Hostnames (Android "Exchange" signup requires exactly TWO)
+## Step 2: Configure Public Hostnames (Classic Outlook and Android require exactly TWO)
 
-Android's "Exchange" account wizard and Microsoft AutoDetect (the cloud
-probing service used by Outlook Android and New Outlook for Windows)
-derive discovery addresses from **the domain part of the email address the
-user types** — i.e. your `GATEWAY_MAIL_DOMAIN` — per MS-OXDSCLI §2.2.3:
+Android's "Exchange" account wizard, Outlook Android, and Classic Outlook
+for Windows derive Autodiscover candidates from **the domain part of the
+email address the user types** — i.e. your `GATEWAY_MAIL_DOMAIN` — per
+MS-OXDSCLI §2.2.3. Classic Outlook uses POX Autodiscover and then
+MAPI/HTTP/EWS/NSPI/OAB; Android uses mobile Autodiscover and EAS. Microsoft
+AutoDetect cloud mediation is an Android-client concern, not a reason to use
+New Outlook for Windows:
 
 1. `https://autodiscover.example.com/autodiscover/autodiscover.xml`
    (*placeholder for `autodiscover.` + your real domain*; primary probe -
    **mandatory**).
-2. `https://calendar.example.com/Microsoft-Server-ActiveSync`
-   (*placeholder for `calendar.` + your real domain* = `GATEWAY_HOST`; the
-   URL the gateway's Autodiscover response points at).
+2. `https://calendar.example.com/Microsoft-Server-ActiveSync` for Android
+   (*placeholder for `calendar.` + your real domain* = `GATEWAY_HOST`).
+   Classic Outlook instead consumes `/mapi/emsmdb`, `/mapi/nspi`,
+   `/EWS/Exchange.asmx`, `/OAB/...`, and `/ecp/...` on this same hostname.
 
 Both probes must reach the gateway, and the gateway's Autodiscover response
 (per `src/autodiscover.rs`, `ResponseSchema::MobileSync` detection) answers
@@ -116,7 +120,7 @@ entries, each pointing at the gateway:
 - **Type**: HTTP
 - **Service**: `http://localhost:8134`
 
-#### Hostname B - Autodiscover subdomain (`autodiscover.` + `GATEWAY_MAIL_DOMAIN`) - REQUIRED for Android
+#### Hostname B - Autodiscover subdomain (`autodiscover.` + `GATEWAY_MAIL_DOMAIN`) - REQUIRED for Classic Outlook and Android
 
 - **Subdomain/Domain**: `autodiscover.example.com` *(placeholder for
   `autodiscover.` + your real domain*, i.e. `autodiscover.` + the exact
@@ -133,8 +137,8 @@ the tunnel in this deployment: a root CNAME to the tunnel would conflict
 with those existing records. This is an operator constraint for this
 deployment, not a Cloudflare limitation in general. Android's primary
 Autodiscover probe is Hostname B (`autodiscover.` + the mail domain, per
-MS-OXDSCLI §3.2.5 / §4), and the Android wizard proceeds via Hostname B
-alone when B answers. The root-domain autodiscovery attempt
+MS-OXDSCLI §3.2.5 / §4); Classic Outlook can also fall through to Hostname B
+after its root-domain candidate fails. The root-domain autodiscovery attempt
 (`https://example.com/autodiscover/autodiscover.xml`) will fail because
 no tunnel route serves the root; some Android builds may take longer to
 sign up as a result.
@@ -512,7 +516,7 @@ curl -v https://calendar.example.com/autodiscover/autodiscover.xml
 | `GATEWAY_RATE_LIMIT_MAX_CONCURRENT` | Concurrent requests per client IP | No | `2000` |
 | `GATEWAY_ADMIN_USERNAME` | Stalwart **admin** account; REQUIRED for GAL autocomplete (NSPI) and OAB. OOF and rules use the user's own credentials and do not need it | Yes for GAL/OAB | - |
 | `GATEWAY_ADMIN_PASSWORD` | Password for `GATEWAY_ADMIN_USERNAME` | Yes for GAL/OAB | - |
-| `GATEWAY_MAPI_ENABLED` | Serve the MAPI/HTTP surface (New Outlook for Windows) | No | `true` |
+| `GATEWAY_MAPI_ENABLED` | Serve the MAPI/HTTP surface (Classic Outlook for Windows) | No | `true` |
 | `GATEWAY_MAPI_HMA_ENABLED` | Enable the MAPI HMA bearer path (needs issuer + audience) | No | `false` |
 | `GATEWAY_MAPI_OIDC_ISSUER` | HMA token issuer | No | - |
 | `GATEWAY_MAPI_OIDC_AUDIENCE` | HMA token audience | No | - |
@@ -548,21 +552,20 @@ the device for third-party (non-Microsoft-365) accounts. The account is
 connected through **Microsoft's cloud sync infrastructure**: the app sends
 the credentials you enter to Microsoft, and a Microsoft datacenter service
 is then the EAS client that opens the connection to your gateway. The
-Windows Outlook-class clients that use this gateway's EWS/MAPI/HTTP and
-Autodiscover endpoints connect directly from the machine instead.
+Classic Outlook for Windows uses this gateway's POX Autodiscover,
+MAPI/HTTP, EWS, NSPI, and OAB endpoints directly from the machine instead;
+it does not use the Microsoft EAS cloud-sync connector.
 
-**New Outlook for Windows cannot reach this EAS endpoint at all.** Per
-Microsoft's documentation:
+**Use Classic Outlook for Windows, not New Outlook.** Classic Outlook supports
+on-premises Exchange over MAPI/HTTP and uses EWS and OAB for supporting
+services. New Outlook does not provide the required native on-premises
+Exchange account path; Microsoft limits that path to IMAP, which cannot meet
+this deployment's native calendar requirement.
 
-- new Outlook for Windows supports Microsoft 365, Outlook.com/Hotmail,
-  Gmail, Yahoo, iCloud and other accounts added via **IMAP or POP** — there
-  is no EAS account type, and "On-premises Exchange accounts aren't
-  supported" ([supported account
-  types](https://learn.microsoft.com/en-us/microsoft-365-apps/outlook/get-started/supported-account-types));
-- its "sync your account to the Microsoft Cloud" feature is documented for
-  **Gmail and Yahoo** accounts only, while Outlook for Android (and iOS/Mac)
-  additionally cover iCloud and IMAP ([sync to the Microsoft
-  Cloud](https://support.microsoft.com/en-us/outlook/getstarted/sync-your-account-in-outlook-to-the-microsoft-cloud)).
+The [Classic Outlook runbook section](DEPLOY_RUNBOOK.md#5-add-the-account-in-classic-outlook-for-windows)
+describes the actual POX/MAPI/HTTP onboarding flow. The gateway does not serve
+MAPI/HTTP to New Outlook merely because an Autodiscover response advertises
+it, and no Cloudflare route can change the client's account support.
 
 For the clients that do use the cloud-sync route, that means:
 
@@ -691,14 +694,17 @@ the single source of truth. The template's fields:
 
 ## EAS Ping vs. Cloudflare's Proxy Read Timeout
 
+This section applies to Android EAS clients. Classic Outlook uses MAPI
+`NotificationWait`; it does not issue EAS Ping.
+
 Cloudflare's proxied HTTP (which every cloudflared tunnel request traverses)
 terminates any request that receives no response within the default
 **125-second Proxy Read Timeout** with **HTTP 524** (the default is not
 adjustable on free/pro plans; Enterprise zones can raise it). EAS Ping asks
 the server to hold the connection for `HeartbeatInterval` seconds (legal
-range 60–3540, and both Outlook clients request far more than 125s), so
+range 60–3540, and Android clients request far more than 125s), so
 without mitigation every long Ping is cut at the edge: push appears "synced" but mail arrives late,
-and the clients retry-loop on 524s (battery drain).
+and Android clients retry-loop on 524s (battery drain).
 
 The gateway handles this automatically:
 
@@ -714,8 +720,9 @@ The gateway handles this automatically:
   or without `CF-RAY` detection); it must be `> 0`. Keep it below the
   125-second Proxy Read Timeout on the Cloudflare edge.
 
-No client-side configuration is required; Outlook for Windows and Outlook
-Android simply re-ping slightly more often.
+No client-side configuration is required; Android EAS clients simply re-ping
+slightly more often. Classic Outlook uses MAPI `NotificationWait`, not EAS
+Ping, and is covered by its own streamed keep-alive handling.
 
 ---
 

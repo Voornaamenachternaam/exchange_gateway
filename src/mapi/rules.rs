@@ -682,7 +682,7 @@ fn sieve_for_rule(
     }
     if cmds.is_empty() {
         // A rule reduced to nothing executable (e.g. only client-side DEFER
-        // actions, which New Outlook performs locally) is valid but inert.
+        // actions, which Classic Outlook performs locally) is valid but inert.
         return Err(rule.state & !ST_ERROR);
     }
     if rule.state & ST_EXIT_LEVEL != 0 {
