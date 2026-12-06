@@ -13,7 +13,7 @@ only in explicit unsupported-client guidance and historical audit/roadmap record
 Specs: `exchange_protocols/` (v20250520 .txt docs). Toolchain: Rust 1.100.1.
 EAS specs v20250520 (16.1); older EAS compat NOT needed.
 
-## Current build / test
+## Present build / test
 - `cargo test` — lib + integration suites (`main.rs` bin tests, `protocol_fixtures`, `snapshots`, `jmap_calendar_deploy`, doc). All must pass. (Run it for the current count; exact numbers are not pinned here.)
 - `cargo clippy --all-targets` — must be 0 warnings. `#[allow(clippy::too_many_arguments)]` is the accepted escape for irreducible request params (email.rs, jmap.rs, eas.rs handle_email_sync).
 - `cargo build --release` — ~5min, must be warning-free.
@@ -28,7 +28,7 @@ People trust a mail server with years of correspondence; a crash loses their wor
 - **Tests live in files of their own** (`tests.rs`, `<name>_tests.rs`, `tests/`; `#[cfg(test)] mod <name>_tests;`), never an inline `mod tests {}` in a source file.
 - Every crash fix lands with a regression test. One or more (fuzz) test(s) run(s) every command with junkparams; keep it green.
 
-## Hard-won conventions
+## Present conventions
 - **WBXML decode namespace rule (src/wbxml.rs)**: a document's ROOT code page
   is its default namespace → tags on the root page expand UNQUALIFIED;
   SWITCH_PAGE-reached tags keep the `Prefix:` form (e.g. `<AirSyncBase:Body>`
