@@ -1,7 +1,7 @@
-# Exchange Gateway Full Audit
+# Exchange Gateway Full Roadmap
 
-**Audited revision:** `b06fe688aaa1b4124a6a930e738e174c7e9789b5`<br>
-**Audit date:** 2026-12-05<br>
+**Roadmap revision:** `b06fe688aaa1b4124a6a930e738e174c7e9789b5`<br>
+**Roadmap date:** 2026-12-05<br>
 **Backend target:** Stalwart Mailserver v1.1.0<br>
 **Rust target:** 1.100.1
 
@@ -18,7 +18,7 @@ Independently, the gateway still contains confirmed data-loss, incomplete-write,
 synchronization, resource-lifecycle, and deployment defects. A client switch
 does not resolve those defects or constitute a real-client acceptance pass.
 
-The initial read-only audit did not change production source, deployment
+The initial Roadmap did not change production source, deployment
 placeholders, redacted values, or the read-only `Performance.md` file. The
 subsequent Classic Outlook migration changed only client guidance, comments,
 acceptance procedures, and CI policy checks; it did not alter protocol
@@ -113,9 +113,9 @@ All other gaps remain independent release blockers until separately fixed.
 | **17** | **P1 — deployment defaults do not meet full behavior** | Compose leaves `GATEWAY_ADMIN_USERNAME/PASSWORD` empty (`docker-compose.yml:301-311`), intentionally degrading GAL/NSPI/OAB. `GATEWAY_CALENDAR_CAPABILITY_CHECK=warn` can skip startup verification without those credentials. | Provision a least-privilege Stalwart admin identity for directory JMAP calls, set both values, and require capability verification in preproduction. Use Docker secrets if Portainer supports them in the deployment; inline Compose remains supported where required. | Readiness must fail or clearly block acceptance when required GAL/calendar capabilities are absent; verify only intended directory permissions are granted. |
 | **18** | **P1 — request/backend resource bounds** | General JMAP and DAV responses are read with `.text()`/`.json()` without an explicit response-size ceiling, unlike the bounded attachment downloader. MAPI/FXICS processing can also materialize large in-memory buffers. | Add bounded response readers with content-length prechecks and mid-stream aborts (**E**), separate limits for JSON, XML, MIME, and blobs, plus backpressure instead of whole-document buffering where practical. | Oversized declared/chunked responses, infinite streams, truncated JSON/XML, memory ceilings under concurrent large mailboxes and attachments. |
 | **19** | **P1 — settings correctness** | Some configuration values are fabricated rather than mailbox-owned. `WorkHours` is hard-coded to Monday–Friday 08:00–17:00 UTC (`src/ews.rs:14085-14107`); the master category list samples at most 200 messages and turns backend failures into an empty list. | Persist settings as user-owned state or report them as unavailable, never as authoritative defaults. Enumerate complete category state using JMAP metadata where supported (**E**). | Non-UTC/DST working hours, cross-client persistence, categories beyond the first 200 messages, and backend-error-versus-empty distinction. |
-| **20** | **RESOLVED — documentation and compatibility claims** | The outdated Windows client, contradictory New Outlook guidance, and incorrect Android MAPI/HTTP comments have been replaced. New Outlook now appears only as explicit unsupported-client guidance or in this historical audit. `Performance.md` remains unchanged as required. | Delivered across README, runbook, Cloudflare guide, Compose comments, production comments, and the acceptance matrix; placeholders were preserved. | `tests/client_support_policy.sh` enforces the supported-client matrix and rejects New Outlook as a supported path. |
+| **20** | **RESOLVED — documentation and compatibility claims** | The outdated Windows client, contradictory New Outlook guidance, and incorrect Android MAPI/HTTP comments have been replaced. New Outlook now appears only as explicit unsupported-client guidance or in this Roadmap. `Performance.md` remains unchanged as required. | Delivered across README, runbook, Cloudflare guide, Compose comments, production comments, and the acceptance matrix; placeholders were preserved. | `tests/client_support_policy.sh` enforces the supported-client matrix and rejects New Outlook as a supported path. |
 | **21** | **P2 — security/operations surface** | `/metrics` is publicly reachable on the same wildcard routes as Outlook and is unauthenticated and unmetered (`src/main.rs:1312`, `:1748-1768`). This unnecessarily exposes operational metadata. | Bind metrics/health administration separately or restrict it at the origin; do not rely on Cloudflare Access breaking native Basic/MAPI authentication. | Public-route tests asserting metrics are not exposed, while liveness/readiness and protocol authentication still work. |
-| **22** | **P2 — build/performance gate** | `Performance.md` records many delivered optimizations, but there is no current allocation/RSS/load gate. Release output is not warning-free because `headers` is unused. CircleCI runs no Rust or deployment tests. | Remove the unused dependency (**E**); add CI for tests, Clippy, release, Compose validation, benchmarks, RSS, and live-client acceptance. Reuse existing Criterion/proptest/Loom infrastructure before adding custom tooling. | Comparative benchmarks with retained result tables, latency/throughput/RSS budgets, concurrent Ping/Sync/MAPI load, dependency-audit checks, and container smoke tests. |
+| **22** | **P2 — build/performance gate** | `Performance.md` records many delivered optimizations, but there is no current allocation/RSS/load gate. Release output is not warning-free because `headers` is unused. CircleCI runs no Rust or deployment tests. | Remove the unused dependency (**E**); add CI for tests, Clippy, release, Compose validation, benchmarks, RSS, and live-client acceptance. Reuse existing Criterion/proptest/Loom infrastructure before adding custom tooling. | Comparative benchmarks with retained result tables, latency/throughput/RSS budgets, concurrent Ping/Sync/MAPI load, dependency checks, and container smoke tests. |
 
 ## 6. Required Cloudflare changes
 
@@ -164,7 +164,7 @@ replaced only in the operator's own deployment copy.
 7. In the **operator copy only**, replace the registry image reference, HMAC
    placeholder, domain placeholders, and required credentials. Do not alter the
    repository placeholders or redacted content. No `.env` file exists in the
-   audited tree, and none is needed.
+   Roadmap tree, and none is needed.
 
 ## 8. Minimum acceptance gate
 
