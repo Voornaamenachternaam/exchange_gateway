@@ -9,11 +9,11 @@ Classic Outlook for Windows Version 2408 Build 16.0.17932.21056 (64-bit) and
 Outlook Android 5.2645.1. Classic Outlook uses POX Autodiscover, MAPI/HTTP,
 EWS, NSPI/OAB; it is NOT an EAS Windows client. New Outlook for Windows is NOT
 a supported account path for this Stalwart/on-premises use-case. Keep its name
-only in explicit unsupported-client guidance and historical audit records.
+only in explicit unsupported-client guidance and historical audit/roadmap records.
 Specs: `exchange_protocols/` (v20250520 .txt docs). Toolchain: Rust 1.100.1.
 EAS specs v20250520 (16.1); older EAS compat NOT needed.
 
-## Build / test
+## Current build / test
 - `cargo test` — lib + integration suites (`main.rs` bin tests, `protocol_fixtures`, `snapshots`, `jmap_calendar_deploy`, doc). All must pass. (Run it for the current count; exact numbers are not pinned here.)
 - `cargo clippy --all-targets` — must be 0 warnings. `#[allow(clippy::too_many_arguments)]` is the accepted escape for irreducible request params (email.rs, jmap.rs, eas.rs handle_email_sync).
 - `cargo build --release` — ~5min, must be warning-free.
@@ -141,8 +141,8 @@ People trust a mail server with years of correspondence; a crash loses their wor
   for gateway-managed calendar attachments. Budget = `max_attachment_bytes`
   (default 5 MiB, floor 1024).
 
-## Current audit
-- Root `AUDIT.md` (2026-12-05) is the current prioritized gap register. Keep its
+## Current Roadmap
+- Root `ROADMAP.md` (2026-12-05) is the current prioritized gap register. Keep its
   findings and evidence accurate when touching the relevant code.
 - Backend contract suites: `tests/stalwart_v1_1_contract.rs` (stub, asserts the
   REQUEST wire shape) and `tests/stalwart_live_contract.rs` (live, gated on
