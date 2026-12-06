@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Keep the supported client architecture consistent across executable code and
-# operator guidance. Historical audit records and read-only Performance.md are
+# operator guidance. Historical ROADMAPrecords and read-only Performance.md are
 # deliberately excluded. New Outlook may be named only as an unsupported client.
 set -uo pipefail
 
@@ -33,7 +33,7 @@ require CLOUDFLARED_SETUP.md 'Classic Outlook uses MAPI `NotificationWait`, not 
 require AGENTS.md 'Classic Outlook for Windows Version 2408 Build 16.0.17932.21056 (64-bit)'
 require AGENTS.md 'Outlook Android 5.2645.1'
 require AGENTS.md 'Toolchain: Rust 1.100.1'
-require AUDIT.md '**RESOLVED — use-case blocker**'
+require ROADMAP.md '**RESOLVED — use-case blocker**'
 require tests/CLASSIC_OUTLOOK_ACCEPTANCE.md 'Version 2408, Build'
 require tests/CLASSIC_OUTLOOK_ACCEPTANCE.md '16.0.17932.21056, 64-bit'
 require tests/CLASSIC_OUTLOOK_ACCEPTANCE.md '**NOT PRODUCTION-APPROVED until evidence is supplied**'
