@@ -5,6 +5,18 @@
 **Backend target:** Stalwart Mailserver v1.1.0<br>
 **Rust target:** 1.100.1
 
+## Never crash
+People trust a mail server with their mail; a crash can lose a draft. This outranks feature work.
+- No panics in non-test code: no `unwrap()`, `expect()`, `panic!`, `unreachable!`, `todo!`,
+  `unimplemented!`; no `unsafe` (`unsafe_code = "forbid"`). Lints deny them; tests may unwrap
+  (`clippy.toml`).
+- Errors are `Result` through each crate's error type. Unfinished features return an error or are disabled.
+- Input-derived data is hostile (messages, mailboxes, server responses, command params): `get()` instead of
+  `[i]`, char-boundary slicing, checked/saturating arithmetic, size caps, bounded recursion.
+- `Session::run` turns an escaped panic into an error and restores the mailbox. It is a safety net only.
+- Every crash fix lands with a regression test. One or more (fuzz) test(s) run(s) every command with junk
+  params; keep it green.
+
 ## 1. Verdict
 
 **The requested use-case is not ready for deployment.**
