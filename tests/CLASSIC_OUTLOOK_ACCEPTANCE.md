@@ -12,7 +12,7 @@ architecture; IMAP cannot meet the full calendar requirement. Do not mark this
 matrix complete using New Outlook, an EAS script, or an Android success.
 
 This matrix verifies the **use-case blocker only**. It does not waive the
-independent P0/P1 implementation gaps in the root [`AUDIT.md`](../AUDIT.md).
+independent P0/P1 implementation gaps in the root [`ROADMAP.md`](../ROADMAP.md).
 Every applicable row needs observed evidence. `Not run`, a skipped prerequisite,
 or a wire-only substitute is not a pass.
 
