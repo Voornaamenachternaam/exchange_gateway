@@ -6,16 +6,13 @@
 **Rust target:** 1.100.1
 
 ## Never crash
-People trust a mail server with their mail; a crash can lose a draft. This outranks feature work.
-- No panics in non-test code: no `unwrap()`, `expect()`, `panic!`, `unreachable!`, `todo!`,
-  `unimplemented!`; no `unsafe` (`unsafe_code = "forbid"`). Lints deny them; tests may unwrap
-  (`clippy.toml`).
-- Errors are `Result` through each crate's error type. Unfinished features return an error or are disabled.
-- Input-derived data is hostile (messages, mailboxes, server responses, command params): `get()` instead of
-  `[i]`, char-boundary slicing, checked/saturating arithmetic, size caps, bounded recursion.
-- `Session::run` turns an escaped panic into an error and restores the mailbox. It is a safety net only.
-- Every crash fix lands with a regression test. One or more (fuzz) test(s) run(s) every command with junk
-  params; keep it green.
+People trust a mail server with years of correspondence; a crash loses their work and their trust. **This outranks anything**: never ship a feature through a panic path, and fix a crash before building on top of it.
+- **No panics in non-test code:** no `unwrap()`, `expect()`, `panic!`, `unreachable!`, `todo!`, `unimplemented!`; no `unsafe` (`unsafe_code = "forbid"`).
+- **Errors are `Result<T, E>`** for example, through the crate's error type and `?`. An unfinished feature returns an error or is disabled; it never panics.
+- **Everything from outside is hostile:** for example: message files, server responses, command and MCP/control params, saved mailboxes. `get()` instead of `[i]`, slice strings only at char boundaries, checked/saturating arithmetic, clamp sizes, cap allocations, bound recursion and loops. A mail server or a message can be written by an attacker.
+- **Last-resort guard:** `Session::run` turns an escaped panic into an error and restores the mailbox/previous state/etc.; a command that returns an error leaves the mailbox as it was. It's a safety net, not a licence.
+- **Tests live in files of their own** (`tests.rs`, `<name>_tests.rs`, `tests/`; `#[cfg(test)] mod <name>_tests;`), never an inline `mod tests {}` in a source file.
+- Every crash fix lands with a regression test. One or more (fuzz) test(s) run(s) every command with junkparams; keep it green.
 
 ## 1. Verdict
 
