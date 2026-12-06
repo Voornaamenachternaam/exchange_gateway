@@ -1819,7 +1819,8 @@ impl Expiry<String, SessionAuthEntry> for SessionAuthExpiry {
 /// (qodo #3/#5, cubic #23).
 #[derive(Debug, Clone, Default)]
 pub struct EmailSetOutcome {
-    /// Ids the server accepted in the `updated` array.
+    /// Ids the server listed in the `updated` map (RFC 8621 §5.3). A write is
+    /// acknowledged only when the target id appears here.
     pub updated: Vec<String>,
     /// (`id`, `description`) pairs the server refused to update
     /// (the `notUpdated` map, RFC 8621 §4.5).
@@ -1839,6 +1840,170 @@ pub struct SieveScriptRef {
     id: String,
     blob_id: Option<String>,
     is_active: bool,
+}
+
+/// Interpreted outcome of a batch that carries an `EmailSubmission/set`.
+///
+/// RFC 8621 §7.5: a send is CONFIRMED only by a `created.s0.id` entry.
+/// Everything else is either a definite rejection (the server answered and
+/// did not accept the message — a retry is safe) or an UNKNOWN outcome (the
+/// submission may have been applied, so a retry could deliver it twice).
+#[derive(Debug, Default)]
+struct SubmissionAck {
+    /// `created.e0.id` from a batch `Email/set`, when the batch created one.
+    email_id: String,
+    /// The positive `created.s0.id` submission acknowledgment.
+    submission_id: Option<String>,
+    /// A definite per-id rejection (`notCreated`) from either method.
+    rejected: Option<String>,
+    /// A method-level `error` entry (call id, arguments).
+    method_error: Option<(String, Value)>,
+    /// Whether an `EmailSubmission/set` response entry was present.
+    saw_submission: bool,
+}
+
+impl SubmissionAck {
+    fn from_responses(responses: &[(String, Value, String)]) -> Self {
+        let mut ack = Self::default();
+        for (method, data, call_id) in responses {
+            // RFC 8620 §3.6.2: a failed invocation is a method-level
+            // `error`. Recorded, not decided here — the implicit `Email/set`
+            // that files the message into Sent shares the submission's call
+            // id, so an error can arrive AFTER the submission was accepted.
+            if method == "error" {
+                ack.method_error = Some((call_id.clone(), data.clone()));
+                continue;
+            }
+            if method == "Email/set" {
+                if let Some(not_created) = non_empty_not_created(data) {
+                    ack.rejected = Some(format!("Email/set failed: {not_created}"));
+                }
+                // Only a real create result sets the id. The implicit Sent
+                // filing shares the call id and reports `updated`, not
+                // `created`; a `"created": null` there must not blank the id
+                // the create already captured.
+                if let Some(id) = data
+                    .get("created")
+                    .and_then(|c| c.get("e0"))
+                    .and_then(|e0| e0.get("id"))
+                    .and_then(|v| v.as_str())
+                    .filter(|id| !id.is_empty())
+                {
+                    ack.email_id = id.to_string();
+                }
+            }
+            if method == "EmailSubmission/set" {
+                ack.saw_submission = true;
+                if let Some(not_created) = non_empty_not_created(data) {
+                    ack.rejected = Some(format!("EmailSubmission/set failed: {not_created}"));
+                }
+                ack.submission_id = data
+                    .get("created")
+                    .and_then(|c| c.get("s0"))
+                    .and_then(|c| c.get("id"))
+                    .and_then(|v| v.as_str())
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string);
+            }
+        }
+        ack
+    }
+
+    /// Decide a batched create+submit (`submit_email`). Returns the created
+    /// email id on a confirmed submission.
+    fn confirm(self) -> Result<String> {
+        // A confirmed submission is authoritative: the submission referenced
+        // `#e0`, so the email exists, and any `Email/set` rejection in the same
+        // batch describes the implicit Sent filing, not the send. Failing here
+        // would make `send_email` fall back to SMTP and deliver twice.
+        if self.submission_id.is_some() {
+            // The message WAS accepted. A later invocation failure (the
+            // implicit Sent filing) must not fail the send: the caller would
+            // fall back to SMTP and deliver it twice.
+            if let Some((call_id, data)) = self.method_error {
+                tracing::warn!(
+                    target: "jmap",
+                    call_id = %call_id,
+                    error = %data,
+                    "JMAP submission was accepted but a later invocation failed; the message was sent, its Sent copy may be missing"
+                );
+            }
+            if self.email_id.is_empty() {
+                tracing::warn!(
+                    target: "jmap",
+                    "JMAP submission was accepted but the batch reported no created email id"
+                );
+            }
+            return Ok(self.email_id);
+        }
+        if let Some(rejected) = self.rejected {
+            return Err(anyhow!(rejected));
+        }
+        if self.method_error.is_some() {
+            return Err(
+                self.unconfirmed_error("JMAP EmailSubmission/set did not confirm the submission")
+            );
+        }
+        if self.email_id.is_empty() {
+            // The batch produced no created id and no explicit rejection:
+            // the submission may still have been accepted, so this is an
+            // UNKNOWN outcome, never a success.
+            return Err(anyhow::Error::new(SubmissionUnconfirmed(
+                "JMAP Email/set reported no created email for the submission".to_string(),
+            )));
+        }
+        Err(self.unconfirmed_error("JMAP EmailSubmission/set did not confirm the submission"))
+    }
+
+    /// Decide a submit of an existing draft (`submit_existing_email`).
+    fn confirm_existing(self) -> Result<()> {
+        // See `confirm`: a confirmed submission is authoritative.
+        if self.submission_id.is_some() {
+            if let Some((call_id, data)) = self.method_error {
+                tracing::warn!(
+                    target: "jmap",
+                    call_id = %call_id,
+                    error = %data,
+                    "JMAP submission was accepted but a later invocation failed; the message was sent, its Sent copy may be missing"
+                );
+            }
+            return Ok(());
+        }
+        if let Some(rejected) = self.rejected {
+            return Err(anyhow!(rejected));
+        }
+        Err(self.unconfirmed_error("JMAP EmailSubmission/set did not confirm the submission"))
+    }
+
+    /// Error for an unconfirmed submission. A non-partial method error is a
+    /// definite rejection; `serverPartialFail`, a missing method response or
+    /// a response without confirmation leaves the outcome UNKNOWN.
+    fn unconfirmed_error(self, no_confirmation: &str) -> anyhow::Error {
+        if let Some((call_id, data)) = self.method_error {
+            // RFC 8620 §3.6.6 `serverPartialFail`: the server failed
+            // partway through, so the submission may have been accepted.
+            if data.get("type").and_then(|v| v.as_str()) == Some("serverPartialFail") {
+                return anyhow::Error::new(SubmissionUnconfirmed(format!(
+                    "JMAP invocation {call_id} failed partway through: {data}"
+                )));
+            }
+            return anyhow!("JMAP invocation {call_id} failed: {data}");
+        }
+        if !self.saw_submission {
+            return anyhow::Error::new(SubmissionUnconfirmed(
+                "JMAP EmailSubmission/set returned no method response".to_string(),
+            ));
+        }
+        anyhow::Error::new(SubmissionUnconfirmed(no_confirmation.to_string()))
+    }
+}
+
+/// `notCreated` counts as a rejection only when it is non-empty: RFC 8621
+/// §5.3 allows an empty object on success.
+fn non_empty_not_created(data: &Value) -> Option<&Value> {
+    data.get("notCreated")
+        .filter(|v| !v.is_null())
+        .filter(|v| v.as_object().is_none_or(|o| !o.is_empty()))
 }
 
 impl JmapClient {
@@ -1882,6 +2047,18 @@ impl JmapClient {
             SESSION_AUTH_NEGATIVE_TTL,
             DEFAULT_SESSION_AUTH_MAX_ENTRIES,
         )
+    }
+
+    /// Test-only: a client whose HTTP timeout is short, so a stalled backend
+    /// can be exercised without waiting the production 30 s.
+    #[cfg(test)]
+    pub(crate) fn with_http_timeout(base_url: &str, timeout: std::time::Duration) -> Result<Self> {
+        let mut client = Self::new(base_url)?;
+        client.client = reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .map_err(|e| anyhow!("Failed to create JMAP HTTP client: {}", e))?;
+        Ok(client)
     }
 
     /// Create a JMAP client whose credential-probe cache uses the given
@@ -6005,37 +6182,10 @@ impl JmapClient {
                 true,
             )
             .await?;
-        let mut confirmed = false;
-        let mut method_error: Option<Value> = None;
-        for (method, data, _) in &resp.method_responses {
-            if method == "error" {
-                method_error = Some(data.clone());
-                continue;
-            }
-            if method == "EmailSubmission/set" {
-                if let Some(not_created) = data.get("notCreated")
-                    && !not_created.is_null()
-                    && not_created.as_object().is_none_or(|o| !o.is_empty())
-                {
-                    return Err(anyhow!("EmailSubmission/set failed: {not_created}"));
-                }
-                confirmed = data
-                    .get("created")
-                    .and_then(|c| c.get("s0"))
-                    .and_then(|c| c.get("id"))
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|id| !id.is_empty());
-            }
-        }
-        if !confirmed {
-            return Err(anyhow::Error::new(SubmissionUnconfirmed(
-                method_error
-                    .map(|d| format!("JMAP raw-MIME submission failed partway: {d}"))
-                    .unwrap_or_else(|| {
-                        "JMAP raw-MIME submission returned no confirmation".to_string()
-                    }),
-            )));
-        }
+        // The same acknowledgment rules as every other send path: only
+        // `created.s0` confirms; a definite rejection is a plain error; an
+        // unknown outcome is `SubmissionUnconfirmed`.
+        SubmissionAck::from_responses(&resp.method_responses).confirm_existing()?;
         // The submission patch always leaves the message in a real mailbox
         // (RFC 8621 forbids zero `mailboxIds`), so a send the client did not
         // ask to keep is removed AFTER the server confirmed the submission —
@@ -6065,6 +6215,11 @@ impl JmapClient {
     /// `email_id`. `envelope_to` is the recipient address list for the
     /// envelope (`rcptTo`). This is the `RopSubmitMessage` / `RopTransportSend`
     /// backend op.
+    ///
+    /// The result is fail-closed: only a positive `created.s0.id`
+    /// acknowledgment is `Ok`. A definite rejection is a plain error (a retry
+    /// is safe); an unknown outcome is [`SubmissionUnconfirmed`] so the caller
+    /// never resubmits a message that may already be on its way.
     pub async fn submit_existing_email(
         &self,
         account_id: &str,
@@ -6122,8 +6277,12 @@ impl JmapClient {
             }),
             "ess0",
         )];
+        // A lost response does NOT prove the submission failed: classifying a
+        // mid-flight transport error, a 5xx or an undecodable 2xx as
+        // `SubmissionUnconfirmed` is what keeps the caller from retrying a send
+        // that may already be on its way (RFC 8621 §7.5).
         let resp = self
-            .api_call(
+            .api_call_impl(
                 api_url,
                 &[
                     "urn:ietf:params:jmap:core",
@@ -6133,18 +6292,189 @@ impl JmapClient {
                 calls,
                 username,
                 password,
+                true,
             )
             .await?;
-        for (method, data, _) in resp.method_responses {
-            if method == "EmailSubmission/set"
-                && let Some(not_created) = data.get("notCreated")
-                && !not_created.is_null()
-                && not_created.as_object().is_none_or(|o| !o.is_empty())
-            {
-                return Err(anyhow!("EmailSubmission/set submit failed: {not_created}"));
+        SubmissionAck::from_responses(&resp.method_responses).confirm_existing()
+    }
+
+    /// Was `email_id` already submitted? Used to resolve an UNCONFIRMED send
+    /// retry before resubmitting — a duplicate delivery is worse than a failed
+    /// retry. `Some(true)` means delivered (never resend), `Some(false)` means
+    /// definitely not delivered, and `None` means the backend could not prove
+    /// either way (the caller's cool-down policy decides). An `Err` means the
+    /// backend could not be asked at all and must never be read as "not sent".
+    ///
+    /// The authoritative check is `EmailSubmission/query` filtered by
+    /// `emailIds` (RFC 8621 §7.2). A backend that does not implement it falls
+    /// back to the observable effect of a confirmed submission: the
+    /// `onSuccessUpdateEmail` patch filed the message into Sent.
+    pub async fn email_submission_reconcile(
+        &self,
+        account_id: &str,
+        email_id: &str,
+        username: &str,
+        password: &SecretString,
+    ) -> Result<Option<bool>> {
+        let session = self.get_session(username, password).await?;
+        let api_url = &session.api_url;
+        let resp = self
+            .api_call(
+                api_url,
+                &[
+                    "urn:ietf:params:jmap:core",
+                    "urn:ietf:params:jmap:submission",
+                ],
+                vec![(
+                    "EmailSubmission/query",
+                    json!({
+                        "accountId": account_id,
+                        "filter": { "emailIds": [email_id] },
+                    }),
+                    "esq0",
+                )],
+                username,
+                password,
+            )
+            .await?;
+        for (method, data, _) in &resp.method_responses {
+            if method == "error" {
+                return self
+                    .email_submission_reconcile_by_mailbox(account_id, email_id, username, password)
+                    .await;
+            }
+            if method == "EmailSubmission/query" {
+                let Some(ids) = data.get("ids").and_then(|v| v.as_array()) else {
+                    return Ok(None);
+                };
+                if ids.is_empty() {
+                    return Ok(Some(false));
+                }
+                let submission_ids: Vec<String> = ids
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+                // Verify the submissions actually reference THIS email: a
+                // backend that silently ignores the `emailIds` filter would
+                // otherwise report a false "sent" and the message would never
+                // be delivered.
+                // Only a POSITIVE match proves delivery. A non-matching page
+                // cannot prove the opposite: a backend that ignored the
+                // `emailIds` filter may have returned an unrelated, truncated
+                // list, so fall back to the Sent-membership signal instead of
+                // releasing a resend.
+                if let Some(true) = self
+                    .email_submissions_reference_email(
+                        account_id,
+                        &submission_ids,
+                        email_id,
+                        username,
+                        password,
+                    )
+                    .await?
+                {
+                    return Ok(Some(true));
+                }
+                return self
+                    .email_submission_reconcile_by_mailbox(account_id, email_id, username, password)
+                    .await;
             }
         }
-        Ok(())
+        Ok(None)
+    }
+
+    /// Does any of `submission_ids` reference `email_id`? `Ok(None)` when the
+    /// backend answer cannot prove it either way.
+    async fn email_submissions_reference_email(
+        &self,
+        account_id: &str,
+        submission_ids: &[String],
+        email_id: &str,
+        username: &str,
+        password: &SecretString,
+    ) -> Result<Option<bool>> {
+        if submission_ids.is_empty() {
+            return Ok(None);
+        }
+        let session = self.get_session(username, password).await?;
+        let api_url = &session.api_url;
+        let resp = self
+            .api_call(
+                api_url,
+                &[
+                    "urn:ietf:params:jmap:core",
+                    "urn:ietf:params:jmap:submission",
+                ],
+                vec![(
+                    "EmailSubmission/get",
+                    json!({
+                        "accountId": account_id,
+                        "ids": submission_ids,
+                        "properties": ["emailId"],
+                    }),
+                    "esg0",
+                )],
+                username,
+                password,
+            )
+            .await?;
+        for (method, data, _) in &resp.method_responses {
+            if method == "error" {
+                return Ok(None);
+            }
+            if method == "EmailSubmission/get" {
+                let Some(list) = data.get("list").and_then(|v| v.as_array()) else {
+                    return Ok(None);
+                };
+                // `Some(true)` only on a positive match; no match is
+                // ambiguous (the page may not cover this email) and must fall
+                // back to the Sent-membership signal.
+                return Ok(list
+                    .iter()
+                    .any(|entry| entry.get("emailId").and_then(|v| v.as_str()) == Some(email_id))
+                    .then_some(true));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Fallback for [`Self::email_submission_reconcile`]: a confirmed
+    /// submission moved the draft into Sent, so a message still in Drafts was
+    /// not delivered. Anything else (moved elsewhere, vanished) is ambiguous.
+    async fn email_submission_reconcile_by_mailbox(
+        &self,
+        account_id: &str,
+        email_id: &str,
+        username: &str,
+        password: &SecretString,
+    ) -> Result<Option<bool>> {
+        let sent_ids = self
+            .get_mailbox_ids_for_role(account_id, "sent", username, password)
+            .await?;
+        if sent_ids.is_empty() {
+            return Err(anyhow!(
+                "no Sent mailbox to reconcile an unconfirmed submission"
+            ));
+        }
+        let Some(email) = self
+            .get_email(account_id, email_id, username, password, false)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(mailbox_ids) = email.mailbox_ids else {
+            return Ok(None);
+        };
+        if sent_ids.iter().any(|id| mailbox_ids.contains_key(id)) {
+            return Ok(Some(true));
+        }
+        let drafts_ids = self
+            .get_mailbox_ids_for_role(account_id, "drafts", username, password)
+            .await?;
+        if drafts_ids.iter().any(|id| mailbox_ids.contains_key(id)) {
+            return Ok(Some(false));
+        }
+        Ok(None)
     }
 
     /// Get the current JMAP Email data state token.
@@ -6400,111 +6730,13 @@ impl JmapClient {
             )
             .await?;
 
-        // Check for errors in Email/set and EmailSubmission/set
-        let mut email_id = String::new();
         // A send is confirmed ONLY by a `created.s0` entry in the
         // `EmailSubmission/set` response (RFC 8621 §7.5). A response that
         // reports no `notCreated` but also no `created` — or no
         // `EmailSubmission/set` entry at all — has NOT accepted the message, and
         // reporting success would make SendItem delete the source draft: the
         // message is then lost with no copy anywhere.
-        let mut submission_confirmed = false;
-        let mut saw_submission_response = false;
-        let mut method_error: Option<(String, Value)> = None;
-        for (method, data, call_id) in &response.method_responses {
-            // RFC 8620 §3.6.2: a failed invocation comes back as a method-level
-            // `error` entry. It is recorded, not decided immediately: the
-            // implicit `Email/set` that files the message into Sent shares the
-            // submission's call id (RFC 8621 §7.5's example shows both entries
-            // under one id), so an error here may arrive AFTER the submission
-            // was accepted. Returning an error then makes `send_email` fall back
-            // to SMTP and deliver the message a SECOND time — the confirmation
-            // below decides instead.
-            if method == "error" {
-                method_error = Some((call_id.clone(), data.clone()));
-                continue;
-            }
-            if method == "Email/set" {
-                if let Some(not_created) = data.get("notCreated")
-                    && !not_created.is_null()
-                    && not_created.as_object().is_none_or(|o| !o.is_empty())
-                {
-                    return Err(anyhow!("Email/set failed: {}", not_created));
-                }
-                if let Some(created) = data.get("created")
-                    && let Some(e0) = created.get("e0")
-                {
-                    email_id = e0
-                        .get("id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                }
-            }
-            if method == "EmailSubmission/set" {
-                saw_submission_response = true;
-                if let Some(not_created) = data.get("notCreated")
-                    && !not_created.is_null()
-                    && not_created.as_object().is_none_or(|o| !o.is_empty())
-                {
-                    return Err(anyhow!("EmailSubmission/set failed: {}", not_created));
-                }
-                submission_confirmed = data
-                    .get("created")
-                    .and_then(|c| c.get("s0"))
-                    .and_then(|c| c.get("id"))
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|id| !id.is_empty());
-            }
-        }
-
-        if submission_confirmed {
-            // The message WAS accepted for delivery. A later invocation failure
-            // (typically the implicit Email/set filing it into Sent) must not
-            // turn this into a failure: the caller would retry the send over
-            // SMTP and deliver it twice.
-            if let Some((call_id, data)) = method_error {
-                tracing::warn!(
-                    target: "jmap",
-                    call_id = %call_id,
-                    error = %data,
-                    "JMAP submission was accepted but a later invocation failed; the message was sent, its Sent copy may be missing"
-                );
-            }
-            return Ok(email_id);
-        }
-        if let Some((call_id, data)) = method_error {
-            // RFC 8620 §3.6.6 `serverPartialFail`: the server failed partway
-            // through the call, so the submission may have been accepted even
-            // though no confirmation came back. Reporting a plain error would
-            // make `send_email` fall back to SMTP and deliver the message twice.
-            if data.get("type").and_then(|v| v.as_str()) == Some("serverPartialFail") {
-                return Err(anyhow::Error::new(SubmissionUnconfirmed(format!(
-                    "JMAP invocation {call_id} failed partway through: {data}"
-                ))));
-            }
-            return Err(anyhow!("JMAP invocation {call_id} failed: {data}"));
-        }
-        if email_id.is_empty() {
-            // The batch produced no created id and no explicit rejection: the
-            // submission may still have been accepted. A plain error would make
-            // `send_email` fall back to SMTP and deliver the message twice.
-            return Err(anyhow::Error::new(SubmissionUnconfirmed(
-                "JMAP Email/set reported no created email for the submission".to_string(),
-            )));
-        }
-        // The response arrived but carries no confirmation for this submission:
-        // the message may still have been accepted, so the outcome is UNKNOWN.
-        // A typed error keeps the caller from "recovering" over SMTP and
-        // delivering the message a second time.
-        if !saw_submission_response {
-            return Err(anyhow::Error::new(SubmissionUnconfirmed(
-                "JMAP EmailSubmission/set returned no method response".to_string(),
-            )));
-        }
-        Err(anyhow::Error::new(SubmissionUnconfirmed(
-            "JMAP EmailSubmission/set did not confirm the submission".to_string(),
-        )))
+        SubmissionAck::from_responses(&response.method_responses).confirm()
     }
 
     /// Get all mailbox IDs for a given JMAP role (e.g., "inbox", "sent").
@@ -13546,6 +13778,516 @@ mod tests {
             err.to_string().contains("no method response"),
             "unexpected error: {err}"
         );
+    }
+
+    // ---- submit_existing_email: fail-closed send acknowledgment ----------
+
+    fn is_submission_unconfirmed(e: &anyhow::Error) -> bool {
+        e.downcast_ref::<super::SubmissionUnconfirmed>().is_some()
+    }
+
+    /// Spawn a JMAP stub for the submit-an-existing-draft batch. `mode` selects
+    /// the `EmailSubmission/set` outcome; the returned counter counts the
+    /// submission POSTs, so a test can assert the gateway never resubmitted.
+    async fn spawn_submit_existing_stub(
+        mode: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use axum::body::Body;
+        use axum::routing::{get, post};
+        use serde_json::{Value, json};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        async fn session(axum::Extension(base): axum::Extension<String>) -> axum::Json<Value> {
+            axum::Json(json!({
+                "apiUrl": base,
+                "downloadUrl": format!("{base}/download/{{accountId}}/{{blobId}}"),
+                "uploadUrl": format!("{base}/upload/{{accountId}}"),
+                "eventSourceUrl": format!("{base}/eventsource"),
+                "state": "s",
+                "username": "u",
+                "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+                "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+                "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500}}
+            }))
+        }
+
+        async fn api(
+            mode: &'static str,
+            counter: std::sync::Arc<AtomicUsize>,
+            body: String,
+        ) -> axum::response::Response {
+            use axum::response::Response;
+            let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let calls = req
+                .get("methodCalls")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let has_submission = calls
+                .iter()
+                .any(|c| c.get(0).and_then(|v| v.as_str()) == Some("EmailSubmission/set"));
+            if has_submission {
+                counter.fetch_add(1, Ordering::SeqCst);
+                if mode == "timeout" {
+                    // Stall past the test client's short timeout: the request
+                    // was written, so the outcome is UNKNOWN.
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+                // Whole-response failures: the submission may have been
+                // applied, so the classification must be UNCONFIRMED.
+                match mode {
+                    "status500" => {
+                        return Response::builder()
+                            .status(500)
+                            .body(Body::from("backend down"))
+                            .unwrap();
+                    }
+                    "malformed" => {
+                        return Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from("{\"methodResponses\":"))
+                            .unwrap();
+                    }
+                    "disconnect" => {
+                        // Headers sent, then the body stream fails: a
+                        // transport error AFTER the request was written.
+                        let stream = futures_util::stream::once(async {
+                            Err::<bytes::Bytes, std::io::Error>(std::io::Error::new(
+                                std::io::ErrorKind::ConnectionReset,
+                                "reset after write",
+                            ))
+                        });
+                        return Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(Body::from_stream(stream))
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+            let mut responses = Vec::new();
+            for call in calls {
+                let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+                let args = call.get(1).cloned().unwrap_or(Value::Null);
+                let cid = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
+                if name == "EmailSubmission/set" {
+                    match mode {
+                        "absent" => {}
+                        "not_created" => responses.push(json!([
+                            "EmailSubmission/set",
+                            {"accountId": "a", "notCreated": {"s0": {"type": "invalidProperties", "description": "bad"}}},
+                            cid
+                        ])),
+                        "empty_created" => responses.push(json!([
+                            "EmailSubmission/set",
+                            {"accountId": "a", "created": {}},
+                            cid
+                        ])),
+                        "method_error" => responses.push(json!([
+                            "error",
+                            {"type": "forbiddenToSend", "description": "no sending rights"},
+                            cid
+                        ])),
+                        "partial" => responses.push(json!([
+                            "error",
+                            {"type": "serverPartialFail", "description": "partial"},
+                            cid
+                        ])),
+                        _ => responses.push(json!([
+                            "EmailSubmission/set",
+                            {"accountId": "a", "created": {"s0": {"id": "sub-1"}}},
+                            cid
+                        ])),
+                    }
+                    continue;
+                }
+                let result = match name {
+                    "Mailbox/query" => {
+                        let role = args
+                            .get("filter")
+                            .and_then(|f| f.get("role"))
+                            .and_then(|r| r.as_str())
+                            .unwrap_or("");
+                        let ids = match role {
+                            "drafts" => json!(["mb-drafts"]),
+                            "sent" => json!(["mb-sent"]),
+                            _ => json!([]),
+                        };
+                        json!({"accountId": "a", "ids": ids})
+                    }
+                    "Identity/get" => json!({
+                        "accountId": "a",
+                        "list": [{"id": "i1", "name": "U", "email": "u@example.com"}],
+                    }),
+                    "Email/get" => json!({
+                        "accountId": "a",
+                        "list": [{
+                            "id": "email-1",
+                            "mailboxIds": {"mb-drafts": true},
+                            "from": [{"email": "u@example.com"}],
+                            "to": [{"email": "to@example.com"}],
+                        }],
+                    }),
+                    _ => json!({"accountId": "a"}),
+                };
+                responses.push(json!([name, result, cid]));
+            }
+            let resp = json!({"methodResponses": responses, "sessionState": "s"});
+            Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&resp).unwrap()))
+                .unwrap()
+        }
+
+        let counter = std::sync::Arc::new(AtomicUsize::new(0));
+        let handler_counter = counter.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let app = axum::Router::new()
+            .route("/session", get(session))
+            .route(
+                "/",
+                post(move |body: String| api(mode, handler_counter.clone(), body)),
+            )
+            .layer(axum::Extension(base.clone()));
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (base, counter)
+    }
+
+    async fn submit_existing(base: &str, pw: &SecretString) -> anyhow::Result<()> {
+        let client = JmapClient::new(base).unwrap();
+        client
+            .submit_existing_email(
+                "a",
+                "email-1",
+                "u@example.com",
+                &["to@example.com".to_string()],
+                "u",
+                pw,
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn submit_existing_email_requires_created_s0() {
+        let pw = SecretString::from("pw");
+
+        let (base, calls) = spawn_submit_existing_stub("confirmed").await;
+        submit_existing(&base, &pw).await.expect("confirmed send");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // A definite `notCreated` is a rejection, not an unknown outcome: the
+        // caller may safely retry.
+        let (base, calls) = spawn_submit_existing_stub("not_created").await;
+        let err = submit_existing(&base, &pw)
+            .await
+            .expect_err("notCreated must fail");
+        assert!(!is_submission_unconfirmed(&err), "unexpected: {err}");
+        assert!(
+            err.to_string().contains("EmailSubmission/set failed"),
+            "unexpected: {err}"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // A method-level rejection (nothing was created) is definite too.
+        let (base, _calls) = spawn_submit_existing_stub("method_error").await;
+        let err = submit_existing(&base, &pw)
+            .await
+            .expect_err("method error must fail");
+        assert!(!is_submission_unconfirmed(&err), "unexpected: {err}");
+        assert!(
+            err.to_string().contains("forbiddenToSend"),
+            "unexpected: {err}"
+        );
+
+        // Every remaining outcome is UNKNOWN: reporting success would lose the
+        // message, and a plain error would let a caller resubmit it twice.
+        for mode in [
+            "absent",
+            "empty_created",
+            "partial",
+            "malformed",
+            "status500",
+            "disconnect",
+        ] {
+            let (base, _calls) = spawn_submit_existing_stub(mode).await;
+            let err = submit_existing(&base, &pw).await.unwrap_err();
+            assert!(
+                is_submission_unconfirmed(&err),
+                "mode {mode} must be unconfirmed, got: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_existing_email_timeout_is_unconfirmed() {
+        let pw = SecretString::from("pw");
+        let (base, _calls) = spawn_submit_existing_stub("timeout").await;
+        // A short HTTP timeout so the stalled submission does not wait the
+        // production 30 s. A timeout is a transport failure AFTER the request
+        // was written, so the outcome is UNKNOWN, never "not sent".
+        let client =
+            JmapClient::with_http_timeout(&base, std::time::Duration::from_millis(100)).unwrap();
+        let err = client
+            .submit_existing_email(
+                "a",
+                "email-1",
+                "u@example.com",
+                &["to@example.com".to_string()],
+                "u",
+                &pw,
+            )
+            .await
+            .unwrap_err();
+        assert!(is_submission_unconfirmed(&err), "unexpected: {err}");
+    }
+
+    /// The implicit Sent-filing `Email/set` shares the submission's call id
+    /// and reports `updated` (often with `"created": null`). It must not blank
+    /// the id the real create already captured, or the caller receives an
+    /// empty server id for a sent message.
+    #[test]
+    fn submission_ack_implicit_update_does_not_blank_the_created_id() {
+        let responses = vec![
+            (
+                "Email/set".to_string(),
+                serde_json::json!({"accountId": "a", "created": {"e0": {"id": "e1"}}}),
+                "es0".to_string(),
+            ),
+            (
+                "EmailSubmission/set".to_string(),
+                serde_json::json!({"accountId": "a", "created": {"s0": {"id": "sub-1"}}}),
+                "ess0".to_string(),
+            ),
+            (
+                "Email/set".to_string(),
+                serde_json::json!({"accountId": "a", "created": null, "updated": {"e1": null}}),
+                "ess0".to_string(),
+            ),
+        ];
+        let ack = SubmissionAck::from_responses(&responses);
+        assert_eq!(ack.confirm().unwrap(), "e1");
+    }
+
+    /// A confirmed submission is authoritative: a same-batch `Email/set`
+    /// rejection (the implicit Sent filing) must not fail a send that already
+    /// happened — `send_email` would then fall back to SMTP and deliver twice.
+    #[test]
+    fn submission_ack_confirmed_submission_beats_email_set_rejection() {
+        let responses = vec![
+            (
+                "Email/set".to_string(),
+                serde_json::json!({"accountId": "a", "notCreated": {"e0": {"type": "invalidProperties"}}}),
+                "es0".to_string(),
+            ),
+            (
+                "EmailSubmission/set".to_string(),
+                serde_json::json!({"accountId": "a", "created": {"s0": {"id": "sub-1"}}}),
+                "ess0".to_string(),
+            ),
+        ];
+        assert!(SubmissionAck::from_responses(&responses).confirm().is_ok());
+    }
+
+    /// Without `created.s0` a `notCreated` is a definite rejection, and an
+    /// empty `created` is UNKNOWN — never success.
+    #[test]
+    fn submission_ack_rejection_and_unknown_are_not_success() {
+        let rejected = vec![(
+            "EmailSubmission/set".to_string(),
+            serde_json::json!({"accountId": "a", "notCreated": {"s0": {"type": "invalidProperties"}}}),
+            "ess0".to_string(),
+        )];
+        let err = SubmissionAck::from_responses(&rejected)
+            .confirm()
+            .unwrap_err();
+        assert!(
+            !is_submission_unconfirmed(&err),
+            "definite rejection expected"
+        );
+
+        let unknown = vec![(
+            "EmailSubmission/set".to_string(),
+            serde_json::json!({"accountId": "a", "created": {}}),
+            "ess0".to_string(),
+        )];
+        let err = SubmissionAck::from_responses(&unknown)
+            .confirm()
+            .unwrap_err();
+        assert!(is_submission_unconfirmed(&err), "unknown outcome expected");
+    }
+
+    // ---- email_submission_reconcile ---------------------------------------
+
+    /// Spawn a stub answering `EmailSubmission/query` and the Sent-membership
+    /// fallback. `mode` selects: `query_hit`, `query_miss`,
+    /// `query_error_sent`, `query_error_draft`, `query_error_vanished`,
+    /// `query_transport_error`.
+    async fn spawn_reconcile_stub(mode: &'static str) -> String {
+        use axum::routing::{get, post};
+        use serde_json::{Value, json};
+
+        async fn session(axum::Extension(base): axum::Extension<String>) -> axum::Json<Value> {
+            axum::Json(json!({
+                "apiUrl": base,
+                "downloadUrl": format!("{base}/download/{{accountId}}/{{blobId}}"),
+                "uploadUrl": format!("{base}/upload/{{accountId}}"),
+                "eventSourceUrl": format!("{base}/eventsource"),
+                "state": "s",
+                "username": "u",
+                "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+                "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+                "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500}}
+            }))
+        }
+
+        async fn api(mode: &'static str, body: String) -> axum::response::Response {
+            use axum::response::Response;
+            if mode == "query_transport_error" {
+                return Response::builder()
+                    .status(500)
+                    .body(axum::body::Body::from("down"))
+                    .unwrap();
+            }
+            let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let mut responses = Vec::new();
+            for call in req
+                .get("methodCalls")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default()
+            {
+                let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+                let args = call.get(1).cloned().unwrap_or(Value::Null);
+                let cid = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
+                let result = match name {
+                    "EmailSubmission/query" => {
+                        if mode.starts_with("query_error") {
+                            responses.push(json!([
+                                "error",
+                                {"type": "unknownMethod", "description": "no query"},
+                                cid
+                            ]));
+                            continue;
+                        }
+                        let ids = if matches!(
+                            mode,
+                            "query_hit" | "query_hit_wrong_email" | "query_hit_wrong_email_sent"
+                        ) {
+                            json!(["sub-1"])
+                        } else {
+                            json!([])
+                        };
+                        let total = ids.as_array().map(Vec::len).unwrap_or(0);
+                        json!({"accountId": "a", "ids": ids, "total": total})
+                    }
+                    "EmailSubmission/get" => {
+                        let list = match mode {
+                            "query_hit" => json!([{"id": "sub-1", "emailId": "email-1"}]),
+                            "query_hit_wrong_email" | "query_hit_wrong_email_sent" => {
+                                json!([{"id": "sub-1", "emailId": "other@example.com"}])
+                            }
+                            _ => json!([]),
+                        };
+                        json!({"accountId": "a", "list": list})
+                    }
+                    "Mailbox/query" => {
+                        let role = args
+                            .get("filter")
+                            .and_then(|f| f.get("role"))
+                            .and_then(|r| r.as_str())
+                            .unwrap_or("");
+                        let ids = match role {
+                            "drafts" => json!(["mb-drafts"]),
+                            "sent" => json!(["mb-sent"]),
+                            _ => json!([]),
+                        };
+                        json!({"accountId": "a", "ids": ids})
+                    }
+                    "Email/get" => {
+                        let list = match mode {
+                            "query_error_sent" | "query_hit_wrong_email_sent" => {
+                                json!([{"id": "email-1", "mailboxIds": {"mb-sent": true}}])
+                            }
+                            "query_error_draft" => {
+                                json!([{"id": "email-1", "mailboxIds": {"mb-drafts": true}}])
+                            }
+                            _ => json!([]),
+                        };
+                        json!({"accountId": "a", "list": list})
+                    }
+                    _ => json!({"accountId": "a"}),
+                };
+                responses.push(json!([name, result, cid]));
+            }
+            let resp = json!({"methodResponses": responses, "sessionState": "s"});
+            Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(serde_json::to_vec(&resp).unwrap()))
+                .unwrap()
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let app = axum::Router::new()
+            .route("/session", get(session))
+            .route("/", post(move |body: String| api(mode, body)))
+            .layer(axum::Extension(base.clone()));
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        base
+    }
+
+    #[tokio::test]
+    async fn email_submission_reconcile_matrix() {
+        let pw = SecretString::from("pw");
+        async fn reconcile(base: &str, pw: &SecretString) -> anyhow::Result<Option<bool>> {
+            JmapClient::new(base)
+                .unwrap()
+                .email_submission_reconcile("a", "email-1", "u", pw)
+                .await
+        }
+
+        let base = spawn_reconcile_stub("query_hit").await;
+        assert_eq!(reconcile(&base, &pw).await.unwrap(), Some(true));
+
+        // A backend that ignores the `emailIds` filter returns some OTHER
+        // submission. That page cannot prove non-delivery, so the answer is
+        // AMBIGUOUS (None), never a false "not sent" that would release a
+        // resend.
+        let base = spawn_reconcile_stub("query_hit_wrong_email").await;
+        assert_eq!(reconcile(&base, &pw).await.unwrap(), None);
+
+        // Same ignored-filter page, but the message is in Sent: the
+        // membership fallback must prove delivery and block the resend.
+        let base = spawn_reconcile_stub("query_hit_wrong_email_sent").await;
+        assert_eq!(reconcile(&base, &pw).await.unwrap(), Some(true));
+
+        let base = spawn_reconcile_stub("query_miss").await;
+        assert_eq!(reconcile(&base, &pw).await.unwrap(), Some(false));
+
+        // A backend without `EmailSubmission/query` falls back to the effect
+        // of a confirmed submission (the draft was filed into Sent).
+        let base = spawn_reconcile_stub("query_error_sent").await;
+        assert_eq!(reconcile(&base, &pw).await.unwrap(), Some(true));
+
+        let base = spawn_reconcile_stub("query_error_draft").await;
+        assert_eq!(reconcile(&base, &pw).await.unwrap(), Some(false));
+
+        // A vanished draft cannot prove either way.
+        let base = spawn_reconcile_stub("query_error_vanished").await;
+        assert_eq!(reconcile(&base, &pw).await.unwrap(), None);
+
+        // A transport failure is an ERROR, never "not sent".
+        let base = spawn_reconcile_stub("query_transport_error").await;
+        assert!(reconcile(&base, &pw).await.is_err());
     }
 
     // --- copy_import_entry: RFC 8621 §4.8 EmailImport payload ---

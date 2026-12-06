@@ -2727,8 +2727,11 @@ async fn execute_one_rop(
                                     .await
                                 {
                                     Ok(outcome_code) => {
-                                        outcome =
-                                            outcome_to_code(outcome_code, "Email/set body update");
+                                        outcome = outcome_to_code(
+                                            outcome_code,
+                                            &backend_id,
+                                            "Email/set body update",
+                                        );
                                         saved_mid = store::message_id_from_jmap(&backend_id);
                                     }
                                     Err(e) => {
@@ -3109,73 +3112,15 @@ async fn execute_one_rop(
             .encode(out);
         }
         RopId::ROP_SUBMIT_MESSAGE => {
-            // ┬¦2.2.7.1.1: LogonId ┬Ę InputHandleIndex ┬Ę SubmitFlags(1).
+            // §2.2.7.1.1: LogonId · InputHandleIndex · SubmitFlags(1).
             let _logon = cur.take_u8()?;
             let req = RopSubmitMessageRequest::decode_after_ropid(cur)?;
-            // Resolve the message handle (must be a saved, non-new draft with a
-            // real backend id) so we can drive EmailSubmission/set.
-            let (backend_id, is_new) = sessions
-                .with_handle(session_id, req.input_handle_index, |h| match h {
-                    Handle::Message {
-                        backend_id, is_new, ..
-                    } => (backend_id.clone(), *is_new),
-                    _ => (String::new(), false),
-                })
-                .unwrap_or((String::new(), false));
-            let outcome: RopErrorCode = match (jmap, password, is_new, !backend_id.is_empty()) {
-                (_, _, true, _) => RopErrorCode::InvalidParameter, // unsaved draft
-                (_, _, _, false) => RopErrorCode::NotFound,        // no backend id
-                (None, _, false, true) => RopErrorCode::NotFound,  // backend id but no JMAP client
-                (_, None, false, true) => RopErrorCode::AccessDenied,
-                (Some(jc), Some(pw), false, true) => {
-                    let account_id = jc
-                        .get_account_id(username, pw)
-                        .await
-                        .ok()
-                        .unwrap_or_default();
-                    if account_id.is_empty() {
-                        RopErrorCode::NotFound
-                    } else {
-                        // Fetch the full email to recover the envelope (from/to).
-                        match jc
-                            .get_email(&account_id, &backend_id, username, pw, false)
-                            .await
-                        {
-                            Ok(Some(e)) => {
-                                let from_addr = e
-                                    .from
-                                    .as_ref()
-                                    .and_then(|v| v.first())
-                                    .and_then(|a| a.email.clone())
-                                    .unwrap_or_else(|| username.to_string());
-                                let rcpts = email_recipients(&e);
-                                if rcpts.is_empty() {
-                                    RopErrorCode::InvalidParameter
-                                } else {
-                                    match jc
-                                        .submit_existing_email(
-                                            &account_id,
-                                            &backend_id,
-                                            &from_addr,
-                                            &rcpts,
-                                            username,
-                                            pw,
-                                        )
-                                        .await
-                                    {
-                                        Ok(()) => RopErrorCode::Success,
-                                        Err(e) => {
-                                            tracing::warn!(error = %e, "JMAP submit failed");
-                                            RopErrorCode::DiskError
-                                        }
-                                    }
-                                }
-                            }
-                            _ => RopErrorCode::NotFound,
-                        }
-                    }
-                }
-            };
+            let outcome = submit_saved_draft(
+                ctx,
+                req.input_handle_index,
+                MAPI_SEND_UNKNOWN_RETRY_AFTER_SECS,
+            )
+            .await;
             RopSubmitMessageResponse {
                 input_handle_index: req.input_handle_index,
                 return_value: outcome,
@@ -3183,77 +3128,19 @@ async fn execute_one_rop(
             .encode(out);
         }
         RopId::ROP_TRANSPORT_SEND => {
-            // ┬¦2.2.7.6.1: LogonId ┬Ę InputHandleIndex. Identical send path to
+            // §2.2.7.6.1: LogonId · InputHandleIndex. Identical send path to
             // RopSubmitMessage on the gateway (both drive EmailSubmission/set
             // against the saved draft referenced by the input handle); the
             // difference is purely client-side (TransportSend carries a
             // completion callback property set which we return empty).
             let _logon = cur.take_u8()?;
             let req = RopTransportSendRequest::decode_after_ropid(cur)?;
-            let (backend_id, is_new) = sessions
-                .with_handle(session_id, req.input_handle_index, |h| match h {
-                    Handle::Message {
-                        backend_id, is_new, ..
-                    } => (backend_id.clone(), *is_new),
-                    _ => (String::new(), false),
-                })
-                .unwrap_or((String::new(), false));
-            let outcome: RopErrorCode = match (jmap, password, is_new, !backend_id.is_empty()) {
-                (_, _, true, _) => RopErrorCode::InvalidParameter, // unsaved draft
-                (_, _, _, false) => RopErrorCode::NotFound,        // no backend id
-                (None, _, false, true) => RopErrorCode::NotFound,
-                (_, None, false, true) => RopErrorCode::AccessDenied,
-                (Some(jc), Some(pw), false, true) => {
-                    let account_id = jc
-                        .get_account_id(username, pw)
-                        .await
-                        .ok()
-                        .unwrap_or_default();
-                    if account_id.is_empty() {
-                        RopErrorCode::NotFound
-                    } else {
-                        match jc
-                            .get_email(&account_id, &backend_id, username, pw, false)
-                            .await
-                        {
-                            Ok(Some(e)) => {
-                                let from_addr = e
-                                    .from
-                                    .as_ref()
-                                    .and_then(|v| v.first())
-                                    .and_then(|a| a.email.clone())
-                                    .unwrap_or_else(|| username.to_string());
-                                let rcpts = email_recipients(&e);
-                                if rcpts.is_empty() {
-                                    RopErrorCode::InvalidParameter
-                                } else {
-                                    match jc
-                                        .submit_existing_email(
-                                            &account_id,
-                                            &backend_id,
-                                            &from_addr,
-                                            &rcpts,
-                                            username,
-                                            pw,
-                                        )
-                                        .await
-                                    {
-                                        Ok(()) => RopErrorCode::Success,
-                                        Err(e) => {
-                                            tracing::warn!(
-                                                error = %e,
-                                                "JMAP transport-send failed"
-                                            );
-                                            RopErrorCode::DiskError
-                                        }
-                                    }
-                                }
-                            }
-                            _ => RopErrorCode::NotFound,
-                        }
-                    }
-                }
-            };
+            let outcome = submit_saved_draft(
+                ctx,
+                req.input_handle_index,
+                MAPI_SEND_UNKNOWN_RETRY_AFTER_SECS,
+            )
+            .await;
             if outcome == RopErrorCode::Success {
                 RopTransportSendSuccess {
                     input_handle_index: req.input_handle_index,
@@ -3400,7 +3287,9 @@ async fn execute_one_rop(
                             .update_email_checked(&account_id, &update, username, pw)
                             .await
                         {
-                            Ok(outcome) => outcome_to_code(outcome, "Email/set update"),
+                            Ok(outcome) => {
+                                outcome_to_code(outcome, &backend_id, "Email/set update")
+                            }
                             Err(e) => {
                                 tracing::warn!(error = %e, "JMAP Email/set update failed");
                                 RopErrorCode::DiskError
@@ -3466,7 +3355,9 @@ async fn execute_one_rop(
                             .update_email_checked(&account_id, &update, username, pw)
                             .await
                         {
-                            Ok(outcome) => outcome_to_code(outcome, "Email/set update"),
+                            Ok(outcome) => {
+                                outcome_to_code(outcome, &backend_id, "Email/set update")
+                            }
                             Err(e) => {
                                 tracing::warn!(error = %e, "JMAP Email/set update (delete) failed");
                                 RopErrorCode::DiskError
@@ -3619,7 +3510,9 @@ async fn execute_one_rop(
                                         .update_email_checked(&account_id, &update, username, pw)
                                         .await
                                     {
-                                        Ok(outcome) => outcome_to_code(outcome, "Email/set copy"),
+                                        Ok(outcome) => {
+                                            outcome_to_code(outcome, dst, "Email/set copy")
+                                        }
                                         Err(e) => {
                                             tracing::warn!(
                                                 error = %e,
@@ -5695,7 +5588,11 @@ async fn execute_one_rop(
                                 .update_email_checked(&account_id, &update, username, pw)
                                 .await
                             {
-                                Ok(outcome) => outcome_to_code(outcome, "Email/set update (copy)"),
+                                Ok(outcome) => outcome_to_code(
+                                    outcome,
+                                    &dest_backend,
+                                    "Email/set update (copy)",
+                                ),
                                 Err(e) => {
                                     tracing::warn!(error = %e, "JMAP copy-properties update failed");
                                     RopErrorCode::DiskError
@@ -7881,7 +7778,11 @@ async fn execute_one_rop(
 ///   handler mapped every `Ok` to `Success` ŌĆö masking real failures as
 ///   success (qodo #3/#5, cubic #23). The `label` string is included in the
 ///   log so partial-failure traces name which ROP the update served.
-fn outcome_to_code(outcome: crate::jmap::EmailSetOutcome, label: &'static str) -> RopErrorCode {
+fn outcome_to_code(
+    outcome: crate::jmap::EmailSetOutcome,
+    expected_id: &str,
+    label: &'static str,
+) -> RopErrorCode {
     if let Some(desc) = outcome.method_error {
         tracing::warn!(error = %desc, "%{label}: JMAP method rejected update");
         return RopErrorCode::DiskError;
@@ -7896,9 +7797,225 @@ fn outcome_to_code(outcome: crate::jmap::EmailSetOutcome, label: &'static str) -
             details = ?outcome.not_updated,
             "%{label}: JMAP Email/set rejected ids"
         );
-        RopErrorCode::DiskError
-    } else {
-        RopErrorCode::Success
+        return RopErrorCode::DiskError;
+    }
+    // RFC 8621 §5.3: every successfully updated object is listed in `updated`,
+    // keyed by its id. A response naming neither the id in `updated` nor a
+    // `notUpdated` entry has NOT confirmed the write; treating empty `updated`
+    // as success acknowledged a change the backend never applied.
+    if expected_id.is_empty() || !outcome.updated.iter().any(|id| id == expected_id) {
+        tracing::warn!(
+            expected_id,
+            updated = ?outcome.updated,
+            "%{label}: JMAP Email/set did not confirm the update"
+        );
+        return RopErrorCode::DiskError;
+    }
+    RopErrorCode::Success
+}
+
+/// How long an UNCONFIRMED MAPI send stays blocked before a retry may
+/// reconcile it against the backend. Matches the EAS SendMail cool-down.
+const MAPI_SEND_UNKNOWN_RETRY_AFTER_SECS: i64 = 300;
+
+/// Ledger key for one draft's send. The JMAP email id is stable across a
+/// submission (the `onSuccessUpdateEmail` patch only moves it), so a client
+/// retry of `RopSubmitMessage` / `RopTransportSend` maps to the same row.
+fn mapi_send_ledger_key(email_id: &str) -> String {
+    format!("mapi-send:{email_id}")
+}
+
+/// Send the saved draft behind `input_handle_index` and answer the ROP return
+/// code.
+///
+/// Only a positive JMAP `EmailSubmission/set` acknowledgment (`created.s0.id`,
+/// RFC 8621 §7.5) is `Success`:
+/// - confirmed → `Success`;
+/// - definitely rejected → `DiskError` (nothing was sent, a retry is safe);
+/// - unknown (lost response, 5xx, malformed body) → `NetworkError`
+///   (retryable), with the per-draft ledger left `pending` so a client retry
+///   cannot submit the same message twice.
+///
+/// The ledger is `email_submission_log` (the same one EAS SendMail uses). A
+/// confirmed send answers `Success` to every later retry without contacting the
+/// submission endpoint again; an unresolved attempt is reconciled against the
+/// backend once its cool-down expires.
+async fn submit_saved_draft(
+    ctx: &RopContext<'_>,
+    input_handle_index: u8,
+    retry_after_secs: i64,
+) -> RopErrorCode {
+    let (backend_id, is_new) = ctx
+        .sessions
+        .with_handle(ctx.session_id, input_handle_index, |h| match h {
+            Handle::Message {
+                backend_id, is_new, ..
+            } => (backend_id.clone(), *is_new),
+            _ => (String::new(), false),
+        })
+        .unwrap_or((String::new(), false));
+    if is_new {
+        return RopErrorCode::InvalidParameter; // unsaved draft
+    }
+    if backend_id.is_empty() {
+        return RopErrorCode::NotFound; // no backend id
+    }
+    let (Some(jc), Some(pw)) = (ctx.jmap, ctx.password) else {
+        return if ctx.jmap.is_none() {
+            RopErrorCode::NotFound // backend id but no JMAP client
+        } else {
+            RopErrorCode::AccessDenied
+        };
+    };
+    let account_id = jc
+        .get_account_id(ctx.username, pw)
+        .await
+        .ok()
+        .unwrap_or_default();
+    if account_id.is_empty() {
+        return RopErrorCode::NotFound;
+    }
+    let ledger_key = mapi_send_ledger_key(&backend_id);
+    if let Some(storage) = ctx.storage {
+        match storage
+            .get_email_submission_state(ctx.username, &ledger_key)
+            .await
+        {
+            // A confirmed send answers every later retry without touching the
+            // backend (a lost response makes the client repeat the ROP).
+            Ok(Some((state, _))) if state == "submitted" => {
+                return RopErrorCode::Success;
+            }
+            // A previous attempt's outcome is unknown and its cool-down has
+            // expired: ask the backend whether it delivered before a resend.
+            Ok(Some((state, age))) if state == "pending" && age >= retry_after_secs => {
+                match jc
+                    .email_submission_reconcile(&account_id, &backend_id, ctx.username, pw)
+                    .await
+                {
+                    Ok(Some(true)) => {
+                        record_mapi_send_state(ctx, &ledger_key, "submitted").await;
+                        return RopErrorCode::Success;
+                    }
+                    // Definite "not sent" (or an ambiguous answer that cannot
+                    // prove delivery): the claim below releases the draft after
+                    // the cool-down and resubmits — the same release path EAS
+                    // SendMail uses when it has no Message-ID to reconcile by.
+                    Ok(Some(false)) | Ok(None) => {}
+                    // The backend could not be asked at all: never resend
+                    // blindly.
+                    Err(_) => {
+                        tracing::warn!(
+                            "MAPI send: earlier attempt unresolved; refusing to resubmit"
+                        );
+                        return RopErrorCode::NetworkError;
+                    }
+                }
+            }
+            // Inside the cool-down the earlier attempt may already have been
+            // delivered: refuse before fetching the envelope or resubmitting.
+            Ok(Some((state, _))) if state == "pending" => {
+                tracing::warn!(
+                    "MAPI send: earlier attempt has an unknown outcome; refusing to resubmit yet"
+                );
+                return RopErrorCode::NetworkError;
+            }
+            // `rejected` (and an absent row) proceeds to the claim below.
+            Ok(_) => {}
+            Err(e) => {
+                // Without the ledger a retry could submit twice; fail closed.
+                tracing::warn!(error = %e, "MAPI send: failed to read the submission ledger");
+                return RopErrorCode::NetworkError;
+            }
+        }
+    }
+
+    // The envelope is needed only by an attempt that will actually submit.
+    let email = match jc
+        .get_email(&account_id, &backend_id, ctx.username, pw, false)
+        .await
+    {
+        Ok(Some(e)) => e,
+        _ => return RopErrorCode::NotFound,
+    };
+    let from_addr = email
+        .from
+        .as_ref()
+        .and_then(|v| v.first())
+        .and_then(|a| a.email.clone())
+        .unwrap_or_else(|| ctx.username.to_string());
+    let rcpts = email_recipients(&email);
+    if rcpts.is_empty() {
+        return RopErrorCode::InvalidParameter;
+    }
+
+    if let Some(storage) = ctx.storage {
+        match storage
+            .claim_email_submission(ctx.username, &ledger_key, retry_after_secs)
+            .await
+        {
+            Ok(crate::storage::EmailSubmissionClaim::Claimed) => {}
+            Ok(crate::storage::EmailSubmissionClaim::AlreadySubmitted) => {
+                return RopErrorCode::Success;
+            }
+            Ok(crate::storage::EmailSubmissionClaim::InFlight) => {
+                tracing::warn!(
+                    "MAPI send: earlier attempt has an unknown outcome; refusing to resubmit yet"
+                );
+                return RopErrorCode::NetworkError;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "MAPI send: failed to claim the submission ledger");
+                return RopErrorCode::NetworkError;
+            }
+        }
+    }
+
+    match jc
+        .submit_existing_email(
+            &account_id,
+            &backend_id,
+            &from_addr,
+            &rcpts,
+            ctx.username,
+            pw,
+        )
+        .await
+    {
+        Ok(()) => {
+            record_mapi_send_state(ctx, &ledger_key, "submitted").await;
+            RopErrorCode::Success
+        }
+        Err(e) => {
+            // Walk the whole chain: a wrapper that added context must not
+            // turn an UNKNOWN outcome into a definite rejection (a retry
+            // would then resubmit a message that may already be on its way).
+            if e.chain().any(|c| {
+                c.downcast_ref::<crate::jmap::SubmissionUnconfirmed>()
+                    .is_some()
+            }) {
+                // Leave the row `pending`: the cool-down above keeps a retry
+                // from resubmitting until the backend can be reconciled.
+                tracing::warn!(error = %e, "MAPI send outcome unconfirmed");
+                RopErrorCode::NetworkError
+            } else {
+                tracing::warn!(error = %e, "MAPI send rejected");
+                record_mapi_send_state(ctx, &ledger_key, "rejected").await;
+                RopErrorCode::DiskError
+            }
+        }
+    }
+}
+
+/// Best-effort ledger write: the send already happened (or definitively did
+/// not), so a storage hiccup must not change the answer to the client.
+async fn record_mapi_send_state(ctx: &RopContext<'_>, key: &str, state: &str) {
+    if let Some(storage) = ctx.storage
+        && let Err(e) = storage
+            .set_email_submission_state(ctx.username, key, state)
+            .await
+    {
+        tracing::error!(error = %e, state, "MAPI send: failed to record the submission outcome");
     }
 }
 
@@ -13015,7 +13132,28 @@ mod tests {
             method_error: None,
             method_error_type: None,
         };
-        assert_eq!(outcome_to_code(o, "test"), RopErrorCode::Success);
+        assert_eq!(outcome_to_code(o, "M-1", "test"), RopErrorCode::Success);
+    }
+
+    #[test]
+    fn outcome_to_code_rejects_unconfirmed_update() {
+        // RFC 8621 §5.3 lists every applied object in `updated`. A response
+        // with neither an `updated` nor a `notUpdated` entry for the id has
+        // not confirmed the write; treating it as success acknowledged a
+        // change the backend never applied (Roadmap §5 gap 2).
+        for updated in [Vec::new(), vec!["other".to_string()]] {
+            let o = crate::jmap::EmailSetOutcome {
+                updated,
+                not_updated: Vec::new(),
+                method_error: None,
+                method_error_type: None,
+            };
+            assert_eq!(
+                outcome_to_code(o, "M-1", "test"),
+                RopErrorCode::DiskError,
+                "an unconfirmed update must not be success"
+            );
+        }
     }
 
     #[test]
@@ -13031,7 +13169,7 @@ mod tests {
             method_error: None,
             method_error_type: None,
         };
-        assert_eq!(outcome_to_code(o, "test"), RopErrorCode::DiskError);
+        assert_eq!(outcome_to_code(o, "M-2", "test"), RopErrorCode::DiskError);
     }
 
     #[test]
@@ -13042,7 +13180,7 @@ mod tests {
             method_error: Some("serverFail".to_string()),
             method_error_type: None,
         };
-        assert_eq!(outcome_to_code(o, "test"), RopErrorCode::DiskError);
+        assert_eq!(outcome_to_code(o, "M-1", "test"), RopErrorCode::DiskError);
     }
 
     #[test]
@@ -15993,5 +16131,477 @@ mod tests {
             3,
             "each on-demand construction opens its own connection"
         );
+    }
+
+    // ---- RopSubmitMessage / RopTransportSend send correctness ---------------
+
+    /// Spawn a JMAP stub answering the MAPI send path. `mode` selects the
+    /// `EmailSubmission/set` outcome (and, for the reconcile modes, the
+    /// `EmailSubmission/query` answer). The counter counts submission POSTs so
+    /// a test can prove the gateway never resubmitted a message.
+    async fn spawn_mapi_send_stub(
+        mode: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use axum::body::Body;
+        use axum::routing::{get, post};
+        use serde_json::{Value, json};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        async fn session(axum::Extension(base): axum::Extension<String>) -> axum::Json<Value> {
+            axum::Json(json!({
+                "apiUrl": base,
+                "downloadUrl": format!("{base}/download/{{accountId}}/{{blobId}}"),
+                "uploadUrl": format!("{base}/upload/{{accountId}}"),
+                "eventSourceUrl": format!("{base}/eventsource"),
+                "state": "s",
+                "username": "u",
+                "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+                "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+                "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500}}
+            }))
+        }
+
+        async fn api(
+            mode: &'static str,
+            counter: std::sync::Arc<AtomicUsize>,
+            body: String,
+        ) -> axum::response::Response {
+            use axum::response::Response;
+            if mode == "reconcile_error" && body.contains("EmailSubmission/query") {
+                // The backend cannot be asked whether the earlier attempt was
+                // delivered: the gateway must refuse to resubmit.
+                return Response::builder()
+                    .status(500)
+                    .body(Body::from("reconcile unavailable"))
+                    .unwrap();
+            }
+            let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let mut responses = Vec::new();
+            for call in req
+                .get("methodCalls")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default()
+            {
+                let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+                let args = call.get(1).cloned().unwrap_or(Value::Null);
+                let cid = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
+                let result = match name {
+                    "Mailbox/query" => {
+                        let role = args
+                            .get("filter")
+                            .and_then(|f| f.get("role"))
+                            .and_then(|r| r.as_str())
+                            .unwrap_or("");
+                        let ids = match role {
+                            "drafts" => json!(["mb-drafts"]),
+                            "sent" => json!(["mb-sent"]),
+                            _ => json!([]),
+                        };
+                        json!({"accountId": "a", "ids": ids})
+                    }
+                    "Identity/get" => json!({
+                        "accountId": "a",
+                        "list": [{"id": "i1", "name": "U", "email": "u@example.com"}],
+                    }),
+                    "Email/get" => json!({
+                        "accountId": "a",
+                        "list": [{
+                            "id": "email-1",
+                            "mailboxIds": {"mb-drafts": true},
+                            "from": [{"email": "u@example.com"}],
+                            "to": [{"email": "to@example.com"}],
+                            "subject": "s",
+                        }],
+                    }),
+                    "EmailSubmission/set" => {
+                        let n = counter.fetch_add(1, Ordering::SeqCst);
+                        match mode {
+                            "not_created" => json!({
+                                "accountId": "a",
+                                "notCreated": {"s0": {"type": "invalidProperties", "description": "bad"}},
+                            }),
+                            // First attempt unconfirmed, later attempts confirmed.
+                            "empty_then_confirmed"
+                            | "empty_then_confirmed_reconcile_hit"
+                            | "empty_then_confirmed_reconcile_miss"
+                            | "reconcile_error"
+                                if n == 0 =>
+                            {
+                                json!({"accountId": "a", "created": {}})
+                            }
+                            _ => json!({"accountId": "a", "created": {"s0": {"id": "sub-1"}}}),
+                        }
+                    }
+                    "EmailSubmission/query" => {
+                        let ids = if mode.ends_with("reconcile_hit") {
+                            json!(["sub-1"])
+                        } else {
+                            json!([])
+                        };
+                        let total = ids.as_array().map(Vec::len).unwrap_or(0);
+                        json!({"accountId": "a", "ids": ids, "total": total})
+                    }
+                    "EmailSubmission/get" => {
+                        let list = if mode.ends_with("reconcile_hit") {
+                            json!([{"id": "sub-1", "emailId": "email-1"}])
+                        } else {
+                            json!([])
+                        };
+                        json!({"accountId": "a", "list": list})
+                    }
+                    _ => json!({"accountId": "a"}),
+                };
+                responses.push(json!([name, result, cid]));
+            }
+            let resp = json!({"methodResponses": responses, "sessionState": "s"});
+            Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&resp).unwrap()))
+                .unwrap()
+        }
+
+        let counter = std::sync::Arc::new(AtomicUsize::new(0));
+        let handler_counter = counter.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let app = axum::Router::new()
+            .route("/session", get(session))
+            .route(
+                "/",
+                post(move |body: String| api(mode, handler_counter.clone(), body)),
+            )
+            .layer(axum::Extension(base.clone()));
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (base, counter)
+    }
+
+    async fn mapi_send_state(
+        base: String,
+    ) -> (
+        MapiState,
+        uuid::Uuid,
+        std::sync::Arc<crate::storage::Storage>,
+    ) {
+        let mut cfg = Config::test_with_mail_domain("example.com");
+        cfg.mapi_enabled = true;
+        cfg.jmap_base = base;
+        let storage = std::sync::Arc::new(
+            crate::storage::Storage::new("sqlite::memory:")
+                .await
+                .expect("in-memory store"),
+        );
+        storage.init_schema().await.expect("schema init");
+        let state = MapiState::new(
+            cfg,
+            std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+        )
+        .with_storage(storage.clone());
+        let sid = state
+            .sessions
+            .create(crate::mapi::session::SessionPrincipal {
+                email: "u@example.com".into(),
+                basic_auth: true,
+            });
+        state.sessions.with_session_mut(&sid, |s| {
+            s.set_handle(
+                2,
+                Handle::Message {
+                    backend_id: "email-1".into(),
+                    mailbox_id: "mb-drafts".into(),
+                    kind: FolderKind::Mail,
+                    is_new: false,
+                },
+            );
+        });
+        (state, sid, storage)
+    }
+
+    async fn submit_rop(state: &MapiState, sid: uuid::Uuid) -> RopErrorCode {
+        // RopId(0x32) · LogonId(0) · InputHandleIndex(2) · SubmitFlags(0).
+        let body: Vec<u8> = vec![0x32, 0, 2, 0];
+        let req = MapiRequest {
+            kind: RpcKind::Mailbox(MapiRequestType::Execute),
+            request_id: "{G}:1".into(),
+            client_application: None,
+            client_info: Some(format!("{{{}}}:0", sid.as_hyphenated())),
+            username: None,
+            password: Some("pw".into()),
+            cookies: Vec::new(),
+            body: body.into(),
+        };
+        let resp = handle(req, state).await;
+        assert_eq!(resp.code, ResponseCode::Success);
+        let (_status, _h, _ct, body_out) = resp.render();
+        let payload = &body_out[4..];
+        assert_eq!(payload[0], 0x32, "RopId echoed");
+        assert_eq!(payload[1], 2, "InputHandleIndex echoed");
+        let rv = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+        RopErrorCode::from_u32(rv)
+    }
+
+    async fn submit_with_window(
+        state: &MapiState,
+        sid: &uuid::Uuid,
+        storage: &std::sync::Arc<crate::storage::Storage>,
+        retry_after: i64,
+    ) -> RopErrorCode {
+        let snap = state.sessions.get(sid).expect("session");
+        let pw = secrecy::SecretString::from("pw");
+        let ctx = RopContext {
+            session_id: sid,
+            sessions: &state.sessions,
+            snap: &snap,
+            jmap: state.jmap.as_deref(),
+            caldav: None,
+            carddav: None,
+            cfg: &state.cfg,
+            username: "u@example.com",
+            password: Some(&pw),
+            logon_id: 0,
+            subscription_manager: None,
+            attachment_manager: None,
+            push_registry: &state.push_registry,
+            storage: Some(storage),
+        };
+        submit_saved_draft(&ctx, 2, retry_after).await
+    }
+
+    #[tokio::test]
+    async fn submit_message_confirms_and_retry_is_idempotent() {
+        use std::sync::atomic::Ordering;
+        let (base, calls) = spawn_mapi_send_stub("confirmed").await;
+        let (state, sid, storage) = mapi_send_state(base).await;
+
+        assert_eq!(submit_rop(&state, sid).await, RopErrorCode::Success);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let key = mapi_send_ledger_key("email-1");
+        let (status, _) = storage
+            .get_email_submission_state("u@example.com", &key)
+            .await
+            .unwrap()
+            .expect("ledger row");
+        assert_eq!(status, "submitted");
+
+        // A lost response makes the client retry the same ROP. The ledger must
+        // answer success without submitting the message a second time.
+        assert_eq!(submit_rop(&state, sid).await, RopErrorCode::Success);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "no duplicate submission");
+    }
+
+    #[tokio::test]
+    async fn submit_message_unconfirmed_is_retryable_without_resubmitting() {
+        use std::sync::atomic::Ordering;
+        let (base, calls) = spawn_mapi_send_stub("empty_then_confirmed").await;
+        let (state, sid, storage) = mapi_send_state(base).await;
+
+        assert_eq!(submit_rop(&state, sid).await, RopErrorCode::NetworkError);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let key = mapi_send_ledger_key("email-1");
+        let (status, _) = storage
+            .get_email_submission_state("u@example.com", &key)
+            .await
+            .unwrap()
+            .expect("ledger row");
+        assert_eq!(status, "pending", "an unknown outcome stays pending");
+
+        // Inside the cool-down the retry must NOT resubmit: the earlier
+        // attempt may have been delivered.
+        assert_eq!(submit_rop(&state, sid).await, RopErrorCode::NetworkError);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "no duplicate submission");
+    }
+
+    #[tokio::test]
+    async fn submit_message_reconciles_a_delivered_retry() {
+        use std::sync::atomic::Ordering;
+        let (base, calls) = spawn_mapi_send_stub("empty_then_confirmed_reconcile_hit").await;
+        let (state, sid, storage) = mapi_send_state(base).await;
+
+        assert_eq!(
+            submit_with_window(&state, &sid, &storage, 0).await,
+            RopErrorCode::NetworkError
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // The cool-down has expired and the backend proves the earlier attempt
+        // was delivered: answer success, do NOT submit again.
+        assert_eq!(
+            submit_with_window(&state, &sid, &storage, 0).await,
+            RopErrorCode::Success
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "no duplicate submission");
+        let key = mapi_send_ledger_key("email-1");
+        let (status, _) = storage
+            .get_email_submission_state("u@example.com", &key)
+            .await
+            .unwrap()
+            .expect("ledger row");
+        assert_eq!(status, "submitted");
+    }
+
+    #[tokio::test]
+    async fn submit_message_resubmits_after_a_reconciled_non_delivery() {
+        use std::sync::atomic::Ordering;
+        let (base, calls) = spawn_mapi_send_stub("empty_then_confirmed_reconcile_miss").await;
+        let (state, sid, storage) = mapi_send_state(base).await;
+
+        assert_eq!(
+            submit_with_window(&state, &sid, &storage, 0).await,
+            RopErrorCode::NetworkError
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // The backend proves the earlier attempt was NOT delivered, so the
+        // retry may resubmit — and the second (confirmed) attempt succeeds.
+        assert_eq!(
+            submit_with_window(&state, &sid, &storage, 0).await,
+            RopErrorCode::Success
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn submit_message_unreadable_reconcile_never_resubmits() {
+        use std::sync::atomic::Ordering;
+        let (base, calls) = spawn_mapi_send_stub("reconcile_error").await;
+        let (state, sid, storage) = mapi_send_state(base).await;
+
+        assert_eq!(
+            submit_with_window(&state, &sid, &storage, 0).await,
+            RopErrorCode::NetworkError
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // The cool-down has expired, but the backend cannot be asked whether
+        // the first attempt was delivered. Never resubmit blindly.
+        assert_eq!(
+            submit_with_window(&state, &sid, &storage, 0).await,
+            RopErrorCode::NetworkError
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "no blind resubmission");
+    }
+
+    #[tokio::test]
+    async fn submit_message_definite_rejection_is_not_success() {
+        use std::sync::atomic::Ordering;
+        let (base, calls) = spawn_mapi_send_stub("not_created").await;
+        let (state, sid, storage) = mapi_send_state(base).await;
+
+        assert_eq!(submit_rop(&state, sid).await, RopErrorCode::DiskError);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let key = mapi_send_ledger_key("email-1");
+        let (status, _) = storage
+            .get_email_submission_state("u@example.com", &key)
+            .await
+            .unwrap()
+            .expect("ledger row");
+        assert_eq!(status, "rejected");
+
+        // A definite rejection is safe to retry, so the next attempt submits
+        // again (and is rejected again — never a false success).
+        assert_eq!(submit_rop(&state, sid).await, RopErrorCode::DiskError);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// Drive one `RopTransportSend` (0x4A) and return its response payload.
+    async fn transport_send_rop(state: &MapiState, sid: uuid::Uuid) -> Vec<u8> {
+        // RopId(0x4A) · LogonId(0) · InputHandleIndex(2).
+        let body: Vec<u8> = vec![0x4A, 0, 2];
+        let req = MapiRequest {
+            kind: RpcKind::Mailbox(MapiRequestType::Execute),
+            request_id: "{G}:1".into(),
+            client_application: None,
+            client_info: Some(format!("{{{}}}:0", sid.as_hyphenated())),
+            username: None,
+            password: Some("pw".into()),
+            cookies: Vec::new(),
+            body: body.into(),
+        };
+        let resp = handle(req, state).await;
+        assert_eq!(resp.code, ResponseCode::Success);
+        let (_status, _h, _ct, body_out) = resp.render();
+        body_out[4..].to_vec()
+    }
+
+    #[tokio::test]
+    async fn transport_send_success_shape_and_retry_is_idempotent() {
+        use std::sync::atomic::Ordering;
+        let (base, calls) = spawn_mapi_send_stub("confirmed").await;
+        let (state, sid, _storage) = mapi_send_state(base).await;
+
+        // MS-OXCROPS §2.2.7.6.2: RopId · InputHandleIndex · ReturnValue ·
+        // NoPropertiesReturned(1) · PropertyValueCount(2).
+        let expected = vec![0x4A, 2, 0, 0, 0, 0, 1, 0, 0];
+        assert_eq!(transport_send_rop(&state, sid).await, expected);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // A lost response makes the client repeat the ROP; the ledger answers
+        // success without a second submission.
+        assert_eq!(transport_send_rop(&state, sid).await, expected);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "no duplicate submission");
+    }
+
+    /// AGENTS.md "Never crash": every ROP id must survive a junk body without
+    /// a panic. Unknown/truncated/invalid input yields a typed ROP-level
+    /// error, never an unwind. This is the junk-params guard for the whole
+    /// Execute dispatcher, including `RopSubmitMessage`/`RopTransportSend`.
+    #[tokio::test]
+    async fn every_rop_id_survives_junk_params() {
+        let (base, _calls) = spawn_mapi_send_stub("confirmed").await;
+        let (state, sid, _storage) = mapi_send_state(base).await;
+        let client_info = format!("{{{}}}:0", sid.as_hyphenated());
+
+        let junk_bodies: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            vec![0x00],
+            vec![0x00, 0x00],
+            vec![0x00, 0x00, 0x00],
+            vec![0x02, 0xFF, 0xFF],
+            vec![0xFF; 64],
+            (0u8..=255).collect(),
+        ];
+
+        for rop in 0u8..=255 {
+            for tail in &junk_bodies {
+                let mut body = Vec::with_capacity(1 + tail.len());
+                body.push(rop);
+                body.extend_from_slice(tail);
+                let req = MapiRequest {
+                    kind: RpcKind::Mailbox(MapiRequestType::Execute),
+                    request_id: "{G}:1".into(),
+                    client_application: None,
+                    client_info: Some(client_info.clone()),
+                    username: None,
+                    password: Some("pw".into()),
+                    cookies: Vec::new(),
+                    body: body.into(),
+                };
+                let resp = handle(req, &state).await;
+                assert_eq!(
+                    resp.code,
+                    ResponseCode::Success,
+                    "ROP {rop:#04x} with junk {tail:?} must not fail the transport"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_send_failure_uses_failure_shape() {
+        use std::sync::atomic::Ordering;
+        let (base, calls) = spawn_mapi_send_stub("not_created").await;
+        let (state, sid, _storage) = mapi_send_state(base).await;
+
+        // MS-OXCROPS §2.2.7.6.3: a failure response has no property fields.
+        let payload = transport_send_rop(&state, sid).await;
+        assert_eq!(payload.len(), 6, "failure shape is 6 bytes");
+        assert_eq!(payload[0], 0x4A);
+        assert_eq!(payload[1], 2);
+        let rv = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+        assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::DiskError);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
