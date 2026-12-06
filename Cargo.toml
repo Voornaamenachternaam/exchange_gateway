@@ -45,7 +45,7 @@ http-body = "^1.1.0"
 mime = "^0.3.18"
 lru = "^0.19.2"
 moka = { version = "^0.12.16", features = ["sync"] }
-memchr = "^2.8.3"
+memchr = "^2.8.4"
 windows-timezones = { version = "^0.5.1", features = ["strum", "chrono-tz"] }
 strum = { version = "~0.27.2", features = ["derive"] }
 dashmap = "^6.2.1"
