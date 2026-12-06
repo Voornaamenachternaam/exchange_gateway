@@ -6363,16 +6363,17 @@ impl JmapClient {
                 // `emailIds` filter may have returned an unrelated, truncated
                 // list, so fall back to the Sent-membership signal instead of
                 // releasing a resend.
-                if let Some(true) = self
-                    .email_submissions_reference_email(
+                if matches!(
+                    self.email_submissions_reference_email(
                         account_id,
                         &submission_ids,
                         email_id,
                         username,
                         password,
                     )
-                    .await?
-                {
+                    .await?,
+                    Some(true)
+                ) {
                     return Ok(Some(true));
                 }
                 return self
