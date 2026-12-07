@@ -24,7 +24,7 @@ use tokio::net::TcpListener;
 use tokio::signal;
 use tower::Layer;
 use tower_http::{
-    compression::CompressionLayer, limit::RequestBodyLimitLayer,
+    catch_panic::CatchPanicLayer, compression::CompressionLayer, limit::RequestBodyLimitLayer,
     sensitive_headers::SetSensitiveRequestHeadersLayer, set_header::SetResponseHeaderLayer,
     timeout::DeadlineBody, trace::TraceLayer,
 };
@@ -32,6 +32,8 @@ use tracing::{Level, debug, info, warn};
 
 #[cfg(test)]
 mod http_wire_tests;
+#[cfg(test)]
+mod panic_guard_tests;
 
 const REQUEST_BODY_LIMIT_MARGIN: usize = 1024;
 
@@ -1086,6 +1088,11 @@ async fn main() -> anyhow::Result<()> {
         tracing_subscriber::fmt().with_env_filter(filter).init();
     }
 
+    // Log escaped panics through the tracing pipeline before the default hook
+    // prints them. Observability only — `CatchPanicLayer` answers the client
+    // with a 500, but nothing here makes panicking acceptable.
+    install_panic_hook();
+
     let config_path = std::env::var("GATEWAY_CONFIG")
         .unwrap_or_else(|_| "/etc/exchange-gateway/config.toml".to_string());
 
@@ -1306,7 +1313,7 @@ async fn main() -> anyhow::Result<()> {
 fn build_router(app_state: Arc<AppState>) -> Router {
     let max_body_bytes = app_state.cfg.max_body_bytes;
     let max_mapi_body_bytes = app_state.cfg.max_mapi_body_bytes();
-    Router::new()
+    let router = Router::new()
         // §20: liveness/readiness split. `/health/live` answers whether the
         // gateway PROCESS is up (router reachable, event loop responsive);
         // `/health/ready` reports whether the gateway can actually serve
@@ -1435,7 +1442,12 @@ fn build_router(app_state: Arc<AppState>) -> Router {
         .route("/ecp/{*path}", get(ecp_path))
         // AUDIT.md §20: case-insensitive / trailing-slash-tolerant EAS path.
         .fallback(eas_path_fallback)
-        .with_state(app_state.clone())
+        .with_state(app_state.clone());
+
+    #[cfg(test)]
+    let router = router.route("/__panic_probe", get(panic_probe));
+
+    router
         .layer(middleware::from_fn_with_state(
             app_state.clone(),
             record_http,
@@ -1491,6 +1503,65 @@ fn build_router(app_state: Arc<AppState>) -> Router {
             header::HeaderName::from_static("strict-transport-security"),
             HeaderValue::from_static("max-age=63072000; includeSubDomains"),
         ))
+        // Last-resort net, NOT a licence to panic: any escaped panic in a
+        // handler or middleware becomes a 500 instead of tearing down the
+        // connection. It cannot restore session/mailbox state — the no-panic
+        // rules in AGENTS.md still apply to every code path.
+        .layer(CatchPanicLayer::new())
+}
+
+/// Test-only handler that panics, used to prove `CatchPanicLayer` is wired
+/// into the production router shape. Only compiled into the bin test harness.
+#[cfg(test)]
+async fn panic_probe() -> StatusCode {
+    panic!("catch-panic probe: intentional handler panic")
+}
+
+/// Install the process-wide panic hook exactly once.
+///
+/// The hook logs the panic message and source location through `tracing`, then
+/// delegates to the previously installed hook so the default stderr line (and
+/// any `RUST_BACKTRACE` output) is preserved. It is observability only: the
+/// `CatchPanicLayer` below converts an escaped panic into a 500, but neither
+/// mechanism can restore in-memory session/mailbox state, so the no-panic rules
+/// in AGENTS.md still apply to every code path.
+pub(crate) fn install_panic_hook() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            log_panic(info);
+            previous(info);
+        }));
+    });
+}
+
+/// Log one panic record. Split from the hook closure so the logging path is
+/// unit-testable (a `PanicHookInfo` cannot be constructed by hand).
+pub(crate) fn log_panic(info: &std::panic::PanicHookInfo<'_>) {
+    let message = panic_payload_message(info.payload());
+    let location = info
+        .location()
+        .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+        .unwrap_or_else(|| "<unknown>".to_string());
+    tracing::error!(
+        target: "exchange_gateway::panic",
+        "PANIC: {} at {}",
+        message,
+        location
+    );
+}
+
+/// Best-effort extraction of a panic payload's message. Panic payloads are
+/// usually `&'static str` (a literal `panic!`) or `String` (formatted).
+pub(crate) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&'static str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "<non-string panic payload>".to_string()
+    }
 }
 
 async fn serve_plain(addr: SocketAddr, app: Router) -> anyhow::Result<()> {

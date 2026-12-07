@@ -3106,10 +3106,17 @@ async fn fetch_all_contacts(
     .await
     {
         crate::contacts::ContactsBackend::Jmap => {
-            let jmap = state
-                .jmap_client
-                .as_ref()
-                .expect("Jmap backend selected without a client");
+            let Some(jmap) = state.jmap_client.as_ref() else {
+                tracing::warn!(
+                    "JMAP contacts backend selected without a shared client; returning retryable error"
+                );
+                return Err(Box::new(operation_error_response(
+                    action,
+                    "ErrorServerBusy",
+                    "Contacts backend temporarily unavailable; retry shortly",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                )));
+            };
             match crate::contacts::list_contacts_jmap(
                 jmap,
                 &auth.username,
@@ -8179,7 +8186,14 @@ async fn handle_subscribe(state: &Arc<AppState>, auth: &AuthContext, body: &str)
         }
         Some(DetectedSubscriptionRequest::Streaming) => (SubscriptionKind::Streaming, None),
         Some(DetectedSubscriptionRequest::Push) => {
-            unreachable!("push handled by handle_push_subscribe above")
+            // The push path returns above; answer the same validation error
+            // as an unrecognised request rather than panicking.
+            return operation_error_response(
+                &EwsAction::Subscribe,
+                "ErrorInvalidRequest",
+                "Subscribe request must contain a Pull, Streaming, or Push subscription request",
+                StatusCode::BAD_REQUEST,
+            );
         }
         None => {
             return operation_error_response(
@@ -14069,11 +14083,7 @@ async fn handle_get_user_configuration(
         svi = version::current().render_ews_header(EWS_TYPE_NS),
     );
 
-    Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", "text/xml; charset=utf-8")
-        .body(response_xml.into())
-        .unwrap()
+    ews_response(StatusCode::OK, response_xml)
 }
 
 /// Build the `UserConfiguration` dictionary for a named configuration object.

@@ -103,7 +103,7 @@ fn http_date(time: SystemTime) -> String {
         .unwrap_or_default()
         .as_secs();
     let dt = chrono::DateTime::<chrono::Utc>::from_timestamp(secs as i64, 0)
-        .unwrap_or_else(|| chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).unwrap());
+        .unwrap_or(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH);
     dt.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
 }
 
@@ -723,5 +723,15 @@ mod tests {
             b"Alice\0".as_ref()
         );
         assert_eq!(&blob[o_alias as usize..], b"alice\0".as_ref());
+    }
+
+    #[test]
+    fn http_date_handles_extreme_system_times_without_panicking() {
+        // A timestamp outside chrono's representable range must fall back to
+        // UNIX_EPOCH instead of unwrapping a failed conversion.
+        let far_future = std::time::UNIX_EPOCH + std::time::Duration::from_secs(u64::MAX / 2);
+        assert!(!http_date(far_future).is_empty());
+        let before_epoch = std::time::UNIX_EPOCH - std::time::Duration::from_secs(10);
+        assert!(!http_date(before_epoch).is_empty());
     }
 }

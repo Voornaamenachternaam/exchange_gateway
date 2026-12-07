@@ -1456,13 +1456,11 @@ impl RopLogonRequest {
         out.push(self.logon_flags.as_u8());
         out.extend_from_slice(&self.open_flags.as_u32().to_le_bytes());
         out.extend_from_slice(&self.store_state.to_le_bytes());
-        // EssdnSize counts the null terminator.
-        let essdn_with_nul_len = self
-            .essdn
-            .len()
-            .checked_add(1)
-            .and_then(|n| u16::try_from(n).ok())
-            .expect("essdn length fits in u16 after encoder validation");
+        // EssdnSize counts the null terminator. The decoder bounds `essdn` to
+        // `MAX_ESSDN`, so this always fits; clamp rather than panic if a caller
+        // ever constructs an oversized request by hand.
+        let essdn_with_nul_len =
+            u16::try_from(self.essdn.len().saturating_add(1)).unwrap_or(u16::MAX);
         out.extend_from_slice(&essdn_with_nul_len.to_le_bytes());
         out.extend_from_slice(self.essdn.as_bytes());
         out.push(0);

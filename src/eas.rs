@@ -77,7 +77,7 @@ const _: () = assert!(MAX_PING_DEVICES_PER_OWNER > 0);
 
 static PING_CACHE: LazyLock<TokioMutex<PingCache>> = LazyLock::new(|| {
     TokioMutex::new(LruCache::new(
-        NonZeroUsize::new(MAX_PING_CACHE_ENTRIES).expect("MAX_PING_CACHE_ENTRIES > 0"),
+        NonZeroUsize::new(MAX_PING_CACHE_ENTRIES).unwrap_or(NonZeroUsize::MIN),
     ))
 });
 
@@ -2934,7 +2934,11 @@ async fn handle_ping(
                             .unwrap_or_default();
                         !changed.is_empty() || !deleted.is_empty()
                     }
-                    PingFolderKind::Email => unreachable!("email folders excluded above"),
+                    // Email folders are skipped before this match (their sync
+                    // state is a JMAP token, not a journal watermark). Answer
+                    // "unchanged" defensively rather than panicking if that
+                    // guard is ever moved.
+                    PingFolderKind::Email => false,
                 };
 
             if changed {
@@ -3263,18 +3267,15 @@ async fn handle_meeting_response(
             });
         };
 
-        if address.is_none() || decision.is_none() {
+        let (Some(address), Some(decision)) = (address, decision) else {
             invalid(&mut results, &request_id_el, &instance_wire);
             continue;
-        }
+        };
         // §2.2.3.140/§2.2.3.141: the proposed-time pair is all-or-nothing.
         if proposed_start.is_some() != proposed_end.is_some() {
             invalid(&mut results, &request_id_el, &instance_wire);
             continue;
         }
-
-        let address = address.expect("checked above");
-        let decision = decision.expect("checked above");
 
         // Resolve the addressed item. `em-` prefixed ids are JMAP emails
         // (meeting-request messages); anything else is looked up in the
@@ -3527,14 +3528,13 @@ async fn handle_settings(
                     } else {
                         ("0", false)
                     };
-                    let duration = if time_based {
-                        format!(
+                    let duration = match (settings.start_time, settings.end_time) {
+                        (Some(start), Some(end)) if time_based => format!(
                             "<StartTime>{}</StartTime><EndTime>{}</EndTime>",
-                            settings.start_time.unwrap().to_rfc3339(),
-                            settings.end_time.unwrap().to_rfc3339()
-                        )
-                    } else {
-                        String::new()
+                            start.to_rfc3339(),
+                            end.to_rfc3339()
+                        ),
+                        _ => String::new(),
                     };
                     let internal_reply =
                         xml_escape(settings.internal_reply.as_deref().unwrap_or(""));
@@ -10725,7 +10725,11 @@ async fn handle_email_delta_sync(ctx: &EmailSyncCtx<'_>) -> anyhow::Result<Strin
             new_sync_key, collection_id
         ));
     };
-    let mailbox_id = delta_mailbox_id.expect("filtered above");
+    // The branch above only reaches here when a mailbox was resolved; treat a
+    // contradiction defensively as "re-prime required" rather than panicking.
+    let Some(mailbox_id) = delta_mailbox_id else {
+        return Err(anyhow::Error::new(EmailPrimeRequired));
+    };
 
     let (ops, final_state, keyword_scan) = match accumulate_email_changes(
         &AccumulateEmailChangesCtx {

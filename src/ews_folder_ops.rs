@@ -530,18 +530,15 @@ pub(crate) async fn handle_update_folder(
         })
         .and_then(|n| n.text());
 
-    match new_name {
-        Some(name) if !name.trim().is_empty() => {}
-        _ => {
-            return operation_error_response(
-                &action,
-                "ErrorInvalidProperty",
-                "UpdateFolder must contain a SetFolderField for DisplayName",
-                StatusCode::OK,
-            );
-        }
-    }
-    let new_name = new_name.unwrap().trim();
+    let Some(new_name) = new_name.filter(|name| !name.trim().is_empty()) else {
+        return operation_error_response(
+            &action,
+            "ErrorInvalidProperty",
+            "UpdateFolder must contain a SetFolderField for DisplayName",
+            StatusCode::OK,
+        );
+    };
+    let new_name = new_name.trim();
 
     // Serialize this rename's validate-mutate-mirror sequence:
     //  - the per-OWNER TREE lock FIRST, because the EAS-visible name rules span
@@ -4344,5 +4341,38 @@ mod tests {
             .filter(|c| c.get("method").and_then(|m| m.as_str()) == Some("Mailbox/set"))
             .collect();
         assert_eq!(creates.len(), 3, "one create per copied folder: {calls:?}");
+    }
+
+    #[tokio::test]
+    async fn update_folder_without_display_name_is_invalid_property() {
+        // A SetFolderField without a DisplayName is a client error, not a
+        // panic path: the handler must answer ErrorInvalidProperty.
+        let (base, _calls) = spawn_rename_stub("mb-1").await;
+        let storage = crate::storage::Storage::new("sqlite::memory:")
+            .await
+            .unwrap();
+        storage.init_schema().await.unwrap();
+        let cfg = crate::config::Config {
+            jmap_base: base,
+            email_enabled: true,
+            mail_domain: "example.com".to_string(),
+            hmac_secret: SecretString::from("a".repeat(32)),
+            ..Default::default()
+        };
+        let state = StdArc::new(crate::models::AppState::new(cfg, StdArc::new(storage)));
+        let auth = AuthContext {
+            username: "u@example.com".to_string(),
+            password: SecretString::from("pw"),
+        };
+        let body = r#"<?xml version="1.0"?><m:UpdateFolder xmlns:m="m" xmlns:t="t"><m:FolderChanges><t:FolderChange><t:FolderId Id="mb-1"/><t:Updates></t:Updates></t:FolderChange></m:FolderChanges></m:UpdateFolder>"#;
+        let resp = handle_update_folder(&state, &auth, body).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.contains("ErrorInvalidProperty"),
+            "missing DisplayName must be rejected: {text}"
+        );
     }
 }

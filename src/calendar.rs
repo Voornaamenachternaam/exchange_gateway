@@ -2528,11 +2528,7 @@ fn extract_ews_timezone_field_lenient(xml: &str, tag: &[u8]) -> Option<String> {
         match reader.read_event_into(&mut buf) {
             // `<t:StartTimeZone Id="..."/>` is self-closing on the wire:
             // quick-xml reports it as Empty, not Start.
-            Ok(event @ (Event::Start(_) | Event::Empty(_))) => {
-                let e = match event {
-                    Event::Start(e) | Event::Empty(e) => e,
-                    _ => unreachable!(),
-                };
+            Ok(Event::Start(e) | Event::Empty(e)) => {
                 if local_name_str(e.name().as_ref()) == tag_str {
                     for attr in e.attributes().flatten() {
                         if attr.key.local_name().as_ref() == attr_name

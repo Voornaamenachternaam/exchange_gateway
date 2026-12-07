@@ -13,7 +13,7 @@ use chrono::{Duration, Utc};
 use hmac::digest::KeyInit;
 use hmac::{Hmac, Mac};
 use secrecy::SecretString;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -62,8 +62,17 @@ pub enum ClientMutationResult {
 }
 
 pub fn generate_server_id(secret: &str, resource_href: &str) -> String {
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
-        .expect("HMAC-SHA256 key must be non-empty: check hmac_secret configuration");
+    // `hmac` 0.13 accepts keys of any length, so `new_from_slice` is infallible
+    // in practice. Fall back to a domain-separated SHA-256 rather than panic if
+    // a future version ever tightens that contract.
+    let Ok(mut mac) = HmacSha256::new_from_slice(secret.as_bytes()) else {
+        let mut hasher = Sha256::new();
+        hasher.update(b"exchange-gateway-server-id\0");
+        hasher.update(secret.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(resource_href.as_bytes());
+        return URL_SAFE_NO_PAD.encode(hasher.finalize());
+    };
     mac.update(resource_href.as_bytes());
     URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
 }
@@ -2755,9 +2764,11 @@ pub async fn perform_sync(params: &PerformSyncParams<'_>) -> Result<String> {
         // would be lost — the next snapshot sees A's new ETag but skips A
         // because its href is at the cursor, and A's edit is now behind the
         // stored provider state.
-        if (in_prime_cursor && ev.href.as_str() <= prime_cursor.as_deref().unwrap() && !changed)
-            || (!initial_sync && !changed)
-        {
+        let before_cursor = in_prime_cursor
+            && prime_cursor
+                .as_deref()
+                .is_some_and(|cursor| ev.href.as_str() <= cursor);
+        if (before_cursor && !changed) || (!initial_sync && !changed) {
             continue;
         }
         pending_items.push(PendingItem {

@@ -195,9 +195,9 @@ fn default_carddav_client(cfg: &Config) -> Option<std::sync::Arc<crate::carddav:
             .ok()
             .map(std::sync::Arc::new)
     } else if !cfg.caldav_base.is_empty() {
-        Some(std::sync::Arc::new(
-            crate::carddav::CarddavClient::from_caldav_base(&cfg.caldav_base),
-        ))
+        crate::carddav::CarddavClient::from_caldav_base(&cfg.caldav_base)
+            .ok()
+            .map(std::sync::Arc::new)
     } else {
         None
     }
@@ -2633,19 +2633,18 @@ async fn rop_arm_rop_get_attachment_table(
         } else {
             AttachFetch::Empty
         };
-        if matches!(fetched, AttachFetch::Failed) {
-            RopErrorResponse {
-                rop_id,
-                output_handle_index: req.output_handle_index,
-                return_value: RopErrorCode::DiskError,
-            }
-            .encode(out);
-            return Ok(());
-        }
         let rows = match fetched {
             AttachFetch::Rows(r) => r,
             AttachFetch::Empty => Vec::new(),
-            AttachFetch::Failed => unreachable!("returned above"),
+            AttachFetch::Failed => {
+                RopErrorResponse {
+                    rop_id,
+                    output_handle_index: req.output_handle_index,
+                    return_value: RopErrorCode::DiskError,
+                }
+                .encode(out);
+                return Ok(());
+            }
         };
         let total = rows.len() as u64;
         sessions.with_session_mut(session_id, |s| {
@@ -10712,8 +10711,18 @@ async fn carddav_contact_rows(
             }
         },
         None if !cfg.caldav_base.is_empty() => {
-            derived = crate::carddav::CarddavClient::from_caldav_base(&cfg.caldav_base);
-            Some(&derived)
+            match crate::carddav::CarddavClient::from_caldav_base(&cfg.caldav_base) {
+                Ok(c) => {
+                    derived = c;
+                    Some(&derived)
+                }
+                Err(e) => {
+                    tracing::warn!("mapi contacts contents: carddav client build failed: {}", e);
+                    return Err(
+                        e.context("carddav client build failed for the contacts address book")
+                    );
+                }
+            }
         }
         None => None,
     };
@@ -10983,11 +10992,10 @@ async fn targeted_contact_photo(
                     // FAILED, "not in CardDAV" is not authoritative: fall
                     // through to the retryable JMAP error instead of answering
                     // a cacheable "no photo".
-                    if jmap_error.is_some() {
-                        return Err(jmap_error
-                            .take()
-                            .expect("checked is_some")
-                            .context("CardDAV address book does not contain the hashed href"));
+                    if let Some(e) = jmap_error.take() {
+                        return Err(
+                            e.context("CardDAV address book does not contain the hashed href")
+                        );
                     }
                     return Ok(TargetedPhoto::NotFound);
                 };

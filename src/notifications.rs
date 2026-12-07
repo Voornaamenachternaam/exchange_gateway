@@ -503,12 +503,14 @@ impl SubscriptionManager {
         let event_types = sub.event_types.clone();
         // Clone the cheap immutable configuration; the watch sender stays owned
         // by `PushState` (signalled by `unsubscribe`), independent of this task.
-        let push_config = sub
-            .push
-            .as_ref()
-            .expect("push subscription carries PushState")
-            .config
-            .clone();
+        let Some(push) = sub.push.as_ref() else {
+            tracing::warn!(
+                subscription_id = %subscription_id,
+                "push delivery task started without push configuration; stopping"
+            );
+            return;
+        };
+        let push_config = push.config.clone();
         let url = push_config.url.clone();
         let caller_data = push_config.caller_data.clone();
         let status_frequency = Duration::from_secs(push_config.status_frequency_minutes * 60);

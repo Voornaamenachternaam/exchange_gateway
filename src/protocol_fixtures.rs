@@ -171,7 +171,7 @@ pub fn autodiscover_response(host: &str, email: &str) -> String {
     // `unwrap_or(host)` fallback was unreachable dead code. An email with no
     // '@' produces "mail.<email>" here, which is only ever exercised by the
     // protocol-fixture test harness.
-    let mail_host = format!("mail.{}", email.rsplit('@').next().unwrap());
+    let mail_host = format!("mail.{}", email.rsplit('@').next().unwrap_or(email));
     let display_name = crate::autodiscover::derive_display_name(email);
     let req = crate::autodiscover::AutodiscoverXmlRequest {
         host,
@@ -253,5 +253,13 @@ mod tests {
         assert!(resp.contains("ASUrl"));
         assert!(resp.contains("mail.example.com"));
         assert!(resp.contains("user@example.com"));
+    }
+
+    #[test]
+    fn test_autodiscover_response_without_at_sign_does_not_panic() {
+        // An address with no '@' still yields the whole string from
+        // `rsplit('@').next()`, so the mail host must not panic.
+        let resp = autodiscover_response("mail.example.com", "user");
+        assert!(resp.contains("mail.user"));
     }
 }

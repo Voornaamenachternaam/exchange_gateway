@@ -23,26 +23,34 @@ which excludes `#[cfg(test)]` modules) plus source greps.
 
 | Requirement | Send-correctness code (P0 #2) | Whole repository |
 | --- | --- | --- |
-| No `unwrap`/`expect`/`panic!`/`unreachable!`/`todo!`/`unimplemented!` in non-test code | **Met** — none in the added code | **Not met** — 36 distinct production sites (36 diagnostics); `metrics.rs` is now clean |
+| No `unwrap`/`expect`/`panic!`/`unreachable!`/`todo!`/`unimplemented!` in non-test code | **Met** — none in the added code | **Met** — 0 diagnostics; all 36 production sites converted to typed errors / `let ... else` (2026-12-07) |
 | No `unsafe` (`unsafe_code = "forbid"`) | Met | Code is unsafe-free; the lint was missing and is now configured in `Cargo.toml` |
-| Errors are `Result`; unfinished features error, never panic | Met (`RopErrorCode`, `anyhow::Result`, `?`) | Undermined by the sites above |
+| Errors are `Result`; unfinished features error, never panic | Met (`RopErrorCode`, `anyhow::Result`, `?`) | Met — the former panic sites now return typed errors or safe fallbacks |
 | Hostile input: `get()` not `[i]`, char boundaries, checked/saturating arithmetic, bounded loops | Met — `Buf::take_*() -> Result`; no indexing or slicing in the added code | Mostly met; the release profile sets `overflow-checks = false` |
-| Last-resort guard (`Session::run` catches an escaped panic and restores state) | n/a | **Not met** — no `catch_unwind`/`CatchPanicLayer`/`Session::run`; only implicit tokio task isolation (`panic = "unwind"`) |
+| Last-resort guard (`CatchPanicLayer` catches an escaped panic; the hook logs it) | n/a | **Met** — `CatchPanicLayer` is the outermost router layer (500, not a dropped connection) and `install_panic_hook` logs the message + location; documented as a net, not a licence, and it cannot restore session state |
 | Tests in their own files, never an inline `mod tests {}` | **Not met** — the new tests were added to the existing inline modules | **Not met** — 66 files with inline `#[cfg(test)] mod tests` |
 | Every crash fix has a regression test; fuzz/junk-params test per command | **Met for the send surface** — `every_rop_id_survives_junk_params` (all 256 ROP ids × 7 junk bodies) | **Partially met** — fuzz targets cover WBXML/iCalendar/MAPI-ROP-decode/TNEF, not every command |
 
-Production panic sites by file: `eas.rs` 7, `timezone.rs` 4, `ews.rs` 3,
-two each in `sync.rs`, `models.rs`, `mapi/handler.rs`, `mapi/data.rs`,
-`jmap.rs`, `carddav.rs`, and one each in `version.rs`, `protocol_fixtures.rs`,
-`oidc.rs`, `oab.rs`, `notifications.rs`, `meeting/rsvp.rs`, `mapi/tnef.rs`,
-`mapi/rops.rs`, `ews_folder_ops.rs`, `calendar.rs` (36 sites). `metrics.rs` is
-now clean. Examples on request paths: `eas.rs:3533`
-(`settings.start_time.unwrap()`), `sync.rs:2758`
-(`prime_cursor.as_deref().unwrap()`), `carddav.rs:688` (`body.unwrap()`),
-`jmap.rs:2474`/`:5770`, `mapi/handler.rs:9142`, `mapi/rops.rs:1460`.
+Production panic sites (2026-12-06 audit): `eas.rs` 7, `timezone.rs` 4,
+`ews.rs` 3, two each in `sync.rs`, `models.rs`, `mapi/handler.rs`,
+`mapi/data.rs`, `jmap.rs`, `carddav.rs`, and one each in `version.rs`,
+`protocol_fixtures.rs`, `oidc.rs`, `oab.rs`, `notifications.rs`,
+`meeting/rsvp.rs`, `mapi/tnef.rs`, `mapi/rops.rs`, `ews_folder_ops.rs`,
+`calendar.rs` (36 sites). **All 36 are resolved (2026-12-07):** each is a
+typed error, a `let ... else` guard, or a documented safe fallback (e.g.
+`month_days` uses `saturating_add`; `generate_server_id` falls back to a
+domain-separated SHA-256; `CarddavClient::from_caldav_base` and
+`TokenVerifier::new` are fallible). The exact panic-lint command above reports
+**0** diagnostics and there is no `#[allow]` suppression. Directly testable
+defensive branches gained regression tests (`mapi::data`/`mapi::tnef`
+multivalue type rejection, `timezone` out-of-range years, `oab` extreme
+timestamps, `protocol_fixtures` address without `@`, `models` zero rate-limit
+config, EWS `UpdateFolder` without a DisplayName); the rest are
+unreachable-by-construction guards exercised by existing handler/property
+tests.
 
 Current gate after the send-correctness and never-crash changes: `cargo test`
-**1,838 passed**, `cargo clippy --all-targets -- -D warnings` **0**,
+**1,848 passed**, `cargo clippy --all-targets -- -D warnings` **0**,
 `cargo build --release` warning-free.
 
 ### Remaining gaps and remediation plan
@@ -50,8 +58,8 @@ Current gate after the send-correctness and never-crash changes: `cargo test`
 | Priority | Gap | Remediation | Verification |
 | --- | --- | --- | --- |
 | **P0 — RESOLVED** | `metrics.rs` had 38 `unwrap()`s on Prometheus construction/registration; a duplicate or colliding metric aborted startup. **Delivered:** every metric constructor returns `Result<_, MetricsError>`; `register_metric` logs and skips `AlreadyReg` and same-name descriptor collisions instead of panicking; `init_metrics()` is called from `main` and propagates only genuinely malformed descriptors; `app_metrics()` degrades to a no-op handle rather than panicking. | Reused `prometheus` and `thiserror` (**E**); no new dependency. | `metrics::metrics_tests` covers an exhaustive per-metric collision matrix, duplicate pre-registration, double and concurrent construction, normal registration of all 19 metrics, recording wiring, degraded no-ops, typed constructor errors, and idempotent init; `http_wire_tests::pre_registered_metric_does_not_block_startup_or_readiness` proves `/health/ready` and `/metrics` still answer 200. |
-| **P1** | ~20 request-path panics (`jmap.rs`, `mapi/handler.rs`, `mapi/rops.rs`, `eas.rs`, `sync.rs`, `carddav.rs`, `mapi/data.rs`, `mapi/tnef.rs`, `meeting/rsvp.rs`, ...). | Convert each to a typed error or `let ... else`; keep the ROP/HTTP error response shape. | The clippy panic-lint command above must report zero; a regression test per site. |
-| **P1** | No last-resort panic guard. | Add `tower-http` `CatchPanicLayer` (enable `catch-panic`) around the router plus a panic hook that logs; document that it is a net, not a licence, and cannot restore session state. | A handler panic returns 500 without killing the process; the hook log is asserted. |
+| **P1 — RESOLVED** | ~20 request-path panics (`jmap.rs`, `mapi/handler.rs`, `mapi/rops.rs`, `eas.rs`, `sync.rs`, `carddav.rs`, `mapi/data.rs`, `mapi/tnef.rs`, `meeting/rsvp.rs`, ...). **Delivered (2026-12-07):** all 36 production sites converted to typed errors, `let ... else` guards, or documented safe fallbacks (e.g. `month_days` uses `saturating_add`; `generate_server_id` falls back to a domain-separated SHA-256; `CarddavClient::from_caldav_base` and `TokenVerifier::new` are fallible). No `#[allow]` suppression. | Convert each to a typed error or `let ... else`; keep the ROP/HTTP error response shape. | The clippy panic-lint command above reports **0** diagnostics; regression tests cover the directly testable sites and existing handler/property tests cover the unreachable-by-construction guards. |
+| **P1 — RESOLVED** | No last-resort panic guard. **Delivered (2026-12-07):** `tower-http` `CatchPanicLayer` (feature `catch-panic`) is the outermost router layer, so an escaped handler panic becomes a 500 without tearing down the connection; `install_panic_hook` (called from `main`) logs the panic message + source location via `tracing`, then delegates to the previous hook so the default stderr/backtrace line is preserved. Documented in code as a net, not a licence, and it cannot restore session/mailbox state. | Add `tower-http` `CatchPanicLayer` (enable `catch-panic`) around the router plus a panic hook that logs; document that it is a net, not a licence, and cannot restore session state. | `panic_guard_tests` proves a real router handler panic returns **500** without killing the process and that the hook logs the payload message + location; the layer is wired into the production router shape. |
 | **P2** | 66 source files use inline `#[cfg(test)] mod tests`. | Extract each to `src/<module>/tests.rs` (or `<name>_tests.rs`) with `#[cfg(test)] mod tests;`; do it in dedicated commits so the diff stays reviewable. | `cargo test` unchanged; no inline `mod tests {` remains. |
 | **P2** | Fuzz/junk coverage is not per command. | Extend `fuzz/fuzz_targets/mapi_rop.rs` to `RopSubmitMessageRequest`/`RopTransportSendRequest`; add junk-params sweeps for the EAS/EWS/JMAP front doors. | Fuzz corpus runs green; per-command junk tests assert typed errors. |
 | **Note** | The release profile sets `overflow-checks = false`. | Do **not** flip it to `true` (that would create new panic paths); replace the arithmetic sites with `checked_*`/`saturating_*`. | Property tests over boundary values. |

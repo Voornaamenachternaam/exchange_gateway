@@ -317,11 +317,12 @@ impl PropertyValue {
                     let n = usize::from(cur.take_u16_le()?);
                     let _ = cur.take_bytes(n)?;
                 }
-                fixed if fixed.fixed_size().is_some() => {
-                    let n = fixed.fixed_size().unwrap();
+                fixed => {
+                    let Some(n) = fixed.fixed_size() else {
+                        return Err(DecodeError::InvalidValue);
+                    };
                     let _ = cur.take_bytes(n)?;
                 }
-                _ => return Err(DecodeError::InvalidValue),
             }
         }
         let end = cur.position();
@@ -556,8 +557,7 @@ impl PropertyValue {
             Self::String(s) => {
                 let max_units = (u16::MAX as usize) / 2;
                 let units: Vec<u16> = s.encode_utf16().take(max_units).collect();
-                let count =
-                    u16::try_from(units.len()).expect("take capped at u16::MAX/2 code units");
+                let count = u16::try_from(units.len()).unwrap_or(u16::MAX);
                 out.extend_from_slice(&count.to_le_bytes());
                 for u in &units {
                     out.extend_from_slice(&u.to_le_bytes());
@@ -935,5 +935,17 @@ mod tests {
             v.encode(&mut buf);
             proptest::prop_assert_eq!(buf, t.to_le_bytes());
         }
+    }
+
+    #[test]
+    fn multivalue_with_non_fixed_element_type_is_invalid_value() {
+        // PTYP_MV_SERVER_ID (0x10FB) carries element type PTYP_SERVER_ID, which
+        // has no fixed wire size and is not a string/binary MV element. The
+        // walker must return a typed error instead of unwrapping a missing size.
+        let tag = PropertyTag::new(PropertyType::from_u16(0x10FB), 0x0000);
+        let bytes = 1u32.to_le_bytes();
+        let mut cur = Buf::new(&bytes);
+        let err = PropertyValue::decode(&mut cur, &tag).unwrap_err();
+        assert!(matches!(err, DecodeError::InvalidValue));
     }
 }

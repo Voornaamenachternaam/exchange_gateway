@@ -125,12 +125,19 @@ impl ServerVersion {
         }
         // Canonicalise the enum token to the exact-cased schema spelling
         // (e.g. tolerate "exchange2016" from env and emit "Exchange2016").
-        let canonical = VALID_EXCHANGE_VERSIONS
+        let Some(canonical) = VALID_EXCHANGE_VERSIONS
             .iter()
             .copied()
             .find(|&v| v.eq_ignore_ascii_case(version))
-            .expect("validated above")
-            .to_string();
+        else {
+            return Err(format!(
+                "server exchange version '{}' is not a valid EWS RequestServerVersion token \
+                 (expected one of: {})",
+                version,
+                VALID_EXCHANGE_VERSIONS.join(", ")
+            ));
+        };
+        let canonical = canonical.to_string();
         Ok(Self {
             major,
             minor,

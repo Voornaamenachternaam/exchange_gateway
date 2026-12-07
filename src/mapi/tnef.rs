@@ -818,10 +818,12 @@ fn read_one_mv_element(cur: &mut Cur<'_>, elem_type: u16) -> Result<Vec<u8>> {
             consume_scalar_pad(cur, 2);
             Ok(Vec::new())
         }
-        fixed if fixed.fixed_size().is_some() => {
-            Ok(cur.take(fixed.fixed_size().unwrap())?.to_vec())
+        other => {
+            let Some(n) = other.fixed_size() else {
+                return Err(TnefError::BadPropType(other.to_u16()));
+            };
+            Ok(cur.take(n)?.to_vec())
         }
-        other => Err(TnefError::BadPropType(other.to_u16())),
     }
 }
 
@@ -1637,5 +1639,14 @@ mod tests {
                 0x13, 0x05
             ]
         );
+    }
+
+    #[test]
+    fn mv_element_with_unsupported_type_is_rejected() {
+        // PTYP_SERVER_ID has no fixed size and is not a string/binary MV
+        // element; the reader must return a typed error rather than unwrap.
+        let mut cur = Cur::new(&[0u8; 4]);
+        let err = read_one_mv_element(&mut cur, 0x00FB).unwrap_err();
+        assert!(matches!(err, TnefError::BadPropType(0x00FB)));
     }
 }

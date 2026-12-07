@@ -316,8 +316,10 @@ impl AppState {
         let rate_limiter = if cfg.rate_limit_enabled {
             let rps = cfg.rate_limit_requests_per_minute as f64 / 60.0;
             let rps_u32 = rps.max(1.0).round() as u32;
-            let burst = NonZeroU32::new(cfg.rate_limit_max_concurrent.max(1) as u32).unwrap();
-            let quota = Quota::per_second(NonZeroU32::new(rps_u32).unwrap()).allow_burst(burst);
+            let burst = NonZeroU32::new(cfg.rate_limit_max_concurrent.max(1) as u32)
+                .unwrap_or(NonZeroU32::MIN);
+            let quota = Quota::per_second(NonZeroU32::new(rps_u32).unwrap_or(NonZeroU32::MIN))
+                .allow_burst(burst);
             let limiter = Arc::new(RateLimiter::keyed(quota));
             // The keyed store keeps an entry per distinct client-IP key.
             // Sweep stale entries periodically so rotating source IPs (e.g.
@@ -779,5 +781,21 @@ mod tests {
         assert!(state.auth_verifier.shared_jmap_client().is_none());
         assert!(state.jmap_client.is_none());
         assert!(!state.can_read_email());
+    }
+
+    #[tokio::test]
+    async fn zero_rate_limit_configuration_does_not_panic() {
+        // A zero requests/minute + zero concurrency config must still build a
+        // limiter (NonZero fallbacks) rather than panicking at startup.
+        let cfg = Config {
+            rate_limit_enabled: true,
+            rate_limit_requests_per_minute: 0,
+            rate_limit_max_concurrent: 0,
+            mail_domain: "example.com".to_string(),
+            hmac_secret: SecretString::from("a".repeat(32)),
+            ..Default::default()
+        };
+        let state = state_for(cfg).await;
+        assert!(state.rate_limiter.is_some(), "rate limiting stays enabled");
     }
 }

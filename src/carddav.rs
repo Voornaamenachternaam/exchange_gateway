@@ -42,13 +42,10 @@ impl CarddavClient {
     /// so a CalDAV base of `http://host:port/dav` (or `.../dav/`) maps to
     /// `http://host:port/dav/card`. Any other shape keeps its path and gains
     /// a `/card` segment.
-    pub fn from_caldav_base(caldav_base: &str) -> Self {
+    pub fn from_caldav_base(caldav_base: &str) -> Result<Self> {
         let base = Self::derive_base_from_caldav(caldav_base);
-        let client = Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .expect("Failed to build CardDAV client");
-        Self { base, client }
+        let client = Client::builder().timeout(Duration::from_secs(30)).build()?;
+        Ok(Self { base, client })
     }
 
     /// Pure derivation of the CardDAV base from a CalDAV base, used by both
@@ -680,12 +677,13 @@ impl CarddavClient {
                 Ok(resp) => {
                     let status = resp.status();
                     let body = resp.text().await.ok();
-                    if status.is_success() && body.as_ref().map(|t| !t.is_empty()).unwrap_or(false)
+                    if let (true, Some(vcard)) =
+                        (status.is_success(), body.filter(|t| !t.is_empty()))
                     {
                         contacts.push(Contact {
                             href,
                             etag: Some(etag),
-                            vcard: body.unwrap(),
+                            vcard,
                         });
                     }
                 }
@@ -744,7 +742,8 @@ mod tests {
 
     #[test]
     fn from_caldav_base_sets_dav_card_root() {
-        let client = CarddavClient::from_caldav_base("http://stalwart:8080/dav/");
+        let client =
+            CarddavClient::from_caldav_base("http://stalwart:8080/dav/").expect("carddav client");
         assert_eq!(client.base, "http://stalwart:8080/dav/card");
     }
 

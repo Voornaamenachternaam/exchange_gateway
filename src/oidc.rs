@@ -142,18 +142,20 @@ impl TokenVerifier {
     /// and `audience` is the Office 365 Exchange Online resource
     /// (`00000002-0000-0ff1-ce00-000000000000` for HMA, expressed as a URL
     /// or GUID per the JWT `aud` claim Outlook sends).
-    pub fn new(issuer: String, audience: String) -> Self {
-        Self {
+    ///
+    /// The HTTP client is built fallibly so a TLS-backend failure surfaces as
+    /// an error instead of aborting the process.
+    pub fn new(issuer: String, audience: String) -> Result<Self, reqwest::Error> {
+        Ok(Self {
             issuer,
             audience,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
-                .build()
-                .expect("reqwest client"),
+                .build()?,
             cache: Arc::new(RwLock::new(None)),
             cache_ttl: Duration::from_secs(15 * 60),
             last_fetch: Arc::new(RwLock::new(None)),
-        }
+        })
     }
 
     fn jwks_uri(&self) -> String {
@@ -295,14 +297,16 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_empty_token() {
-        let v = TokenVerifier::new("https://login.test/v2.0".into(), "aud".into());
+        let v = TokenVerifier::new("https://login.test/v2.0".into(), "aud".into())
+            .expect("token verifier");
         let err = v.verify("").await.unwrap_err();
         assert!(matches!(err, VerifyError::Malformed));
     }
 
     #[tokio::test]
     async fn rejects_nongarbage_token() {
-        let v = TokenVerifier::new("https://login.test/v2.0".into(), "aud".into());
+        let v = TokenVerifier::new("https://login.test/v2.0".into(), "aud".into())
+            .expect("token verifier");
         // Single dot only — decode_header will reject this.
         let err = v.verify("not-a-jwt").await.unwrap_err();
         assert!(matches!(err, VerifyError::Malformed));
@@ -313,7 +317,8 @@ mod tests {
         let v = TokenVerifier::new(
             "https://login.microsoftonline.com/abc/v2.0/".into(),
             "aud".into(),
-        );
+        )
+        .expect("token verifier");
         assert_eq!(
             v.jwks_uri(),
             "https://login.microsoftonline.com/abc/v2.0/discovery/v2.0/keys"

@@ -604,7 +604,9 @@ fn scan_full_year(tz: Tz, year: i32, standard: i32, dst: i32) -> ([u8; 16], [u8;
     let mut std_rule = NO_DST;
     let mut dst_rule = NO_DST;
     let mut prev_offset: Option<i32> = None;
-    let mut date = chrono::NaiveDate::from_ymd_opt(year, 1, 1).unwrap();
+    let Some(mut date) = chrono::NaiveDate::from_ymd_opt(year, 1, 1) else {
+        return (NO_DST, NO_DST);
+    };
     while let Some(ndt) = date.and_hms_opt(12, 0, 0) {
         let off = local_offset_minutes(tz, ndt);
         if let (Some(prev), Some(cur)) = (prev_offset, off) {
@@ -637,9 +639,10 @@ fn scan_full_year(tz: Tz, year: i32, standard: i32, dst: i32) -> ([u8; 16], [u8;
 }
 
 fn month_days(year: i32, month: u32) -> u32 {
-    chrono::NaiveDate::from_ymd_opt(year, month + 1, 1)
-        .or_else(|| chrono::NaiveDate::from_ymd_opt(year + 1, 1, 1))
-        .map(|d| d.pred_opt().unwrap().day())
+    chrono::NaiveDate::from_ymd_opt(year, month.saturating_add(1), 1)
+        .or_else(|| chrono::NaiveDate::from_ymd_opt(year.saturating_add(1), 1, 1))
+        .and_then(|d| d.pred_opt())
+        .map(|d| d.day())
         .unwrap_or(28)
 }
 
@@ -794,7 +797,14 @@ fn zone_transitions(iana: &str, tz: Tz) -> ZoneTransitions {
             dst_rule: NO_DST,
         };
     }
-    let dst_offset = *offsets.iter().max().expect("offsets non-empty");
+    let Some(&dst_offset) = offsets.iter().max() else {
+        return ZoneTransitions {
+            standard_offset,
+            dst_offset: None,
+            std_rule: NO_DST,
+            dst_rule: NO_DST,
+        };
+    };
     // A DST delta other than the conventional 60 minutes (e.g. Lord Howe's
     // +10:30/+11:00 half-hour shift) must survive into `DaylightBias`, so the
     // daylight offset is taken from the zone's actual maximum sampled offset
@@ -933,8 +943,11 @@ fn vtimezone_dtstart(rule: [u8; 16]) -> String {
 }
 
 fn match_rule_weekday_of_month(year: i32, month: u32, day_of_week: u16, week: u16) -> u32 {
-    let first = chrono::NaiveDate::from_ymd_opt(year, month, 1)
-        .unwrap_or_else(|| chrono::NaiveDate::from_ymd_opt(year, month.clamp(1, 12), 28).unwrap());
+    let Some(first) = chrono::NaiveDate::from_ymd_opt(year, month, 1)
+        .or_else(|| chrono::NaiveDate::from_ymd_opt(year, month.clamp(1, 12), 28))
+    else {
+        return 1;
+    };
     let first_wd = first.weekday().num_days_from_sunday() as u16;
     let target = day_of_week % 7;
     let mut offset = (target + 7 - first_wd) % 7;
@@ -2098,6 +2111,26 @@ mod tests {
             iana_to_windows_timezone_pair("Not/A_Real_Zone"),
             None,
             "unresolvable zone yields no pair"
+        );
+    }
+
+    #[test]
+    fn out_of_range_years_do_not_panic() {
+        // Years outside chrono's supported range make `from_ymd_opt` return
+        // None; the helpers must return a neutral value, never unwrap or
+        // overflow (`year.saturating_add(1)`).
+        assert_eq!(month_days(300_000, 12), 28);
+        assert_eq!(match_rule_weekday_of_month(300_000, 1, 0, 1), 1);
+        assert_eq!(
+            scan_full_year(chrono_tz::UTC, 300_000, 0, 60),
+            (NO_DST, NO_DST)
+        );
+
+        assert_eq!(month_days(i32::MAX, 12), 28);
+        assert_eq!(match_rule_weekday_of_month(i32::MAX, 1, 0, 1), 1);
+        assert_eq!(
+            scan_full_year(chrono_tz::UTC, i32::MAX, 0, 60),
+            (NO_DST, NO_DST)
         );
     }
 }

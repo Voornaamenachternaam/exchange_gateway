@@ -960,7 +960,10 @@ fn patch_instance_response(
                 end: None,
                 ..Default::default()
             });
-            item.exceptions.last_mut().expect("just pushed")
+            let Some(exception) = item.exceptions.last_mut() else {
+                return;
+            };
+            exception
         }
     };
     let mut attendees = exception

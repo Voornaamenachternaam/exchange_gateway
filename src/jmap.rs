@@ -2466,20 +2466,16 @@ impl JmapClient {
                 }
             }
             position = chunk_end;
-            if let Some((stop, total)) = stop_after
+            if let (Some((stop, total)), Some(r)) = (stop_after, range.as_ref())
                 && position >= stop
             {
                 // The window is fully covered and the total is known from
                 // Content-Length — nothing more to learn from the stream.
-                let (start, end) = range
-                    .as_ref()
-                    .map(|r| (r.start, r.end))
-                    .expect("stop implies a range");
                 return Ok(BlobRangeFetch {
                     data,
                     content_type,
                     total_size: Some(total),
-                    window: (start, end),
+                    window: (r.start, r.end),
                     complete: true,
                 });
             }
@@ -5767,12 +5763,14 @@ impl JmapClient {
         }
         // Prefer the active script (Stalwart evaluates exactly one); fall back
         // to the gateway-owned script, then the first.
-        let chosen = scripts
+        let Some(chosen) = scripts
             .iter()
             .find(|s| s.is_active)
             .or_else(|| scripts.iter().find(|s| s.id == Self::SIEVE_SCRIPT_NAME))
             .or_else(|| scripts.first())
-            .expect("non-empty");
+        else {
+            return Ok(None);
+        };
         match &chosen.blob_id {
             Some(blob_id) => Ok(Some(
                 self.get_blob_text(&account_id, blob_id, username, password)
