@@ -4702,5 +4702,111 @@ impl RopGetPerUserLongTermIdsRequest {
     }
 }
 
+/// Drive EVERY ROP request decoder over `data` at the cursor offsets a real
+/// ROP frame can present (body at byte 0, or behind a 2-4 byte header).
+///
+/// Decode-only: it never executes a handler and never touches a session. The
+/// `mapi_rop` fuzz target and the junk-parameter regression test share this
+/// ONE table, so a decoder missing here is not fuzzed.
+/// `tests::mapi_rop_fuzz_target_covers_every_dispatched_decoder` keeps the
+/// table in sync with the `Execute` dispatcher in `handler.rs`.
+#[doc(hidden)]
+pub fn decode_every_rop_body(data: &[u8]) {
+    macro_rules! decode {
+        ($ty:ty, $method:ident $(, $arg:expr)*) => {
+            for skip in [0usize, 2, 3, 4] {
+                if let Some(rest) = data.get(skip..) {
+                    let mut buf = Buf::new(rest);
+                    let _ = <$ty>::$method(&mut buf $(, $arg)*);
+                }
+            }
+        };
+    }
+    decode!(RopCommitStreamRequest, decode_after_ropid);
+    decode!(RopCopyFolderRequest, decode);
+    decode!(RopCopyPropertiesRequest, decode);
+    decode!(RopCopyToRequest, decode);
+    decode!(RopCreateBookmarkRequest, decode);
+    decode!(RopCreateFolderRequest, decode);
+    decode!(RopCreateMessageRequest, decode);
+    decode!(RopDeleteAttachmentRequest, decode_after_ropid);
+    decode!(RopDeleteFolderRequest, decode);
+    decode!(RopDeleteMessagesRequest, decode);
+    decode!(RopDeletePropertiesNoReplicateRequest, decode);
+    decode!(RopDeletePropertiesRequest, decode);
+    decode!(
+        RopFastTransferDestinationConfigureRequest,
+        decode_after_ropid
+    );
+    decode!(
+        RopFastTransferDestinationPutBufferRequest,
+        decode_after_ropid
+    );
+    decode!(RopFastTransferSourceCopyFolderRequest, decode);
+    decode!(RopFastTransferSourceCopyMessagesRequest, decode);
+    decode!(RopFastTransferSourceCopyPropertiesRequest, decode);
+    decode!(RopFastTransferSourceCopyToRequest, decode);
+    decode!(RopFastTransferSourceGetBufferRequest, decode);
+    decode!(RopFindRowRequest, decode);
+    decode!(RopFreeBookmarkRequest, decode);
+    decode!(RopGetAttachmentTableRequest, decode_body, 0u8, 0u8);
+    decode!(RopGetMessageStatusRequest, decode);
+    decode!(RopGetNamesFromPropertyIdsRequest, decode);
+    decode!(RopGetPerUserLongTermIdsRequest, decode);
+    decode!(RopGetPropertiesAllRequest, decode);
+    decode!(RopGetPropertiesSpecificRequest, decode);
+    decode!(RopGetPropertyIdsFromNamesRequest, decode);
+    decode!(RopGetReceiveFolderRequest, decode);
+    decode!(RopGetRulesPermissionsTableRequest, decode);
+    decode!(RopGetSearchCriteriaRequest, decode);
+    decode!(RopGetStatusRequest, decode);
+    decode!(RopGetStreamSizeRequest, decode_after_ropid);
+    decode!(RopGetValidAttachmentsRequest, decode_after_ropid);
+    decode!(RopLogonRequest, decode);
+    decode!(RopModifyPermissionsRequest, decode);
+    decode!(RopModifyRecipientsRequest, decode);
+    decode!(RopModifyRulesRequest, decode);
+    decode!(RopMoveCopyMessagesRequest, decode_after_ropid);
+    decode!(RopMoveFolderRequest, decode);
+    decode!(RopOpenAttachmentRequest, decode_body, 0u8, 0u8);
+    decode!(RopOpenEmbeddedMessageRequest, decode);
+    decode!(RopOpenFolderRequest, decode);
+    decode!(RopOpenMessageRequest, decode);
+    decode!(RopOpenStreamRequest, decode_body, 0u8, 0u8);
+    decode!(RopOpenTableRequest, decode_body);
+    decode!(RopQueryNamedPropertiesRequest, decode);
+    decode!(RopQueryPositionRequest, decode);
+    decode!(RopQueryRowsRequest, decode);
+    decode!(RopReadRecipientsRequest, decode);
+    decode!(RopReadStreamRequest, decode_after_ropid);
+    decode!(RopRegisterNotificationRequest, decode);
+    decode!(RopReleaseRequest, decode);
+    decode!(RopReloadCachedInformationRequest, decode);
+    decode!(RopResetTableRequest, decode);
+    decode!(RopRestrictRequest, decode);
+    decode!(RopSaveChangesAttachmentRequest, decode_after_ropid);
+    decode!(RopSaveChangesMessageRequest, decode, 0u8);
+    decode!(RopSeekRowBookmarkRequest, decode);
+    decode!(RopSeekRowFractionalRequest, decode);
+    decode!(RopSeekRowRequest, decode);
+    decode!(RopSeekStreamRequest, decode_after_ropid);
+    decode!(RopSetCollapseStateRequest, decode);
+    decode!(RopSetColumnsRequest, decode);
+    decode!(RopSetLocalReplicaMidsetDeletedRequest, decode);
+    decode!(RopSetMessageReadFlagRequest, decode);
+    decode!(RopSetPropertiesNoReplicateRequest, decode);
+    decode!(RopSetPropertiesRequest, decode);
+    decode!(RopSetReadFlagsRequest, decode);
+    decode!(RopSetSearchCriteriaRequest, decode);
+    decode!(RopSetStreamSizeRequest, decode_after_ropid);
+    decode!(RopSortTableRequest, decode);
+    decode!(RopSubmitMessageRequest, decode_after_ropid);
+    decode!(RopSynchronizationConfigureRequest, decode_after_ropid);
+    decode!(RopTransportSendRequest, decode_after_ropid);
+    decode!(RopUpdateDeferredActionMessagesRequest, decode);
+    decode!(RopWriteAndCommitStreamRequest, decode);
+    decode!(RopWriteStreamRequest, decode_after_ropid);
+}
+
 #[cfg(test)]
 mod tests;

@@ -14896,4 +14896,6 @@ async fn try_jmap_delete_calendar(
 }
 
 #[cfg(test)]
+mod junk_tests;
+#[cfg(test)]
 mod tests;

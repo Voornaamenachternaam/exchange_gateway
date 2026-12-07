@@ -6733,6 +6733,33 @@ async fn handle_find(
     handle_find_mailbox(state, owner, password, xml, wbxml, as_wbxml, request_id).await
 }
 
+/// Upper bound on the Find mailbox result window requested from JMAP.
+/// Mirrors the EAS `WindowSize` ceiling ([MS-ASCMD] §2.2.3.199: values above
+/// 512 are treated as 512) so a hostile `RowStart`/`NumRows` pair cannot ask
+/// the backend for an unbounded result set.
+const MAX_FIND_WINDOW: usize = 512;
+
+/// Overflow-safe `(range_start, range_end)` for the Find command.
+///
+/// `RowStart`/`NumRows` are client-controlled. A missing `NumRows` means "the
+/// rest of the result set", represented as `usize::MAX - 1` so the inclusive
+/// `range_end + 1` used by the GAL path can never overflow — the same
+/// discipline [`parse_search_request`] applies to the Search `<Range>`.
+fn find_range_bounds(xml: &str) -> (usize, usize) {
+    let fields = RequestFields::parse(xml);
+    let row_start = fields
+        .first(b"RowStart")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let range_end = fields
+        .first(b"NumRows")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| row_start.saturating_add(n.saturating_sub(1)))
+        .unwrap_or(usize::MAX - 1)
+        .min(usize::MAX - 1);
+    (row_start.min(range_end), range_end)
+}
+
 /// Convert a Find request body into the SearchRequest the GAL path
 /// consumes (query text + window), so the GAL dispatch is shared.
 fn find_as_search_request(xml: &str) -> SearchRequest {
@@ -6741,15 +6768,7 @@ fn find_as_search_request(xml: &str) -> SearchRequest {
         .first(b"Query")
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
-    let range_start = fields
-        .first(b"RowStart")
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .unwrap_or(0);
-    let range_end = fields
-        .first(b"NumRows")
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .map(|n| range_start + n.saturating_sub(1))
-        .unwrap_or(usize::MAX);
+    let (range_start, range_end) = find_range_bounds(xml);
     SearchRequest {
         store_name: "GAL".to_string(),
         query_text: Some(query),
@@ -6775,15 +6794,7 @@ async fn handle_find_mailbox(
         .first(b"Query")
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
-    let range_start = fields
-        .first(b"RowStart")
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .unwrap_or(0);
-    let range_end = fields
-        .first(b"NumRows")
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .map(|n| range_start + n.saturating_sub(1))
-        .unwrap_or(usize::MAX);
+    let (range_start, range_end) = find_range_bounds(xml);
     if !state.can_read_email() {
         let r = find_response_xml("6", "");
         return wbxml_response(&r, as_wbxml, wbxml, request_id);
@@ -6804,7 +6815,10 @@ async fn handle_find_mailbox(
             return wbxml_response(&r, as_wbxml, wbxml, request_id);
         }
     };
-    let window = range_end.saturating_sub(range_start) + 1;
+    let window = range_end
+        .saturating_sub(range_start)
+        .saturating_add(1)
+        .min(MAX_FIND_WINDOW);
     // The JMAP Email/query filter has no full-text "search" operator
     // the gateway renders for Find, so the mailbox branch lists the
     // account's most-recent emails in the requested window. The query
@@ -11400,5 +11414,7 @@ pub async fn handle(
     }
 }
 
+#[cfg(test)]
+mod junk_tests;
 #[cfg(test)]
 mod tests;

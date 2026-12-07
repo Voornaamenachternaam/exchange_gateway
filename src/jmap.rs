@@ -9975,4 +9975,6 @@ fn copy_import_entry(source: &Value, mailbox_ids: Value) -> Result<Value> {
 }
 
 #[cfg(test)]
+mod junk_tests;
+#[cfg(test)]
 mod tests;

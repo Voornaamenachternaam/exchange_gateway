@@ -1497,3 +1497,79 @@ fn notification_data_folder_event_emits_parent_and_old_parent() {
     assert_eq!(&out[18..26], &8u64.to_le_bytes(), "OldFolderId");
     assert_eq!(&out[26..34], &9u64.to_le_bytes(), "OldParentFolderId");
 }
+
+/// ROADMAP P2: `decode_every_rop_body` (the table the `mapi_rop` fuzz target
+/// and the junk test below share) must drive every ROP request decoder the
+/// `Execute` dispatcher uses. A new dispatcher arm that decodes a request
+/// type the table does not know would silently lose fuzz coverage.
+#[test]
+fn mapi_rop_fuzz_target_covers_every_dispatched_decoder() {
+    let handler = include_str!("../handler.rs");
+    let rops = include_str!("../rops.rs");
+    let table_start = rops
+        .find("pub fn decode_every_rop_body")
+        .expect("decode_every_rop_body must exist");
+    let table_len = rops[table_start..]
+        .find("\n}\n")
+        .expect("decode_every_rop_body must close");
+    let table = &rops[table_start..table_start + table_len];
+    let mut types: Vec<String> = Vec::new();
+    let mut rest = handler;
+    while let Some(pos) = rest.find("Request::") {
+        let before = &rest[..pos];
+        let start = before
+            .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let ty = &before[start..];
+        if ty.starts_with("Rop") {
+            let ty = format!("{ty}Request");
+            if !types.contains(&ty) {
+                types.push(ty);
+            }
+        }
+        rest = &rest[pos + "Request::".len()..];
+    }
+    assert!(
+        types.len() >= 70,
+        "expected the dispatcher to decode many ROP requests, found {}",
+        types.len()
+    );
+    for ty in types {
+        assert!(
+            table.contains(&format!("{ty},")),
+            "{ty} is decoded by the dispatcher but absent from decode_every_rop_body"
+        );
+    }
+}
+
+/// ROADMAP P2 / AGENTS.md: every ROP request decoder runs on junk bytes
+/// without panicking. The fuzz target calls the same table under libFuzzer;
+/// this deterministic corpus keeps the guarantee on the normal test gate.
+#[test]
+fn every_rop_request_decoder_survives_junk_bytes() {
+    for len in 0..=8 {
+        decode_every_rop_body(&vec![0u8; len]);
+        decode_every_rop_body(&vec![0xFFu8; len]);
+    }
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    for len in [9usize, 16, 31, 64, 127, 255, 1024] {
+        let mut data = vec![0u8; len];
+        for byte in &mut data {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *byte = (state >> 33) as u8;
+        }
+        decode_every_rop_body(&data);
+    }
+    for seed in [
+        include_bytes!("../../../fuzz/corpus/mapi_rop/seed_hierarchy.bin").as_slice(),
+        include_bytes!("../../../fuzz/corpus/mapi_rop/seed_logoff.bin").as_slice(),
+        include_bytes!("../../../fuzz/corpus/mapi_rop/seed_logon.bin").as_slice(),
+        include_bytes!("../../../fuzz/corpus/mapi_rop/seed_submit_message.bin").as_slice(),
+        include_bytes!("../../../fuzz/corpus/mapi_rop/seed_transport_send.bin").as_slice(),
+    ] {
+        decode_every_rop_body(seed);
+    }
+}
