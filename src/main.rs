@@ -1105,6 +1105,13 @@ async fn main() -> anyhow::Result<()> {
     // from this single source of truth (`version::current()`).
     let server_version = config.server_version_info()?;
     exchange_gateway::version::init(server_version.clone());
+
+    // Build the process-wide Prometheus collectors once, before any request
+    // path can touch them. A duplicate or colliding metric name is logged and
+    // skipped inside `init_metrics`, so a pre-registered metric can never abort
+    // startup; only a genuinely malformed descriptor is returned here.
+    exchange_gateway::metrics::init_metrics()?;
+
     tracing::info!(
         "Advertising Exchange server version {} ({}) — product: {}",
         server_version.version_string(),

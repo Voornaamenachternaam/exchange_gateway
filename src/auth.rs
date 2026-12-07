@@ -505,9 +505,7 @@ impl AuthVerifier {
             && Instant::now() < until
         {
             trace!(target: "auth", username = %username, "Auth circuit open; skipping backend probe");
-            crate::metrics::app_metrics()
-                .backend
-                .record_auth_circuit_open(self.backend_label());
+            crate::metrics::app_metrics().record_auth_circuit_open(self.backend_label());
             return AuthOutcome::BackendUnavailable;
         }
 
@@ -558,9 +556,7 @@ impl AuthVerifier {
 
         let outcome = self.verify_backend(username, password).await;
         if outcome.is_backend_unavailable() {
-            crate::metrics::app_metrics()
-                .backend
-                .record_auth_backend_unavailable(self.backend_label());
+            crate::metrics::app_metrics().record_auth_backend_unavailable(self.backend_label());
         }
         self.update_breaker(username, outcome);
         self.release_inflight(&cache_key, &_guard);

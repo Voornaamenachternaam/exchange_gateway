@@ -124,12 +124,7 @@ pub async fn check_rate_limit(
                 // The label must stay low-cardinality: one series per
                 // bounded category, never one per IP (each rejected key
                 // would otherwise create a new metric series).
-                state
-                    .metrics
-                    .http
-                    .request_rejections
-                    .with_label_values(&["rate_limit", category])
-                    .inc();
+                state.metrics.record_rejection("rate_limit", category);
                 // Retry-After in seconds (minimum 1)
                 let retry_after = wait_ms.div_ceil(1000).max(1);
                 let response = (

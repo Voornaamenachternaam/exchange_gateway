@@ -19,6 +19,7 @@ use std::{
     sync::LazyLock,
     time::{Duration, Instant},
 };
+use thiserror::Error;
 
 /// Request latency buckets in seconds: 1ms, 5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2.5s, 5s, 10s
 pub const REQUEST_LATENCY_BUCKETS: &[f64] = &[
@@ -31,6 +32,68 @@ pub static REGISTRY: LazyLock<Arc<Registry>> = LazyLock::new(|| Arc::new(Registr
 /// Metric name constants.
 pub const REQUEST_COUNT: &str = "http_requests_total";
 pub const REJECTION_COUNT: &str = "http_request_rejections_total";
+
+/// Failure to build a Prometheus metric collector.
+///
+/// Every descriptor in this module is a compile-time constant, so a
+/// construction failure means a programming error. It is surfaced as an
+/// error (never a panic) so `main` can refuse to start instead of running
+/// with a broken metrics subsystem.
+#[derive(Debug, Clone, Error)]
+pub enum MetricsError {
+    /// A metric could not be constructed from its descriptor.
+    #[error("failed to construct metric `{metric}`: {reason}")]
+    Construct {
+        /// The metric name that failed to build.
+        metric: &'static str,
+        /// The underlying Prometheus error rendered as text.
+        reason: String,
+    },
+}
+
+/// Build a collector, mapping a Prometheus error into [`MetricsError`].
+fn construct<T>(metric: &'static str, built: prometheus::Result<T>) -> Result<T, MetricsError> {
+    built.map_err(|source| MetricsError::Construct {
+        metric,
+        reason: source.to_string(),
+    })
+}
+
+/// Register a collector without letting a pre-existing metric abort startup.
+///
+/// [`REGISTRY`] is process-global, so a second `AppMetrics` build (or a
+/// metric another subsystem already registered) must not panic. A duplicate
+/// descriptor (`AlreadyReg`) and a same-name descriptor collision are both
+/// logged and skipped: the freshly built collector stays usable for
+/// in-process accounting, it is simply not exported a second time.
+fn register_metric<C>(registry: &Registry, metric: &'static str, collector: &C)
+where
+    C: prometheus::core::Collector + Clone + 'static,
+{
+    match registry.register(Box::new(collector.clone())) {
+        Ok(()) => {}
+        Err(prometheus::Error::AlreadyReg) => {
+            tracing::warn!(
+                target: "metrics",
+                metric = metric,
+                "metric already registered; keeping the unregistered collector"
+            );
+        }
+        Err(error) => {
+            tracing::error!(
+                target: "metrics",
+                metric = metric,
+                error = %error,
+                "metric registration rejected; keeping the unregistered collector"
+            );
+        }
+    }
+}
+
+/// The `service` constant label every gateway metric carries.
+fn service_labels() -> HashMap<String, String> {
+    HashMap::from([("service".to_string(), "exchange_gateway".to_string())])
+}
 
 /// Normalize a request path for metric labels by replacing identifier-like segments with {id}.
 /// This prevents high cardinality from dynamic path elements (UUIDs, numeric IDs).
@@ -82,74 +145,67 @@ pub struct HttpMetrics {
 
 impl HttpMetrics {
     /// Create a new HttpMetrics instance with the given registry.
-    pub fn new(registry: &Registry) -> Self {
-        let requests_total = CounterVec::new(
-            Opts::new(
-                "http_requests_total",
-                "Total number of HTTP requests processed",
-            )
-            .const_labels(HashMap::from([(
-                "service".to_string(),
-                "exchange_gateway".to_string(),
-            )])),
-            &["method", "path", "status"],
-        )
-        .unwrap();
-        registry.register(Box::new(requests_total.clone())).unwrap();
+    pub fn new(registry: &Registry) -> Result<Self, MetricsError> {
+        let requests_total = construct(
+            REQUEST_COUNT,
+            CounterVec::new(
+                Opts::new(REQUEST_COUNT, "Total number of HTTP requests processed")
+                    .const_labels(service_labels()),
+                &["method", "path", "status"],
+            ),
+        )?;
+        register_metric(registry, REQUEST_COUNT, &requests_total);
 
-        let opts = HistogramOpts::new(
+        let request_duration_seconds = construct(
             "http_request_duration_seconds",
-            "HTTP request duration in seconds",
-        )
-        .const_labels(HashMap::from([(
-            "service".to_string(),
-            "exchange_gateway".to_string(),
-        )]))
-        .buckets(REQUEST_LATENCY_BUCKETS.to_vec());
-        let request_duration_seconds =
-            HistogramVec::new(opts, &["method", "path", "status"]).unwrap();
-        registry
-            .register(Box::new(request_duration_seconds.clone()))
-            .unwrap();
+            HistogramVec::new(
+                HistogramOpts::new(
+                    "http_request_duration_seconds",
+                    "HTTP request duration in seconds",
+                )
+                .const_labels(service_labels())
+                .buckets(REQUEST_LATENCY_BUCKETS.to_vec()),
+                &["method", "path", "status"],
+            ),
+        )?;
+        register_metric(
+            registry,
+            "http_request_duration_seconds",
+            &request_duration_seconds,
+        );
 
-        let requests_in_flight = GaugeVec::new(
-            Opts::new(
-                "http_requests_in_flight",
-                "Current number of in-flight HTTP requests",
-            )
-            .const_labels(HashMap::from([(
-                "service".to_string(),
-                "exchange_gateway".to_string(),
-            )])),
-            &["method", "path"],
-        )
-        .unwrap();
-        registry
-            .register(Box::new(requests_in_flight.clone()))
-            .unwrap();
+        let requests_in_flight = construct(
+            "http_requests_in_flight",
+            GaugeVec::new(
+                Opts::new(
+                    "http_requests_in_flight",
+                    "Current number of in-flight HTTP requests",
+                )
+                .const_labels(service_labels()),
+                &["method", "path"],
+            ),
+        )?;
+        register_metric(registry, "http_requests_in_flight", &requests_in_flight);
 
-        let request_rejections = CounterVec::new(
-            Opts::new(
-                "http_request_rejections_total",
-                "Total number of rejected requests (rate limit, etc.)",
-            )
-            .const_labels(HashMap::from([(
-                "service".to_string(),
-                "exchange_gateway".to_string(),
-            )])),
-            &["reason", "scope"],
-        )
-        .unwrap();
-        registry
-            .register(Box::new(request_rejections.clone()))
-            .unwrap();
+        let request_rejections = construct(
+            REJECTION_COUNT,
+            CounterVec::new(
+                Opts::new(
+                    REJECTION_COUNT,
+                    "Total number of rejected requests (rate limit, etc.)",
+                )
+                .const_labels(service_labels()),
+                &["reason", "scope"],
+            ),
+        )?;
+        register_metric(registry, REJECTION_COUNT, &request_rejections);
 
-        Self {
+        Ok(Self {
             requests_total,
             request_duration_seconds,
             requests_in_flight,
             request_rejections,
-        }
+        })
     }
 
     /// Record a request start (increment in-flight gauge).
@@ -195,58 +251,59 @@ pub struct BackendMetrics {
 }
 
 impl BackendMetrics {
-    pub fn new(registry: &Registry) -> Self {
-        let backend_health = GaugeVec::new(
-            Opts::new(
-                "backend_health",
-                "Health status of backends (1=healthy, 0=unhealthy)",
-            )
-            .const_labels(HashMap::from([(
-                "service".to_string(),
-                "exchange_gateway".to_string(),
-            )])),
-            &["backend", "backend_type"],
-        )
-        .unwrap();
-        registry.register(Box::new(backend_health.clone())).unwrap();
+    pub fn new(registry: &Registry) -> Result<Self, MetricsError> {
+        let backend_health = construct(
+            "backend_health",
+            GaugeVec::new(
+                Opts::new(
+                    "backend_health",
+                    "Health status of backends (1=healthy, 0=unhealthy)",
+                )
+                .const_labels(service_labels()),
+                &["backend", "backend_type"],
+            ),
+        )?;
+        register_metric(registry, "backend_health", &backend_health);
 
-        let auth_backend_unavailable_total = CounterVec::new(
-            Opts::new(
-                "auth_backend_unavailable_total",
-                "Credential verifications that failed due to an unavailable auth backend",
-            )
-            .const_labels(HashMap::from([(
-                "service".to_string(),
-                "exchange_gateway".to_string(),
-            )])),
-            &["backend"],
-        )
-        .unwrap();
-        registry
-            .register(Box::new(auth_backend_unavailable_total.clone()))
-            .unwrap();
+        let auth_backend_unavailable_total = construct(
+            "auth_backend_unavailable_total",
+            CounterVec::new(
+                Opts::new(
+                    "auth_backend_unavailable_total",
+                    "Credential verifications that failed due to an unavailable auth backend",
+                )
+                .const_labels(service_labels()),
+                &["backend"],
+            ),
+        )?;
+        register_metric(
+            registry,
+            "auth_backend_unavailable_total",
+            &auth_backend_unavailable_total,
+        );
 
-        let auth_circuit_open_total = CounterVec::new(
-            Opts::new(
-                "auth_circuit_open_total",
-                "Credential probes refused without contacting the backend (open circuit)",
-            )
-            .const_labels(HashMap::from([(
-                "service".to_string(),
-                "exchange_gateway".to_string(),
-            )])),
-            &["backend"],
-        )
-        .unwrap();
-        registry
-            .register(Box::new(auth_circuit_open_total.clone()))
-            .unwrap();
+        let auth_circuit_open_total = construct(
+            "auth_circuit_open_total",
+            CounterVec::new(
+                Opts::new(
+                    "auth_circuit_open_total",
+                    "Credential probes refused without contacting the backend (open circuit)",
+                )
+                .const_labels(service_labels()),
+                &["backend"],
+            ),
+        )?;
+        register_metric(
+            registry,
+            "auth_circuit_open_total",
+            &auth_circuit_open_total,
+        );
 
-        Self {
+        Ok(Self {
             backend_health,
             auth_backend_unavailable_total,
             auth_circuit_open_total,
-        }
+        })
     }
 
     /// Set health status for a specific backend.
@@ -287,90 +344,91 @@ pub struct SubscriptionMetrics {
 }
 
 impl SubscriptionMetrics {
-    pub fn new(registry: &Registry) -> Self {
-        let active_subscriptions = Gauge::with_opts(
-            Opts::new(
-                "active_subscriptions",
-                "Number of currently active subscriptions",
-            )
-            .const_labels(HashMap::from([(
-                "service".to_string(),
-                "exchange_gateway".to_string(),
-            )])),
-        )
-        .unwrap();
-        registry
-            .register(Box::new(active_subscriptions.clone()))
-            .unwrap();
+    pub fn new(registry: &Registry) -> Result<Self, MetricsError> {
+        let active_subscriptions = construct(
+            "active_subscriptions",
+            Gauge::with_opts(
+                Opts::new(
+                    "active_subscriptions",
+                    "Number of currently active subscriptions",
+                )
+                .const_labels(service_labels()),
+            ),
+        )?;
+        register_metric(registry, "active_subscriptions", &active_subscriptions);
 
-        let subscriptions_created_total = Counter::with_opts(
-            Opts::new(
-                "subscriptions_created_total",
-                "Total number of subscriptions created",
-            )
-            .const_labels(HashMap::from([(
-                "service".to_string(),
-                "exchange_gateway".to_string(),
-            )])),
-        )
-        .unwrap();
-        registry
-            .register(Box::new(subscriptions_created_total.clone()))
-            .unwrap();
+        let subscriptions_created_total = construct(
+            "subscriptions_created_total",
+            Counter::with_opts(
+                Opts::new(
+                    "subscriptions_created_total",
+                    "Total number of subscriptions created",
+                )
+                .const_labels(service_labels()),
+            ),
+        )?;
+        register_metric(
+            registry,
+            "subscriptions_created_total",
+            &subscriptions_created_total,
+        );
 
-        let subscriptions_deleted_total = Counter::with_opts(
-            Opts::new(
-                "subscriptions_deleted_total",
-                "Total number of subscriptions deleted",
-            )
-            .const_labels(HashMap::from([(
-                "service".to_string(),
-                "exchange_gateway".to_string(),
-            )])),
-        )
-        .unwrap();
-        registry
-            .register(Box::new(subscriptions_deleted_total.clone()))
-            .unwrap();
+        let subscriptions_deleted_total = construct(
+            "subscriptions_deleted_total",
+            Counter::with_opts(
+                Opts::new(
+                    "subscriptions_deleted_total",
+                    "Total number of subscriptions deleted",
+                )
+                .const_labels(service_labels()),
+            ),
+        )?;
+        register_metric(
+            registry,
+            "subscriptions_deleted_total",
+            &subscriptions_deleted_total,
+        );
 
-        let notifications_sent_total = Counter::with_opts(
-            Opts::new(
-                "notifications_sent_total",
-                "Total number of notifications sent to subscribers",
-            )
-            .const_labels(HashMap::from([(
-                "service".to_string(),
-                "exchange_gateway".to_string(),
-            )])),
-        )
-        .unwrap();
-        registry
-            .register(Box::new(notifications_sent_total.clone()))
-            .unwrap();
+        let notifications_sent_total = construct(
+            "notifications_sent_total",
+            Counter::with_opts(
+                Opts::new(
+                    "notifications_sent_total",
+                    "Total number of notifications sent to subscribers",
+                )
+                .const_labels(service_labels()),
+            ),
+        )?;
+        register_metric(
+            registry,
+            "notifications_sent_total",
+            &notifications_sent_total,
+        );
 
-        let subscription_duration_seconds = Histogram::with_opts(
-            HistogramOpts::new(
-                "subscription_duration_seconds",
-                "Subscription lifetime in seconds",
-            )
-            .const_labels(HashMap::from([(
-                "service".to_string(),
-                "exchange_gateway".to_string(),
-            )]))
-            .buckets(REQUEST_LATENCY_BUCKETS.to_vec()),
-        )
-        .unwrap();
-        registry
-            .register(Box::new(subscription_duration_seconds.clone()))
-            .unwrap();
+        let subscription_duration_seconds = construct(
+            "subscription_duration_seconds",
+            Histogram::with_opts(
+                HistogramOpts::new(
+                    "subscription_duration_seconds",
+                    "Subscription lifetime in seconds",
+                )
+                .const_labels(service_labels())
+                .buckets(REQUEST_LATENCY_BUCKETS.to_vec()),
+            ),
+        )?;
+        register_metric(
+            registry,
+            "subscription_duration_seconds",
+            &subscription_duration_seconds,
+        );
 
-        Self {
+        Ok(Self {
             active_subscriptions,
             subscriptions_created_total,
             subscriptions_deleted_total,
             notifications_sent_total,
             subscription_duration_seconds,
-        }
+        })
     }
 }
 
@@ -394,91 +452,98 @@ pub struct OperationMetrics {
 }
 
 impl OperationMetrics {
-    pub fn new(registry: &Registry) -> Self {
-        let backend_calls_total = CounterVec::new(
-            Opts::new("backend_calls_total", "Total backend API calls made").const_labels(
-                HashMap::from([("service".to_string(), "exchange_gateway".to_string())]),
+    pub fn new(registry: &Registry) -> Result<Self, MetricsError> {
+        let backend_calls_total = construct(
+            "backend_calls_total",
+            CounterVec::new(
+                Opts::new("backend_calls_total", "Total backend API calls made")
+                    .const_labels(service_labels()),
+                &["operation", "backend"],
             ),
-            &["operation", "backend"],
-        )
-        .unwrap();
-        registry
-            .register(Box::new(backend_calls_total.clone()))
-            .unwrap();
+        )?;
+        register_metric(registry, "backend_calls_total", &backend_calls_total);
 
-        let backend_call_duration_seconds = HistogramVec::new(
-            HistogramOpts::new(
-                "backend_call_duration_seconds",
-                "Backend API call duration in seconds",
-            )
-            .const_labels(HashMap::from([(
-                "service".to_string(),
-                "exchange_gateway".to_string(),
-            )]))
-            .buckets(REQUEST_LATENCY_BUCKETS.to_vec()),
-            &["operation", "backend"],
-        )
-        .unwrap();
-        registry
-            .register(Box::new(backend_call_duration_seconds.clone()))
-            .unwrap();
-
-        let backend_call_errors_total = CounterVec::new(
-            Opts::new("backend_call_errors_total", "Total backend API call errors").const_labels(
-                HashMap::from([("service".to_string(), "exchange_gateway".to_string())]),
+        let backend_call_duration_seconds = construct(
+            "backend_call_duration_seconds",
+            HistogramVec::new(
+                HistogramOpts::new(
+                    "backend_call_duration_seconds",
+                    "Backend API call duration in seconds",
+                )
+                .const_labels(service_labels())
+                .buckets(REQUEST_LATENCY_BUCKETS.to_vec()),
+                &["operation", "backend"],
             ),
-            &["operation", "backend", "error_type"],
-        )
-        .unwrap();
-        registry
-            .register(Box::new(backend_call_errors_total.clone()))
-            .unwrap();
+        )?;
+        register_metric(
+            registry,
+            "backend_call_duration_seconds",
+            &backend_call_duration_seconds,
+        );
 
-        let attachments_processed_total = CounterVec::new(
-            Opts::new("attachments_processed_total", "Total attachments processed").const_labels(
-                HashMap::from([("service".to_string(), "exchange_gateway".to_string())]),
+        let backend_call_errors_total = construct(
+            "backend_call_errors_total",
+            CounterVec::new(
+                Opts::new("backend_call_errors_total", "Total backend API call errors")
+                    .const_labels(service_labels()),
+                &["operation", "backend", "error_type"],
             ),
-            &["operation"], // create, get, delete
-        )
-        .unwrap();
-        registry
-            .register(Box::new(attachments_processed_total.clone()))
-            .unwrap();
+        )?;
+        register_metric(
+            registry,
+            "backend_call_errors_total",
+            &backend_call_errors_total,
+        );
 
-        let email_send_total = CounterVec::new(
-            Opts::new("email_send_total", "Total email send operations").const_labels(
-                HashMap::from([("service".to_string(), "exchange_gateway".to_string())]),
+        let attachments_processed_total = construct(
+            "attachments_processed_total",
+            CounterVec::new(
+                Opts::new("attachments_processed_total", "Total attachments processed")
+                    .const_labels(service_labels()),
+                &["operation"], // create, get, delete
             ),
-            &["method"], // jmap, smtp
-        )
-        .unwrap();
-        registry
-            .register(Box::new(email_send_total.clone()))
-            .unwrap();
+        )?;
+        register_metric(
+            registry,
+            "attachments_processed_total",
+            &attachments_processed_total,
+        );
 
-        let calendar_operations_total = CounterVec::new(
-            Opts::new("calendar_operations_total", "Total calendar operations").const_labels(
-                HashMap::from([("service".to_string(), "exchange_gateway".to_string())]),
+        let email_send_total = construct(
+            "email_send_total",
+            CounterVec::new(
+                Opts::new("email_send_total", "Total email send operations")
+                    .const_labels(service_labels()),
+                &["method"], // jmap, smtp
             ),
-            &["operation", "protocol"], // get, query, set, delete, freebusy; jmap, caldav
-        )
-        .unwrap();
-        registry
-            .register(Box::new(calendar_operations_total.clone()))
-            .unwrap();
+        )?;
+        register_metric(registry, "email_send_total", &email_send_total);
 
-        let email_operations_total = CounterVec::new(
-            Opts::new("email_operations_total", "Total email operations").const_labels(
-                HashMap::from([("service".to_string(), "exchange_gateway".to_string())]),
+        let calendar_operations_total = construct(
+            "calendar_operations_total",
+            CounterVec::new(
+                Opts::new("calendar_operations_total", "Total calendar operations")
+                    .const_labels(service_labels()),
+                &["operation", "protocol"], // get, query, set, delete, freebusy; jmap, caldav
             ),
-            &["operation", "protocol"], // query, get, changes, send, set
-        )
-        .unwrap();
-        registry
-            .register(Box::new(email_operations_total.clone()))
-            .unwrap();
+        )?;
+        register_metric(
+            registry,
+            "calendar_operations_total",
+            &calendar_operations_total,
+        );
 
-        Self {
+        let email_operations_total = construct(
+            "email_operations_total",
+            CounterVec::new(
+                Opts::new("email_operations_total", "Total email operations")
+                    .const_labels(service_labels()),
+                &["operation", "protocol"], // query, get, changes, send, set
+            ),
+        )?;
+        register_metric(registry, "email_operations_total", &email_operations_total);
+
+        Ok(Self {
             backend_calls_total,
             backend_call_duration_seconds,
             backend_call_errors_total,
@@ -486,44 +551,138 @@ impl OperationMetrics {
             email_send_total,
             calendar_operations_total,
             email_operations_total,
-        }
+        })
     }
 }
 
 /// Central application metrics container.
+///
+/// Each group is optional only so a failed initialization can degrade to a
+/// no-op handle instead of panicking; the public accessors below are the
+/// supported way to record metrics.
 #[derive(Clone)]
 pub struct AppMetrics {
-    pub http: HttpMetrics,
-    pub backend: BackendMetrics,
-    pub subscriptions: SubscriptionMetrics,
-    pub operations: OperationMetrics,
+    http: Option<HttpMetrics>,
+    backend: Option<BackendMetrics>,
+    subscriptions: Option<SubscriptionMetrics>,
+    operations: Option<OperationMetrics>,
 }
 
-/// Process-wide metrics handle. The Prometheus registry is process-global, so
-/// every `AppState` must share one `AppMetrics` — a second registration of the
-/// same metric names would fail.
+/// Process-wide metrics. The Prometheus registry is process-global, so every
+/// `AppState` must share one `AppMetrics`; a second registration of the same
+/// metric names is logged and skipped rather than treated as fatal.
+static GLOBAL: LazyLock<Result<Arc<AppMetrics>, MetricsError>> =
+    LazyLock::new(|| AppMetrics::new().map(Arc::new));
+
+/// Fallback used only if [`GLOBAL`] could not be built.
+static DEGRADED: LazyLock<Arc<AppMetrics>> = LazyLock::new(|| Arc::new(AppMetrics::degraded()));
+
+/// Log the degraded-mode warning at most once.
+static DEGRADED_LOG: std::sync::Once = std::sync::Once::new();
+
+/// Initialize the process-wide metric collectors exactly once.
+///
+/// Called from `main` before any request is served. Returns an error (never
+/// panics) if a collector cannot be built; a metric that is already
+/// registered is logged and skipped so startup is never aborted by a
+/// duplicate or colliding name.
+pub fn init_metrics() -> Result<(), MetricsError> {
+    match &*GLOBAL {
+        Ok(_) => Ok(()),
+        Err(error) => Err(error.clone()),
+    }
+}
+
+/// The shared metrics handle used by every request path.
+///
+/// Always returns a value: if initialization failed the returned handle is a
+/// no-op collector, so a request can never panic because metrics are down.
 pub fn app_metrics() -> Arc<AppMetrics> {
-    static GLOBAL: std::sync::LazyLock<Arc<AppMetrics>> =
-        std::sync::LazyLock::new(|| Arc::new(AppMetrics::new()));
-    GLOBAL.clone()
-}
-
-impl AppMetrics {
-    /// Initialize all metrics with the global registry.
-    pub fn new() -> Self {
-        let registry = REGISTRY.clone();
-        Self {
-            http: HttpMetrics::new(&registry),
-            backend: BackendMetrics::new(&registry),
-            subscriptions: SubscriptionMetrics::new(&registry),
-            operations: OperationMetrics::new(&registry),
+    match &*GLOBAL {
+        Ok(metrics) => metrics.clone(),
+        Err(error) => {
+            DEGRADED_LOG.call_once(|| {
+                tracing::error!(
+                    target: "metrics",
+                    error = %error,
+                    "metrics initialization failed; serving no-op metrics"
+                );
+            });
+            DEGRADED.clone()
         }
     }
 }
 
-impl Default for AppMetrics {
-    fn default() -> Self {
-        Self::new()
+impl AppMetrics {
+    /// Initialize all metrics with the global registry.
+    pub fn new() -> Result<Self, MetricsError> {
+        Self::with_registry(&REGISTRY)
+    }
+
+    fn with_registry(registry: &Registry) -> Result<Self, MetricsError> {
+        Ok(Self {
+            http: Some(HttpMetrics::new(registry)?),
+            backend: Some(BackendMetrics::new(registry)?),
+            subscriptions: Some(SubscriptionMetrics::new(registry)?),
+            operations: Some(OperationMetrics::new(registry)?),
+        })
+    }
+
+    /// A handle whose accessors are all no-ops.
+    fn degraded() -> Self {
+        Self {
+            http: None,
+            backend: None,
+            subscriptions: None,
+            operations: None,
+        }
+    }
+
+    /// Access the subscription metric group, if it was initialized.
+    pub fn subscriptions(&self) -> Option<&SubscriptionMetrics> {
+        self.subscriptions.as_ref()
+    }
+
+    /// Access the operation metric group, if it was initialized.
+    pub fn operations(&self) -> Option<&OperationMetrics> {
+        self.operations.as_ref()
+    }
+
+    /// Increment the in-flight request gauge.
+    pub fn inc_in_flight(&self, method: &str, path: &str) {
+        if let Some(http) = &self.http {
+            http.inc_in_flight(method, path);
+        }
+    }
+
+    /// Record a completed request.
+    pub fn record_request(&self, method: &str, path: &str, status: StatusCode, elapsed: Duration) {
+        if let Some(http) = &self.http {
+            http.record_request(method, path, status, elapsed);
+        }
+    }
+
+    /// Record a rejected request.
+    pub fn record_rejection(&self, reason: &str, scope: &str) {
+        if let Some(http) = &self.http {
+            http.request_rejections
+                .with_label_values(&[reason, scope])
+                .inc();
+        }
+    }
+
+    /// Report a credential verification that hit an unavailable backend.
+    pub fn record_auth_backend_unavailable(&self, backend: &str) {
+        if let Some(metrics) = &self.backend {
+            metrics.record_auth_backend_unavailable(backend);
+        }
+    }
+
+    /// Report a credential probe refused because a circuit was open.
+    pub fn record_auth_circuit_open(&self, backend: &str) {
+        if let Some(metrics) = &self.backend {
+            metrics.record_auth_circuit_open(backend);
+        }
     }
 }
 
@@ -543,7 +702,6 @@ pub async fn record_http(
     // Increment in-flight gauge
     state
         .metrics
-        .http
         .inc_in_flight(method.as_str(), &normalized_path);
 
     let start = Instant::now();
@@ -554,53 +712,10 @@ pub async fn record_http(
     let status = response.status();
     state
         .metrics
-        .http
         .record_request(method.as_str(), &normalized_path, status, duration);
 
     response
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::borrow::Cow;
-
-    /// P2-5: the metric label must collapse exactly the segments the previous
-    /// implementation collapsed (an opaque id is 8+ ASCII alphanumerics/`-`/
-    /// `_`), and a path with nothing to collapse must come back BORROWED so the
-    /// per-request label costs no allocation.
-    #[test]
-    fn normalize_path_collapses_ids_and_borrows_plain_routes() {
-        for route in [
-            "/EWS/Exchange.asmx",
-            "/health/live",
-            "/health/ready",
-            "/metrics",
-            "/",
-            "",
-        ] {
-            assert!(
-                matches!(normalize_path(route), Cow::Borrowed(_)),
-                "a route without an id segment must borrow: {route}"
-            );
-            assert_eq!(normalize_path(route).as_ref(), route);
-        }
-
-        // Exactly the old rule: 8+ characters, all ASCII alphanumeric/`-`/`_`.
-        for (path, label) in [
-            ("/ews/abc123", "/ews/abc123"),     // 6 chars: a route word
-            ("/ews/abcdefgh", "/ews/{id}"),     // 8 chars: an id
-            ("/ews/abc-def_gh", "/ews/{id}"),   // 11 valid chars
-            ("/ews/abcdefg.", "/ews/abcdefg."), // '.' disqualifies
-            ("/ews/abcdefgh/", "/ews/{id}/"),   // trailing empty segment
-            ("//x//abcdefgh/", "//x//{id}/"),   // interior empties preserved
-            ("/ews/ünïcödéé", "/ews/ünïcödéé"), // non-ASCII is never an id
-            ("/ews/12345678", "/ews/{id}"),     // digits are ids too
-            // The rule has always been "any 8+ character segment", route words
-            // included: the EAS collection label is `{id}` today and stays so.
-            ("/Microsoft-Server-ActiveSync", "/{id}"),
-        ] {
-            assert_eq!(normalize_path(path).as_ref(), label, "for {path}");
-        }
-    }
-}
+mod metrics_tests;

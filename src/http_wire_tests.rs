@@ -673,3 +673,72 @@ async fn health_smoke_reports_build_identity_and_no_store() {
     assert!(body["git"].as_str().is_some_and(|sha| !sha.is_empty()));
     assert_eq!(body["protocol"], "16.1");
 }
+
+/// P0 (metrics): a metric pre-registered into the process-global registry must
+/// not abort startup, and readiness must still report.
+#[tokio::test]
+async fn pre_registered_metric_does_not_block_startup_or_readiness() {
+    use std::collections::HashMap;
+
+    let duplicate = prometheus::CounterVec::new(
+        prometheus::Opts::new(
+            exchange_gateway::metrics::REQUEST_COUNT,
+            "Total number of HTTP requests processed",
+        )
+        .const_labels(HashMap::from([(
+            "service".to_string(),
+            "exchange_gateway".to_string(),
+        )])),
+        &["method", "path", "status"],
+    )
+    .expect("build a duplicate requests counter");
+    // A second metric is pre-registered with a COLLIDING descriptor (same
+    // name, different help and const-label value) so both registration
+    // failure modes are exercised: AlreadyReg and the consistency error.
+    let colliding = prometheus::CounterVec::new(
+        prometheus::Opts::new(
+            exchange_gateway::metrics::REJECTION_COUNT,
+            "a colliding help string",
+        )
+        .const_labels(HashMap::from([(
+            "service".to_string(),
+            "collision".to_string(),
+        )])),
+        &["reason", "scope"],
+    )
+    .expect("build a colliding rejections counter");
+
+    // Either these registrations win (and the gateway construction below has
+    // to skip them) or the gateway already registered them (and these calls
+    // are the duplicates). Both directions must stay panic-free.
+    let _ = exchange_gateway::metrics::REGISTRY.register(Box::new(duplicate));
+    let _ = exchange_gateway::metrics::REGISTRY.register(Box::new(colliding));
+
+    assert!(exchange_gateway::metrics::init_metrics().is_ok());
+
+    let gw = WireGateway::spawn().await;
+    let response = gw
+        .client
+        .get(format!("{}/health/ready", gw.base))
+        .send()
+        .await
+        .expect("readiness request");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "readiness must still report after a metric was pre-registered"
+    );
+
+    let response = gw
+        .client
+        .get(format!("{}/metrics", gw.base))
+        .send()
+        .await
+        .expect("metrics request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await.expect("metrics body");
+    // Plain (non-vector) metrics always appear once registered; vector metrics
+    // only emit after their first labelled series is created.
+    assert!(body.contains("active_subscriptions"), "{body}");
+    assert!(body.contains("subscriptions_created_total"), "{body}");
+}
