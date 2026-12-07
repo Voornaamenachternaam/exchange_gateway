@@ -14,7 +14,7 @@ axum = { version = "^0.8.9", features = ["macros", "tracing", "json", "query", "
 quick-xml = { version = "^0.42.0", features = ["serialize", "async-tokio", "encoding"] }
 nom = "^8.0.0"
 serde = { version = "^1.0.229", features = ["derive", "rc", "std"] }
-serde_json = "^1.0.154"
+serde_json = "^1.0.157"
 toml = "^1.2.3"
 anyhow = "^1.0.105"
 thiserror = "^2.0.21"
