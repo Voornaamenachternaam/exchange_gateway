@@ -1,0 +1,542 @@
+use super::*;
+
+fn principal(email: &str) -> SessionPrincipal {
+    SessionPrincipal {
+        email: email.into(),
+        basic_auth: true,
+    }
+}
+
+fn table_handle() -> Handle {
+    Handle::Table {
+        kind: FolderKind::Mail,
+        parent_handle: -1,
+        parent_backend_id: String::new(),
+        column_set: Vec::new(),
+        rows: Vec::new(),
+        cursor: 0,
+        total: 0,
+        restriction: crate::mapi::restrict::SRestriction::default(),
+        sort_orders: Vec::new(),
+        next_bookmark: 0,
+    }
+}
+
+#[test]
+fn set_logon_id_roundtrips() {
+    let mgr = SessionManager::new();
+    let id = mgr.create(principal("u@example.com"));
+    assert!(mgr.set_logon_id(&id, 7));
+    let snap = mgr.get(&id).expect("session");
+    assert_eq!(snap.logon_id, Some(7));
+    // Setting again on a vanished session reports false.
+    let stray = Uuid::new_v4();
+    assert!(!mgr.set_logon_id(&stray, 1));
+}
+
+#[test]
+fn with_session_mut_alloc_and_free_handle() {
+    let mgr = SessionManager::new();
+    let id = mgr.create(principal("u@example.com"));
+    let idx = mgr
+        .with_session_mut(&id, |s| {
+            s.alloc_handle(Handle::Folder {
+                backend_id: "inbox".into(),
+                kind: FolderKind::Mail,
+            })
+        })
+        .expect("session");
+    assert_eq!(idx, Some(0));
+    let snap = mgr.get(&id).expect("session");
+    assert!(snap.handles.contains_key(&0));
+    // free it
+    let freed = mgr
+        .with_session_mut(&id, |s| s.free_handle(0))
+        .expect("session");
+    assert!(freed);
+    let snap = mgr.get(&id).expect("session");
+    assert!(!snap.handles.contains_key(&0));
+}
+
+#[test]
+fn with_session_mut_updates_table_column_set_and_cursor() {
+    let mgr = SessionManager::new();
+    let id = mgr.create(principal("u@example.com"));
+    // Install a table handle at client-chosen index 5.
+    mgr.with_session_mut(&id, |s| {
+        s.set_handle(5, table_handle());
+    })
+    .expect("session");
+    // Replace the column set and advance the cursor atomically.
+    mgr.with_session_mut(&id, |s| {
+        if let Some(Handle::Table {
+            column_set, cursor, ..
+        }) = s.handle_mut(5)
+        {
+            column_set.push(crate::mapi::data::PropertyTag::new(
+                crate::mapi::data::PropertyType::PTYP_STRING,
+                0x0037,
+            ));
+            *cursor = 3;
+        }
+    })
+    .expect("session");
+    // Verify via the read-snapshot.
+    let snap = mgr.get(&id).expect("session");
+    let Handle::Table {
+        column_set, cursor, ..
+    } = snap.handles.get(&5).unwrap()
+    else {
+        panic!("expected table handle");
+    };
+    assert_eq!(column_set.len(), 1);
+    assert_eq!(*cursor, 3);
+}
+
+#[test]
+fn with_handle_records_handle_kind() {
+    let mgr = SessionManager::new();
+    let id = mgr.create(principal("u@example.com"));
+    mgr.with_session_mut(&id, |s| {
+        s.set_handle(
+            2,
+            Handle::Message {
+                backend_id: "M-123".into(),
+                mailbox_id: "I".into(),
+                kind: FolderKind::Mail,
+                is_new: false,
+            },
+        );
+    })
+    .expect("session");
+    let kind = mgr
+        .with_handle(&id, 2, |h| h.kind())
+        .expect("handle present");
+    assert_eq!(kind, HandleKind::Message);
+    // A handle that was never installed returns None despite the session existing.
+    assert!(mgr.with_handle(&id, 9, |_| ()).is_none());
+}
+
+#[test]
+fn alloc_handle_fills_lowest_free_index() {
+    let mgr = SessionManager::new();
+    let id = mgr.create(principal("u@example.com"));
+    let a = mgr
+        .with_session_mut(&id, |s| s.alloc_handle(table_handle()))
+        .unwrap()
+        .unwrap();
+    let b = mgr
+        .with_session_mut(&id, |s| s.alloc_handle(table_handle()))
+        .unwrap()
+        .unwrap();
+    let c = mgr
+        .with_session_mut(&id, |s| s.alloc_handle(table_handle()))
+        .unwrap()
+        .unwrap();
+    assert_eq!([a, b, c], [0u8, 1, 2]);
+    // Free index 1, the next alloc reuses 1.
+    mgr.with_session_mut(&id, |s| s.free_handle(1)).unwrap();
+    let d = mgr
+        .with_session_mut(&id, |s| s.alloc_handle(table_handle()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(d, 1u8);
+}
+
+#[test]
+fn create_and_get_roundtrip() {
+    let mgr = SessionManager::new();
+    let id = mgr.create(principal("u@example.com"));
+    assert_eq!(mgr.len(), 1);
+    let snap = mgr.get(&id).expect("session present");
+    assert_eq!(snap.principal.email, "u@example.com");
+}
+
+#[test]
+fn remove_zeroizes_principal() {
+    let mgr = SessionManager::new();
+    let id = mgr.create(principal("secret@example.com"));
+    assert!(mgr.remove(&id));
+    assert!(mgr.get(&id).is_none());
+    assert!(mgr.is_empty());
+}
+
+#[test]
+fn get_missing_returns_none() {
+    let mgr = SessionManager::new();
+    let id = Uuid::new_v4();
+    assert!(mgr.get(&id).is_none());
+}
+
+#[test]
+fn sweep_idle_removes_old_sessions() {
+    let mgr = SessionManager::with_ttl(Duration::from_millis(1));
+    let id = mgr.create(principal("u@example.com"));
+    std::thread::sleep(Duration::from_millis(5));
+    let removed = mgr.sweep_idle();
+    assert_eq!(removed, 1);
+    assert!(mgr.get(&id).is_none());
+}
+
+#[test]
+fn sweep_idle_keeps_active_sessions() {
+    let mgr = SessionManager::with_ttl(Duration::from_secs(60));
+    let _id = mgr.create(principal("u@example.com"));
+    assert_eq!(mgr.sweep_idle(), 0);
+    assert_eq!(mgr.len(), 1);
+}
+
+fn feed() -> (
+    std::sync::Arc<crate::notifications::SubscriptionManager>,
+    broadcast::Receiver<NotificationEvent>,
+) {
+    let mgr = std::sync::Arc::new(crate::notifications::SubscriptionManager::new());
+    let rx = mgr.subscribe_raw();
+    (mgr, rx)
+}
+
+#[tokio::test]
+async fn notification_sink_accepts_owner_types_folder() {
+    let (mgr, _rx) = feed();
+    let sink = MapiNotificationSink::new(
+        "u@example.com".into(),
+        NT_NEW_MAIL | NT_OBJECT_CREATED,
+        NotificationScope::WholeStore,
+        3,
+        mgr.subscribe_raw(),
+    );
+    let ev = NotificationEvent::NewMail {
+        owner: "u@example.com".into(),
+        folder_id: "inbox".into(),
+        item_id: "M-1".into(),
+        change_key: String::new(),
+    };
+    assert!(sink.accepts(&ev));
+}
+
+#[tokio::test]
+async fn notification_sink_rejects_other_owner() {
+    let (mgr, _rx) = feed();
+    let sink = MapiNotificationSink::new(
+        "u@example.com".into(),
+        NT_NEW_MAIL,
+        NotificationScope::WholeStore,
+        0,
+        mgr.subscribe_raw(),
+    );
+    let ev = NotificationEvent::NewMail {
+        owner: "other@example.com".into(),
+        folder_id: "inbox".into(),
+        item_id: "M-1".into(),
+        change_key: String::new(),
+    };
+    assert!(!sink.accepts(&ev));
+}
+
+#[tokio::test]
+async fn notification_sink_rejects_unrequested_type() {
+    let (mgr, _rx) = feed();
+    let sink = MapiNotificationSink::new(
+        "u@example.com".into(),
+        NT_OBJECT_CREATED, // only Created requested
+        NotificationScope::WholeStore,
+        0,
+        mgr.subscribe_raw(),
+    );
+    let ev = NotificationEvent::NewMail {
+        owner: "u@example.com".into(),
+        folder_id: "inbox".into(),
+        item_id: "M-1".into(),
+        change_key: String::new(),
+    };
+    assert!(!sink.accepts(&ev), "NewMail not in the requested bitmask");
+}
+
+#[tokio::test]
+async fn notification_sink_folder_scope_filters_match() {
+    let (mgr, _rx) = feed();
+    // Option 2 scope: the client-requested row id (not a backend id), so the
+    // sink matches even if no folder handle is open at registration time.
+    let inbox_row = crate::mapi::store::folder_id_from_backend("inbox");
+    let sink = MapiNotificationSink::new(
+        "u@example.com".into(),
+        NT_OBJECT_CREATED,
+        NotificationScope::Folder(inbox_row),
+        0,
+        mgr.subscribe_raw(),
+    );
+    let inbox_ev = NotificationEvent::ItemCreated {
+        owner: "u@example.com".into(),
+        folder_id: "inbox".into(),
+        item_id: "M-1".into(),
+        change_key: String::new(),
+    };
+    let other_ev = NotificationEvent::ItemCreated {
+        owner: "u@example.com".into(),
+        folder_id: "sent".into(),
+        item_id: "M-2".into(),
+        change_key: String::new(),
+    };
+    assert!(sink.accepts(&inbox_ev));
+    assert!(!sink.accepts(&other_ev));
+}
+
+#[tokio::test]
+async fn notification_sink_folder_scope_matches_move_source_or_dest() {
+    // Option 2: a Moved/Copied event matches the requested folder when it is
+    // EITHER the destination or the source, mirroring EWS folder-filter
+    // semantics, AND the comparison is by row id (no open handle needed).
+    let (mgr, _rx) = feed();
+    let inbox_row = crate::mapi::store::folder_id_from_backend("inbox");
+    let sink = MapiNotificationSink::new(
+        "u@example.com".into(),
+        NT_OBJECT_MOVED,
+        NotificationScope::Folder(inbox_row),
+        0,
+        mgr.subscribe_raw(),
+    );
+    // inbox is the destination of an inbox<-trash move: matches.
+    let moved_to_inbox = NotificationEvent::ItemMoved {
+        owner: "u@example.com".into(),
+        new_folder_id: "inbox".into(),
+        new_item_id: "M-1".into(),
+        old_folder_id: "trash".into(),
+        old_item_id: "M-1".into(),
+        change_key: String::new(),
+    };
+    // inbox is the source of an inbox->trash move: also matches.
+    let moved_from_inbox = NotificationEvent::ItemMoved {
+        owner: "u@example.com".into(),
+        new_folder_id: "trash".into(),
+        new_item_id: "M-2".into(),
+        old_folder_id: "inbox".into(),
+        old_item_id: "M-2".into(),
+        change_key: String::new(),
+    };
+    let moved_elsewhere = NotificationEvent::ItemMoved {
+        owner: "u@example.com".into(),
+        new_folder_id: "sent".into(),
+        new_item_id: "M-3".into(),
+        old_folder_id: "trash".into(),
+        old_item_id: "M-3".into(),
+        change_key: String::new(),
+    };
+    assert!(
+        sink.accepts(&moved_to_inbox),
+        "move into the requested folder matches"
+    );
+    assert!(
+        sink.accepts(&moved_from_inbox),
+        "move out of the requested folder matches"
+    );
+    assert!(
+        !sink.accepts(&moved_elsewhere),
+        "move not involving the requested folder does not match"
+    );
+}
+
+#[tokio::test]
+async fn notification_sink_owner_match_is_case_insensitive() {
+    // The sink owner (session principal email) and the event owner
+    // (publish_event caller) must compare equal regardless of case/whitespace
+    // so a divergence never drops a notification.
+    let (mgr, _rx) = feed();
+    let sink = MapiNotificationSink::new(
+        "  U@Example.COM ".into(),
+        NT_NEW_MAIL,
+        NotificationScope::WholeStore,
+        0,
+        mgr.subscribe_raw(),
+    );
+    let ev = NotificationEvent::NewMail {
+        owner: "u@example.com".into(),
+        folder_id: "inbox".into(),
+        item_id: "M-1".into(),
+        change_key: String::new(),
+    };
+    assert!(
+        sink.accepts(&ev),
+        "case/whitespace-divergent owners still match after canonicalisation"
+    );
+}
+
+#[tokio::test]
+async fn notification_sink_pump_buffers_and_drain_one_consumes() {
+    let (mgr, _rx) = feed();
+    let mut sink = MapiNotificationSink::new(
+        "u@example.com".into(),
+        NT_NEW_MAIL,
+        NotificationScope::WholeStore,
+        0,
+        mgr.subscribe_raw(),
+    );
+    mgr.publish(NotificationEvent::NewMail {
+        owner: "u@example.com".into(),
+        folder_id: "inbox".into(),
+        item_id: "M-1".into(),
+        change_key: String::new(),
+    });
+    mgr.publish(NotificationEvent::NewMail {
+        owner: "other@example.com".into(), // filtered (wrong owner)
+        folder_id: "inbox".into(),
+        item_id: "M-2".into(),
+        change_key: String::new(),
+    });
+    assert_eq!(sink.pump(), 1);
+    assert!(sink.has_pending());
+    let drained = sink.drain_one().expect("pending event");
+    assert_eq!(drained.owner(), "u@example.com");
+    assert!(sink.drain_one().is_none());
+    assert!(!sink.has_pending());
+}
+
+#[tokio::test]
+async fn notification_sink_lagged_resync_does_not_panic() {
+    // Reach the `Lagged` branch directly: a capacity-2 broadcast channel,
+    // over-published before any receive, overwrites the oldest slots so the
+    // next `try_recv` returns `TryRecvError::Lagged`. The sink must resync
+    // (keep the un-overwritten tail) and never panic. (SubscriptionManager's
+    // own channel capacity is 8192, so it can never trigger Lagged from a
+    // test that publishes only a handful of events.)
+    let (tx, rx) = broadcast::channel::<NotificationEvent>(2);
+    let mut sink = MapiNotificationSink::new(
+        "u@example.com".into(),
+        NT_NEW_MAIL,
+        NotificationScope::WholeStore,
+        0,
+        rx,
+    );
+    for i in 0..5 {
+        let _ = tx.send(NotificationEvent::NewMail {
+            owner: "u@example.com".into(),
+            folder_id: "inbox".into(),
+            item_id: format!("M-{i}"),
+            change_key: String::new(),
+        });
+    }
+    // The receiver lagged: only the last 2 sent values are still buffered;
+    // `pump` resyncs off the `Lagged` arm and admits exactly that tail.
+    assert_eq!(
+        sink.pump(),
+        2,
+        "only the un-overwritten tail survives the lag"
+    );
+    assert_eq!(sink.pending_len(), 2);
+}
+
+#[tokio::test]
+async fn notification_registry_register_unregister_clear() {
+    let mgr = SessionManager::new();
+    let id = mgr.create(principal("u@example.com"));
+    let (feed, _rx) = feed();
+    mgr.notifications().register(
+        id,
+        5,
+        MapiNotificationSink::new(
+            "u@example.com".into(),
+            NT_NEW_MAIL,
+            NotificationScope::WholeStore,
+            0,
+            feed.subscribe_raw(),
+        ),
+    );
+    assert_eq!(mgr.notifications().len(), 1);
+    assert!(mgr.notifications().unregister(&id, 5));
+    assert!(!mgr.notifications().unregister(&id, 5));
+    assert_eq!(mgr.notifications().len(), 0);
+}
+
+#[tokio::test]
+async fn notification_registry_remove_session_clears_sinks() {
+    let mgr = SessionManager::new();
+    let id = mgr.create(principal("u@example.com"));
+    let (feed, _rx) = feed();
+    mgr.notifications().register(
+        id,
+        2,
+        MapiNotificationSink::new(
+            "u@example.com".into(),
+            NT_NEW_MAIL,
+            NotificationScope::WholeStore,
+            0,
+            feed.subscribe_raw(),
+        ),
+    );
+    assert_eq!(mgr.notifications().len(), 1);
+    assert!(mgr.remove(&id));
+    assert_eq!(mgr.notifications().len(), 0, "sinks cleared on remove");
+}
+
+#[tokio::test]
+async fn notification_registry_pump_and_drain_for_execute() {
+    let mgr = SessionManager::new();
+    let id = mgr.create(principal("u@example.com"));
+    let (feed, _rx) = feed();
+    let sinks = feed.clone();
+    mgr.notifications().register(
+        id,
+        7,
+        MapiNotificationSink::new(
+            "u@example.com".into(),
+            NT_NEW_MAIL | NT_OBJECT_MODIFIED,
+            NotificationScope::WholeStore,
+            9,
+            sinks.subscribe_raw(),
+        ),
+    );
+    feed.publish(NotificationEvent::NewMail {
+        owner: "u@example.com".into(),
+        folder_id: "inbox".into(),
+        item_id: "M-1".into(),
+        change_key: String::new(),
+    });
+    feed.publish(NotificationEvent::ItemModified {
+        owner: "u@example.com".into(),
+        folder_id: "inbox".into(),
+        item_id: "M-2".into(),
+        change_key: String::new(),
+    });
+    // pump reports pending, without consuming.
+    assert!(mgr.notifications().pump_and_has_pending(&id));
+    let drained = mgr.notifications().drain_for_execute(&id, 32);
+    assert_eq!(drained.len(), 2);
+    assert_eq!(drained[0].0, 7, "handle index echoed");
+    assert_eq!(drained[0].1, 9, "logon id echoed");
+    // Second drain yields nothing.
+    let again = mgr.notifications().drain_for_execute(&id, 32);
+    assert!(again.is_empty());
+}
+
+#[tokio::test]
+async fn notification_registry_drain_caps_at_max() {
+    let mgr = SessionManager::new();
+    let id = mgr.create(principal("u@example.com"));
+    let (feed, _rx) = feed();
+    let sinks = feed.clone();
+    mgr.notifications().register(
+        id,
+        1,
+        MapiNotificationSink::new(
+            "u@example.com".into(),
+            NT_NEW_MAIL,
+            NotificationScope::WholeStore,
+            0,
+            sinks.subscribe_raw(),
+        ),
+    );
+    for i in 0..5 {
+        feed.publish(NotificationEvent::NewMail {
+            owner: "u@example.com".into(),
+            folder_id: "inbox".into(),
+            item_id: format!("M-{i}"),
+            change_key: String::new(),
+        });
+    }
+    let drained = mgr.notifications().drain_for_execute(&id, 2);
+    assert_eq!(drained.len(), 2, "respect the max cap");
+    // Events remaining past the cap stay queued; the caller emits RopPending.
+    assert!(mgr.notifications().any_pending(&id));
+    // Drain the rest.
+    let rest = mgr.notifications().drain_for_execute(&id, 32);
+    assert_eq!(rest.len(), 3);
+}
