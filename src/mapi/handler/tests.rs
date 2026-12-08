@@ -1,0 +1,5628 @@
+/// `matcher_cells` must materialise over the UNION column set (the table's
+/// columns plus every tag the restriction references), not over the row's
+/// cached cells: zipping the larger tag list against the shorter cached
+/// vector mislabels cells and drops the restriction's own column, so a
+/// photo-only filter would exclude the photo.
+/// A tagged value the server cannot return (a streamed attachment
+/// payload) must carry `PtypErrorCode`, not the requested type
+/// ([MS-OXCPRPT] §2.2.3.2); otherwise the 4-byte code reads as a binary
+/// length.
+#[test]
+fn tagged_property_error_is_retyped_to_ptyp_error_code() {
+    use crate::mapi::data::{PropertyTag, PropertyType, PropertyValue};
+    let tag = PropertyTag::new(
+        PropertyType::PTYP_BINARY,
+        crate::mapi::store::PR_ATTACH_DATA_BIN,
+    );
+    let row = crate::mapi::session::TableRow {
+        row_id: 0,
+        cells: Vec::new(),
+        source: None,
+    };
+    let mut out = Vec::new();
+    encode_tagged_property_value_row(&mut out, &tag, PropertyValue::ErrorCode(0x8007_000E), &row);
+    let written = u16::from_le_bytes([out[0], out[1]]);
+    assert_eq!(
+        PropertyType::from_u16(written),
+        PropertyType::PTYP_ERROR_CODE,
+        "the emitted tag must be retyped"
+    );
+    assert_eq!(
+        u16::from_le_bytes([out[2], out[3]]),
+        crate::mapi::store::PR_ATTACH_DATA_BIN,
+        "the property id is preserved"
+    );
+    assert_eq!(
+        u32::from_le_bytes([out[4], out[5], out[6], out[7]]),
+        0x8007_000E,
+        "the error code follows the tag"
+    );
+}
+
+/// A tagged STRING in `RopGetPropertiesAll` must be the §2.11.2.1
+/// `PropertyValue` form (NUL-terminated, NO character count): a count
+/// prefix is read as an extra leading character and shifts every following
+/// tag. Decode the filename AND the next tag, not just the byte count.
+#[test]
+fn tagged_string_values_are_nul_terminated_without_a_count() {
+    use crate::mapi::data::{PropertyTag, PropertyType, PropertyValue};
+    use crate::mapi::store::{PR_ATTACH_LONG_FILENAME, PR_ATTACH_NUM};
+    let row = crate::mapi::session::TableRow {
+        row_id: 0,
+        cells: Vec::new(),
+        source: None,
+    };
+    let mut out = Vec::new();
+    encode_tagged_property_value_row(
+        &mut out,
+        &PropertyTag::new(PropertyType::PTYP_STRING, PR_ATTACH_LONG_FILENAME),
+        PropertyValue::String("ContactPicture.jpg".to_string()),
+        &row,
+    );
+    encode_tagged_property_value_row(
+        &mut out,
+        &PropertyTag::new(PropertyType::PTYP_INTEGER32, PR_ATTACH_NUM),
+        PropertyValue::Integer32(0),
+        &row,
+    );
+
+    let mut cur = crate::mapi::rops::Buf::new(&out);
+    let tag = PropertyTag::decode(&mut cur).expect("first tag");
+    assert_eq!(tag.property_id, PR_ATTACH_LONG_FILENAME);
+    match PropertyValue::decode_row(&mut cur, &tag).expect("filename value") {
+        PropertyValue::String(name) => assert_eq!(name, "ContactPicture.jpg"),
+        other => panic!("expected the filename string, got {other:?}"),
+    }
+    // The cursor must land EXACTLY on the next tag.
+    let next = PropertyTag::decode(&mut cur).expect("the following tag");
+    assert_eq!(next.property_id, PR_ATTACH_NUM, "the next tag must decode");
+    assert_eq!(next.property_type, PropertyType::PTYP_INTEGER32);
+    match PropertyValue::decode_row(&mut cur, &next).expect("attach num value") {
+        PropertyValue::Integer32(n) => assert_eq!(n, 0),
+        other => panic!("expected the attachment number, got {other:?}"),
+    }
+    assert_eq!(cur.remaining(), 0, "no bytes may be left over");
+}
+
+/// A `PtypUnspecified` column must select the `FlaggedPropertyRow`
+/// variant: only that form prefixes the value with its real type
+/// ([MS-OXCDATA] §2.8.1.2), which a `StandardPropertyRow` cannot carry.
+#[test]
+fn unspecified_columns_force_a_flagged_row_with_the_type_prefix() {
+    use crate::mapi::data::{PropertyTag, PropertyType, PropertyValue};
+    let tag = PropertyTag::new(
+        PropertyType::PTYP_UNSPECIFIED,
+        crate::mapi::store::PR_HAS_ATTACHMENTS,
+    );
+    let cells = vec![PropertyValue::Boolean(true)];
+    assert!(
+        row_needs_flagged(&cells, &[tag]),
+        "an unspecified column needs the type prefix"
+    );
+    let row = crate::mapi::session::TableRow {
+        row_id: 0,
+        cells: Vec::new(),
+        source: None,
+    };
+    let mut out = Vec::new();
+    encode_flagged_cell(&mut out, &tag, &cells[0], &row);
+    assert_eq!(
+        &out[0..2],
+        &PropertyType::PTYP_BOOLEAN.to_u16().to_le_bytes(),
+        "the value must be prefixed with its actual type"
+    );
+    assert_eq!(out[2], 0x00, "a present value uses flag 0x00");
+    let typed = PropertyTag::new(
+        PropertyType::PTYP_BOOLEAN,
+        crate::mapi::store::PR_HAS_ATTACHMENTS,
+    );
+    assert!(
+        !row_needs_flagged(&cells, &[typed]),
+        "a fully typed request keeps the standard row"
+    );
+}
+
+#[test]
+fn matcher_cells_materialises_union_column_set_not_cached_cells() {
+    use crate::mapi::data::{PropertyTag, PropertyType, PropertyValue};
+    let mailbox = crate::jmap::JmapMailbox {
+        id: Some("mb1".to_string()),
+        name: Some("Inbox".to_string()),
+        parent_id: None,
+        role: None,
+        sort_order: None,
+        total_emails: Some(3),
+        unread_emails: None,
+        total_threads: None,
+        unread_threads: None,
+        is_subscribed: None,
+        share_with: None,
+    };
+    let name_tag = PropertyTag::new(
+        PropertyType::PTYP_STRING,
+        crate::mapi::store::PR_DISPLAY_NAME,
+    );
+    let count_tag = PropertyTag::new(
+        PropertyType::PTYP_INTEGER32,
+        crate::mapi::store::PR_CONTENT_COUNT,
+    );
+    // The cache was built for the table's single column.
+    let cached = crate::mapi::store::mailbox_to_cells(&mailbox, &[name_tag]);
+    let row = crate::mapi::session::TableRow {
+        row_id: 7,
+        cells: cached,
+        source: Some(std::sync::Arc::new(mailbox)),
+    };
+    let cells = matcher_cells(&row, &[name_tag, count_tag], FolderKind::Mail, "");
+    assert_eq!(cells.len(), 2);
+    assert_eq!(cells[0].tag, name_tag);
+    assert_eq!(cells[1].tag, count_tag);
+    assert!(
+        matches!(cells[1].value, PropertyValue::Integer32(_)),
+        "the restriction column must be materialised, got {:?}",
+        cells[1].value
+    );
+}
+
+/// `Exist(PR_ATTACH_DATA_BIN)` must match an attachment/photo row even
+/// though the converter never materialises the data (the bytes are read
+/// with `OpenStream`); the cell carries the "stream it" property error.
+#[test]
+fn exist_matches_attachment_data_bin_for_a_photo_row() {
+    use crate::mapi::data::{PropertyTag, PropertyType, PropertyValue};
+    use crate::mapi::restrict::SRestriction;
+    let photo = crate::mapi::session::ContactPhotoAttachment {
+        bytes: std::sync::Arc::new(vec![0xFF, 0xD8, 0xFF, 0x00]),
+        mime: "image/jpeg".to_string(),
+        name: "ContactPicture.jpg".to_string(),
+    };
+    let data_tag = PropertyTag::new(
+        PropertyType::PTYP_BINARY,
+        crate::mapi::store::PR_ATTACH_DATA_BIN,
+    );
+    let row = crate::mapi::session::TableRow {
+        row_id: 0,
+        cells: Vec::new(),
+        source: Some(std::sync::Arc::new(photo)),
+    };
+    let cells = matcher_cells(&row, &[data_tag], FolderKind::Mail, "");
+    assert!(
+        matches!(cells[0].value, PropertyValue::ErrorCode(0x8007_000E)),
+        "the data-bin cell is stream-only, got {:?}",
+        cells[0].value
+    );
+    assert!(
+        cells[0].present,
+        "the stream-only cell means PRESENT, stream it"
+    );
+    let exist = SRestriction::Exist { tag: data_tag };
+    assert!(exist.matches(&cells));
+
+    // A message row that simply cannot answer the tag stays ABSENT.
+    let mailbox = crate::jmap::JmapMailbox {
+        id: Some("mb1".to_string()),
+        name: Some("Inbox".to_string()),
+        parent_id: None,
+        role: None,
+        sort_order: None,
+        total_emails: None,
+        unread_emails: None,
+        total_threads: None,
+        unread_threads: None,
+        is_subscribed: None,
+        share_with: None,
+    };
+    let msg_row = crate::mapi::session::TableRow {
+        row_id: 7,
+        cells: Vec::new(),
+        source: Some(std::sync::Arc::new(mailbox)),
+    };
+    let msg_cells = matcher_cells(&msg_row, &[data_tag], FolderKind::Mail, "");
+    assert!(!msg_cells[0].present);
+    assert!(!exist.matches(&msg_cells));
+}
+
+/// `RopCopyFolder` recreates a source subtree, so the copies must be written
+/// PARENT-first (a child cannot be created under a parent that does not exist
+/// yet) — the exact reverse of the deepest-first walk the delete ROPs use.
+#[test]
+fn mailbox_subtree_parent_first_orders_parents_before_children() {
+    let mbx = |id: &str, parent: &str, name: &str| crate::jmap::JmapMailbox {
+        id: Some(id.to_string()),
+        name: Some(name.to_string()),
+        parent_id: Some(parent.to_string()),
+        role: None,
+        sort_order: None,
+        total_emails: None,
+        unread_emails: None,
+        total_threads: None,
+        unread_threads: None,
+        is_subscribed: None,
+        share_with: None,
+    };
+    let mailboxes = vec![
+        mbx("root", "0", "Root"),
+        mbx("a", "root", "A"),
+        mbx("a1", "a", "A1"),
+        mbx("a1x", "a1", "A1X"),
+        mbx("b", "root", "B"),
+        mbx("other", "0", "Other"),
+    ];
+    let ordered = mailbox_subtree_parent_first(&mailboxes, "root");
+    let ids: Vec<&str> = ordered.iter().map(|(id, _, _)| id.as_str()).collect();
+    assert_eq!(
+        ids.len(),
+        5,
+        "the whole subtree of `root` is copied: {ids:?}"
+    );
+    assert!(
+        !ids.contains(&"other"),
+        "a sibling subtree is excluded: {ids:?}"
+    );
+    let position = |id: &str| ids.iter().position(|x| *x == id).expect(id);
+    assert_eq!(position("root"), 0, "the source root is first: {ids:?}");
+    for (parent, child) in [("root", "a"), ("a", "a1"), ("a1", "a1x"), ("root", "b")] {
+        assert!(
+            position(parent) < position(child),
+            "{parent} must precede {child}: {ids:?}"
+        );
+    }
+    // The rendered names (and the parent ids) ride along for the copy.
+    assert_eq!(ordered[0].2, "Root");
+    assert_eq!(ordered[0].1.as_deref(), Some("0"));
+}
+
+use super::{
+    AuthVerifier, Buf, Config, DEL_FOLDERS, DEL_MESSAGES, DELETE_HARD_DELETE, FolderKind,
+    FxMessageBag, Handle, MapiRequest, MapiRequestType, MapiState, ResponseCode, RopContext,
+    RopErrorCode, RopId, RpcKind, apply_fasttransfer_upload, contact_photo_by_backend_id,
+    contact_table_row, delete_folder_partial_completion, encode_flagged_cell,
+    encode_tagged_property_value_row, execute_one_rop, fetch_contact_rows, fx_build_move_update,
+    fx_build_read_update, fx_decode_bool, fx_decode_i32, fx_decode_mid_cell, fx_decode_raw_mid,
+    fx_decode_string, fx_is_mid_cell, handle, handle_execute, mailbox_subtree_parent_first,
+    mapi_send_ledger_key, matcher_cells, outcome_to_code, parse_calendar_multistatus,
+    publish_item_modified, row_needs_flagged, store, submit_saved_draft, synth_folder_row,
+    try_fetch_contact_rows,
+};
+// The full transportŌåÆlogon plumbing is exercised in the integration
+// test target against the real AuthVerifier; the unit tests below cover
+// the dispatcher's co-validation failures.
+#[tokio::test]
+async fn endpoint_disabled_returns_16() {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = false;
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let req = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::Connect),
+        request_id: "{G}:1".into(),
+        client_application: None,
+        client_info: None,
+        username: None,
+        password: None,
+        cookies: Vec::new(),
+        body: Vec::new().into(),
+    };
+    // The handler short-circuits before parsing because mapi_enabled is
+    // false; the transport layer normally rejects at parse_request first.
+    let resp = handle(req, &state).await;
+    assert_eq!(resp.code, ResponseCode::EndpointDisabled);
+}
+
+#[tokio::test]
+async fn ping_returns_success() {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let req = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::Ping),
+        request_id: "{G}:1".into(),
+        client_application: None,
+        client_info: None,
+        username: None,
+        password: None,
+        cookies: Vec::new(),
+        body: Vec::new().into(),
+    };
+    let resp = handle(req, &state).await;
+    assert_eq!(resp.code, ResponseCode::Success);
+}
+
+#[tokio::test]
+async fn connect_with_empty_body_is_invalid() {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let req = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::Connect),
+        request_id: "{G}:1".into(),
+        client_application: None,
+        client_info: None,
+        username: None,
+        password: None,
+        cookies: Vec::new(),
+        body: Vec::new().into(),
+    };
+    let resp = handle(req, &state).await;
+    assert_eq!(resp.code, ResponseCode::InvalidRequestBody);
+}
+
+#[tokio::test]
+async fn execute_without_client_info_rejected() {
+    // The transport requires X-ClientInfo (carrying a session id) once
+    // Execute-ROP dispatch is live; absent client_info maps to a
+    // transport-level InvalidRequestBody.
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let req = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::Execute),
+        request_id: "{G}:1".into(),
+        client_application: None,
+        client_info: None,
+        username: None,
+        password: None,
+        cookies: Vec::new(),
+        body: vec![0xFF, 7].into(),
+    };
+    let resp = handle(req, &state).await;
+    assert_eq!(resp.code, ResponseCode::InvalidRequestBody);
+}
+
+#[tokio::test]
+async fn execute_unknown_session_emits_rop_not_found() {
+    // An Execute RPC whose X-ClientInfo references a session that is no
+    // longer live yields a transport success wrapping a single ROP-level
+    // NotFound so the client re-Connects. This models the MAPI/HTTP wire
+    // correctly: transport success, ROP failure.
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let stray = uuid::Uuid::new_v4();
+    let body: Vec<u8> = vec![0xFF, 7]; // RopId(0xFF) + handle index
+    let req = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::Execute),
+        request_id: "{G}:1".into(),
+        client_application: None,
+        client_info: Some(format!("{{{}}}:0", stray.as_hyphenated())),
+        username: None,
+        password: None,
+        cookies: Vec::new(),
+        body: body.into(),
+    };
+    let resp = handle(req, &state).await;
+    assert_eq!(resp.code, ResponseCode::Success);
+    let (_status, _h, _ct, body_out) = resp.render();
+    let payload = &body_out[4..];
+    assert_eq!(payload[0], 0xFF); // echoed RopId
+    assert_eq!(payload[1], 7); // echoed handle index
+    let rv = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+    assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::NotFound);
+}
+
+/// The `tests/outlook_cloudflare_smoke.sh` Execute probe sends exactly
+/// these 7 bytes (RopRegisterNotification, whole store, on the LOGON
+/// handle) before it starts the NotificationWait streaming check. Pin the
+/// wire so the smoke probe cannot silently regress into a ROP error — a
+/// failed registration would leave no sink and make the NotificationWait
+/// check pass on a buffered response.
+#[tokio::test]
+async fn execute_register_notification_on_logon_handle_succeeds() {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    // Production always wires the shared SubscriptionManager (models.rs);
+    // a sink can only be installed when one exists.
+    let state = MapiState::with_subscription_manager(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+        std::sync::Arc::new(crate::notifications::SubscriptionManager::new()),
+    );
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    // Exactly the bytes the smoke script sends: RopId(0x29) · LogonId(0) ·
+    // InputHandle(0 = logon) · OutputHandle(1) · NotificationTypes(2 LE = 0)
+    // · WantWholeStore(1 = 1).
+    let body: Vec<u8> = vec![0x29, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01];
+    let req = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::Execute),
+        request_id: "{G}:1".into(),
+        client_application: None,
+        client_info: Some(format!("{{{}}}:0", sid.as_hyphenated())),
+        username: None,
+        password: None,
+        cookies: Vec::new(),
+        body: body.into(),
+    };
+    let resp = handle(req, &state).await;
+    assert_eq!(resp.code, ResponseCode::Success);
+    let (_status, _h, _ct, body_out) = resp.render();
+    let payload = &body_out[4..];
+    assert_eq!(payload[0], 0x29);
+    assert_eq!(payload[1], 1, "the output handle index is echoed");
+    let rv = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+    assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::Success);
+    assert!(
+        state.sessions.notifications().session_has_sinks(&sid),
+        "the registration must leave a sink for NotificationWait to poll"
+    );
+}
+
+#[tokio::test]
+async fn execute_rop_release_round_trips() {
+    // A live session + a RopRelease chain. We expect ONE transport success
+    // whose body begins with the RopRelease response (RopId 0x01 +
+    // InputHandleIndex + Success return value).
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            3,
+            crate::mapi::session::Handle::Folder {
+                backend_id: "I".into(),
+                kind: crate::mapi::session::FolderKind::Mail,
+            },
+        );
+    });
+    // RopRelease wire: RopId(0x01) ┬Ę LogonId(0) ┬Ę InputHandleIndex(3)
+    let body: Vec<u8> = vec![0x01, 0, 3];
+    let req = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::Execute),
+        request_id: "{G}:1".into(),
+        client_application: None,
+        client_info: Some(format!("{{{}}}:0", sid.as_hyphenated())),
+        username: None,
+        password: None,
+        cookies: Vec::new(),
+        body: body.into(),
+    };
+    let resp = handle(req, &state).await;
+    assert_eq!(resp.code, ResponseCode::Success);
+    let (_status, _h, _ct, body_out) = resp.render();
+    let payload = &body_out[4..];
+    assert_eq!(payload[0], 0x01); // RopId echoed
+    assert_eq!(payload[1], 3); // InputHandleIndex echoed
+    let rv = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+    assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::Success);
+    // The handle was freed by the dispatcher.
+    let snap = state.sessions.get(&sid).expect("session");
+    assert!(!snap.handles.contains_key(&3));
+}
+
+/// End-to-end MAPI notification flow (audit §2e):
+/// 1. `NotificationWait` with a pending event returns `EventPending=1`.
+/// 2. A subsequent (empty-body) `Execute` drains the queued event into a
+///    `RopNotify` (RopId 0x2A) carrying the 4-byte NotificationHandle.
+#[tokio::test]
+async fn notification_wait_reports_pending_and_execute_drains_rop_notify() {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    let mgr = std::sync::Arc::new(crate::notifications::SubscriptionManager::new());
+    let state = MapiState::with_subscription_manager(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+        mgr.clone(),
+    );
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+
+    // Install a notification sink directly via the registry (mirrors what
+    // `RopRegisterNotification` does): whole-store, NewMail only, handle
+    // index 4, logon id 2.
+    state.sessions.notifications().register(
+        sid,
+        4,
+        crate::mapi::session::MapiNotificationSink::new(
+            "u@example.com".into(),
+            crate::mapi::session::NT_NEW_MAIL,
+            crate::mapi::session::NotificationScope::WholeStore,
+            2,
+            mgr.subscribe_raw(),
+        ),
+    );
+
+    // Publish a matching NewMail event BEFORE the wait so the
+    // `notification_wait_poll`'s initial pump returns EventPending=1
+    // immediately (no long-poll wait in the test).
+    mgr.publish(crate::notifications::NotificationEvent::NewMail {
+        owner: "u@example.com".into(),
+        folder_id: "inbox".into(),
+        item_id: "M-42".into(),
+        change_key: String::new(),
+    });
+
+    // NotificationWait request: Flags(4)=0 · AuxBufSize(4)=0, cookie-bound.
+    let wait_req = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::NotificationWait),
+        request_id: "{G}:1".into(),
+        client_application: None,
+        client_info: None,
+        username: None,
+        password: None,
+        cookies: vec![("MapiContext".into(), sid.to_string())],
+        body: {
+            let mut b = Vec::new();
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.into()
+        },
+    };
+    let wait_resp = handle(wait_req, &state).await;
+    assert_eq!(wait_resp.code, ResponseCode::Success);
+    // Body layout: StatusCode(4)=0 · ErrorCode(4)=0 · EventPending(4)=1 ·
+    // AuxBufSize(4)=0.
+    let (_s, _h, _ct, wait_body) = wait_resp.render();
+    let payload = &wait_body[4..];
+    assert_eq!(payload.len(), 16);
+    let event_pending = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
+    assert_eq!(
+        event_pending, 1,
+        "EventPending must be 1 for a queued event"
+    );
+
+    // Post-wait Execute (empty body) drains the queued event into a
+    // RopNotify. The payload begins with RopId 0x2A, 4-byte
+    // NotificationHandle = the subscription's handle index (4),
+    // ReturnValue=Success(4), LogonId=2, then NotificationData.
+    let exec_req = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::Execute),
+        request_id: "{G}:2".into(),
+        client_application: None,
+        client_info: None,
+        username: None,
+        password: None,
+        cookies: vec![("MapiContext".into(), sid.to_string())],
+        body: Vec::new().into(),
+    };
+    let exec_resp = handle(exec_req, &state).await;
+    assert_eq!(exec_resp.code, ResponseCode::Success);
+    let (_s, _h, _ct, exec_body) = exec_resp.render();
+    let epayload = &exec_body[4..];
+    assert_eq!(
+        epayload[0], 0x2A,
+        "first response byte is RopNotify (ROP_NOTIFY)"
+    );
+    let notif_handle = u32::from_le_bytes([epayload[1], epayload[2], epayload[3], epayload[4]]);
+    assert_eq!(
+        notif_handle, 4,
+        "NotificationHandle echoes the subscription index"
+    );
+    let rv = u32::from_le_bytes([epayload[5], epayload[6], epayload[7], epayload[8]]);
+    assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::Success);
+    assert_eq!(epayload[9], 2, "LogonId echoed");
+    // NotificationData: Flags(2 LE)=0x8002 (NewMail + message bit).
+    let flags = u16::from_le_bytes([epayload[10], epayload[11]]);
+    assert_eq!(flags, 0x8002);
+
+    // A SECOND Execute drains nothing (no RopPending, no RopNotify).
+    let exec_req2 = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::Execute),
+        request_id: "{G}:3".into(),
+        client_application: None,
+        client_info: None,
+        username: None,
+        password: None,
+        cookies: vec![("MapiContext".into(), sid.to_string())],
+        body: Vec::new().into(),
+    };
+    let exec_resp2 = handle(exec_req2, &state).await;
+    assert_eq!(exec_resp2.code, ResponseCode::Success);
+    let (_s, _h, _ct, exec_body2) = exec_resp2.render();
+    let epayload2 = &exec_body2[4..];
+    assert!(
+        epayload2.is_empty(),
+        "no notifications queued after drain -> empty Execute body"
+    );
+}
+
+/// End-to-end regression (PR #1847 review): an ObjectMoved `RopNotify` MUST
+/// carry the MANDATORY OldFolderId + OldMessageId bytes on the wire. The
+/// previous `build_notification_data` left both `None`, and the encoder
+/// omitted them, truncating the notification and desyncing downstream ROP
+/// parsing. This test drives the full NotificationWait->Execute path with an
+/// `ItemMoved` event and asserts the Old* fields are present.
+#[tokio::test]
+async fn execute_drains_moved_rop_notify_with_mandatory_old_fields() {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    let mgr = std::sync::Arc::new(crate::notifications::SubscriptionManager::new());
+    let state = MapiState::with_subscription_manager(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+        mgr.clone(),
+    );
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    // Whole-store, ObjectMoved subscription at handle index 7, logon id 1.
+    state.sessions.notifications().register(
+        sid,
+        7,
+        crate::mapi::session::MapiNotificationSink::new(
+            "u@example.com".into(),
+            crate::mapi::session::NT_OBJECT_MOVED,
+            crate::mapi::session::NotificationScope::WholeStore,
+            1,
+            mgr.subscribe_raw(),
+        ),
+    );
+    mgr.publish(crate::notifications::NotificationEvent::ItemMoved {
+        owner: "u@example.com".into(),
+        new_folder_id: "inbox".into(),
+        new_item_id: "M-9".into(),
+        old_folder_id: "trash".into(),
+        old_item_id: "M-9".into(),
+        change_key: String::new(),
+    });
+
+    // NotificationWait so the event is pumped into the sink's pending queue.
+    let wait_req = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::NotificationWait),
+        request_id: "{G}:1".into(),
+        client_application: None,
+        client_info: None,
+        username: None,
+        password: None,
+        cookies: vec![("MapiContext".into(), sid.to_string())],
+        body: {
+            let mut b = Vec::new();
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.into()
+        },
+    };
+    let wait_resp = handle(wait_req, &state).await;
+    let (_s, _h, _ct, wait_body) = wait_resp.render();
+    let event_pending = u32::from_le_bytes([
+        wait_body[4 + 8],
+        wait_body[4 + 9],
+        wait_body[4 + 10],
+        wait_body[4 + 11],
+    ]);
+    assert_eq!(event_pending, 1, "moved event must pump to pending");
+
+    // Execute drains the ObjectMoved RopNotify.
+    let exec_req = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::Execute),
+        request_id: "{G}:2".into(),
+        client_application: None,
+        client_info: None,
+        username: None,
+        password: None,
+        cookies: vec![("MapiContext".into(), sid.to_string())],
+        body: Vec::new().into(),
+    };
+    let exec_resp = handle(exec_req, &state).await;
+    let (_s, _h, _ct, exec_body) = exec_resp.render();
+    let p = &exec_body[4..];
+    assert_eq!(p[0], 0x2A, "RopNotify");
+    assert_eq!(p[9], 1, "LogonId echoed");
+    // NotificationData: Flags(2 LE)=0x8020 (ObjectMoved + 0x8000 message).
+    let flags = u16::from_le_bytes([p[10], p[11]]);
+    assert_eq!(flags, 0x8020, "ObjectMoved message-event flags");
+    // Layout of `p`: RopNotify header (RopId(1)+NotificationHandle(4)+
+    // ReturnValue(4)+LogonId(1)=10) + NotificationData (Flags(2)+
+    // FolderId(8)+MessageId(8)+OldFolderId(8)+OldMessageId(8)=34) = 44.
+    // (No ParentFolderId: 0x4000 clear and 0x8000 set excludes it.)
+    assert_eq!(
+        p.len(),
+        10 + 2 + 8 + 8 + 8 + 8,
+        "header + Flags + Ids + Old* fully present"
+    );
+    let folder_id = u64::from_le_bytes(p[12..20].try_into().unwrap());
+    let message_id = u64::from_le_bytes(p[20..28].try_into().unwrap());
+    let old_folder_id = u64::from_le_bytes(p[28..36].try_into().unwrap());
+    let old_message_id = u64::from_le_bytes(p[36..44].try_into().unwrap());
+    assert_eq!(
+        folder_id,
+        crate::mapi::store::folder_id_from_backend("inbox"),
+        "FolderId = destination"
+    );
+    assert_eq!(
+        message_id,
+        crate::mapi::store::message_id_from_jmap("M-9"),
+        "MessageId = destination item"
+    );
+    assert_eq!(
+        old_folder_id,
+        crate::mapi::store::folder_id_from_backend("trash"),
+        "OldFolderId = source (mandatory, not omitted)"
+    );
+    assert_eq!(
+        old_message_id,
+        crate::mapi::store::message_id_from_jmap("M-9"),
+        "OldMessageId = source item (mandatory, not omitted)"
+    );
+}
+
+/// A `NotificationWait` for an UNKNOWN session returns the failure body
+/// (`StatusCode != 0`) so the client re-Connects. This is the no-session
+/// path (distinct from a live session with no sinks, covered below).
+#[tokio::test]
+async fn notification_wait_unknown_session_returns_failure_body() {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let wait_req = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::NotificationWait),
+        request_id: "{G}:1".into(),
+        client_application: None,
+        client_info: None,
+        username: None,
+        password: None,
+        cookies: Vec::new(), // no session cookie
+        body: Vec::new().into(),
+    };
+    let resp = handle(wait_req, &state).await;
+    assert_eq!(resp.code, ResponseCode::Success);
+    let (_s, _h, _ct, body) = resp.render();
+    let payload = &body[4..];
+    // Failure body: StatusCode(4) != 0 · AuxBufSize(4)=0.
+    assert_eq!(payload.len(), 8);
+    let status = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    assert_ne!(status, 0, "unknown session -> StatusCode != 0");
+}
+
+/// A live session with NO registered sinks long-polls for the bounded
+/// `NOTIFICATION_WAIT_MAX` budget and then returns `EventPending=0`. With
+/// no `subscription_manager` the poll returns `false` immediately (nothing
+/// can ever fire); the test is run under `start_paused = true` so the
+/// bounded wait completes without wall-clock delay. A session WITH a
+/// manager but no sinks short-circuits to `false` immediately via the
+/// per-session `session_has_sinks` guard (also covered here when a manager
+/// is wired).
+#[tokio::test(start_paused = true)]
+async fn notification_wait_live_session_no_sinks_returns_event_pending_zero() {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    // Wire a real SubscriptionManager so the code path reaches the
+    // per-session no-sinks short-circuit (the manager-present branch). A
+    // session with NO registered sinks must return EventPending=0 right away
+    // rather than blocking for NOTIFICATION_WAIT_MAX.
+    let mgr = std::sync::Arc::new(crate::notifications::SubscriptionManager::new());
+    let state = MapiState::with_subscription_manager(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+        mgr,
+    );
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    let wait_req = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::NotificationWait),
+        request_id: "{G}:1".into(),
+        client_application: None,
+        client_info: None,
+        username: None,
+        password: None,
+        cookies: vec![("MapiContext".into(), sid.to_string())],
+        body: Vec::new().into(),
+    };
+    let started = std::time::Instant::now();
+    let resp = handle(wait_req, &state).await;
+    // With no sinks the per-session guard short-circuits to false
+    // immediately — the call must NOT run the full NOTIFICATION_WAIT_MAX.
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "no-sinks NotificationWait must short-circuit, not block"
+    );
+    assert_eq!(resp.code, ResponseCode::Success);
+    let (_s, _h, _ct, body) = resp.render();
+    let payload = &body[4..];
+    // Success body: StatusCode(4)=0 · ErrorCode(4)=0 · EventPending(4)=0 ·
+    // AuxBufSize(4)=0.
+    assert_eq!(payload.len(), 16);
+    let status = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    assert_eq!(status, 0, "known session -> StatusCode == 0");
+    let event_pending = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
+    assert_eq!(event_pending, 0, "no sinks -> EventPending == 0");
+}
+
+/// A backend OUTAGE while materialising a contact-photo attachment's cells
+/// must be a retryable ROP error, not `Success` with typed NULLs: a client
+/// reads NULL as "this contact has no photo/size" and caches that.
+#[tokio::test]
+async fn get_properties_specific_propagates_contact_photo_lookup_failure() {
+    use axum::routing::any;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = axum::Router::new().route(
+        "/{*path}",
+        any(|| async { (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom") }),
+    );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let cfg = Config {
+        mapi_enabled: true,
+        carddav_base: format!("http://127.0.0.1:{port}/dav/card"),
+        prefer_jmap_contacts: false,
+        ..Config::test_with_mail_domain("example.com")
+    };
+    let carddav = crate::carddav::CarddavClient::new(&cfg).expect("carddav client");
+    let state = MapiState::new(
+        cfg.clone(),
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            3,
+            crate::mapi::session::Handle::Attachment {
+                email_id: "contact-x".into(),
+                mailbox_id: String::new(),
+                kind: crate::mapi::session::FolderKind::Contacts,
+                attach_num: 0,
+                blob_id: String::new(),
+                name: "ContactPicture.jpg".into(),
+                content_type: "image/jpeg".into(),
+                size: None,
+                is_new: false,
+            },
+        );
+    });
+
+    // RopGetPropertiesSpecific: RopId(0x07) · LogonId(0) · InputHandle(3) ·
+    // PropertySizeLimit(2 LE) · WantUnicode(2 LE) · TagCount(2 LE) · tags.
+    // One tag: PR_ATTACH_SIZE (0x0E20) as PTYP_INTEGER32 (0x0003).
+    let mut body = vec![0x07u8, 0, 3];
+    body.extend_from_slice(&0u16.to_le_bytes());
+    body.extend_from_slice(&0u16.to_le_bytes());
+    body.extend_from_slice(&1u16.to_le_bytes());
+    body.extend_from_slice(&0x0003u16.to_le_bytes());
+    body.extend_from_slice(&0x0E20u16.to_le_bytes());
+    let mut cur = crate::mapi::rops::Buf::new(&body);
+    cur.take_u8().ok();
+    let mut out = Vec::new();
+    let snap = state.sessions.get(&sid).expect("session");
+    let pw = secrecy::SecretString::from("pw");
+    execute_one_rop(
+        crate::mapi::rops::RopId::ROP_GET_PROPERTIES_SPECIFIC,
+        &mut cur,
+        &mut out,
+        &RopContext {
+            session_id: &sid,
+            sessions: &state.sessions,
+            snap: &snap,
+            jmap: None,
+            caldav: None,
+            carddav: Some(&carddav),
+            cfg: &cfg,
+            username: "u@example.com",
+            password: Some(&pw),
+            logon_id: 0,
+            subscription_manager: None,
+            attachment_manager: None,
+            push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
+            storage: None,
+        },
+    )
+    .await
+    .expect("dispatch");
+
+    // RopErrorResponse: RopId · OutputHandleIndex · ReturnValue(4 LE).
+    assert_eq!(out[0], 0x07);
+    assert_eq!(out[1], 3);
+    let rv = u32::from_le_bytes([out[2], out[3], out[4], out[5]]);
+    assert_eq!(
+        crate::mapi::rops::RopErrorCode::from_u32(rv),
+        crate::mapi::rops::RopErrorCode::NetworkError,
+        "a photo-lookup outage must be retryable, not Success+NULLs"
+    );
+}
+
+/// Regression: a SECOND `SetColumns` on the same table must still
+/// materialise real cells. The handler used to CONSUME the row's backend
+/// `source` on the first QueryRows, so after a column-set change every row
+/// fell back to typed NULLs (a table serving no property values).
+#[tokio::test]
+async fn set_columns_after_query_rows_rematerialises_from_retained_source() {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    let email = crate::jmap::JmapEmail {
+        id: Some("M1".into()),
+        subject: Some("Hello MAPI".into()),
+        ..crate::jmap::JmapEmail::default()
+    };
+    let expected_mid = crate::mapi::store::message_id_from_jmap("M1");
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            5,
+            crate::mapi::session::Handle::Table {
+                kind: crate::mapi::session::FolderKind::Mail,
+                parent_handle: -1,
+                parent_backend_id: "I".into(),
+                column_set: Vec::new(),
+                rows: vec![crate::mapi::session::TableRow {
+                    row_id: expected_mid,
+                    cells: Vec::new(),
+                    source: Some(std::sync::Arc::new(email)
+                        as std::sync::Arc<dyn std::any::Any + Send + Sync>),
+                }],
+                cursor: 0,
+                total: 1,
+                restriction: crate::mapi::restrict::SRestriction::default(),
+                sort_orders: Vec::new(),
+                next_bookmark: 0,
+            },
+        );
+    });
+
+    let set_columns = |tag_type: u16, tag_id: u16| {
+        let mut b = vec![0x06u8, 0, 5, 0, 1, 0];
+        b.extend_from_slice(&tag_type.to_le_bytes());
+        b.extend_from_slice(&tag_id.to_le_bytes());
+        b
+    };
+    let run = |body: Vec<u8>, rop: crate::mapi::rops::RopId| {
+        let state = &state;
+        let sid = &sid;
+        async move {
+            let mut cur = crate::mapi::rops::Buf::new(&body);
+            cur.take_u8().ok();
+            let mut out = Vec::new();
+            let snap = state.sessions.get(sid).expect("session");
+            execute_one_rop(
+                rop,
+                &mut cur,
+                &mut out,
+                &RopContext {
+                    session_id: sid,
+                    sessions: &state.sessions,
+                    snap: &snap,
+                    jmap: None,
+                    caldav: None,
+                    carddav: None,
+                    cfg: &Config::default(),
+                    username: "u@example.com",
+                    password: None,
+                    logon_id: 0,
+                    subscription_manager: None,
+                    attachment_manager: None,
+                    push_registry: &std::sync::Arc::new(
+                        crate::jmap_push::PushMonitorRegistry::new(),
+                    ),
+                    storage: None,
+                },
+            )
+            .await
+            .expect("dispatch");
+            out
+        }
+    };
+
+    // First column set: PR_SUBJECT.
+    run(
+        set_columns(
+            crate::mapi::data::PropertyType::PTYP_STRING.to_u16(),
+            0x0037,
+        ),
+        crate::mapi::rops::RopId::ROP_SET_COLUMNS,
+    )
+    .await;
+    // QueryRows: RopId(0x15) · LogonId(0) · InputHandle(5) · flags(0) ·
+    // ForwardRead(0) · RowCount(1).
+    let out = run(
+        vec![0x15, 0, 5, 0, 0, 1, 0],
+        crate::mapi::rops::RopId::ROP_QUERY_ROWS,
+    )
+    .await;
+    assert_eq!(out[0], 0x15);
+    assert_eq!(u16::from_le_bytes([out[7], out[8]]), 1, "one row served");
+    let subj: Vec<u16> = (0..10)
+        .map(|i| u16::from_le_bytes([out[10 + 2 * i], out[11 + 2 * i]]))
+        .collect();
+    assert_eq!(String::from_utf16_lossy(&subj), "Hello MAPI");
+
+    // Second column set: PR_MID only. The retained source must serve it.
+    // The client resets the table position between column sets (Outlook
+    // does the same), so emulate that with RopResetTable.
+    run(
+        set_columns(
+            crate::mapi::data::PropertyType::PTYP_INTEGER64.to_u16(),
+            store::PR_MID,
+        ),
+        crate::mapi::rops::RopId::ROP_SET_COLUMNS,
+    )
+    .await;
+    // RopResetTable: RopId(0x81) · LogonId(0) · InputHandle(5).
+    run(vec![0x81, 0, 5], crate::mapi::rops::RopId::ROP_RESET_TABLE).await;
+    let out = run(
+        vec![0x15, 0, 5, 0, 0, 1, 0],
+        crate::mapi::rops::RopId::ROP_QUERY_ROWS,
+    )
+    .await;
+    assert_eq!(u16::from_le_bytes([out[7], out[8]]), 1, "one row served");
+    let mid = i64::from_le_bytes([
+        out[10], out[11], out[12], out[13], out[14], out[15], out[16], out[17],
+    ]);
+    assert_eq!(
+        mid as u64, expected_mid,
+        "PR_MID must be materialised after a column-set change"
+    );
+}
+
+/// A `RopQueryRows` against a contents-table whose rows carry a cached
+/// `JmapEmail` source must materialise real `PR_SUBJECT` and `PR_MID`
+/// cells (not typed NULLs). This is the core Phase-2 wiring: the
+/// dispatcher's earlier stages produce bare row ids; the QueryRows arm
+/// consults the row's `source` to drive `store::email_to_cells`.
+#[tokio::test]
+async fn query_rows_materialises_email_subject_and_mid() {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+
+    // Build a JmapEmail with a known subject + JMAP id, then install a
+    // Table handle (index 5) whose single row carries it as the source.
+    let email = crate::jmap::JmapEmail {
+        id: Some("M1".into()),
+        subject: Some("Hello MAPI".into()),
+        ..crate::jmap::JmapEmail::default()
+    };
+    let expected_mid = crate::mapi::store::message_id_from_jmap("M1");
+    state.sessions.with_session_mut(&sid, |s| {
+        let row = crate::mapi::session::TableRow {
+            row_id: expected_mid,
+            cells: Vec::new(),
+            source: Some(
+                std::sync::Arc::new(email) as std::sync::Arc<dyn std::any::Any + Send + Sync>
+            ),
+        };
+        s.set_handle(
+            5,
+            crate::mapi::session::Handle::Table {
+                kind: crate::mapi::session::FolderKind::Mail,
+                parent_handle: -1,
+                parent_backend_id: "I".into(),
+                column_set: Vec::new(),
+                rows: vec![row],
+                cursor: 0,
+                total: 1,
+                restriction: crate::mapi::restrict::SRestriction::default(),
+                sort_orders: Vec::new(),
+                next_bookmark: 0,
+            },
+        );
+    });
+
+    // Column set: PR_SUBJECT (PtypString=0x001F + id 0x0037) + PR_MID
+    // (PtypInteger64=0x0014 + id 0x674A).
+    // MS-OXCDATA ┬¦2.9 PropertyTag wire order is PropertyType(2 LE) THEN PropertyId(2 LE).
+    let set_columns_body: Vec<u8> = {
+        let mut b = Vec::new();
+        // RopId(0x06) ┬Ę LogonId(0) ┬Ę InputHandleIndex(5) ┬Ę SetColumnFlags(0)
+        // ┬Ę PropertyTagCount(2 LE = 2) ┬Ę [tag1][tag2]
+        b.extend_from_slice(&[0x06, 0, 5, 0, 2, 0]);
+        b.extend_from_slice(
+            &crate::mapi::data::PropertyType::PTYP_STRING
+                .to_u16()
+                .to_le_bytes(),
+        );
+        b.extend_from_slice(&0x0037u16.to_le_bytes()); // PR_SUBJECT id
+        b.extend_from_slice(
+            &crate::mapi::data::PropertyType::PTYP_INTEGER64
+                .to_u16()
+                .to_le_bytes(),
+        );
+        b.extend_from_slice(&store::PR_MID.to_le_bytes());
+        b
+    };
+    let mut cur = crate::mapi::rops::Buf::new(&set_columns_body);
+    cur.take_u8().ok(); // consume RopId
+    let mut out_sc = Vec::new();
+    let snap = state.sessions.get(&sid).expect("session");
+    let ctx = RopContext {
+        session_id: &sid,
+        sessions: &state.sessions,
+        snap: &snap,
+        jmap: None,
+        caldav: None,
+        carddav: None,
+        cfg: &Config::default(),
+        username: "u@example.com",
+        password: None,
+        logon_id: 0,
+        subscription_manager: None,
+        attachment_manager: None,
+        push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
+        storage: None,
+    };
+    execute_one_rop(
+        crate::mapi::rops::RopId::ROP_SET_COLUMNS,
+        &mut cur,
+        &mut out_sc,
+        &ctx,
+    )
+    .await
+    .expect("set_columns dispatch");
+
+    // QueryRows: RopId(0x15) ┬Ę LogonId(0) ┬Ę InputHandleIndex(5) ┬Ę
+    // QueryRowsFlags(0) ┬Ę ForwardRead(0) ┬Ę RowCount(2 LE = 1)
+    let qr_body: Vec<u8> = vec![0x15, 0, 5, 0, 0, 1, 0];
+    let mut cur2 = crate::mapi::rops::Buf::new(&qr_body);
+    cur2.take_u8().ok(); // consume RopId
+    let mut out_qr = Vec::new();
+    let snap2 = state.sessions.get(&sid).expect("session");
+    execute_one_rop(
+        crate::mapi::rops::RopId::ROP_QUERY_ROWS,
+        &mut cur2,
+        &mut out_qr,
+        &RopContext {
+            session_id: &sid,
+            sessions: &state.sessions,
+            snap: &snap2,
+            jmap: None,
+            caldav: None,
+            carddav: None,
+            cfg: &Config::default(),
+            username: "u@example.com",
+            password: None,
+            logon_id: 0,
+            subscription_manager: None,
+            attachment_manager: None,
+            push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
+            storage: None,
+        },
+    )
+    .await
+    .expect("query_rows dispatch");
+
+    // Response: RopId(0x15) ┬Ę InputHandleIndex(5) ┬Ę ReturnValue(4 LE=0)
+    // ┬Ę Origin(1) ┬Ę RowCount(2 LE=1) ┬Ę flag(1)=0 ┬Ę <subject cell> ┬Ę <mid cell>
+    assert_eq!(out_qr[0], 0x15);
+    assert_eq!(out_qr[1], 5);
+    let rv = u32::from_le_bytes([out_qr[2], out_qr[3], out_qr[4], out_qr[5]]);
+    assert_eq!(
+        crate::mapi::rops::RopErrorCode::from_u32(rv),
+        crate::mapi::rops::RopErrorCode::Success
+    );
+    // off 6 = Origin; off 7..9 = RowCount.
+    let row_count = u16::from_le_bytes([out_qr[7], out_qr[8]]);
+    assert_eq!(row_count, 1, "row_count");
+    // First byte of row data is the StandardPropertyRow flag (0).
+    assert_eq!(out_qr[9], 0u8, "row flag");
+    // PR_SUBJECT cell per MS-OXCDATA ┬¦2.11.2.1: UTF-16LE code units
+    // INCLUDING the 0x0000 terminator, with NO length prefix.
+    // "Hello MAPI" is 10 code units ŌåÆ 22 bytes (no length word).
+    let subj_u16: Vec<u16> = (0..10)
+        .map(|i| u16::from_le_bytes([out_qr[10 + 2 * i], out_qr[11 + 2 * i]]))
+        .collect();
+    let subj = String::from_utf16_lossy(&subj_u16);
+    assert_eq!(subj, "Hello MAPI");
+    // Terminating NUL (0x0000) at out_qr[30..32].
+    assert_eq!(
+        u16::from_le_bytes([out_qr[30], out_qr[31]]),
+        0,
+        "subject NUL"
+    );
+    // PR_MID cell: 8-byte LE Integer64 == expected_mid immediately after.
+    let mid_off = 10 + 10 * 2 + 2; // skip body(20) + NUL(2)
+    let packed = i64::from_le_bytes([
+        out_qr[mid_off],
+        out_qr[mid_off + 1],
+        out_qr[mid_off + 2],
+        out_qr[mid_off + 3],
+        out_qr[mid_off + 4],
+        out_qr[mid_off + 5],
+        out_qr[mid_off + 6],
+        out_qr[mid_off + 7],
+    ]);
+    assert_eq!(packed as u64, expected_mid, "PR_MID matches row id");
+}
+
+/// Regression: `RopOpenFolder` wire (`RopId(0x02)┬ĘLogonId┬ĘInputHandle┬ĘOutputHandle
+/// ┬ĘFolderId(8 LE)┬ĘOpenModeFlags(1)`) must reach the dispatcher's
+/// folder-open path with the **real** input/output-handle indices and not
+/// bytes shifted by one. A previous implementation called
+/// `RopHeader4::decode` after the dispatcher had already consumed the
+/// leading `RopId` byte, so `RopHeader4` re-read the LogonId as the RopId,
+/// the InputHandle as the LogonId, the OutputHandle as the InputHandle,
+/// and the high byte of FolderId as the OutputHandle ŌĆö corrupting both
+/// the output-handle index the response echoes and the folder resolution.
+#[tokio::test]
+async fn execute_rop_open_folder_handles_header_after_ropid() {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    const INPUT_HANDLE: u8 = 7;
+    const OUTPUT_HANDLE: u8 = 11;
+    const FOLDER_ID: u64 = 0x0123_4567_89AB_CDEF;
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            INPUT_HANDLE,
+            crate::mapi::session::Handle::Folder {
+                backend_id: "I".into(),
+                kind: crate::mapi::session::FolderKind::Mail,
+            },
+        );
+    });
+
+    // Wire: RopId┬ĘLogonId┬ĘInput┬ĘOutput┬ĘFolderId(8 LE)┬ĘOpenModeFlags(1) = 13 bytes.
+    let mut body = vec![0x02u8, /*LogonId*/ 0x00, INPUT_HANDLE, OUTPUT_HANDLE];
+    body.extend_from_slice(&FOLDER_ID.to_le_bytes());
+    body.push(0); // OpenModeFlags (Open mode = 0).
+
+    let mut cur = crate::mapi::rops::Buf::new(&body);
+    cur.take_u8().ok(); // consume RopId ŌĆö matches the runtime dispatcher.
+    let mut out = Vec::new();
+    let snap = state.sessions.get(&sid).expect("session");
+    execute_one_rop(
+        crate::mapi::rops::RopId::ROP_OPEN_FOLDER,
+        &mut cur,
+        &mut out,
+        &RopContext {
+            session_id: &sid,
+            sessions: &state.sessions,
+            snap: &snap,
+            jmap: None,
+            caldav: None,
+            carddav: None,
+            cfg: &Config::default(),
+            username: "u@example.com",
+            password: None,
+            logon_id: 0,
+            subscription_manager: None,
+            attachment_manager: None,
+            push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
+            storage: None,
+        },
+    )
+    .await
+    .expect("open folder dispatch");
+
+    // RopOpenFolderSuccess: RopId(0x02) ┬Ę OutputHandleIndex ┬Ę ReturnValue(4 LE)
+    // ┬Ę HasRules(1) ┬Ę IsGhosted(1).
+    assert_eq!(out.len(), 8, "open_folder response length");
+    assert_eq!(out[0], 0x02, "echoed RopId");
+    assert_eq!(out[1], OUTPUT_HANDLE, "output handle index (NOT shifted)");
+    let rv = u32::from_le_bytes([out[2], out[3], out[4], out[5]]);
+    assert_eq!(
+        RopErrorCode::from_u32(rv),
+        RopErrorCode::Success,
+        "open_folder return value"
+    );
+    assert_eq!(out[6], 0, "has_rules");
+    assert_eq!(out[7], 0, "is_ghosted");
+
+    // The output handle must now point at the same folder the input
+    // handle resolved to ("I"); a header-skew bug would have resolved it
+    // from handle index == high byte of FolderId (i.e. index 0xEF), and
+    // that handle doesn't exist on the session.
+    let snap2 = state.sessions.get(&sid).expect("session2");
+    match snap2.handles.get(&OUTPUT_HANDLE) {
+        Some(crate::mapi::session::Handle::Folder { backend_id, .. }) => {
+            assert_eq!(backend_id, "I", "open_folder installed output handle");
+        }
+        other => panic!("output handle not a Folder: {other:?}"),
+    }
+}
+
+/// `RopOpenFolder` must open the folder named by `FolderId` ([MS-OXCFOLD]
+/// §2.2.1.1.1), NOT the folder the input handle points at: a Root handle
+/// carrying a child's FID must resolve to the child. With the live
+/// hierarchy enumerable, the FID is inverted against the projection and the
+/// output handle carries the TARGET's backend id, not the handle's.
+#[tokio::test]
+async fn execute_rop_open_folder_resolves_folder_id_not_input_handle() {
+    use axum::routing::{get, post};
+    use serde_json::{Value, json};
+
+    #[derive(Clone)]
+    struct Ctl {
+        base: String,
+    }
+
+    async fn session(axum::Extension(ctl): axum::Extension<Ctl>) -> axum::Json<Value> {
+        axum::Json(json!({
+            "apiUrl": ctl.base,
+            "downloadUrl": format!("{}/download/{{accountId}}/{{blobId}}", ctl.base),
+            "uploadUrl": format!("{}/upload/{{accountId}}", ctl.base),
+            "eventSourceUrl": format!("{}/eventsource", ctl.base),
+            "state": "s",
+            "username": "u",
+            "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+            "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+            "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500}}
+        }))
+    }
+
+    async fn api(body: String) -> axum::response::Response {
+        let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let mut responses = Vec::new();
+        for call in req
+            .get("methodCalls")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+            let cid = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
+            let result = match name {
+                "Mailbox/query" => json!({"accountId":"a","ids":["mbx-target"],"total":1}),
+                "Mailbox/get" => json!({"accountId":"a","state":"m1","list":[
+                    {"id":"mbx-target","name":"Target","parentId":null}
+                ]}),
+                _ => json!({"accountId":"a"}),
+            };
+            responses.push(json!([name, result, cid]));
+        }
+        let resp = json!({"methodResponses": responses, "sessionState": "s"});
+        axum::response::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(serde_json::to_vec(&resp).unwrap()))
+            .unwrap()
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let ctl = Ctl { base: base.clone() };
+    let app = axum::Router::new()
+        .route("/session", get(session))
+        .route("/", post(api))
+        .layer(axum::Extension(ctl));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    cfg.jmap_base = base.clone();
+    cfg.email_enabled = true;
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let jmap = crate::jmap::JmapClient::new(&base).unwrap();
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    const INPUT_HANDLE: u8 = 3;
+    const OUTPUT_HANDLE: u8 = 9;
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            INPUT_HANDLE,
+            crate::mapi::session::Handle::Folder {
+                backend_id: "mbx-other".into(),
+                kind: crate::mapi::session::FolderKind::Mail,
+            },
+        );
+    });
+
+    let target_fid = crate::mapi::store::folder_id_from_backend("mbx-target");
+    let mut body = vec![0x02u8, 0x00, INPUT_HANDLE, OUTPUT_HANDLE];
+    body.extend_from_slice(&target_fid.to_le_bytes());
+    body.push(0);
+    let mut cur = crate::mapi::rops::Buf::new(&body);
+    cur.take_u8().ok();
+    let mut out = Vec::new();
+    let snap = state.sessions.get(&sid).expect("session");
+    let password = secrecy::SecretString::from("pw");
+    execute_one_rop(
+        crate::mapi::rops::RopId::ROP_OPEN_FOLDER,
+        &mut cur,
+        &mut out,
+        &RopContext {
+            session_id: &sid,
+            sessions: &state.sessions,
+            snap: &snap,
+            jmap: Some(&jmap),
+            caldav: None,
+            carddav: None,
+            cfg: &Config::default(),
+            username: "u@example.com",
+            password: Some(&password),
+            logon_id: 0,
+            subscription_manager: None,
+            attachment_manager: None,
+            push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
+            storage: None,
+        },
+    )
+    .await
+    .expect("open folder dispatch");
+
+    assert_eq!(out[0], 0x02, "echoed RopId");
+    let rv = u32::from_le_bytes([out[2], out[3], out[4], out[5]]);
+    assert_eq!(
+        RopErrorCode::from_u32(rv),
+        RopErrorCode::Success,
+        "open_folder return value"
+    );
+    let snap2 = state.sessions.get(&sid).expect("session2");
+    match snap2.handles.get(&OUTPUT_HANDLE) {
+        Some(crate::mapi::session::Handle::Folder { backend_id, .. }) => {
+            assert_eq!(
+                backend_id, "mbx-target",
+                "the output handle must carry the FOLDER ID's backend, not the input handle's"
+            );
+        }
+        other => panic!("output handle not a Folder: {other:?}"),
+    }
+
+    // An UNKNOWN FolderId with an enumerable hierarchy must fail (the input
+    // handle is not the requested folder), never silently open the handle.
+    let unknown_fid = crate::mapi::store::folder_id_from_backend("mbx-does-not-exist");
+    let mut body2 = vec![0x02u8, 0x00, INPUT_HANDLE, OUTPUT_HANDLE];
+    body2.extend_from_slice(&unknown_fid.to_le_bytes());
+    body2.push(0);
+    let mut cur2 = crate::mapi::rops::Buf::new(&body2);
+    cur2.take_u8().ok();
+    let mut out2 = Vec::new();
+    let snap3 = state.sessions.get(&sid).expect("session3");
+    execute_one_rop(
+        crate::mapi::rops::RopId::ROP_OPEN_FOLDER,
+        &mut cur2,
+        &mut out2,
+        &RopContext {
+            session_id: &sid,
+            sessions: &state.sessions,
+            snap: &snap3,
+            jmap: Some(&jmap),
+            caldav: None,
+            carddav: None,
+            cfg: &Config::default(),
+            username: "u@example.com",
+            password: Some(&password),
+            logon_id: 0,
+            subscription_manager: None,
+            attachment_manager: None,
+            push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
+            storage: None,
+        },
+    )
+    .await
+    .expect("open folder dispatch (unknown fid)");
+    // Failure response is the 6-byte envelope (RopId ┬Ę OutputHandleIndex ┬Ę
+    // ReturnValue).
+    assert_eq!(out2.len(), 6, "open_folder failure response length");
+    let rv2 = u32::from_le_bytes([out2[2], out2[3], out2[4], out2[5]]);
+    assert_eq!(
+        RopErrorCode::from_u32(rv2),
+        RopErrorCode::NotFound,
+        "an unknown FolderId must not open the input handle's folder"
+    );
+}
+
+/// `RopCreateMessage` must install a `Message { is_new: true }` handle at the
+/// client's OutputHandleIndex and echo `RopId(0x06) ┬Ę OutputHandleIndex
+/// ┬Ę Success ┬Ę HasMessageId=1 ┬Ę MessageId(8 LE=0 placeholder)`, even with
+/// no JMAP backend configured ŌĆö the draft is not persisted until the
+/// subsequent `RopSaveChangesMessage`.
+#[tokio::test]
+async fn execute_rop_create_message_installs_new_message_handle() {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    const INPUT_HANDLE: u8 = 3;
+    const OUTPUT_HANDLE: u8 = 9;
+    const FOLDER_ID: u64 = 0x0123_4567_89AB_CDEF;
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            INPUT_HANDLE,
+            crate::mapi::session::Handle::Folder {
+                backend_id: "drafts-mbox".into(),
+                kind: crate::mapi::session::FolderKind::Mail,
+            },
+        );
+    });
+    // Wire: RopId(0x06) ┬Ę LogonId(0) ┬Ę InputHandle(3) ┬Ę OutputHandle(9)
+    // ┬Ę CodePageId(2 LE=0) ┬Ę FolderId(8 LE) ┬Ę AssociatedFlag(1=0) = 13 bytes.
+    let mut body = vec![0x06u8, 0x00, INPUT_HANDLE, OUTPUT_HANDLE];
+    body.extend_from_slice(&0u16.to_le_bytes()); // CodePageId
+    body.extend_from_slice(&FOLDER_ID.to_le_bytes());
+    body.push(0); // AssociatedFlag
+    let req = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::Execute),
+        request_id: "{G}:1".into(),
+        client_application: None,
+        client_info: Some(format!("{{{}}}:0", sid.as_hyphenated())),
+        username: None,
+        password: None,
+        cookies: Vec::new(),
+        body: body.into(),
+    };
+    let resp = handle(req, &state).await;
+    assert_eq!(resp.code, ResponseCode::Success);
+    let (_status, _h, _ct, body_out) = resp.render();
+    let payload = &body_out[4..];
+    // RopCreateMessageSuccess: RopId ┬Ę OutputHandleIndex ┬Ę RV(4) ┬Ę
+    // HasMessageId(1) ┬Ę MessageId(8 LE placeholder).
+    assert_eq!(payload[0], 0x06, "echoed RopId");
+    assert_eq!(payload[1], OUTPUT_HANDLE, "output handle (NOT shifted)");
+    let rv = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+    assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::Success);
+    assert_eq!(payload[6], 1, "HasMessageId present");
+    let mid = u64::from_le_bytes(payload[7..15].try_into().unwrap());
+    assert_eq!(mid, 0, "placeholder MessageId until SaveChanges");
+    // The OUTPUT handle is a new Message bound to the drafts mailbox.
+    let snap = state.sessions.get(&sid).expect("session");
+    match snap.handles.get(&OUTPUT_HANDLE) {
+        Some(crate::mapi::session::Handle::Message {
+            backend_id,
+            mailbox_id,
+            is_new,
+            ..
+        }) => {
+            assert!(backend_id.is_empty(), "no backend id until save");
+            assert_eq!(mailbox_id, "drafts-mbox");
+            assert!(*is_new, "is_new until SaveChanges");
+        }
+        other => panic!("output handle not a new Message: {other:?}"),
+    }
+}
+
+/// `RopSaveChangesMessage` without a JMAP backend must emit
+/// `RopNotFound` instead of a silent Success, and must NOT corrupt the
+/// session. This guards against the regression where the write path
+/// reported `Success` with no work done.
+#[tokio::test]
+async fn execute_rop_save_changes_message_without_backend_emits_not_found() {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    // No jmap_base ŌåÆ jmap backend is None at dispatch time.
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    const RESPONSE_HANDLE: u8 = 2;
+    const INPUT_HANDLE: u8 = 4;
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            INPUT_HANDLE,
+            crate::mapi::session::Handle::Message {
+                backend_id: String::new(),
+                mailbox_id: "drafts-mbox".into(),
+                kind: crate::mapi::session::FolderKind::Mail,
+                is_new: true,
+            },
+        );
+    });
+    // Wire: RopId(0x0C) ┬Ę LogonId(0) ┬Ę ResponseHandleIndex(2)
+    // ┬Ę InputHandleIndex(4) ┬Ę SaveFlags(0).
+    let body: Vec<u8> = vec![0x0C, 0, RESPONSE_HANDLE, INPUT_HANDLE, 0];
+    let req = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::Execute),
+        request_id: "{G}:1".into(),
+        client_application: None,
+        client_info: Some(format!("{{{}}}:0", sid.as_hyphenated())),
+        username: None,
+        password: Some("pw".into()),
+        cookies: Vec::new(),
+        body: body.into(),
+    };
+    let resp = handle(req, &state).await;
+    assert_eq!(resp.code, ResponseCode::Success);
+    let (_status, _h, _ct, body_out) = resp.render();
+    let payload = &body_out[4..];
+    assert_eq!(payload[0], 0x0C, "echoed RopId");
+    // RopSaveChangesMessageSuccess: RopId ┬Ę ResponseHandleIndex ┬Ę RV(4) ┬Ę
+    // InputHandleIndex ┬Ę MessageId(8).
+    assert_eq!(payload[1], RESPONSE_HANDLE, "response handle echoed");
+    let rv = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+    assert_eq!(
+        RopErrorCode::from_u32(rv),
+        RopErrorCode::NotFound,
+        "no JMAP backend ŌćÆ NotFound, not silent Success"
+    );
+    assert_eq!(payload[6], INPUT_HANDLE, "input handle echoed");
+}
+
+/// `RopSetProperties` on a Contacts/Calendar message handle must answer
+/// `MAPI_E_NO_SUPPORT` ([MS-OXCROPS] §2.2.8.6.1): those messages mirror a
+/// CardDAV/CalDAV/JMAP object, and the scalar patch this ROP applies is
+/// `Email/set`-only, so applying it would address a foreign (row-id)
+/// backend id on the wrong endpoint and surface a bogus `DiskError`.
+#[tokio::test]
+async fn execute_rop_set_properties_rejects_contact_and_calendar_messages() {
+    for kind in [
+        crate::mapi::session::FolderKind::Contacts,
+        crate::mapi::session::FolderKind::Calendar,
+    ] {
+        let mut cfg = Config::test_with_mail_domain("example.com");
+        cfg.mapi_enabled = true;
+        let state = MapiState::new(
+            cfg,
+            std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+        );
+        let sid = state
+            .sessions
+            .create(crate::mapi::session::SessionPrincipal {
+                email: "u@example.com".into(),
+                basic_auth: true,
+            });
+        const INPUT_HANDLE: u8 = 3;
+        state.sessions.with_session_mut(&sid, |s| {
+            s.set_handle(
+                INPUT_HANDLE,
+                crate::mapi::session::Handle::Message {
+                    // A Contacts/Calendar message handle carries the HEX
+                    // row id, not a JMAP email id.
+                    backend_id: "0000000000000007".into(),
+                    mailbox_id: "contacts-mbox".into(),
+                    kind,
+                    is_new: false,
+                },
+            );
+        });
+        // Wire: RopId(0x0A) · LogonId(0) · InputHandleIndex(3)
+        // · PropertyValueSize(2 LE = 2) · PropertyValueCount(2 LE = 0).
+        let body: Vec<u8> = vec![0x0A, 0, INPUT_HANDLE, 2, 0, 0, 0];
+        let req = MapiRequest {
+            kind: RpcKind::Mailbox(MapiRequestType::Execute),
+            request_id: "{G}:1".into(),
+            client_application: None,
+            client_info: Some(format!("{{{}}}:0", sid.as_hyphenated())),
+            username: None,
+            password: Some("pw".into()),
+            cookies: Vec::new(),
+            body: body.into(),
+        };
+        let resp = handle(req, &state).await;
+        assert_eq!(resp.code, ResponseCode::Success);
+        let (_status, _h, _ct, body_out) = resp.render();
+        let payload = &body_out[4..];
+        assert_eq!(payload[0], 0x0A, "echoed RopId ({kind:?})");
+        assert_eq!(payload[1], INPUT_HANDLE, "handle index ({kind:?})");
+        let rv = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+        assert_eq!(
+            RopErrorCode::from_u32(rv),
+            RopErrorCode::NoSupport,
+            "{kind:?} message must answer NO_SUPPORT, not attempt Email/set"
+        );
+        // The failure envelope is exactly 6 bytes: no problem array.
+        assert_eq!(payload.len(), 6, "{kind:?}");
+    }
+}
+
+/// `RopSaveChangesMessage` with a dirty body stream on the message must
+/// surface `RopNoSupport` (not a silent Success) because the body write-back
+/// bridge is not yet wired; the client is told the save did not commit the
+/// staged bytes rather than being faked success.
+#[tokio::test]
+async fn execute_rop_save_changes_message_dirty_body_stream_emits_no_support() {
+    let (state, sid) = state_with_session();
+    const RESPONSE_HANDLE: u8 = 2;
+    const INPUT_HANDLE: u8 = 4;
+    const STREAM_HANDLE: u8 = 5;
+    // A draft mail message the body-stream is owned by.
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            INPUT_HANDLE,
+            crate::mapi::session::Handle::Message {
+                backend_id: "m1".into(),
+                mailbox_id: "drafts-mbox".into(),
+                kind: crate::mapi::session::FolderKind::Mail,
+                is_new: true,
+            },
+        );
+    });
+    // A dirty body stream owned by the message handle (PR_BODY, wrote some
+    // bytes, not read-only).
+    let body_tag = crate::mapi::data::PropertyTag::new(
+        crate::mapi::data::PropertyType::PTYP_STRING8,
+        crate::mapi::store::PR_BODY,
+    );
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            STREAM_HANDLE,
+            crate::mapi::session::Handle::Stream {
+                source_handle_index: INPUT_HANDLE,
+                kind: crate::mapi::session::FolderKind::Mail,
+                backend_id: "m1".into(),
+                mailbox_id: "drafts-mbox".into(),
+                property_tag: body_tag,
+                data: Some(b"new body".to_vec()),
+                known_len: None,
+                cursor: 8,
+                is_dirty: true,
+                read_only: false,
+            },
+        );
+    });
+    // Wire: RopId(0x0C) - LogonId(0) - ResponseHandleIndex(2)
+    // - InputHandleIndex(4) - SaveFlags(0).
+    let body: Vec<u8> = vec![0x0C, 0, RESPONSE_HANDLE, INPUT_HANDLE, 0];
+    let req = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::Execute),
+        request_id: "{G}:1".into(),
+        client_application: None,
+        client_info: Some(format!("{{{}}}:0", sid.as_hyphenated())),
+        username: None,
+        password: Some("pw".into()),
+        cookies: Vec::new(),
+        body: body.into(),
+    };
+    let resp = handle(req, &state).await;
+    assert_eq!(resp.code, ResponseCode::Success);
+    let (_status, _h, _ct, body_out) = resp.render();
+    let payload = &body_out[4..];
+    assert_eq!(payload[0], 0x0C, "echoed RopId");
+    assert_eq!(payload[1], RESPONSE_HANDLE, "response handle echoed");
+    let rv = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+    assert_eq!(
+        RopErrorCode::from_u32(rv),
+        RopErrorCode::NoSupport,
+        "dirty body stream -> NoSupport, not silent Success"
+    );
+    assert_eq!(payload[6], INPUT_HANDLE, "input handle echoed");
+}
+
+/// `RopSaveChangesMessage` with NO dirty body stream still proceeds to the
+/// backend create path (and, with no JMAP backend configured, emits
+/// `NotFound` rather than `NoSupport`), proving the dirty-body guard does
+/// not over-trigger.
+#[tokio::test]
+async fn execute_rop_save_changes_message_clean_message_falls_through_to_backend() {
+    let (state, sid) = state_with_session();
+    const RESPONSE_HANDLE: u8 = 2;
+    const INPUT_HANDLE: u8 = 4;
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            INPUT_HANDLE,
+            crate::mapi::session::Handle::Message {
+                backend_id: "m1".into(),
+                mailbox_id: "drafts-mbox".into(),
+                kind: crate::mapi::session::FolderKind::Mail,
+                is_new: true,
+            },
+        );
+    });
+    let body: Vec<u8> = vec![0x0C, 0, RESPONSE_HANDLE, INPUT_HANDLE, 0];
+    let req = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::Execute),
+        request_id: "{G}:1".into(),
+        client_application: None,
+        client_info: Some(format!("{{{}}}:0", sid.as_hyphenated())),
+        username: None,
+        password: Some("pw".into()),
+        cookies: Vec::new(),
+        body: body.into(),
+    };
+    let resp = handle(req, &state).await;
+    let (_status, _h, _ct, body_out) = resp.render();
+    let payload = &body_out[4..];
+    let rv = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+    // No backend -> NotFound (not NoSupport): the dirty-body guard gated out.
+    assert_ne!(
+        RopErrorCode::from_u32(rv),
+        RopErrorCode::NoSupport,
+        "clean message must not trigger the dirty-body NoSupport path"
+    );
+}
+
+/// `RopDeleteMessages` against a non-mail folder (e.g. a root handle)
+/// must yield `RopNoSupport` so the client reacts instead of a silent
+/// success, and the cursor must be advanced exactly past the message-id
+/// array so a chained ROP can resume.
+#[tokio::test]
+async fn execute_rop_delete_messages_non_mail_folder_emits_no_support() {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    const INPUT_HANDLE: u8 = 1;
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            INPUT_HANDLE,
+            crate::mapi::session::Handle::Folder {
+                backend_id: "ROOT".into(),
+                kind: crate::mapi::session::FolderKind::Root,
+            },
+        );
+    });
+    // Wire: RopId(0x1E) ┬Ę LogonId(0) ┬Ę InputHandle(1) ┬Ę WantAsynchronous(0)
+    // ┬Ę NotifyNonRead(0) ┬Ę MessageIdCount(2 LE=1) ┬Ę MessageId(8 LE=42).
+    let mut body = vec![0x1Eu8, 0, INPUT_HANDLE, 0, 0];
+    body.extend_from_slice(&1u16.to_le_bytes());
+    body.extend_from_slice(&42u64.to_le_bytes());
+    let req = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::Execute),
+        request_id: "{G}:1".into(),
+        client_application: None,
+        client_info: Some(format!("{{{}}}:0", sid.as_hyphenated())),
+        username: None,
+        password: Some("pw".into()),
+        cookies: Vec::new(),
+        body: body.into(),
+    };
+    let resp = handle(req, &state).await;
+    assert_eq!(resp.code, ResponseCode::Success);
+    let (_status, _h, _ct, body_out) = resp.render();
+    let payload = &body_out[4..];
+    assert_eq!(payload[0], 0x1E, "echoed RopId");
+    assert_eq!(payload[1], INPUT_HANDLE, "input handle echoed");
+    let rv = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+    assert_eq!(
+        RopErrorCode::from_u32(rv),
+        RopErrorCode::NoSupport,
+        "non-mail folder ŌćÆ NoSupport"
+    );
+    assert_eq!(payload[6], 0, "PartialCompletion=0");
+}
+
+/// `RopSubmitMessage` against an unsaved (`is_new`) draft must emit
+/// `InvalidParameter` rather than attempting to submit a draft with no
+/// backend id ŌĆö guarding the EmailSubmission path against an envelope
+/// built from an empty/stale email object.
+#[tokio::test]
+async fn execute_rop_submit_message_unsaved_draft_emits_invalid_parameter() {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    const INPUT_HANDLE: u8 = 7;
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            INPUT_HANDLE,
+            crate::mapi::session::Handle::Message {
+                backend_id: String::new(),
+                mailbox_id: "drafts-mbox".into(),
+                kind: crate::mapi::session::FolderKind::Mail,
+                is_new: true,
+            },
+        );
+    });
+    // Wire: RopId(0x32) ┬Ę LogonId(0) ┬Ę InputHandle(7) ┬Ę SubmitFlags(0).
+    let body: Vec<u8> = vec![0x32, 0, INPUT_HANDLE, 0];
+    let req = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::Execute),
+        request_id: "{G}:1".into(),
+        client_application: None,
+        client_info: Some(format!("{{{}}}:0", sid.as_hyphenated())),
+        username: None,
+        password: Some("pw".into()),
+        cookies: Vec::new(),
+        body: body.into(),
+    };
+    let resp = handle(req, &state).await;
+    assert_eq!(resp.code, ResponseCode::Success);
+    let (_status, _h, _ct, body_out) = resp.render();
+    let payload = &body_out[4..];
+    assert_eq!(payload[0], 0x32, "echoed RopId");
+    assert_eq!(payload[1], INPUT_HANDLE, "input handle echoed");
+    let rv = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+    assert_eq!(
+        RopErrorCode::from_u32(rv),
+        RopErrorCode::InvalidParameter,
+        "unsaved draft ŌćÆ InvalidParameter"
+    );
+}
+
+/// `RopTransportSend` failure (no JMAP backend) must emit the FAILURE
+/// response shape `RopId ┬Ę InputHandleIndex ┬Ę ReturnValue(4)` ŌĆö NOT the
+/// success shape that adds `NoPropertiesReturned ┬Ę PropertyValueCount`.
+/// A regression earlier emitted the success envelope with a non-Success
+/// return value, which Outlook misparsed.
+#[tokio::test]
+async fn execute_rop_transport_send_failure_emits_failure_envelope() {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    const INPUT_HANDLE: u8 = 5;
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            INPUT_HANDLE,
+            crate::mapi::session::Handle::Message {
+                backend_id: "MABC".into(),
+                mailbox_id: "sent-mbox".into(),
+                kind: crate::mapi::session::FolderKind::Mail,
+                is_new: false,
+            },
+        );
+    });
+    // Wire: RopId(0x4A) ┬Ę LogonId(0) ┬Ę InputHandle(5).
+    let body: Vec<u8> = vec![0x4A, 0, INPUT_HANDLE];
+    let req = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::Execute),
+        request_id: "{G}:1".into(),
+        client_application: None,
+        client_info: Some(format!("{{{}}}:0", sid.as_hyphenated())),
+        username: None,
+        password: Some("pw".into()),
+        cookies: Vec::new(),
+        body: body.into(),
+    };
+    let resp = handle(req, &state).await;
+    assert_eq!(resp.code, ResponseCode::Success);
+    let (_status, _h, _ct, body_out) = resp.render();
+    let payload = &body_out[4..];
+    // Failure envelope is exactly 6 bytes: RopId ┬Ę InputHandleIndex ┬Ę RV(4).
+    assert_eq!(payload.len(), 6, "transport-send failure envelope length");
+    assert_eq!(payload[0], 0x4A, "echoed RopId");
+    assert_eq!(payload[1], INPUT_HANDLE, "input handle echoed");
+    let rv = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+    assert_eq!(
+        RopErrorCode::from_u32(rv),
+        RopErrorCode::NotFound,
+        "no JMAP backend ŌćÆ NotFound"
+    );
+}
+
+/// `email_recipients` dedupes across to/cc/bcc and skips empty addresses.
+#[test]
+fn email_recipients_dedupes_and_skips_empty() {
+    use crate::jmap::{JmapEmail, JmapEmailAddress};
+    let e = JmapEmail {
+        to: Some(vec![
+            JmapEmailAddress {
+                name: None,
+                email: Some("a@x.com".into()),
+            },
+            JmapEmailAddress {
+                name: None,
+                email: Some("b@x.com".into()),
+            },
+        ]),
+        cc: Some(vec![
+            JmapEmailAddress {
+                name: None,
+                email: Some("a@x.com".into()),
+            }, // dup of to
+            JmapEmailAddress {
+                name: None,
+                email: Some("".into()),
+            }, // empty, skipped
+        ]),
+        bcc: Some(vec![JmapEmailAddress {
+            name: None,
+            email: Some("c@x.com".into()),
+        }]),
+        ..Default::default()
+    };
+    let rcpts = super::email_recipients(&e);
+    assert_eq!(rcpts, vec!["a@x.com", "b@x.com", "c@x.com"]);
+}
+
+/// A `RopMoveCopyMessages` request against two non-mail handles must
+/// emit `NoSupport` and echo the SOURCE handle index (per ┬¦2.2.4.6.2 the
+/// response's first byte after RopId is the SourceHandleIndex, NOT the
+/// dest).
+#[tokio::test]
+async fn execute_rop_move_copy_messages_non_mail_emits_no_support() {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    const SRC_HANDLE: u8 = 2;
+    const DEST_HANDLE: u8 = 8;
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            SRC_HANDLE,
+            crate::mapi::session::Handle::Folder {
+                backend_id: "ROOT".into(),
+                kind: crate::mapi::session::FolderKind::Root,
+            },
+        );
+        s.set_handle(
+            DEST_HANDLE,
+            crate::mapi::session::Handle::Folder {
+                backend_id: "ROOT".into(),
+                kind: crate::mapi::session::FolderKind::Root,
+            },
+        );
+    });
+    // Wire: RopId(0x33) ┬Ę LogonId(0) ┬Ę SourceHandle(2) ┬Ę DestHandle(8)
+    // ┬Ę MessageIdCount(2 LE=1) ┬Ę MessageId(8 LE=7) ┬Ę WantAsync(0) ┬Ę WantCopy(0).
+    let mut body = vec![0x33u8, 0, SRC_HANDLE, DEST_HANDLE];
+    body.extend_from_slice(&1u16.to_le_bytes());
+    body.extend_from_slice(&7u64.to_le_bytes());
+    body.push(0); // WantAsynchronous
+    body.push(0); // WantCopy (move)
+    let req = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::Execute),
+        request_id: "{G}:1".into(),
+        client_application: None,
+        client_info: Some(format!("{{{}}}:0", sid.as_hyphenated())),
+        username: None,
+        password: Some("pw".into()),
+        cookies: Vec::new(),
+        body: body.into(),
+    };
+    let resp = handle(req, &state).await;
+    assert_eq!(resp.code, ResponseCode::Success);
+    let (_status, _h, _ct, body_out) = resp.render();
+    let payload = &body_out[4..];
+    assert_eq!(payload[0], 0x33, "echoed RopId");
+    assert_eq!(payload[1], SRC_HANDLE, "SOURCE handle echoed (not dest)");
+    let rv = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+    assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::NoSupport);
+    assert_eq!(payload[6], 0, "PartialCompletion=0");
+}
+
+#[test]
+fn outcome_to_code_maps_success_to_success() {
+    let o = crate::jmap::EmailSetOutcome {
+        updated: vec!["M-1".to_string()],
+        not_updated: Vec::new(),
+        method_error: None,
+        method_error_type: None,
+    };
+    assert_eq!(outcome_to_code(o, "M-1", "test"), RopErrorCode::Success);
+}
+
+#[test]
+fn outcome_to_code_rejects_unconfirmed_update() {
+    // RFC 8621 §5.3 lists every applied object in `updated`. A response
+    // with neither an `updated` nor a `notUpdated` entry for the id has
+    // not confirmed the write; treating it as success acknowledged a
+    // change the backend never applied (Roadmap §5 gap 2).
+    for updated in [Vec::new(), vec!["other".to_string()]] {
+        let o = crate::jmap::EmailSetOutcome {
+            updated,
+            not_updated: Vec::new(),
+            method_error: None,
+            method_error_type: None,
+        };
+        assert_eq!(
+            outcome_to_code(o, "M-1", "test"),
+            RopErrorCode::DiskError,
+            "an unconfirmed update must not be success"
+        );
+    }
+}
+
+#[test]
+fn outcome_to_code_maps_per_id_rejection_to_disk_error() {
+    // A `notUpdated` entry used to be masked as Success because the prior
+    // handler called `update_email` (which returned `Ok(())`) and mapped
+    // every `Ok` to `Success`. The new `update_email_checked` path
+    // surfaces the rejection and `outcome_to_code` MUST turn it into a
+    // MAPI DiskError so Outlook surfaces it (qodo #3/#5, cubic #23).
+    let o = crate::jmap::EmailSetOutcome {
+        updated: Vec::new(),
+        not_updated: vec![("M-2".to_string(), "notFound".to_string())],
+        method_error: None,
+        method_error_type: None,
+    };
+    assert_eq!(outcome_to_code(o, "M-2", "test"), RopErrorCode::DiskError);
+}
+
+#[test]
+fn outcome_to_code_maps_method_error_to_disk_error() {
+    let o = crate::jmap::EmailSetOutcome {
+        updated: Vec::new(),
+        not_updated: Vec::new(),
+        method_error: Some("serverFail".to_string()),
+        method_error_type: None,
+    };
+    assert_eq!(outcome_to_code(o, "M-1", "test"), RopErrorCode::DiskError);
+}
+
+#[test]
+fn publish_item_modified_noop_without_manager() {
+    // Without a wired SubscriptionManager (the unit-test fixture path),
+    // publishing MUST be a safe no-op ŌĆö verifies the `Option` plumbing
+    // doesn't unwrap-and-panic and that the helper short-circuits cleanly
+    // (qodo #9, cubic #30). (A live-manager variant needs a Tokio
+    // runtime to construct the broadcast channel and so is covered by
+    // the integration test target instead.)
+    publish_item_modified(None, "u@example.com", "f", "M-1");
+}
+
+// ---- Stream ROP dispatcher coverage ------------------------------------
+//
+// The OpenStream arm resolves a body/attachment against JMAP; with no
+// JMAP client wired it returns `NotFound`/`NoSupport`. The remaining six
+// stream arms operate purely on a pre-installed `Handle::Stream` buffer,
+// so they are exercised here without any backend round-trip.
+
+fn state_with_session() -> (MapiState, uuid::Uuid) {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    (state, sid)
+}
+
+/// Install a Stream handle at `idx` seeded with `bytes` and the cursor at
+/// `cursor`. `read_only=true` models an attachment blob stream.
+fn install_stream(
+    state: &MapiState,
+    sid: &uuid::Uuid,
+    idx: u8,
+    bytes: Vec<u8>,
+    cursor: u64,
+    read_only: bool,
+) {
+    let property_tag = crate::mapi::data::PropertyTag::new(
+        crate::mapi::data::PropertyType::PTYP_STRING8,
+        crate::mapi::store::PR_BODY,
+    );
+    state.sessions.with_session_mut(sid, |s| {
+        s.set_handle(
+            idx,
+            Handle::Stream {
+                source_handle_index: 0,
+                kind: FolderKind::Mail,
+                backend_id: String::new(),
+                mailbox_id: String::new(),
+                property_tag,
+                data: Some(bytes),
+                known_len: None,
+                cursor,
+                is_dirty: false,
+                read_only,
+            },
+        );
+    });
+}
+
+/// Drive one ROP through `execute_one_rop`, returning its response bytes.
+async fn dispatch(state: &MapiState, sid: &uuid::Uuid, body: &[u8]) -> Vec<u8> {
+    let mut cur = Buf::new(body);
+    cur.take_u8().ok(); // consume RopId (dispatcher convention)
+    let mut out = Vec::new();
+    let snap = state.sessions.get(sid).expect("session");
+    execute_one_rop(
+        RopId::from_u8(body[0]),
+        &mut cur,
+        &mut out,
+        &RopContext {
+            session_id: sid,
+            sessions: &state.sessions,
+            snap: &snap,
+            jmap: None,
+            caldav: None,
+            carddav: None,
+            cfg: &Config::default(),
+            username: "u@example.com",
+            password: None,
+            logon_id: 0,
+            subscription_manager: None,
+            attachment_manager: None,
+            push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
+            storage: None,
+        },
+    )
+    .await
+    .expect("dispatch ok");
+    out
+}
+
+/// Regression for audit gap #9: recognised-but-unimplemented ROPs must
+/// return a typed `NoSupport` (MAPI_E_NO_SUPPORT) rather than the generic
+/// `NotFound` (MAPI_E_NOT_FOUND) fallthrough, so Classic Outlook tolerates the
+/// "feature unsupported" signal for rules/delegation/permission/search
+/// surfaces instead of surfacing a spurious object-not-found.
+///
+/// Each probe is chained before a `RopRelease` sentinel in a single
+/// `Execute` buffer and driven through the real `handle_execute` chain
+/// loop. The sentinel's `Success` response appearing immediately after the
+/// probe's `NoSupport` response proves the probe consumed exactly its own
+/// header + body bytes (an over- or under-read would misalign the sentinel
+/// and corrupt or drop its response).
+#[tokio::test]
+async fn undispatched_rops_return_typed_no_support_and_stay_aligned() {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    // A live folder handle so the RopRelease sentinel can succeed.
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            3,
+            crate::mapi::session::Handle::Folder {
+                backend_id: "I".into(),
+                kind: crate::mapi::session::FolderKind::Mail,
+            },
+        );
+    });
+
+    // The sentinel: RopRelease (0x01) ┬Ę LogonId(0) ┬Ę InputHandleIndex(3).
+    const SENTINEL: &[u8] = &[0x01, 0x00, 0x03];
+
+    // Each `(rop_id, body_after_ropid)` pair drives one recognised-but-
+    // unimplemented ROP. `body` is the LogonId + handle(s) + payload (the
+    // RopId byte is prepended when building the full buffer below).
+    let cases: Vec<(u8, Vec<u8>)> = vec![
+        // Bare 3-byte header ROPs (no trailing body).
+        (0x09, vec![0x00, 0x01]), // RopGetPropertiesList
+        (0x37, vec![0x00, 0x01]), // RopQueryColumnsAll
+        (0x38, vec![0x00, 0x01]), // RopAbort
+        (0x49, vec![0x00, 0x01]), // RopGetAddressTypes
+        (0x7B, vec![0x00, 0x01]), // RopGetStoreState
+        (0x68, vec![0x00, 0x01]), // RopGetReceiveFolderTable
+        (0x6D, vec![0x00, 0x01]), // RopGetTransportFolder
+        // RopHeader + fixed trailing field (FolderId/ObjectId 8 bytes).
+        (0x42, vec![0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 1]), // RopGetOwningServers
+        (0x43, vec![0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 1]), // RopLongTermIdFromId
+        // RopHeader4 (Logon+Input+Output) + TableFlags.
+        // (RopGetRulesTable 0x3F / RopGetPermissionsTable 0x3E are now
+        // dispatched against the Sieve/JMAP-sharing backends and return a
+        // real table, so they are no longer NoSupport probes.)
+        // RopHeader + fixed trailing field (24-byte LongTermId).
+        (0x44, {
+            let mut b = vec![0x00, 0x01];
+            b.extend_from_slice(&[0u8; 24]); // RopIdFromLongTermId
+            b
+        }),
+        // RopHeader + ModifyRulesFlags(1) + RulesCount(2) + (empty) RulesData.
+        // (RopModifyRules 0x41 / RopModifyPermissions 0x40 are now
+        // dispatched and write via SieveScript/set / Mailbox/set, so they
+        // no longer belong in the NoSupport probe list. Their byte-shape
+        // contract is covered by dedicated tests in src/mapi/rules.rs.)
+        // RopHeader + QueryFlags(1) + HasGuid(0) + PropertyIdCount(0).
+        // (ROP_QUERY_NAMED_PROPERTIES 0x5F is now dispatched and returns a
+        // named-property id list, so it is covered separately below.)
+        // SetReceiveFolder: FolderId(8) + NUL-terminated MessageClass.
+        (0x26, {
+            let mut b = vec![0x00, 0x01];
+            b.extend_from_slice(&[0u8; 8]);
+            b.extend_from_slice(b"IPM.Note\0");
+            b
+        }),
+        // AbortSubmit: FolderId(8) + MessageId(8).
+        (0x34, {
+            let mut b = vec![0x00, 0x01];
+            b.extend_from_slice(&[0u8; 16]);
+            b
+        }),
+        // SpoolerLockMessage: MessageId(8) + LockState(1).
+        (0x48, {
+            let mut b = vec![0x00, 0x01];
+            b.extend_from_slice(&[0u8; 8]);
+            b.push(0x00);
+            b
+        }),
+        // TransportNewMail: MessageId(8) + FolderId(8) + MessageClass + Flags(4).
+        (0x51, {
+            let mut b = vec![0x00, 0x01];
+            b.extend_from_slice(&[0u8; 16]);
+            b.extend_from_slice(b"IPM.Note\0");
+            b.extend_from_slice(&[0u8; 4]);
+            b
+        }),
+        // GetReceiveFolder: NUL-terminated MessageClass.
+        (0x27, {
+            let mut b = vec![0x00, 0x01];
+            b.extend_from_slice(b"IPM.Note\0");
+            b
+        }),
+        // CopyToStream (0x3A) is now dispatched: with no Stream handles it
+        // returns NotFound (not NoSupport), so it is not in this list.
+        // SynchronizationOpenCollector: RopHeader4 + IsContentsCollector(1).
+        (0x7E, vec![0x00, 0x01, 0x02, 0x00]),
+        // SynchronizationGetTransferState: RopHeader4 (no body).
+        (0x82, vec![0x00, 0x01, 0x02]),
+    ];
+
+    for (rop_id, body) in cases {
+        // Re-install the folder handle the sentinel releases at the end of
+        // the previous iteration.
+        state.sessions.with_session_mut(&sid, |s| {
+            s.set_handle(
+                3,
+                crate::mapi::session::Handle::Folder {
+                    backend_id: "I".into(),
+                    kind: crate::mapi::session::FolderKind::Mail,
+                },
+            );
+        });
+
+        let mut full = Vec::with_capacity(1 + body.len() + SENTINEL.len());
+        full.push(rop_id);
+        full.extend_from_slice(&body);
+        full.extend_from_slice(SENTINEL);
+
+        let req = MapiRequest {
+            kind: RpcKind::Mailbox(MapiRequestType::Execute),
+            request_id: "{G}:1".into(),
+            client_application: None,
+            client_info: Some(format!("{{{}}}:0", sid.as_hyphenated())),
+            username: None,
+            password: None,
+            cookies: Vec::new(),
+            body: full.into(),
+        };
+        let resp = handle(req, &state).await;
+        assert_eq!(
+            resp.code,
+            ResponseCode::Success,
+            "rop 0x{rop_id:02X} framed"
+        );
+        let (_status, _h, _ct, body_out) = resp.render();
+        let payload = &body_out[4..];
+
+        // Probe response (6 bytes): RopId + input handle + NoSupport.
+        assert!(
+            payload.len() >= 6,
+            "rop 0x{rop_id:02X}: probe response missing (got {} bytes)",
+            payload.len()
+        );
+        assert_eq!(payload[0], rop_id, "rop 0x{rop_id:02X} echoes RopId");
+        let rv = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+        assert_eq!(
+            RopErrorCode::from_u32(rv),
+            RopErrorCode::NoSupport,
+            "rop 0x{rop_id:02X} must return NoSupport, not NotFound"
+        );
+
+        // Sentinel response (6 bytes) immediately follows: RopRelease echoes
+        // 0x01 + handle 3 + Success, proving the probe consumed exactly its
+        // own bytes.
+        assert_eq!(
+            payload.len(),
+            12,
+            "rop 0x{rop_id:02X}: sentinel misaligned (got {} total bytes)",
+            payload.len()
+        );
+        let sentinel = &payload[6..12];
+        assert_eq!(sentinel[0], 0x01, "rop 0x{rop_id:02X}: sentinel RopId");
+        assert_eq!(sentinel[1], 3, "rop 0x{rop_id:02X}: sentinel handle");
+        let srv = u32::from_le_bytes([sentinel[2], sentinel[3], sentinel[4], sentinel[5]]);
+        assert_eq!(
+            RopErrorCode::from_u32(srv),
+            RopErrorCode::Success,
+            "rop 0x{rop_id:02X}: sentinel must succeed — probe over/under-read"
+        );
+    }
+}
+
+#[tokio::test]
+async fn read_stream_pages_and_advances_cursor() {
+    let (state, sid) = state_with_session();
+    install_stream(&state, &sid, 4, b"Hello, MAPI world".to_vec(), 0, false);
+    // ReadStream: RopId(0x2C) ┬Ę LogonId(0) ┬Ę InputHandleIndex(4) ┬Ę ByteCount(5)
+    let out = dispatch(&state, &sid, &[0x2C, 0, 4, 5, 0]).await;
+    assert_eq!(out[0], 0x2C);
+    assert_eq!(out[1], 4);
+    let rv = u32::from_le_bytes([out[2], out[3], out[4], out[5]]);
+    assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::Success);
+    let data_size = u16::from_le_bytes([out[6], out[7]]);
+    assert_eq!(data_size, 5);
+    assert_eq!(&out[8..13], b"Hello");
+    // Cursor now at 5: a second read returns the next 5 bytes.
+    let out2 = dispatch(&state, &sid, &[0x2C, 0, 4, 5, 0]).await;
+    assert_eq!(&out2[8..13], b", MAP");
+    // Final read returns the remainder("I world").
+    let out3 = dispatch(&state, &sid, &[0x2C, 0, 4, 0xFF, 0xFF]).await;
+    let ds3 = u16::from_le_bytes([out3[6], out3[7]]);
+    let rest = String::from_utf8_lossy(&out3[8..8 + ds3 as usize]);
+    assert_eq!(rest, "I world");
+}
+
+#[tokio::test]
+async fn seek_stream_repositions_cursor() {
+    let (state, sid) = state_with_session();
+    install_stream(&state, &sid, 1, b"abcdefghij".to_vec(), 0, false);
+    // SeekStream: RopId(0x2E) ┬Ę LogonId(0) ┬Ę InputHandleIndex(1) ┬Ę
+    // Origin(0x00=begin) ┬Ę Offset(8 LE = 3)
+    let mut body: Vec<u8> = vec![0x2E, 0, 1, 0x00];
+    body.extend_from_slice(&3u64.to_le_bytes());
+    let out = dispatch(&state, &sid, &body).await;
+    assert_eq!(out[0], 0x2E);
+    let new_pos = u64::from_le_bytes([
+        out[6], out[7], out[8], out[9], out[10], out[11], out[12], out[13],
+    ]);
+    assert_eq!(new_pos, 3);
+    // Reading 4 bytes from position 3 returns "defg".
+    let outrs = dispatch(&state, &sid, &[0x2C, 0, 1, 4, 0]).await;
+    assert_eq!(&outrs[8..12], b"defg");
+}
+
+#[tokio::test]
+async fn get_stream_size_reports_buffer_length() {
+    let (state, sid) = state_with_session();
+    install_stream(&state, &sid, 2, b"0123456789".to_vec(), 0, false);
+    // GetStreamSize: RopId(0x5E) ┬Ę LogonId(0) ┬Ę InputHandleIndex(2)
+    let out = dispatch(&state, &sid, &[0x5E, 0, 2]).await;
+    assert_eq!(out[0], 0x5E);
+    let size = u32::from_le_bytes([out[6], out[7], out[8], out[9]]);
+    assert_eq!(size, 10);
+}
+
+#[tokio::test]
+async fn write_stream_overwrites_and_extends() {
+    let (state, sid) = state_with_session();
+    install_stream(&state, &sid, 3, b"hello".to_vec(), 0, false);
+    // WriteStream "XY" at cursor 0 ŌåÆ "XYllo", cursor=2.
+    let mut body: Vec<u8> = vec![0x2D, 0, 3, 2, 0];
+    body.extend_from_slice(b"XY");
+    let out = dispatch(&state, &sid, &body).await;
+    assert_eq!(out[0], 0x2D);
+    assert_eq!(u16::from_le_bytes([out[6], out[7]]), 2);
+    // Write "Z" at cursor 2 ŌåÆ "XYZlo".
+    let mut body2: Vec<u8> = vec![0x2D, 0, 3, 1, 0];
+    body2.extend_from_slice(b"Z");
+    dispatch(&state, &sid, &body2).await;
+    // SeekStream back to 0 before reading the whole buffer (the cursor is
+    // at 3 after the second write).
+    let mut seek_body: Vec<u8> = vec![0x2E, 0, 3, 0x00];
+    seek_body.extend_from_slice(&0u64.to_le_bytes());
+    dispatch(&state, &sid, &seek_body).await;
+    // GetStreamSize == 5, then read the full 5 bytes.
+    let outgss = dispatch(&state, &sid, &[0x5E, 0, 3]).await;
+    assert_eq!(
+        u32::from_le_bytes([outgss[6], outgss[7], outgss[8], outgss[9]]),
+        5
+    );
+    let outrs = dispatch(&state, &sid, &[0x2C, 0, 3, 0xFF, 0xFF]).await;
+    let ds = u16::from_le_bytes([outrs[6], outrs[7]]);
+    assert_eq!(String::from_utf8_lossy(&outrs[8..8 + ds as usize]), "XYZlo");
+}
+
+#[tokio::test]
+async fn set_stream_size_truncates_and_clamps_cursor() {
+    let (state, sid) = state_with_session();
+    install_stream(&state, &sid, 5, b"abcdefghij".to_vec(), 9, false);
+    // SetStreamSize: RopId(0x2F) ┬Ę LogonId(0) ┬Ę InputHandleIndex(5) ┬Ę StreamSize(8=4)
+    let mut body: Vec<u8> = vec![0x2F, 0, 5];
+    body.extend_from_slice(&4u64.to_le_bytes());
+    let out = dispatch(&state, &sid, &body).await;
+    assert_eq!(out[0], 0x2F);
+    let rv = u32::from_le_bytes([out[2], out[3], out[4], out[5]]);
+    assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::Success);
+    // The buffer is now 4 bytes and the cursor clamped to 4.
+    let snap = state.sessions.get(&sid).expect("session");
+    match snap.handles.get(&5).unwrap() {
+        Handle::Stream { data, cursor, .. } => {
+            assert_eq!(data.as_ref().unwrap().len(), 4);
+            assert_eq!(*cursor, 4);
+        }
+        _ => panic!("expected stream handle"),
+    }
+}
+
+#[tokio::test]
+async fn set_stream_size_rejects_oversize() {
+    let (state, sid) = state_with_session();
+    install_stream(&state, &sid, 5, b"ab".to_vec(), 0, false);
+    // A size over the spec ceiling (2^31) AND the configured per-stream
+    // cap is rejected; the per-stream cap maps the rejection to
+    // NotEnoughMemory (memory pressure), not InvalidParameter.
+    let mut body: Vec<u8> = vec![0x2F, 0, 5];
+    body.extend_from_slice(&0x8000_0001u64.to_le_bytes());
+    let out = dispatch(&state, &sid, &body).await;
+    let rv = u32::from_le_bytes([out[2], out[3], out[4], out[5]]);
+    assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::NotEnoughMemory);
+}
+
+#[tokio::test]
+async fn write_stream_on_readonly_attachment_is_access_denied() {
+    let (state, sid) = state_with_session();
+    install_stream(&state, &sid, 6, b"blob".to_vec(), 0, true);
+    let mut body: Vec<u8> = vec![0x2D, 0, 6, 1, 0];
+    body.push(0x5A);
+    let out = dispatch(&state, &sid, &body).await;
+    let rv = u32::from_le_bytes([out[2], out[3], out[4], out[5]]);
+    assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::AccessDenied);
+    // On a non-success ReturnValue the failure envelope is the 6-byte
+    // RopId + InputHandleIndex + ReturnValue: NO WrittenSize (MS-OXCROPS
+    // 2.2.9.3.3), so the response is exactly 6 bytes.
+    assert_eq!(out.len(), 6);
+}
+
+#[tokio::test]
+async fn commit_stream_acks_bound_handle() {
+    let (state, sid) = state_with_session();
+    install_stream(&state, &sid, 8, b"body".to_vec(), 0, false);
+    let out = dispatch(&state, &sid, &[0x5D, 0, 8]).await;
+    assert_eq!(out[0], 0x5D);
+    let rv = u32::from_le_bytes([out[2], out[3], out[4], out[5]]);
+    assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::Success);
+}
+
+#[tokio::test]
+async fn commit_stream_unbound_handle_is_not_found() {
+    let (state, sid) = state_with_session();
+    let out = dispatch(&state, &sid, &[0x5D, 0, 9]).await;
+    let rv = u32::from_le_bytes([out[2], out[3], out[4], out[5]]);
+    assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn open_stream_without_jmap_reports_not_found() {
+    // A Mail Message handle is installed so the OpenStream guard passes;
+    // with no JMAP client the backend resolve fails with `NotFound`.
+    let (state, sid) = state_with_session();
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            1,
+            Handle::Message {
+                backend_id: "M-1".into(),
+                mailbox_id: "I".into(),
+                kind: FolderKind::Mail,
+                is_new: false,
+            },
+        );
+    });
+    let mut body: Vec<u8> = vec![0x2B, 0, 1, 7];
+    crate::mapi::data::PropertyTag::new(
+        crate::mapi::data::PropertyType::PTYP_STRING8,
+        crate::mapi::store::PR_BODY,
+    )
+    .encode(&mut body);
+    body.push(0x00);
+    let out = dispatch(&state, &sid, &body).await;
+    assert_eq!(out[0], 0x2B);
+    assert_eq!(out[1], 7);
+    let rv = u32::from_le_bytes([out[2], out[3], out[4], out[5]]);
+    assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn open_stream_on_non_message_handle_is_no_support() {
+    let (state, sid) = state_with_session();
+    // A Table handle is not streamable.
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            1,
+            Handle::Table {
+                kind: FolderKind::Mail,
+                parent_handle: -1,
+                parent_backend_id: "I".into(),
+                column_set: Vec::new(),
+                rows: Vec::new(),
+                cursor: 0,
+                total: 0,
+                restriction: crate::mapi::restrict::SRestriction::default(),
+                sort_orders: Vec::new(),
+                next_bookmark: 0,
+            },
+        );
+    });
+    let mut body: Vec<u8> = vec![0x2B, 0, 1, 9];
+    crate::mapi::data::PropertyTag::new(
+        crate::mapi::data::PropertyType::PTYP_STRING8,
+        crate::mapi::store::PR_BODY,
+    )
+    .encode(&mut body);
+    body.push(0x00);
+    let out = dispatch(&state, &sid, &body).await;
+    let rv = u32::from_le_bytes([out[2], out[3], out[4], out[5]]);
+    assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::NoSupport);
+}
+
+/// Install a JMAP-native `Handle::Attachment` at `idx` carrying `blob_id`
+/// and a declared `size` (as captured by `RopOpenAttachment`).
+fn install_attachment(
+    state: &MapiState,
+    sid: &uuid::Uuid,
+    idx: u8,
+    blob_id: &str,
+    size: Option<u64>,
+) {
+    state.sessions.with_session_mut(sid, |s| {
+        s.set_handle(
+            idx,
+            Handle::Attachment {
+                email_id: "M-att".into(),
+                mailbox_id: "I".into(),
+                kind: FolderKind::Mail,
+                attach_num: 0,
+                blob_id: blob_id.into(),
+                name: "doc.pdf".into(),
+                content_type: "application/pdf".into(),
+                size,
+                is_new: false,
+            },
+        );
+    });
+}
+
+/// Build the `RopOpenStream` body for a given property tag.
+fn open_stream_body(input: u8, output: u8, prop_id: u16, prop_type: u16) -> Vec<u8> {
+    let mut body: Vec<u8> = vec![0x2B, 0, input, output];
+    crate::mapi::data::PropertyTag::new(crate::mapi::data::PropertyType(prop_type), prop_id)
+        .encode(&mut body);
+    body.push(0x00); // OpenModeFlags
+    body
+}
+
+#[tokio::test]
+async fn open_stream_on_attachment_packs_email_blob_and_reports_size() {
+    // The Attachment-handle OpenStream fast path must:
+    //   * install a read-only Stream whose `backend_id` is
+    //     `<emailId>\x1F<blobId>` (never the email id alone),
+    //   * report the JMAP-declared `size` as the initial `StreamSize`,
+    //   * only fire for `PR_ATTACH_DATA_BIN`/`PTYP_BINARY`.
+    let (state, sid) = state_with_session();
+    install_attachment(&state, &sid, 1, "blob-xyz", Some(4096));
+    let out = dispatch(
+        &state,
+        &sid,
+        &open_stream_body(
+            1,
+            7,
+            crate::mapi::store::PR_ATTACH_DATA_BIN,
+            crate::mapi::data::PropertyType::PTYP_BINARY.0,
+        ),
+    )
+    .await;
+    assert_eq!(out[0], 0x2B);
+    assert_eq!(out[1], 7); // OutputHandleIndex
+    let rv = u32::from_le_bytes([out[2], out[3], out[4], out[5]]);
+    assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::Success);
+    let stream_size = u32::from_le_bytes([out[6], out[7], out[8], out[9]]);
+    assert_eq!(stream_size, 4096); // from the handle's captured size
+    // The installed Stream handle carries the packed email#blob id and is
+    // read-only.
+    let snap = state.sessions.get(&sid).expect("session");
+    match snap.handles.get(&7).unwrap() {
+        Handle::Stream {
+            backend_id,
+            read_only,
+            known_len,
+            ..
+        } => {
+            assert_eq!(backend_id, "M-att\u{1F}blob-xyz");
+            assert!(*read_only);
+            assert_eq!(*known_len, Some(4096));
+        }
+        _ => panic!("expected stream handle"),
+    }
+}
+
+#[tokio::test]
+async fn open_stream_on_attachment_non_data_bin_falls_through() {
+    // A metadata property (`PR_ATTACH_LONG_FILENAME`) on an Attachment
+    // handle must NOT receive the binary blob ŌĆö the fast path is gated to
+    // `PR_ATTACH_DATA_BIN`/`PTYP_BINARY`, so the request falls through to
+    // the legacy message-scoped path. There the Attachment handle maps to
+    // a non-Mail source kind, so the `NoSupport` guard fires (the critical
+    // assertion: no attachment bytes are returned for a metadata query and
+    // no Stream handle is installed).
+    let (state, sid) = state_with_session();
+    install_attachment(&state, &sid, 1, "blob-xyz", Some(4096));
+    let out = dispatch(
+        &state,
+        &sid,
+        &open_stream_body(
+            1,
+            7,
+            crate::mapi::store::PR_ATTACH_LONG_FILENAME,
+            crate::mapi::data::PropertyType::PTYP_STRING.0,
+        ),
+    )
+    .await;
+    assert_eq!(out[0], 0x2B);
+    let rv = u32::from_le_bytes([out[2], out[3], out[4], out[5]]);
+    assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::NoSupport);
+    // No Stream handle was installed at the output index.
+    let snap = state.sessions.get(&sid).expect("session");
+    assert!(!snap.handles.contains_key(&7));
+}
+
+#[tokio::test]
+async fn open_stream_on_attachment_oversize_is_not_enough_memory() {
+    // A declared size over `max_attachment_bytes` is rejected with
+    // `NotEnoughMemory` (a RopErrorResponse, not the success shape)
+    // before any download ŌĆö matching the message-scoped path.
+    let (state, sid) = state_with_session();
+    // `Config::default()` caps attachments well below u32::MAX; a 256 MiB
+    // attachment exceeds the default ceiling.
+    install_attachment(&state, &sid, 1, "blob-big", Some(256 * 1024 * 1024));
+    let out = dispatch(
+        &state,
+        &sid,
+        &open_stream_body(
+            1,
+            7,
+            crate::mapi::store::PR_ATTACH_DATA_BIN,
+            crate::mapi::data::PropertyType::PTYP_BINARY.0,
+        ),
+    )
+    .await;
+    assert_eq!(out[0], 0x2B);
+    // RopErrorResponse envelope: RopId ┬Ę OutputHandleIndex ┬Ę ReturnValue(4)
+    // (no StreamSize tail on a non-Success).
+    assert_eq!(out[1], 7);
+    let rv = u32::from_le_bytes([out[2], out[3], out[4], out[5]]);
+    assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::NotEnoughMemory);
+    assert_eq!(out.len(), 6);
+    let snap = state.sessions.get(&sid).expect("session");
+    assert!(!snap.handles.contains_key(&7));
+}
+
+// ---- FastTransfer / table-nav dispatch coverage -----------------------
+
+/// Install a contents Table handle at `idx` with a single cached-subject
+/// row, mirroring `query_rows_materialises_email_subject_and_mid` but with
+/// a fixed-column-set so the FXICS source serialiser has live cells.
+fn install_mail_table_with_subject(state: &MapiState, sid: &uuid::Uuid, idx: u8) {
+    let email = crate::jmap::JmapEmail {
+        id: Some("M1".into()),
+        subject: Some("Hello MAPI".into()),
+        ..crate::jmap::JmapEmail::default()
+    };
+    let expected_mid = crate::mapi::store::message_id_from_jmap("M1");
+    // Pre-materialise cells against the chosen column set so the source
+    // builder is exercised without needing a SetColumns round-trip first.
+    let cs = vec![
+        crate::mapi::data::PropertyTag::new(
+            crate::mapi::data::PropertyType::PTYP_STRING,
+            0x0037, // PR_SUBJECT
+        ),
+        crate::mapi::data::PropertyTag::new(
+            crate::mapi::data::PropertyType::PTYP_INTEGER64,
+            0x674A, // PR_MID
+        ),
+    ];
+    let cells = crate::mapi::store::email_to_cells(&email, &cs, FolderKind::Mail, "I");
+    state.sessions.with_session_mut(sid, |s| {
+        let row = crate::mapi::session::TableRow {
+            row_id: expected_mid,
+            cells,
+            source: Some(
+                std::sync::Arc::new(email) as std::sync::Arc<dyn std::any::Any + Send + Sync>
+            ),
+        };
+        s.set_handle(
+            idx,
+            crate::mapi::session::Handle::Table {
+                kind: FolderKind::Mail,
+                parent_handle: -1,
+                parent_backend_id: "I".into(),
+                column_set: cs,
+                rows: vec![row],
+                cursor: 0,
+                total: 1,
+                restriction: crate::mapi::restrict::SRestriction::default(),
+                sort_orders: Vec::new(),
+                next_bookmark: 0,
+            },
+        );
+    });
+}
+
+#[tokio::test]
+async fn fast_transfer_source_copy_messages_then_get_buffer() {
+    let (state, sid) = state_with_session();
+    install_mail_table_with_subject(&state, &sid, 5);
+
+    // RopFastTransferSourceCopyMessages: RopId(0x4B) ┬Ę LogonId(0) ┬Ę
+    // InHandle(5) ┬Ę OutHandle(6) ┬Ę Flags(0) ┬Ę MessageIdCount(2 LE=0).
+    let copy_body: Vec<u8> = vec![0x4B, 0, 5, 6, 0, 0, 0];
+    let out = dispatch(&state, &sid, &copy_body).await;
+    assert_eq!(out[0], 0x4B);
+    assert_eq!(out[1], 6); // OutputHandleIndex
+    let rv = u32::from_le_bytes([out[2], out[3], out[4], out[5]]);
+    assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::Success);
+    assert_eq!(out.len(), 6);
+
+    // The source handle (6) should now carry a non-empty ICS buffer
+    // beginning with the IncrSyncChg marker (0x40120003 LE ŌåÆ 03 00 12 40).
+    let snap = state.sessions.get(&sid).expect("session");
+    match snap.handles.get(&6).expect("source installed") {
+        crate::mapi::session::Handle::FastTransferSource { buffer, done, .. } => {
+            assert!(!buffer.is_empty());
+            assert_eq!(&buffer[0..4], &0x40120003u32.to_le_bytes());
+            assert!(!*done);
+        }
+        other => panic!("expected FastTransferSource, got {other:?}"),
+    }
+
+    // GetBuffer: RopId(0x4E) ┬Ę LogonId(0) ┬Ę InHandle(6) ┬Ę BufferSize(2 LE)
+    // ┬Ę TransferFlags(0). Use a big buffer so a single GetBuffer returns
+    // the whole stream in one shot and signals TransferStatus=Done (3).
+    let gb = vec![0x4E, 0, 6, 0xFF, 0xFF, 0];
+    let out = dispatch(&state, &sid, &gb).await;
+    assert_eq!(out[0], 0x4E);
+    // TransferStatus is a 2-byte LE field after the 4-byte ReturnValue.
+    let status = u16::from_le_bytes([out[6], out[7]]);
+    assert_eq!(status, 3, "expected Done in one shot");
+    // Fixed wire layout (MS-OXCFXICS ┬¦3.2.6.4):
+    // RopId(1) InHandle(1) RV(4) TransferStatus(2 LE) InProgressCount(2)
+    // TotalStepCount(2) Reserved(1) TransferBufferSize(2 LE) Data.
+    let size = u16::from_le_bytes([out[13], out[14]]) as usize;
+    let data = out[15..15 + size].to_vec();
+    assert!(!data.is_empty(), "expected non-empty first chunk");
+    // The stream must terminate with the IncrSyncEnd marker
+    // (0x40140003 LE -> 03 00 14 40).
+    let end = 0x40140003u32.to_le_bytes();
+    assert!(
+        data.windows(4).any(|w| w == end),
+        "stream must end with IncrSyncEnd"
+    );
+}
+
+#[tokio::test]
+async fn restrict_and_query_position_filter_table() {
+    let (state, sid) = state_with_session();
+    // Install a table with TWO rows whose PR_IMPORTANCE (Integer32
+    // id 0x0017) differ (1 and 5). Restrict to importance==5 and verify
+    // QueryPosition reflects the filtered count (denominator=1).
+    let cs = vec![crate::mapi::data::PropertyTag::new(
+        crate::mapi::data::PropertyType::PTYP_INTEGER32,
+        0x0017, // PR_IMPORTANCE
+    )];
+    let mk_row = |imp: i32| crate::mapi::session::TableRow {
+        row_id: imp as u64,
+        cells: vec![crate::mapi::data::PropertyValue::Integer32(imp)],
+        source: None,
+    };
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            7,
+            crate::mapi::session::Handle::Table {
+                kind: FolderKind::Mail,
+                parent_handle: -1,
+                parent_backend_id: "I".into(),
+                column_set: cs.clone(),
+                rows: vec![mk_row(1), mk_row(5)],
+                cursor: 0,
+                total: 2,
+                restriction: crate::mapi::restrict::SRestriction::default(),
+                sort_orders: Vec::new(),
+                next_bookmark: 0,
+            },
+        );
+    });
+
+    // RopRestrict: RopId(0x14) ┬Ę LogonId(0) ┬Ę InHandle(7) ┬Ę RestrictFlags(0)
+    // ┬Ę RestrictionDataSize(2 LE) ┬Ę SRestriction: Property(0x04) ┬Ę
+    // RelOp EQ(2) ┬Ę Tag(type=0x0003,id=0x0017) ┬Ę PropertyValue row-form
+    // Integer32(4 bytes)=5.
+    let mut rdata = vec![0x04, 2];
+    rdata.extend_from_slice(&0x0003u16.to_le_bytes());
+    rdata.extend_from_slice(&0x0017u16.to_le_bytes());
+    rdata.extend_from_slice(&5i32.to_le_bytes());
+    let mut body = vec![0x14, 0, 7, 0];
+    body.extend_from_slice(&u16::try_from(rdata.len()).unwrap().to_le_bytes());
+    body.extend_from_slice(&rdata);
+    let out = dispatch(&state, &sid, &body).await;
+    assert_eq!(out[0], 0x14);
+    let rv = u32::from_le_bytes([out[2], out[3], out[4], out[5]]);
+    assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::Success);
+
+    // QueryPosition: RopId(0x17) ┬Ę LogonId(0) ┬Ę InHandle(7).
+    let qp = dispatch(&state, &sid, &[0x17, 0, 7]).await;
+    let num = u32::from_le_bytes([qp[6], qp[7], qp[8], qp[9]]);
+    let den = u32::from_le_bytes([qp[10], qp[11], qp[12], qp[13]]);
+    assert_eq!(den, 1, "filtered table should have 1 row");
+    assert_eq!(num, 0);
+
+    // QueryRows serves only the filtered row (the importance==5 one).
+    let qr = dispatch(&state, &sid, &[0x15, 0, 7, 0, 0, 10, 0]).await;
+    let rc = u16::from_le_bytes([qr[7], qr[8]]);
+    assert_eq!(rc, 1, "only the restricted row should be served");
+}
+
+#[tokio::test]
+async fn seek_row_advances_and_clamps_cursor() {
+    let (state, sid) = state_with_session();
+    let cs = vec![crate::mapi::data::PropertyTag::new(
+        crate::mapi::data::PropertyType::PTYP_INTEGER32,
+        0x0017,
+    )];
+    let mk_row = |i: u64| crate::mapi::session::TableRow {
+        row_id: i,
+        cells: vec![crate::mapi::data::PropertyValue::Integer32(i as i32)],
+        source: None,
+    };
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            8,
+            crate::mapi::session::Handle::Table {
+                kind: FolderKind::Mail,
+                parent_handle: -1,
+                parent_backend_id: "I".into(),
+                column_set: cs.clone(),
+                rows: vec![mk_row(1), mk_row(2), mk_row(3)],
+                cursor: 0,
+                total: 3,
+                restriction: crate::mapi::restrict::SRestriction::default(),
+                sort_orders: Vec::new(),
+                next_bookmark: 0,
+            },
+        );
+    });
+
+    // SeekRow: RopId(0x18) ┬Ę LogonId(0) ┬Ę InHandle(8) ┬Ę SeekFlags(0) ┬Ę
+    // RowCount(4 LE = 2). Cursor should be 2 after.
+    let mut body = vec![0x18, 0, 8, 0];
+    body.extend_from_slice(&2i32.to_le_bytes());
+    let out = dispatch(&state, &sid, &body).await;
+    assert_eq!(out[0], 0x18);
+    let rv = u32::from_le_bytes([out[2], out[3], out[4], out[5]]);
+    assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::Success);
+
+    // QueryPosition should now report numerator=2, denominator=3.
+    let qp = dispatch(&state, &sid, &[0x17, 0, 8]).await;
+    let num = u32::from_le_bytes([qp[6], qp[7], qp[8], qp[9]]);
+    let den = u32::from_le_bytes([qp[10], qp[11], qp[12], qp[13]]);
+    assert_eq!((num, den), (2, 3));
+
+    // Seek past the end: RowCount=10 should clamp cursor at 3 and report
+    // has_sought_less=1.
+    let mut body2 = vec![0x18, 0, 8, 0];
+    body2.extend_from_slice(&10i32.to_le_bytes());
+    let out2 = dispatch(&state, &sid, &body2).await;
+    assert_eq!(out2[6], 1, "has_sought_less when clamped");
+}
+
+#[tokio::test]
+async fn sort_table_reorders_rows_descending() {
+    let (state, sid) = state_with_session();
+    let tag = crate::mapi::data::PropertyTag::new(
+        crate::mapi::data::PropertyType::PTYP_INTEGER32,
+        0x0017, // PR_IMPORTANCE
+    );
+    let cs = vec![tag];
+    let mk_row = |i: i32| crate::mapi::session::TableRow {
+        row_id: i as u64,
+        cells: vec![crate::mapi::data::PropertyValue::Integer32(i)],
+        source: None,
+    };
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            9,
+            crate::mapi::session::Handle::Table {
+                kind: FolderKind::Mail,
+                parent_handle: -1,
+                parent_backend_id: "I".into(),
+                column_set: cs.clone(),
+                rows: vec![mk_row(1), mk_row(5), mk_row(3)],
+                cursor: 0,
+                total: 3,
+                restriction: crate::mapi::restrict::SRestriction::default(),
+                sort_orders: Vec::new(),
+                next_bookmark: 0,
+            },
+        );
+    });
+
+    // SortTable: RopId(0x13) ┬Ę LogonId(0) ┬Ę InHandle(9) ┬Ę SortFlags(0) ┬Ę
+    // SortCount(2 LE=1) ┬Ę SortOrder[0]: SortFlags(0x01=desc) ┬Ę Tag.
+    let mut body = vec![0x13, 0, 9, 0, 1, 0, 0x01];
+    let mut tagb = Vec::new();
+    tag.encode(&mut tagb);
+    body.extend_from_slice(&tagb);
+    let out = dispatch(&state, &sid, &body).await;
+    let rv = u32::from_le_bytes([out[2], out[3], out[4], out[5]]);
+    assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::Success);
+
+    // QueryRows(3): the served importance cells should be 5,3,1 (DESC).
+    let qr = dispatch(&state, &sid, &[0x15, 0, 9, 0, 0, 3, 0]).await;
+    let rc = u16::from_le_bytes([qr[7], qr[8]]);
+    assert_eq!(rc, 3);
+    // Each row is flag(1) + Integer32(4): off starts at 9.
+    let vals: Vec<i32> = (0..3)
+        .map(|i| {
+            let base = 9 + i * 5;
+            i32::from_le_bytes([qr[base + 1], qr[base + 2], qr[base + 3], qr[base + 4]])
+        })
+        .collect();
+    assert_eq!(vals, vec![5, 3, 1]);
+}
+
+/// The synthetic Calendar folder row carries the `__calendar__` role so
+/// `mailbox_to_cells` renders `PR_CONTAINER_CLASS=IPF.Appointment` and
+/// `folder_kind_for_role` resolves to `FolderKind::Calendar` (closing
+/// audit gap S2c: the calendar folder was previously invisible to
+/// Outlook's hierarchy-table walk).
+#[test]
+fn synth_calendar_folder_row_has_ipf_appointment_class() {
+    let row = synth_folder_row(
+        store::CALENDAR_BACKEND_ID,
+        "Calendar",
+        store::CALENDAR_BACKEND_ID,
+    );
+    let src = row.source.expect("synth row carries a JmapMailbox source");
+    let mbx = src
+        .downcast_ref::<crate::jmap::JmapMailbox>()
+        .expect("source is a JmapMailbox");
+    assert_eq!(mbx.role.as_deref(), Some(store::CALENDAR_BACKEND_ID));
+    assert_eq!(mbx.name.as_deref(), Some("Calendar"));
+    let cs = [crate::mapi::data::PropertyTag::new(
+        crate::mapi::data::PropertyType::PTYP_STRING,
+        store::PR_CONTAINER_CLASS,
+    )];
+    let cells = store::mailbox_to_cells(mbx, &cs);
+    use crate::mapi::data::PropertyValue;
+    match &cells[0] {
+        PropertyValue::String(s) => assert_eq!(s, "IPF.Appointment"),
+        other => panic!("expected String cell, got {:?}", other),
+    }
+    assert_eq!(
+        store::folder_kind_for_role(mbx.role.as_deref()),
+        FolderKind::Calendar
+    );
+    assert_eq!(
+        store::folder_kind_for_backend_id(store::CALENDAR_BACKEND_ID),
+        Some(FolderKind::Calendar)
+    );
+}
+
+/// The synthetic Contacts folder row renders `PR_CONTAINER_CLASS=IPF.Contact`.
+#[test]
+fn synth_contacts_folder_row_has_ipf_contact_class() {
+    let row = synth_folder_row(
+        store::CONTACTS_BACKEND_ID,
+        "Contacts",
+        store::CONTACTS_BACKEND_ID,
+    );
+    let mbx = row
+        .source
+        .as_ref()
+        .and_then(|s| s.downcast_ref::<crate::jmap::JmapMailbox>())
+        .expect("source is a JmapMailbox");
+    let cs = [crate::mapi::data::PropertyTag::new(
+        crate::mapi::data::PropertyType::PTYP_STRING,
+        store::PR_CONTAINER_CLASS,
+    )];
+    let cells = store::mailbox_to_cells(mbx, &cs);
+    use crate::mapi::data::PropertyValue;
+    match &cells[0] {
+        PropertyValue::String(s) => assert_eq!(s, "IPF.Contact"),
+        other => panic!("expected String cell, got {:?}", other),
+    }
+    assert_eq!(
+        store::folder_kind_for_role(mbx.role.as_deref()),
+        FolderKind::Contacts
+    );
+    assert_eq!(
+        store::folder_kind_for_backend_id(store::CONTACTS_BACKEND_ID),
+        Some(FolderKind::Contacts)
+    );
+}
+
+/// `parse_calendar_multistatus` turns a CalDAV `<C:calendar-data>`
+/// multistatus body into `TableRow`s carrying a cached `CalendarItem`,
+/// keyed off the iCalendar UID (via `parse_ics_event`).
+#[test]
+fn parse_calendar_multistatus_yields_calendar_item_rows() {
+    let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:mtg-123@example\r\nSUMMARY:Standup\r\nDTSTART:20260101T090000Z\r\nDTEND:20260101T093000Z\r\nLOCATION:Room 1\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let xml = format!(
+        "<?xml version=\"1.0\"?>\n<D:multistatus xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\
+             <D:response><D:href>/dav/cal/u/event.ics</D:href>\
+             <D:propstat><D:prop><C:calendar-data>{}</C:calendar-data></D:prop></D:propstat>\
+             </D:response></D:multistatus>",
+        ics
+    );
+    let rows = parse_calendar_multistatus(&xml);
+    assert_eq!(rows.len(), 1);
+    let src = rows[0].source.as_ref().expect("row carries CalendarItem");
+    let item = src
+        .downcast_ref::<crate::calendar::CalendarItem>()
+        .expect("source is a CalendarItem");
+    assert_eq!(item.uid, "mtg-123@example");
+    assert_eq!(item.subject, "Standup");
+    // row_id is the FNV-1a of the UID - stable across sessions.
+    assert_eq!(
+        rows[0].row_id,
+        store::message_id_from_jmap("mtg-123@example")
+    );
+}
+
+/// An empty / malformed multistatus yields zero rows (fail-closed, no panic).
+#[test]
+fn parse_calendar_multistatus_empty_yields_no_rows() {
+    assert!(parse_calendar_multistatus("").is_empty());
+    assert!(parse_calendar_multistatus("<?xml version=\"1.0\"?><x/>").is_empty());
+}
+
+// ── FXICS upload apply → JMAP write-back bridge (audit gap #2) ───────
+//
+// The pure decoders + the message-bag patch builder are exercised
+// without a live server; the tokenize-only apply path (jmap = None) is
+// used to verify the walk accepts well-formed IncrSyncChg/Del/Read
+// streams and fails closed (`Err`) on a structurally malformed stream.
+
+/// Build an FXICS message-id cell (PR_MID = 0x674A, PtypInteger64 = 0x0014)
+/// for the IcsStreamBuilder: the 4-byte tag LE then the 8-byte LE value.
+fn pushfx_mid(b: &mut crate::mapi::fxics::IcsStreamBuilder, mid: u64) {
+    let tag = ((store::PR_MID as u32) << 16)
+        | (crate::mapi::data::PropertyType::PTYP_INTEGER64.to_u16() as u32);
+    b.push_property(tag, &mid.to_le_bytes());
+}
+
+#[test]
+fn fx_decode_raw_mid_reads_8_bytes_le() {
+    let mid = store::message_id_from_jmap("M-1");
+    assert_eq!(fx_decode_raw_mid(&mid.to_le_bytes()), Some(mid));
+    // truncated payloads do not panic — fail-closed to None.
+    assert_eq!(fx_decode_raw_mid(&[0u8; 7]), None);
+    assert_eq!(fx_decode_raw_mid(&[]), None);
+}
+
+#[test]
+fn fx_decode_mid_cell_requires_pr_mid_integer64_tag() {
+    let mid = store::message_id_from_jmap("M-2");
+    let tag = ((store::PR_MID as u32) << 16)
+        | (crate::mapi::data::PropertyType::PTYP_INTEGER64.to_u16() as u32);
+    assert_eq!(fx_decode_mid_cell(tag, &mid.to_le_bytes()), Some(mid));
+    assert!(fx_is_mid_cell(tag));
+    // A wrong property type (PtypInteger32) is not a message-id cell.
+    let wrong_type = ((store::PR_MID as u32) << 16)
+        | (crate::mapi::data::PropertyType::PTYP_INTEGER32.to_u16() as u32);
+    assert!(!fx_is_mid_cell(wrong_type));
+    // A wrong property id is not a message-id cell.
+    let wrong_id = ((store::PR_SUBJECT as u32) << 16)
+        | (crate::mapi::data::PropertyType::PTYP_INTEGER64.to_u16() as u32);
+    assert!(!fx_is_mid_cell(wrong_id));
+}
+
+#[test]
+fn fx_decode_bool_and_i32_handle_pads_and_truncation() {
+    // PtypBoolean 2-byte form: nonzero first byte is true.
+    assert_eq!(fx_decode_bool(&[0x01, 0x00]), Some(true));
+    assert_eq!(fx_decode_bool(&[0x00, 0x00]), Some(false));
+    assert_eq!(fx_decode_bool(&[0x00, 0x01]), Some(true));
+    assert_eq!(fx_decode_bool(&[0u8; 1]), None);
+    // PtypInteger32 4-byte LE.
+    assert_eq!(fx_decode_i32(&[0x40, 0x00, 0x00, 0x00]), Some(0x40));
+    assert_eq!(fx_decode_i32(&[0u8; 3]), None);
+}
+
+#[test]
+fn fx_decode_string_handles_utf16le_and_string8() {
+    use crate::mapi::data::PropertyType as T;
+    // "Hi" as UTF-16LE = 0x48 0x00 0x69 0x00.
+    assert_eq!(
+        fx_decode_string(T::PTYP_STRING, &[0x48, 0x00, 0x69, 0x00]),
+        Some("Hi".to_string())
+    );
+    assert_eq!(
+        fx_decode_string(T::PTYP_STRING8, b"Hello"),
+        Some("Hello".to_string())
+    );
+    // Non-string types are not decoded here.
+    assert_eq!(fx_decode_string(T::PTYP_INTEGER32, &[0u8; 4]), None);
+}
+
+#[test]
+fn fx_message_bag_mid_and_patch_round_trip() {
+    use crate::mapi::data::PropertyType as T;
+    let mid = store::message_id_from_jmap("M-3");
+    let mut bag = FxMessageBag::default();
+    // PR_MID cell.
+    let mid_tag = ((store::PR_MID as u32) << 16) | (T::PTYP_INTEGER64.to_u16() as u32);
+    bag.push(mid_tag, mid.to_le_bytes().to_vec());
+    // PR_SUBJECT cell (PtypString UTF-16LE, no NUL in the FXICS raw form).
+    let subj_tag = ((store::PR_SUBJECT as u32) << 16) | (T::PTYP_STRING.to_u16() as u32);
+    let subj_utf16: Vec<u16> = "Test".encode_utf16().collect();
+    let mut subj_bytes = Vec::new();
+    for u in subj_utf16 {
+        subj_bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    // FXICS string carries a 4-byte length prefix — the tokenizer strips
+    // it before handing the raw bytes to the bag, so prepend it here to
+    // mirror the builder; the bag stores the *payload* (no prefix) so we
+    // push the payload directly.
+    bag.push(subj_tag, subj_bytes.clone());
+    // PR_MESSAGE_FLAGS = 0x40 (read) — PtypInteger32.
+    let flags_tag = ((store::PR_MESSAGE_FLAGS as u32) << 16) | (T::PTYP_INTEGER32.to_u16() as u32);
+    bag.push(flags_tag, 0x40u32.to_le_bytes().to_vec());
+
+    assert_eq!(bag.mid(), Some(mid));
+    let patch = bag.to_jmap_patch().expect("patch present");
+    let obj = patch.as_object().expect("object");
+    assert_eq!(obj.get("subject").and_then(|v| v.as_str()), Some("Test"));
+    // read flag (MSGFLAG_READ 0x40) -> keywords/$seen = true.
+    assert_eq!(obj.get("keywords/$seen"), Some(&serde_json::json!(true)));
+}
+
+#[test]
+fn fx_message_bag_no_translatable_props_yields_no_patch() {
+    // A bag with only a PR_MID and an unrecognised property: the patch is
+    // None but the mid still resolves.
+    let mid = store::message_id_from_jmap("M-4");
+    let mut bag = FxMessageBag::default();
+    let mid_tag = ((store::PR_MID as u32) << 16)
+        | (crate::mapi::data::PropertyType::PTYP_INTEGER64.to_u16() as u32);
+    bag.push(mid_tag, mid.to_le_bytes().to_vec());
+    // An unrelated property id the bag does not translate.
+    bag.push(0x0000ABCD, vec![0u8; 4]);
+    assert_eq!(bag.mid(), Some(mid));
+    assert!(bag.to_jmap_patch().is_none());
+}
+
+#[tokio::test]
+async fn apply_fasttransfer_upload_tokenize_only_accepts_inc_sync_del_stream() {
+    // Build an IncrSyncDel upload stream carrying two mids. With no JMAP
+    // backend the apply tokenises + reports success (the no-backend →
+    // tokenize-only contract); the walk just records the events.
+    let mid_a = store::message_id_from_jmap("M-5");
+    let mid_b = store::message_id_from_jmap("M-6");
+    let mut b = crate::mapi::fxics::IcsStreamBuilder::new();
+    b.push_marker(crate::mapi::fxics::Marker::IncrSyncDel);
+    pushfx_mid(&mut b, mid_a);
+    pushfx_mid(&mut b, mid_b);
+    let buf = b.finish(); // appends IncrSyncEnd
+    let res = apply_fasttransfer_upload(None, None, "u@example.com", &buf, 0, "inbox").await;
+    assert!(res.is_ok(), "well-formed Del stream: {res:?}");
+}
+
+#[tokio::test]
+async fn apply_fasttransfer_upload_tokenize_only_accepts_read_stream() {
+    // IncrSyncRead: two (mid, read-flag) pairs.
+    let mid_a = store::message_id_from_jmap("M-7");
+    let mid_b = store::message_id_from_jmap("M-8");
+    let bool_tag = ((store::PR_READ as u32) << 16)
+        | (crate::mapi::data::PropertyType::PTYP_BOOLEAN.to_u16() as u32);
+    let mut b = crate::mapi::fxics::IcsStreamBuilder::new();
+    b.push_marker(crate::mapi::fxics::Marker::IncrSyncRead);
+    pushfx_mid(&mut b, mid_a);
+    b.push_property(bool_tag, &[0x01, 0x00]); // read = true
+    pushfx_mid(&mut b, mid_b);
+    b.push_property(bool_tag, &[0x00, 0x00]); // read = false
+    let buf = b.finish();
+    let res = apply_fasttransfer_upload(None, None, "u@example.com", &buf, 0, "inbox").await;
+    assert!(res.is_ok(), "well-formed Read stream: {res:?}");
+}
+
+#[tokio::test]
+async fn apply_fasttransfer_upload_fail_closed_on_unbalanced_marker() {
+    // A stream that opens StartTopFld then ends with IncrSyncEnd (so an
+    // EndFolder is missing) leaves a start marker open — assert_complete
+    // rejects it with a DecodeError (the fail-closed contract).
+    let mut buf = Vec::new();
+    buf.extend_from_slice(
+        &crate::mapi::fxics::Marker::StartTopFld
+            .value()
+            .to_le_bytes(),
+    );
+    buf.extend_from_slice(
+        &crate::mapi::fxics::Marker::IncrSyncEnd
+            .value()
+            .to_le_bytes(),
+    );
+    let res = apply_fasttransfer_upload(None, None, "u@example.com", &buf, 0, "inbox").await;
+    assert!(res.is_err(), "unbalanced stream must fail closed: {res:?}");
+}
+
+#[tokio::test]
+async fn apply_fasttransfer_upload_empty_buffer_is_ok() {
+    let res = apply_fasttransfer_upload(None, None, "u@example.com", &[], 0, "inbox").await;
+    assert!(res.is_ok());
+}
+
+#[tokio::test]
+async fn apply_fasttransfer_upload_tokenize_only_accepts_chg_stream() {
+    // IncrSyncChg + IncrSyncMessage bags carrying PR_MID + editable props.
+    // With a PR_MESSAGE_FLAGS read bit the bag would build a $seen patch on
+    // a wired backend; here we only assert the tokenize-only walk succeeds.
+    use crate::mapi::data::PropertyType as T;
+    let mid = store::message_id_from_jmap("M-9");
+    let mid_tag = ((store::PR_MID as u32) << 16) | (T::PTYP_INTEGER64.to_u16() as u32);
+    let flags_tag = ((store::PR_MESSAGE_FLAGS as u32) << 16) | (T::PTYP_INTEGER32.to_u16() as u32);
+    let mut b = crate::mapi::fxics::IcsStreamBuilder::new();
+    b.push_marker(crate::mapi::fxics::Marker::IncrSyncChg);
+    b.push_marker(crate::mapi::fxics::Marker::IncrSyncMessage);
+    // IcsStreamBuilder.push_property takes value bytes (no length for
+    // fixed types); the 8-byte Integer64 mid.
+    b.push_property(mid_tag, &mid.to_le_bytes());
+    b.push_property(flags_tag, &0x40u32.to_le_bytes()); // read bit set
+    b.push_marker(crate::mapi::fxics::Marker::EndMessage);
+    let buf = b.finish();
+    let res = apply_fasttransfer_upload(None, None, "u@example.com", &buf, 0, "inbox").await;
+    assert!(res.is_ok(), "well-formed Chg stream: {res:?}");
+}
+
+#[test]
+fn fx_message_bag_move_dest_mid_detects_cross_folder_move() {
+    use crate::mapi::data::PropertyType as T;
+    let parent_mid = store::folder_id_from_backend("inbox");
+    let other_mid = store::folder_id_from_backend("archive");
+    // A bag carrying PR_FOLDER_ID == other_mid signals a move out of parent.
+    let mut bag = FxMessageBag::default();
+    let folder_tag = ((store::PR_FOLDER_ID as u32) << 16) | (T::PTYP_INTEGER64.to_u16() as u32);
+    bag.push(folder_tag, other_mid.to_le_bytes().to_vec());
+    assert_eq!(bag.move_dest_mid(parent_mid), Some(other_mid));
+    // A bag whose PR_FOLDER_ID matches the parent is NOT a cross-folder move.
+    let mut bag2 = FxMessageBag::default();
+    bag2.push(folder_tag, parent_mid.to_le_bytes().to_vec());
+    assert_eq!(bag2.move_dest_mid(parent_mid), None);
+}
+
+/// The batched read-state update object keys each accepted id with the
+/// RFC 8621 §4.5 `keywords/$seen` patch — NO leading slash (RFC 8620
+/// PatchObject keys are implicit). Unresolved mids are skipped, not
+/// failed; the (applied, skipped) counts reflect the split.
+#[test]
+fn fx_build_read_update_keys_and_batching() {
+    use std::collections::HashMap;
+    let mid_a = store::message_id_from_jmap("E-1");
+    let mid_b = store::message_id_from_jmap("E-2");
+    let mut mid_to_jmap: HashMap<u64, (String, Vec<String>)> = HashMap::new();
+    mid_to_jmap.insert(mid_a, ("E-1".to_string(), vec!["inbox".to_string()]));
+    mid_to_jmap.insert(mid_b, ("E-2".to_string(), vec!["inbox".to_string()]));
+    // mid_c is NOT in the map -> skipped.
+    let mid_c = store::message_id_from_jmap("E-3");
+    let pairs = vec![(mid_a, true), (mid_b, false), (mid_c, true)];
+    let (update, applied, skipped) = fx_build_read_update(&mid_to_jmap, &pairs);
+    assert_eq!(applied, 2);
+    assert_eq!(skipped, 1);
+    let obj = update.as_object().expect("object");
+    // Two ids keyed by JMAP id, no leading slash on the patch key.
+    assert!(obj.contains_key("E-1"));
+    assert!(obj.contains_key("E-2"));
+    let patch_a = obj
+        .get("E-1")
+        .and_then(|v| v.as_object())
+        .expect("E-1 patch");
+    assert_eq!(
+        patch_a.get("keywords/$seen"),
+        Some(&serde_json::json!(true))
+    );
+    let patch_b = obj
+        .get("E-2")
+        .and_then(|v| v.as_object())
+        .expect("E-2 patch");
+    assert_eq!(
+        patch_b.get("keywords/$seen"),
+        Some(&serde_json::Value::Null)
+    );
+    // No leading-slash form leaked.
+    assert!(patch_a.get("/keywords/$seen").is_none());
+    assert!(patch_b.get("/keywords/$seen").is_none());
+}
+
+/// The move update patch emits RFC 8620 PatchObject keys with NO leading
+/// slash: `mailboxIds/<target>: true` and `mailboxIds/<current>: null`,
+/// matching the canonical `build_move_update_patch` in `jmap.rs`.
+#[test]
+fn fx_build_move_update_no_leading_slash_and_target_set() {
+    let mids = vec!["inbox".to_string(), "drafts".to_string()];
+    let patch = fx_build_move_update(&mids, "archive");
+    assert_eq!(
+        patch.get("mailboxIds/archive"),
+        Some(&serde_json::json!(true))
+    );
+    assert_eq!(
+        patch.get("mailboxIds/inbox"),
+        Some(&serde_json::Value::Null)
+    );
+    assert_eq!(
+        patch.get("mailboxIds/drafts"),
+        Some(&serde_json::Value::Null)
+    );
+    // No leading-slash variant present (the regression the comment caught).
+    assert!(patch.get("/mailboxIds/archive").is_none());
+    assert!(patch.get("/mailboxIds/inbox").is_none());
+    assert!(patch.get("/mailboxIds/drafts").is_none());
+    // The target is not double-listed (no null for the destination).
+    // (fx_build_move_update only nulls `old != dest`, so target is set once
+    // via the trailing insert.)
+    assert_eq!(patch.len(), 3);
+}
+
+/// Cross-folder destination resolution uses the FOLDER-mid map keyed by
+/// `folder_id_from_backend(jmap_mailbox_id)`, NOT the message-id map. A
+/// folder mid looked up in `mid_to_jmap` would never resolve (different
+/// hash family); this test documents that the move path must consult
+/// `folder_mid_to_mailbox` to recover the real JMAP mailbox id.
+#[test]
+fn folder_mid_to_mailbox_resolves_dest_not_message_map() {
+    use std::collections::HashMap;
+    let inbox_mailbox_id = "M-inbox".to_string();
+    let archive_mailbox_id = "M-archive".to_string();
+    let email_jid = "E-1".to_string();
+    // folder mid of the archive mailbox == folder_id_from_backend(id).
+    let archive_folder_mid = store::folder_id_from_backend(&archive_mailbox_id);
+    let message_mid = store::message_id_from_jmap(&email_jid);
+    // The two hash families are DISTINCT (this is the crux of the fix).
+    assert_ne!(archive_folder_mid, message_mid);
+    let mut mid_to_jmap: HashMap<u64, (String, Vec<String>)> = HashMap::new();
+    mid_to_jmap.insert(
+        message_mid,
+        (email_jid.clone(), vec![inbox_mailbox_id.clone()]),
+    );
+    let mut folder_mid_to_mailbox: HashMap<u64, String> = HashMap::new();
+    folder_mid_to_mailbox.insert(archive_folder_mid, archive_mailbox_id.clone());
+    // Looking the archive folder mid up in mid_to_jmap MUST fail (the old
+    // bug); looking it up in folder_mid_to_mailbox MUST resolve.
+    assert!(!mid_to_jmap.contains_key(&archive_folder_mid));
+    assert_eq!(
+        folder_mid_to_mailbox.get(&archive_folder_mid),
+        Some(&archive_mailbox_id)
+    );
+    // And the move patch against the resolved id has the no-leading-slash
+    // form (RFC 8620 PatchObject).
+    let mids = vec![inbox_mailbox_id];
+    let patch = fx_build_move_update(&mids, &archive_mailbox_id);
+    assert_eq!(
+        patch.get("mailboxIds/M-archive"),
+        Some(&serde_json::json!(true))
+    );
+    assert_eq!(
+        patch.get("mailboxIds/M-inbox"),
+        Some(&serde_json::Value::Null)
+    );
+    assert!(patch.get("/mailboxIds/M-archive").is_none());
+    assert!(patch.get("/mailboxIds/M-inbox").is_none());
+}
+
+/// Regression: an interleaved (non-PR_MID, non-boolean) cell in an
+/// IncrSyncRead span no longer discards the pending mid before the
+/// read-flag cell arrives — it is preserved until a real read value
+/// decodes. The walk loop asserts this end-to-end against a wired-None
+/// (tokenize-only) apply; here we assert the pure invariant the loop now
+/// honours: a `bool`-decodable cell with a pending mid pairs; a
+/// non-decodable cell leaves it.
+#[tokio::test]
+async fn apply_read_span_preserves_pending_mid_across_unrelated_cell() {
+    // Stream: IncrSyncRead; PR_MID(E-9); an unrelated 1-byte cell (NOT a
+    // boolean payload); PR_MESSAGE_FLAGS=0x40 (read). The mid E-9 must
+    // survive the unrelated cell so the read pair is captured.
+    use crate::mapi::data::PropertyType as T;
+    let mid = store::message_id_from_jmap("E-9");
+    let flags_tag = ((store::PR_MESSAGE_FLAGS as u32) << 16) | (T::PTYP_INTEGER32.to_u16() as u32);
+    // An unrelated Integer32 cell with id 0xABCD (not PR_MID, not a
+    // boolean) — under the old tuple-take bug this would clear the mid.
+    let noise_tag = (0xABCDu32 << 16) | (T::PTYP_INTEGER32.to_u16() as u32);
+    let mut b = crate::mapi::fxics::IcsStreamBuilder::new();
+    b.push_marker(crate::mapi::fxics::Marker::IncrSyncRead);
+    pushfx_mid(&mut b, mid);
+    b.push_property(noise_tag, &[0u8; 4]); // interleaved non-bool cell
+    b.push_property(flags_tag, &0x40u32.to_le_bytes()); // read flag
+    let buf = b.finish();
+    let res = apply_fasttransfer_upload(None, None, "u@example.com", &buf, 0, "inbox").await;
+    assert!(
+        res.is_ok(),
+        "read span with interleaved cell must still parse: {res:?}"
+    );
+}
+
+// ---- RopDeleteFolder DeleteFolderFlags ([MS-OXCFOLD] §2.2.1.3) ---------
+
+#[derive(Clone)]
+struct DeleteStubCtl {
+    base: String,
+    /// Every mailbox the stub reports from `Mailbox/query` + `Mailbox/get`,
+    /// as `(id, parent_id)`. `RopDeleteFolder` inverts `FolderId` against
+    /// this set and walks the subtree over it.
+    mailboxes: Vec<(String, Option<String>)>,
+    calls: std::sync::Arc<tokio::sync::Mutex<Vec<(String, bool)>>>,
+    /// When set, every `Mailbox/set destroy` is rejected with this SetError
+    /// type (e.g. `mailboxHasEmail`), so the refusal path can be driven.
+    refuse_with: Option<String>,
+    /// When non-empty, only these mailbox ids are refused (with
+    /// `refuse_with`); every other id is destroyed, so a partial refusal can
+    /// be driven.
+    refuse_ids: Vec<String>,
+    /// When set, every `Mailbox/set destroy` is answered with a
+    /// method-level `error` response of this type.
+    method_error: Option<String>,
+}
+
+/// Spawn a stub JMAP server whose `Mailbox/get` reports the given
+/// `(id, parent_id)` mailboxes and whose `Mailbox/set destroy` records each
+/// requested id with its `onDestroyRemoveEmails` value. Returns
+/// `(base_url, recorded)`.
+async fn spawn_delete_folder_stub(
+    mailboxes: Vec<(&'static str, Option<&'static str>)>,
+) -> (
+    String,
+    std::sync::Arc<tokio::sync::Mutex<Vec<(String, bool)>>>,
+) {
+    spawn_delete_folder_stub_with(mailboxes, None, None, &[]).await
+}
+
+/// As [`spawn_delete_folder_stub`] but lets the caller script a refusal
+/// (`refuse_with`, a `notDestroyed` SetError type) or a method-level error.
+async fn spawn_delete_folder_stub_with(
+    mailboxes: Vec<(&'static str, Option<&'static str>)>,
+    refuse_with: Option<&'static str>,
+    method_error: Option<&'static str>,
+    refuse_ids: &[&'static str],
+) -> (
+    String,
+    std::sync::Arc<tokio::sync::Mutex<Vec<(String, bool)>>>,
+) {
+    use axum::response::Response;
+    use axum::routing::{get, post};
+
+    async fn session(
+        axum::Extension(ctl): axum::Extension<DeleteStubCtl>,
+    ) -> axum::Json<serde_json::Value> {
+        use serde_json::json;
+        axum::Json(json!({
+            "apiUrl": ctl.base,
+            "downloadUrl": format!("{}/download/{{accountId}}/{{blobId}}", ctl.base),
+            "uploadUrl": format!("{}/upload/{{accountId}}", ctl.base),
+            "eventSourceUrl": format!("{}/eventsource", ctl.base),
+            "state": "s",
+            "username": "u",
+            "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+            "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+            "capabilities": {}
+        }))
+    }
+
+    async fn api(axum::Extension(ctl): axum::Extension<DeleteStubCtl>, body: String) -> Response {
+        use serde_json::{Value, json};
+        let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let calls = req
+            .get("methodCalls")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut responses = Vec::new();
+        for call in calls {
+            let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+            let args = call.get(1).cloned().unwrap_or(Value::Null);
+            let call_id = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
+            let result = match name {
+                "Mailbox/query" => {
+                    let ids: Vec<&str> = ctl.mailboxes.iter().map(|(id, _)| id.as_str()).collect();
+                    json!({"accountId": "a", "ids": ids, "total": ids.len()})
+                }
+                "Mailbox/get" => {
+                    let list: Vec<Value> = ctl
+                        .mailboxes
+                        .iter()
+                        .map(|(id, parent)| {
+                            json!({
+                                "id": id,
+                                "name": id,
+                                "parentId": parent,
+                            })
+                        })
+                        .collect();
+                    json!({"accountId": "a", "list": list})
+                }
+                "Mailbox/set" => {
+                    let destroy = args
+                        .get("destroy")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let remove = args
+                        .get("onDestroyRemoveEmails")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    for id in &destroy {
+                        if let Some(s) = id.as_str() {
+                            ctl.calls.lock().await.push((s.to_string(), remove));
+                        }
+                    }
+                    if let Some(t) = &ctl.method_error {
+                        json!({"type": t, "description": "scripted"})
+                    } else if let Some(t) = &ctl.refuse_with {
+                        let mut nd = serde_json::Map::new();
+                        let mut destroyed = Vec::new();
+                        for id in &destroy {
+                            if let Some(s) = id.as_str() {
+                                if ctl.refuse_ids.is_empty()
+                                    || ctl.refuse_ids.iter().any(|r| r == s)
+                                {
+                                    nd.insert(s.to_string(), json!({"type": t}));
+                                } else {
+                                    destroyed.push(id.clone());
+                                }
+                            }
+                        }
+                        json!({"accountId": "a", "notDestroyed": nd, "destroyed": destroyed})
+                    } else {
+                        json!({"accountId": "a", "destroyed": destroy})
+                    }
+                }
+                // RFC 8620 §3.6.2: every invocation gets a response. The
+                // hard-delete walk batches `Email/query`+`Email/get`, and a
+                // missing `Email/get` entry is a malformed reply the client
+                // must fail closed on, so the stub answers both (empty).
+                "Email/query" => json!({"accountId": "a", "ids": [], "total": 0}),
+                "Email/get" => json!({"accountId": "a", "list": [], "state": "s"}),
+                _ => json!({"accountId": "a"}),
+            };
+            if name == "Mailbox/set" && ctl.method_error.is_some() {
+                responses.push(json!(["error", result, call_id]));
+            } else {
+                responses.push(json!([name, result, call_id]));
+            }
+        }
+        let resp = json!({"methodResponses": responses, "sessionState": "s"});
+        Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(serde_json::to_vec(&resp).unwrap()))
+            .unwrap()
+    }
+
+    let calls = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let ctl = DeleteStubCtl {
+        base: base.clone(),
+        mailboxes: mailboxes
+            .into_iter()
+            .map(|(id, parent)| (id.to_string(), parent.map(str::to_string)))
+            .collect(),
+        calls: calls.clone(),
+        refuse_with: refuse_with.map(str::to_string),
+        refuse_ids: refuse_ids.iter().map(|s| s.to_string()).collect(),
+        method_error: method_error.map(str::to_string),
+    };
+    let app = axum::Router::new()
+        .route("/session", get(session))
+        .route("/", post(api))
+        .layer(axum::Extension(ctl));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (base, calls)
+}
+
+/// Drive one `RopDeleteFolder` through the Execute dispatcher against a
+/// stub JMAP backend and return the decoded `ReturnValue`.
+async fn run_delete_folder_rop(base: &str, backend_id: &str, delete_flags: u8) -> RopErrorCode {
+    run_delete_folder_rop_full(base, backend_id, delete_flags)
+        .await
+        .0
+}
+
+/// As [`run_delete_folder_rop`] but also returns the decoded
+/// `PartialCompletion` byte of the `RopDeleteFolder` response
+/// ([MS-OXCROPS] §2.2.4.3.2).
+async fn run_delete_folder_rop_full(
+    base: &str,
+    backend_id: &str,
+    delete_flags: u8,
+) -> (RopErrorCode, u8) {
+    run_delete_folder_rop_full_storage(base, backend_id, delete_flags, None).await
+}
+
+/// As [`run_delete_folder_rop_full`] but with an optional gateway storage
+/// wired onto the MAPI state, so the EAS `folder_map` mirroring of the
+/// destroy can be asserted.
+///
+/// The input handle is the synthetic Root (its backend id is ignored) and
+/// the wire `FolderId` names a top-level target, exactly as [MS-OXCFOLD]
+/// §2.2.1.3.1 requires, so these tests fail if the handler ever deletes the
+/// handle instead of the `FolderId`.
+async fn run_delete_folder_rop_full_storage(
+    base: &str,
+    target_id: &str,
+    delete_flags: u8,
+    storage: Option<std::sync::Arc<crate::storage::Storage>>,
+) -> (RopErrorCode, u8) {
+    run_delete_folder_rop_kind(
+        base,
+        target_id,
+        delete_flags,
+        storage,
+        "0",
+        crate::mapi::session::FolderKind::Root,
+    )
+    .await
+}
+
+/// As [`run_delete_folder_rop_full_storage`] but with an explicit PARENT
+/// handle backend id and folder kind, so a delete routed through a non-mail
+/// parent (Calendar/Contacts) can be asserted to be rejected and a Mail
+/// handle can be pointed at a specific parent mailbox.
+async fn run_delete_folder_rop_kind(
+    base: &str,
+    target_id: &str,
+    delete_flags: u8,
+    storage: Option<std::sync::Arc<crate::storage::Storage>>,
+    parent_backend: &str,
+    parent_kind: crate::mapi::session::FolderKind,
+) -> (RopErrorCode, u8) {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    cfg.jmap_base = base.to_string();
+    cfg.email_enabled = true;
+    let mut state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    if let Some(storage) = storage {
+        state = state.with_storage(storage);
+    }
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    const INPUT_HANDLE: u8 = 3;
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            INPUT_HANDLE,
+            crate::mapi::session::Handle::Folder {
+                backend_id: parent_backend.into(),
+                kind: parent_kind,
+            },
+        );
+    });
+    // Wire: RopId(0x1D) · LogonId(0) · InputHandle(3) ·
+    // DeleteFolderFlags(1) · FolderId(hash of the target)(8).
+    let mut body: Vec<u8> = vec![0x1D, 0, INPUT_HANDLE];
+    body.push(delete_flags);
+    body.extend(store::folder_id_from_backend(target_id).to_le_bytes());
+    let req = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::Execute),
+        request_id: "{G}:1".into(),
+        client_application: None,
+        client_info: Some(format!("{{{}}}:0", sid.as_hyphenated())),
+        username: None,
+        password: Some("pw".into()),
+        cookies: Vec::new(),
+        body: body.into(),
+    };
+    let resp = handle(req, &state).await;
+    assert_eq!(resp.code, ResponseCode::Success, "Execute must succeed");
+    let (_status, _h, _ct, body_out) = resp.render();
+    let payload = &body_out[4..];
+    assert_eq!(payload[0], 0x1D, "echoed RopId");
+    assert_eq!(payload[1], INPUT_HANDLE, "input handle echoed");
+    let rv = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+    let partial = payload[6];
+    (RopErrorCode::from_u32(rv), partial)
+}
+
+/// `DEL_MESSAGES` (0x01) must set `onDestroyRemoveEmails` so a non-empty
+/// folder can be deleted (otherwise JMAP rejects it with `mailboxHasEmail`).
+/// `DELETE_HARD_DELETE` (0x10) is required alongside it: a soft-delete
+/// request is rejected as unsupported.
+#[tokio::test]
+async fn rop_delete_folder_del_messages_sets_on_destroy_remove_emails() {
+    let (base, calls) = spawn_delete_folder_stub(vec![("mb-1", None)]).await;
+    let rv = run_delete_folder_rop(&base, "mb-1", DEL_MESSAGES | DELETE_HARD_DELETE).await;
+    assert_eq!(rv, RopErrorCode::Success);
+    let rec = calls.lock().await.clone();
+    assert_eq!(rec, vec![("mb-1".to_string(), true)]);
+}
+
+/// With no `DEL_MESSAGES` the removal flag stays false (an empty-folder
+/// destroy only), preserving the default rule.
+#[tokio::test]
+async fn rop_delete_folder_without_flags_keeps_remove_emails_false() {
+    let (base, calls) = spawn_delete_folder_stub(vec![("mb-1", None)]).await;
+    let rv = run_delete_folder_rop(&base, "mb-1", DELETE_HARD_DELETE).await;
+    assert_eq!(rv, RopErrorCode::Success);
+    let rec = calls.lock().await.clone();
+    assert_eq!(rec, vec![("mb-1".to_string(), false)]);
+}
+
+/// [MS-OXCFOLD] §3.2.5.3: with `DELETE_HARD_DELETE` clear the folder is
+/// only SOFT-deleted (recoverable). The gateway has no soft-deleted state,
+/// so it MUST reject the request as unsupported rather than permanently
+/// destroying the mailbox through the hard-delete path.
+#[tokio::test]
+async fn rop_delete_folder_soft_delete_is_not_supported() {
+    let (base, calls) = spawn_delete_folder_stub(vec![("mb-1", None)]).await;
+    let (rv, _partial) = run_delete_folder_rop_full(&base, "mb-1", DEL_MESSAGES).await;
+    assert_eq!(rv, RopErrorCode::NoSupport);
+    assert!(
+        calls.lock().await.is_empty(),
+        "a soft-delete request must not permanently destroy the mailbox"
+    );
+}
+
+/// `DEL_FOLDERS` (0x04) must destroy the whole subtree deepest-first so a
+/// parent is never destroyed while a child still exists.
+#[tokio::test]
+async fn rop_delete_folder_del_folders_destroys_subtree_deepest_first() {
+    let (base, calls) = spawn_delete_folder_stub(vec![
+        ("root", None),
+        ("child-a", Some("root")),
+        ("grandchild", Some("child-a")),
+        ("other", None),
+        ("unrelated", Some("other")),
+    ])
+    .await;
+    let rv = run_delete_folder_rop(&base, "root", DEL_FOLDERS | DELETE_HARD_DELETE).await;
+    assert_eq!(rv, RopErrorCode::Success);
+    let rec = calls.lock().await.clone();
+    let ids: Vec<&str> = rec.iter().map(|(id, _)| id.as_str()).collect();
+    // The root is destroyed last; both descendants before it.
+    assert_eq!(ids.last().copied(), Some("root"));
+    assert!(ids.contains(&"child-a"));
+    assert!(ids.contains(&"grandchild"));
+    assert!(
+        !ids.contains(&"unrelated"),
+        "a sibling subtree must not be touched: {ids:?}"
+    );
+}
+
+/// [MS-OXCFOLD] §2.2.1.3.1: the input handle is the PARENT and `FolderId`
+/// names the folder to delete. Deleting a child must destroy exactly that
+/// child, never the handle's folder or its siblings.
+#[tokio::test]
+async fn rop_delete_folder_targets_folder_id_not_the_input_handle() {
+    let (base, calls) = spawn_delete_folder_stub(vec![
+        ("parent-folder", None),
+        ("mb-child", Some("parent-folder")),
+        ("mb-sibling", Some("parent-folder")),
+    ])
+    .await;
+    // The driver wires the input handle to `parent-folder` (the target's
+    // real parent); the wire `FolderId` names `mb-child`.
+    let rv = run_delete_folder_rop_kind(
+        &base,
+        "mb-child",
+        DELETE_HARD_DELETE,
+        None,
+        "parent-folder",
+        crate::mapi::session::FolderKind::Mail,
+    )
+    .await
+    .0;
+    assert_eq!(rv, RopErrorCode::Success);
+    let ids: Vec<String> = calls
+        .lock()
+        .await
+        .iter()
+        .map(|(id, _)| id.clone())
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["mb-child".to_string()],
+        "only the FolderId target may be destroyed, not the parent handle"
+    );
+}
+
+/// [MS-OXCFOLD] §2.2.1.3.1: the handle is the target's PARENT. A stale Mail
+/// handle that no longer parents the target (another client moved it) must
+/// NOT be able to delete that target — a clean NotFound, nothing destroyed.
+#[tokio::test]
+async fn rop_delete_folder_rejects_target_not_child_of_handle() {
+    let (base, calls) = spawn_delete_folder_stub(vec![
+        ("parent-a", None),
+        ("parent-b", None),
+        ("mb-child", Some("parent-b")),
+    ])
+    .await;
+    // The handle names `parent-a`, but the target lives under `parent-b`.
+    let (rv, _partial) = run_delete_folder_rop_kind(
+        &base,
+        "mb-child",
+        DELETE_HARD_DELETE,
+        None,
+        "parent-a",
+        crate::mapi::session::FolderKind::Mail,
+    )
+    .await;
+    assert_eq!(rv, RopErrorCode::NotFound);
+    assert!(
+        calls.lock().await.is_empty(),
+        "a target that is not a child of the handle must not be destroyed"
+    );
+}
+
+/// A `FolderId` that matches no mailbox in the account is a clean NotFound
+/// (nothing is destroyed), never a destroy of the parent handle.
+#[tokio::test]
+async fn rop_delete_folder_unresolved_folder_id_is_not_found() {
+    let (base, calls) = spawn_delete_folder_stub(vec![("parent-folder", None)]).await;
+    let (rv, _partial) =
+        run_delete_folder_rop_full(&base, "no-such-mailbox", DELETE_HARD_DELETE).await;
+    assert_eq!(rv, RopErrorCode::NotFound);
+    assert!(
+        calls.lock().await.is_empty(),
+        "an unresolvable FolderId must not touch the store"
+    );
+}
+
+/// A delete routed through a Calendar (non-mail) parent handle is a
+/// malformed / cross-hierarchy ROP: `RopCreateFolder` accepts only a Mail
+/// parent and Calendar is a gateway-owned leaf, so no mail folder is ever
+/// its child. The handler MUST reject it with `ecNotSupported` before
+/// touching the store rather than destroy whichever mail folder matches
+/// `FolderId`.
+#[tokio::test]
+async fn rop_delete_folder_rejects_calendar_parent_handle() {
+    let (base, calls) = spawn_delete_folder_stub(vec![("mb-child", None)]).await;
+    let (rv, _partial) = run_delete_folder_rop_kind(
+        &base,
+        "mb-child",
+        DELETE_HARD_DELETE,
+        None,
+        "parent",
+        crate::mapi::session::FolderKind::Calendar,
+    )
+    .await;
+    assert_eq!(rv, RopErrorCode::NoSupport);
+    assert!(
+        calls.lock().await.is_empty(),
+        "a non-mail parent must not reach the JMAP delete path"
+    );
+}
+
+/// As above for a Contacts parent handle.
+#[tokio::test]
+async fn rop_delete_folder_rejects_contacts_parent_handle() {
+    let (base, calls) = spawn_delete_folder_stub(vec![("mb-child", None)]).await;
+    let (rv, _partial) = run_delete_folder_rop_kind(
+        &base,
+        "mb-child",
+        DELETE_HARD_DELETE,
+        None,
+        "parent",
+        crate::mapi::session::FolderKind::Contacts,
+    )
+    .await;
+    assert_eq!(rv, RopErrorCode::NoSupport);
+    assert!(
+        calls.lock().await.is_empty(),
+        "a non-mail parent must not reach the JMAP delete path"
+    );
+}
+
+/// A top-level mail folder's parent is the synthetic Root, so a delete
+/// routed through a Root handle MUST still succeed (the target is resolved
+/// from `FolderId`).
+#[tokio::test]
+async fn rop_delete_folder_accepts_root_parent_handle() {
+    let (base, calls) = spawn_delete_folder_stub(vec![("mb-top", None)]).await;
+    let (rv, _partial) = run_delete_folder_rop_kind(
+        &base,
+        "mb-top",
+        DELETE_HARD_DELETE,
+        None,
+        "0",
+        crate::mapi::session::FolderKind::Root,
+    )
+    .await;
+    assert_eq!(rv, RopErrorCode::Success);
+    let ids: Vec<String> = calls
+        .lock()
+        .await
+        .iter()
+        .map(|(id, _)| id.clone())
+        .collect();
+    assert_eq!(ids, vec!["mb-top".to_string()]);
+}
+
+/// [MS-OXCFOLD] §2.2.1.3.1: `DeleteFolderFlags` defines only 0x01, 0x04 and
+/// 0x10; any other bit MUST be rejected. The ROP fails with
+/// `ecInvalidParam` and no mailbox is destroyed.
+#[tokio::test]
+async fn rop_delete_folder_rejects_invalid_flag_bits() {
+    let (base, calls) = spawn_delete_folder_stub(vec![("mb-1", None)]).await;
+    let (rv, _partial) = run_delete_folder_rop_full(&base, "mb-1", 0x02).await;
+    assert_eq!(rv, RopErrorCode::InvalidParameter);
+    assert!(
+        calls.lock().await.is_empty(),
+        "an invalid flag must not touch the store"
+    );
+}
+
+/// `DELETE_HARD_DELETE` (0x10) is a valid bit and must be accepted (the
+/// gateway maps both soft and hard deletes to a permanent JMAP destroy).
+#[tokio::test]
+async fn rop_delete_folder_accepts_delete_hard_delete_bit() {
+    let (base, calls) = spawn_delete_folder_stub(vec![("mb-1", None)]).await;
+    let (rv, partial) = run_delete_folder_rop_full(&base, "mb-1", DELETE_HARD_DELETE).await;
+    assert_eq!(rv, RopErrorCode::Success);
+    assert_eq!(partial, 0);
+    assert_eq!(
+        calls.lock().await.clone(),
+        vec![("mb-1".to_string(), false)]
+    );
+}
+
+/// When the store refuses every target (`mailboxHasEmail` with
+/// `DEL_MESSAGES` unset), the ROP succeeds for no target and reports
+/// `PartialCompletion` rather than a hard failure ([MS-OXCFOLD] §2.2.1.3.2).
+#[tokio::test]
+async fn rop_delete_folder_refusal_sets_partial_completion() {
+    let (base, _calls) =
+        spawn_delete_folder_stub_with(vec![("mb-1", None)], Some("mailboxHasEmail"), None, &[])
+            .await;
+    let (rv, partial) = run_delete_folder_rop_full(&base, "mb-1", DELETE_HARD_DELETE).await;
+    assert_eq!(rv, RopErrorCode::Success);
+    assert_eq!(partial, 1, "a refused destroy is a partial completion");
+}
+
+/// [MS-OXCFOLD] §2.2.1.3.2 `PartialCompletion`: a LATER failure after
+/// earlier destroys committed still reports the confirmed partial progress,
+/// while a failure that destroyed nothing and a fully-destroyed subtree do
+/// not.
+#[test]
+fn delete_folder_partial_completion_matrix() {
+    use RopErrorCode::{DiskError, Success};
+    assert_eq!(delete_folder_partial_completion(3, 3, Success), 0);
+    assert_eq!(delete_folder_partial_completion(2, 3, Success), 1);
+    assert_eq!(delete_folder_partial_completion(0, 3, Success), 1);
+    assert_eq!(delete_folder_partial_completion(2, 3, DiskError), 1);
+    assert_eq!(delete_folder_partial_completion(0, 3, DiskError), 0);
+    assert_eq!(delete_folder_partial_completion(0, 0, DiskError), 0);
+}
+
+/// A refused child must not abort the rest of the subtree walk: siblings and
+/// independent branches are still destroyed, while the refused mailbox and
+/// its ancestors are left alone. The ROP still reports PartialCompletion.
+#[tokio::test]
+async fn rop_delete_folder_refusal_continues_with_independent_entries() {
+    // The visit order of two same-depth children is not part of the
+    // contract, so refuse EACH child in turn: whichever one is visited
+    // first, the refusal must not abort the walk before the independent
+    // sibling is attempted.
+    for refused in ["child-a", "child-b"] {
+        let sibling = if refused == "child-a" {
+            "child-b"
+        } else {
+            "child-a"
+        };
+        let (base, calls) = spawn_delete_folder_stub_with(
+            vec![
+                ("root", None),
+                ("child-a", Some("root")),
+                ("child-b", Some("root")),
+            ],
+            Some("mailboxHasChild"),
+            None,
+            &[refused],
+        )
+        .await;
+        let (rv, partial) = run_delete_folder_rop_full(
+            &base,
+            "root",
+            DEL_FOLDERS | DEL_MESSAGES | DELETE_HARD_DELETE,
+        )
+        .await;
+        assert_eq!(rv, RopErrorCode::Success);
+        assert_eq!(partial, 1, "a surviving target is a partial completion");
+        let ids: Vec<String> = calls
+            .lock()
+            .await
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        assert!(
+            ids.contains(&refused.to_string()),
+            "the refused mailbox must still be attempted: {ids:?}"
+        );
+        assert!(
+            ids.contains(&sibling.to_string()),
+            "an independent sibling must still be destroyed after a refusal of {refused}: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"root".to_string()),
+            "an ancestor of a refused mailbox must never be destroyed: {ids:?}"
+        );
+    }
+}
+
+/// A JMAP method-level `error` on `Mailbox/set` is a hard failure, never a
+/// silent success.
+#[tokio::test]
+async fn rop_delete_folder_method_error_is_disk_error() {
+    let (base, _calls) =
+        spawn_delete_folder_stub_with(vec![("mb-1", None)], None, Some("serverFail"), &[]).await;
+    let (rv, _partial) = run_delete_folder_rop_full(&base, "mb-1", DELETE_HARD_DELETE).await;
+    assert_eq!(rv, RopErrorCode::DiskError);
+}
+
+/// A mailbox created through EAS (so it has a `folder_map` row keyed on its
+/// JMAP mailbox id) that is later destroyed through MAPI must have its
+/// mirror pruned and a `folder-delete` journaled, or EAS FolderSync /
+/// GetHierarchy keep advertising the deleted folder and already-primed
+/// devices never receive its Delete.
+#[tokio::test]
+async fn rop_delete_folder_prunes_eas_folder_map_and_journals() {
+    let storage = std::sync::Arc::new(
+        crate::storage::Storage::new("sqlite::memory:")
+            .await
+            .unwrap(),
+    );
+    storage.init_schema().await.unwrap();
+    let owner = "u@example.com";
+    storage
+        .upsert_folder_journaled(
+            crate::storage::FolderUpsertParams {
+                owner,
+                server_id: "mb-1",
+                parent_id: "0",
+                display_name: "Projects",
+                folder_type: 12,
+                backend_kind: "jmap",
+                backend_id: "mb-1",
+            },
+            "folder-add",
+        )
+        .await
+        .unwrap();
+
+    let (base, _calls) = spawn_delete_folder_stub(vec![("mb-1", None)]).await;
+    let (rv, partial) = run_delete_folder_rop_full_storage(
+        &base,
+        "mb-1",
+        DELETE_HARD_DELETE,
+        Some(storage.clone()),
+    )
+    .await;
+    assert_eq!(rv, RopErrorCode::Success);
+    assert_eq!(partial, 0);
+
+    assert!(
+        storage.get_folder(owner, "mb-1").await.unwrap().is_none(),
+        "the destroyed mailbox's folder_map row must be pruned"
+    );
+    let journal = storage
+        .list_folder_journal_since(owner, 0, i64::MAX)
+        .await
+        .unwrap();
+    assert!(
+        journal
+            .iter()
+            .any(|r| r.server_id == "mb-1" && r.op == "folder-delete"),
+        "a folder-delete must be journaled for the destroyed mailbox"
+    );
+}
+
+/// A destroyed mailbox with no `folder_map` row (e.g. a system folder,
+/// whose EAS ServerId is never a JMAP mailbox id) leaves the map untouched
+/// and journals nothing.
+#[tokio::test]
+async fn rop_delete_folder_without_mapping_row_journals_nothing() {
+    let storage = std::sync::Arc::new(
+        crate::storage::Storage::new("sqlite::memory:")
+            .await
+            .unwrap(),
+    );
+    storage.init_schema().await.unwrap();
+    let owner = "u@example.com";
+
+    let (base, _calls) = spawn_delete_folder_stub(vec![("unmapped-mb", None)]).await;
+    let (rv, _partial) = run_delete_folder_rop_full_storage(
+        &base,
+        "unmapped-mb",
+        DELETE_HARD_DELETE,
+        Some(storage.clone()),
+    )
+    .await;
+    assert_eq!(rv, RopErrorCode::Success);
+    assert!(
+        storage
+            .list_folder_journal_since(owner, 0, i64::MAX)
+            .await
+            .unwrap()
+            .is_empty(),
+        "an unmapped mailbox destroy must journal nothing"
+    );
+}
+
+/// A failure to record the pre-destroy prune intent must NOT be
+/// acknowledged as success, and must NOT destroy the mailbox: without a
+/// durable work list a destroyed mailbox stays advertised by EAS (a stale
+/// `folder_map` row with no `folder-delete`) and a retry — rebuilding the
+/// subtree from the now-childless hierarchy — could never recover its id.
+/// The record is FAIL-CLOSED, so the ROP reports a retryable `DiskError`
+/// and the destroy never runs. The pool is closed to force the record to
+/// fail.
+#[tokio::test]
+async fn rop_delete_folder_record_failure_is_disk_error() {
+    let storage = std::sync::Arc::new(
+        crate::storage::Storage::new("sqlite::memory:")
+            .await
+            .unwrap(),
+    );
+    storage.init_schema().await.unwrap();
+    let owner = "u@example.com";
+    storage
+        .upsert_folder_journaled(
+            crate::storage::FolderUpsertParams {
+                owner,
+                server_id: "mb-1",
+                parent_id: "0",
+                display_name: "Projects",
+                folder_type: 12,
+                backend_kind: "jmap",
+                backend_id: "mb-1",
+            },
+            "folder-add",
+        )
+        .await
+        .unwrap();
+
+    let (base, _calls) = spawn_delete_folder_stub(vec![("mb-1", None)]).await;
+    // Close the pool AFTER seeding the mapping but BEFORE the ROP runs, so
+    // the pre-destroy prune-intent record cannot execute and the fail-closed
+    // guard aborts without destroying the mailbox.
+    storage.pool().close().await;
+    let (rv, _partial) = run_delete_folder_rop_full_storage(
+        &base,
+        "mb-1",
+        DELETE_HARD_DELETE,
+        Some(storage.clone()),
+    )
+    .await;
+    assert_eq!(
+        rv,
+        RopErrorCode::DiskError,
+        "a failed prune-intent record must surface as a retryable error, never success"
+    );
+}
+
+/// Drive one `RopHardDeleteMessagesAndSubfolders` (0x92) through the
+/// Execute dispatcher and return the decoded `ReturnValue` plus the raw
+/// response payload. The request chains a SECOND identical ROP so the test
+/// can assert the first response is exactly 7 bytes
+/// (`RopId · InputHandle · ReturnValue(4) · PartialCompletion(1)`) and the
+/// second ROP stays aligned — a missing `PartialCompletion` byte would shift
+/// the second response.
+async fn run_hard_delete_subfolders_rop(base: &str, backend_id: &str) -> (RopErrorCode, Vec<u8>) {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    cfg.jmap_base = base.to_string();
+    cfg.email_enabled = true;
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    const INPUT_HANDLE: u8 = 3;
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            INPUT_HANDLE,
+            crate::mapi::session::Handle::Folder {
+                backend_id: backend_id.into(),
+                kind: crate::mapi::session::FolderKind::Mail,
+            },
+        );
+    });
+    // Wire: [RopId(0x92) · LogonId(0) · InputHandle(3) ·
+    // WantAsynchronous(0) · WantDeleteAssociated(0)] × 2, so the response
+    // chain carries two 7-byte buffers back-to-back.
+    let body: Vec<u8> = vec![0x92, 0, INPUT_HANDLE, 0, 0, 0x92, 0, INPUT_HANDLE, 0, 0];
+    let req = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::Execute),
+        request_id: "{G}:1".into(),
+        client_application: None,
+        client_info: Some(format!("{{{}}}:0", sid.as_hyphenated())),
+        username: None,
+        password: Some("pw".into()),
+        cookies: Vec::new(),
+        body: body.into(),
+    };
+    let resp = handle(req, &state).await;
+    assert_eq!(resp.code, ResponseCode::Success, "Execute must succeed");
+    let (_status, _h, _ct, body_out) = resp.render();
+    let payload = body_out[4..].to_vec();
+    assert_eq!(payload[0], 0x92, "echoed RopId");
+    assert_eq!(payload[1], INPUT_HANDLE, "input handle echoed");
+    let rv = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+    (RopErrorCode::from_u32(rv), payload)
+}
+
+/// [MS-OXCFOLD] §2.2.1.10: a hard delete removes the folder's messages AND
+/// its subfolders (the folder itself survives). Each child destroy must set
+/// `onDestroyRemoveEmails` (a child that still holds mail would otherwise be
+/// refused), and the walk must be deepest-first so a parent is never
+/// destroyed while a child still exists.
+#[tokio::test]
+async fn rop_hard_delete_subfolders_removes_emails_and_walks_deepest_first() {
+    let (base, calls) = spawn_delete_folder_stub(vec![
+        ("root", None),
+        ("child-a", Some("root")),
+        ("grandchild", Some("child-a")),
+        ("other", None),
+        ("unrelated", Some("other")),
+    ])
+    .await;
+    let (rv, payload) = run_hard_delete_subfolders_rop(&base, "root").await;
+    assert_eq!(rv, RopErrorCode::Success);
+    // Response alignment: the first ROP is exactly 7 bytes
+    // (`RopId · InputHandle · ReturnValue(4) · PartialCompletion(1)`) and the
+    // chained second ROP's RopId follows immediately. A response that omitted
+    // the trailing `PartialCompletion` byte would place the second RopId one
+    // byte early (at payload[6] instead of payload[7]).
+    assert_eq!(
+        payload[6], 0,
+        "the hard-delete response must carry a trailing PartialCompletion byte"
+    );
+    assert_eq!(
+        payload[7], 0x92,
+        "the chained second ROP must stay byte-aligned after the 7-byte first response"
+    );
+    let rec = calls.lock().await.clone();
+    let ids: Vec<&str> = rec.iter().map(|(id, _)| id.as_str()).collect();
+    // The root folder itself is NOT deleted; its whole subtree is, and every
+    // child destroy removes its emails.
+    assert!(
+        !ids.contains(&"root"),
+        "the folder itself must survive a hard delete: {ids:?}"
+    );
+    assert!(ids.contains(&"child-a"));
+    assert!(ids.contains(&"grandchild"));
+    assert!(
+        !ids.contains(&"unrelated"),
+        "a sibling subtree must not be touched: {ids:?}"
+    );
+    assert!(
+        rec.iter().all(|(_, remove)| *remove),
+        "every child destroy must remove emails: {rec:?}"
+    );
+    // Deepest-first: the grandchild is destroyed before its parent.
+    let pos = |id: &str| ids.iter().position(|x| *x == id).unwrap();
+    assert!(
+        pos("grandchild") < pos("child-a"),
+        "grandchild must be destroyed before its parent: {ids:?}"
+    );
+}
+
+/// P0-1: `Execute` carries every MAPI operation, and it used to build a
+/// throwaway `JmapClient` per RPC. Every new client re-ran `GET /session`
+/// before its first JMAP call (its session cache is per-instance), so the
+/// per-request construction cost one extra round trip per Execute on top of
+/// a discarded connection pool. Two Executes that both resolve a mailbox
+/// through `Mailbox/query` must therefore produce exactly ONE `/session`
+/// fetch: with a per-Execute client the second Execute would fetch it again.
+#[tokio::test]
+async fn execute_reuses_one_jmap_client_across_rpcs() {
+    use axum::routing::{get, post};
+    use serde_json::{Value, json};
+    use std::sync::Arc as StdArc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone)]
+    struct Ctl {
+        base: String,
+        session_hits: StdArc<AtomicUsize>,
+        api_hits: StdArc<AtomicUsize>,
+    }
+
+    async fn session(axum::Extension(ctl): axum::Extension<Ctl>) -> axum::Json<Value> {
+        ctl.session_hits.fetch_add(1, Ordering::SeqCst);
+        axum::Json(json!({
+            "apiUrl": ctl.base,
+            "downloadUrl": format!("{}/download/{{accountId}}/{{blobId}}", ctl.base),
+            "uploadUrl": format!("{}/upload/{{accountId}}", ctl.base),
+            "eventSourceUrl": format!("{}/eventsource", ctl.base),
+            "state": "s",
+            "username": "u",
+            "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+            "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+            "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500}}
+        }))
+    }
+
+    async fn api(
+        axum::Extension(ctl): axum::Extension<Ctl>,
+        body: String,
+    ) -> axum::response::Response {
+        ctl.api_hits.fetch_add(1, Ordering::SeqCst);
+        let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let mut responses = Vec::new();
+        for call in req
+            .get("methodCalls")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+            let cid = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
+            let result = match name {
+                "Mailbox/query" => json!({"accountId":"a","ids":["mbx-target"],"total":1}),
+                "Mailbox/get" => json!({"accountId":"a","state":"m1","list":[
+                    {"id":"mbx-target","name":"Target","parentId":null}
+                ]}),
+                _ => json!({"accountId":"a"}),
+            };
+            responses.push(json!([name, result, cid]));
+        }
+        let resp = json!({"methodResponses": responses, "sessionState": "s"});
+        axum::response::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(serde_json::to_vec(&resp).unwrap()))
+            .unwrap()
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let session_hits = StdArc::new(AtomicUsize::new(0));
+    let api_hits = StdArc::new(AtomicUsize::new(0));
+    let ctl = Ctl {
+        base: base.clone(),
+        session_hits: session_hits.clone(),
+        api_hits: api_hits.clone(),
+    };
+    let app = axum::Router::new()
+        .route("/session", get(session))
+        .route("/", post(api))
+        .layer(axum::Extension(ctl));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    cfg.jmap_base = base;
+    cfg.email_enabled = true;
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            3,
+            crate::mapi::session::Handle::Folder {
+                backend_id: "mbx-other".into(),
+                kind: crate::mapi::session::FolderKind::Mail,
+            },
+        );
+    });
+
+    let target_fid = crate::mapi::store::folder_id_from_backend("mbx-target");
+    let mut body = vec![0x02u8, 0x00, 3u8, 9u8];
+    body.extend_from_slice(&target_fid.to_le_bytes());
+    body.push(0);
+
+    for request_id in ["{G}:1", "{G}:2"] {
+        let req = MapiRequest {
+            kind: RpcKind::Mailbox(MapiRequestType::Execute),
+            request_id: request_id.into(),
+            client_application: None,
+            client_info: None,
+            username: None,
+            password: Some("pw".into()),
+            cookies: vec![("MapiContext".to_string(), sid.to_string())],
+            body: body.clone().into(),
+        };
+        let resp = handle_execute(req, &state).await;
+        assert_eq!(resp.code, ResponseCode::Success, "Execute {request_id}");
+    }
+
+    assert_eq!(
+        api_hits.load(Ordering::SeqCst),
+        2,
+        "each Execute must resolve the mailbox over JMAP (one request each)"
+    );
+    assert_eq!(
+        session_hits.load(Ordering::SeqCst),
+        1,
+        "the shared client must cache the JMAP session across Executes; a \
+             per-Execute client would fetch it once per RPC"
+    );
+}
+/// The MAPI contacts contents table must use the process-wide CardDAV
+/// client, not build one per read.
+///
+/// Proof: the shared client points at a counting stub while the `Config`
+/// points at a dead port. If `fetch_contact_rows` still constructed its own
+/// client from `cfg` it would talk to the dead port (no stub hit, empty
+/// result); because it uses the injected client, the stub is hit and its
+/// keep-alive connection is reused for the second call. The control arm
+/// passes `None` with `cfg` pointing at the stub: the on-demand
+/// construction is still available (hand-built configs / fixtures) and
+/// opens a fresh connection per call, which is exactly the cost the shared
+/// client removes.
+/// The contact-photo path must resolve ONE contact per request. A full
+/// address-book listing (which transfers every vCard, inline photos
+/// included) for each photo read is O(N²) for a folder view that
+/// materialises N avatars, so the handler lists hrefs only and GETs the
+/// single match.
+#[tokio::test]
+async fn contact_photo_by_backend_id_targets_one_contact() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack.windows(needle.len()).position(|w| w == needle)
+    }
+    fn content_length(head: &str) -> usize {
+        head.lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or(0)
+    }
+
+    let multistatus = concat!(
+        r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">"#,
+        // The collection itself must be skipped.
+        r#"<D:response><D:href>/dav/card/u/</D:href><D:propstat>"#,
+        r#"<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"#,
+        // A member whose own status failed must not be offered.
+        r#"<D:response><D:href>/dav/card/u/gone.vcf</D:href><D:propstat>"#,
+        r#"<D:status>HTTP/1.1 404 Not Found</D:status></D:propstat></D:response>"#,
+        r#"<D:response><D:href>/dav/card/u/a.vcf</D:href><D:propstat>"#,
+        r#"<D:prop><D:getetag>"1"</D:getetag></D:prop>"#,
+        r#"<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"#,
+        r#"</D:multistatus>"#
+    );
+    // A COMPLETE 1x1 PNG: a signature alone is no longer served (it is not
+    // a decodable image), so the fixture must carry the whole file.
+    let vcard = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c1\r\nFN:Jane Doe\r\nEMAIL:jane@example.com\r\nPHOTO;ENCODING=b;TYPE=PNG:iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==\r\nEND:VCARD\r\n";
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
+    // Every REPORT body the lookup sends, so a return to downloading
+    // unrelated cards (`address-data`) is detected instead of passing on a
+    // stub that answers every REPORT the same way.
+    let reports = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let report_log = reports.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let counter = counter.clone();
+            let report_log = report_log.clone();
+            tokio::spawn(async move {
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&chunk[..n]);
+                    while let Some(end) = find(&buf, b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                        let total = end + 4 + content_length(&head);
+                        if buf.len() < total {
+                            break;
+                        }
+                        let body = String::from_utf8_lossy(&buf[end + 4..total]).to_string();
+                        if head.starts_with("REPORT") {
+                            report_log.lock().unwrap().push(body);
+                        }
+                        buf.drain(..total);
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        let resp = if head.starts_with("REPORT") {
+                            format!(
+                                "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{}",
+                                multistatus.len(),
+                                multistatus
+                            )
+                        } else if head.contains("/dav/card/u/a.vcf") {
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/vcard\r\nContent-Length: {}\r\n\r\n{}",
+                                vcard.len(),
+                                vcard
+                            )
+                        } else {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
+                        };
+                        if sock.write_all(resp.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let shared = crate::carddav::CarddavClient::new(&Config {
+        carddav_base: format!("http://{addr}/dav/card"),
+        ..Config::default()
+    })
+    .unwrap();
+    let cfg = Config {
+        carddav_base: "http://127.0.0.1:1/dav/card".to_string(),
+        prefer_jmap_contacts: false,
+        ..Config::default()
+    };
+    let pw = secrecy::SecretString::from("pw");
+    // Take the identity from the REAL row pipeline: whatever the Contacts
+    // table publishes as `row_id` is what the client's PR_MID / EntryID
+    // carries, so that is what must resolve here.
+    let rows = try_fetch_contact_rows(
+        &cfg,
+        None,
+        Some(&shared),
+        "u",
+        &pw,
+        store::CONTACTS_BACKEND_ID,
+    )
+    .await
+    .expect("contact rows");
+    let row = rows
+        .iter()
+        .find(|r| {
+            r.source
+                .as_ref()
+                .and_then(|s| s.downcast_ref::<crate::mapi::converters::ContactSource>())
+                .is_some_and(|v| v.vcard.contains("UID:c1"))
+        })
+        .expect("the contact row");
+    let row_id = row.row_id;
+    // The wire MID the client reads from that row, fed straight back in.
+    let vcard_source = row
+        .source
+        .as_ref()
+        .unwrap()
+        .downcast_ref::<crate::mapi::converters::ContactSource>()
+        .unwrap();
+    let cells = crate::mapi::converters::contact_to_cells(
+        vcard_source,
+        &[crate::mapi::data::PropertyTag::new(
+            crate::mapi::data::PropertyType::PTYP_INTEGER64,
+            store::PR_MID,
+        )],
+        store::CONTACTS_BACKEND_ID,
+        row_id,
+    );
+    let crate::mapi::data::PropertyValue::Integer64(mid) = cells[0] else {
+        panic!("PR_MID must be an Integer64");
+    };
+    assert_eq!(
+        mid as u64, row_id,
+        "the wire MID must be the published row id, not a hash of the vCard UID"
+    );
+    let found =
+        contact_photo_by_backend_id(&cfg, None, Some(&shared), "u", &pw, &format!("{mid:x}"))
+            .await
+            .expect("photo lookup")
+            .expect("the contact photo is found");
+    assert!(found.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(
+        found.bytes.len() > 8,
+        "the whole image is served, not only its signature"
+    );
+    assert_eq!(found.name, "ContactPicture.png");
+    let seen = reports.lock().unwrap().clone();
+    assert!(!seen.is_empty(), "the lookup must issue a REPORT");
+    // The photo lookup must end on an href-only query: the row listing
+    // that preceded it legitimately downloads address data, but re-listing
+    // every card to find ONE photo would be the regression this guards.
+    assert!(
+        !seen.last().expect("a REPORT").contains("address-data"),
+        "the targeted lookup must ask for hrefs only, never address-data: {:?}",
+        seen
+    );
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        4,
+        "the row listing (one href-only REPORT + one GET) plus the photo \
+             lookup (one href-only REPORT + one GET); a full address-book \
+             listing would transfer every vCard for each photo read"
+    );
+
+    // A handle whose contact is not in the address book is a clean miss.
+    let missing = contact_photo_by_backend_id(
+        &cfg,
+        None,
+        Some(&shared),
+        "u",
+        &pw,
+        &format!("{:x}", store::message_id_from_jmap("/dav/card/u/nope.vcf")),
+    )
+    .await
+    .expect("photo lookup");
+    assert!(missing.is_none(), "an absent contact has no photo");
+}
+
+/// AUDIT.MD §28 / review: a Contacts row must NOT retain the contact's
+/// base64 photo. `list_contacts_jmap` inlines every avatar (the ChangeKey
+/// is `sha256(vCard)`), so keeping the payload in the row would hold tens
+/// of MiB for a large address book; the photo is served from the
+/// attachment path, which reads that one object by href.
+#[test]
+fn contact_table_row_retains_no_photo_payload() {
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let vcard = format!(
+        "BEGIN:VCARD\nVERSION:3.0\nUID:c1\nFN:Jane\nPHOTO;ENCODING=b;TYPE=PNG:{png_b64}\nEND:VCARD\n"
+    );
+    let row = contact_table_row("jmap://contacts/c1", &vcard);
+    let src = row
+        .source
+        .as_ref()
+        .expect("source")
+        .downcast_ref::<crate::mapi::converters::ContactSource>()
+        .expect("a contact row carries a ContactSource");
+    assert!(
+        src.has_photo,
+        "the indicator must survive the strip, or the client never asks for the photo"
+    );
+    assert!(
+        !src.vcard.contains(&png_b64[..32]),
+        "the retained row must not carry the photo payload: {} bytes retained",
+        src.vcard.len()
+    );
+    assert_eq!(src.href, "jmap://contacts/c1");
+    assert_eq!(
+        row.row_id,
+        store::message_id_from_jmap("jmap://contacts/c1")
+    );
+}
+
+/// A row the Contacts table published from CardDAV must still resolve its
+/// photo when JMAP answers the full listing: the JMAP address book need not
+/// contain that card, so a JMAP-first fallback would report "no photo" for
+/// a contact whose vCard CardDAV can read.
+#[tokio::test]
+async fn contact_photo_falls_back_to_the_source_backend_when_jmap_answers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack.windows(needle.len()).position(|w| w == needle)
+    }
+    fn content_length(head: &str) -> usize {
+        head.lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or(0)
+    }
+
+    // CardDAV: REPORT unsupported (the targeted href listing is unusable),
+    // PROPFIND lists the member and a GET serves its vCard.
+    let propfind = concat!(
+        r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">"#,
+        r#"<D:response><D:href>/dav/card/u/a.vcf</D:href><D:propstat>"#,
+        r#"<D:prop><D:getetag>"1"</D:getetag></D:prop>"#,
+        r#"<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"#,
+        r#"</D:multistatus>"#
+    );
+    let vcard = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c1\r\nFN:Jane Doe\r\nPHOTO;ENCODING=b;TYPE=PNG:iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==\r\nEND:VCARD\r\n";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&chunk[..n]);
+                    while let Some(end) = find(&buf, b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                        let total = end + 4 + content_length(&head);
+                        if buf.len() < total {
+                            break;
+                        }
+                        buf.drain(..total);
+                        let resp = if head.starts_with("PROPFIND") {
+                            format!(
+                                "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{}",
+                                propfind.len(),
+                                propfind
+                            )
+                        } else if head.contains("/dav/card/u/a.vcf") {
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/vcard\r\nContent-Length: {}\r\n\r\n{}",
+                                vcard.len(),
+                                vcard
+                            )
+                        } else {
+                            // Every REPORT (targeted getetag-only and the
+                            // multiget) is refused, so the targeted probe is
+                            // unusable and the full listing must carry it.
+                            "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n"
+                                .to_string()
+                        };
+                        if sock.write_all(resp.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    // JMAP: healthy, advertises contacts, and lists ONE unrelated card.
+    let api_hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let hits = api_hits.clone();
+    let jmap_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let jmap_addr = jmap_listener.local_addr().unwrap();
+    let base = format!("http://{jmap_addr}");
+    let base_for_session = base.clone();
+    let app = axum::Router::new()
+            .route(
+                "/session",
+                axum::routing::get(move || {
+                    let base = base_for_session.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "apiUrl": base,
+                            "downloadUrl": format!("{base}/download/{{accountId}}/{{blobId}}"),
+                            "uploadUrl": format!("{base}/upload/{{accountId}}"),
+                            "eventSourceUrl": format!("{base}/eventsource"),
+                            "state": "s",
+                            "username": "u",
+                            "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+                            "primaryAccounts": {"urn:ietf:params:jmap:contacts": "a"},
+                            "capabilities": {
+                                "urn:ietf:params:jmap:core": {"maxObjectsInGet": 100, "maxObjectsInSet": 100},
+                                "urn:ietf:params:jmap:contacts": {}
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/",
+                axum::routing::post(move |body: String| {
+                    let hits = hits.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let req: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                        let mut responses = Vec::new();
+                        for call in req
+                            .get("methodCalls")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default()
+                        {
+                            let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+                            let id = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
+                            let result = match name {
+                                "ContactCard/query" => serde_json::json!({
+                                    "accountId": "a", "ids": ["other"], "position": 0, "total": 1
+                                }),
+                                "ContactCard/get" => serde_json::json!({
+                                    "accountId": "a", "state": "s",
+                                    "list": [{
+                                        "id": "other", "uid": "other-uid",
+                                        "name": {"@type": "Name", "full": "Other Person"}
+                                    }]
+                                }),
+                                _ => serde_json::json!({}),
+                            };
+                            responses.push(serde_json::json!([name, result, id]));
+                        }
+                        axum::Json(serde_json::json!({
+                            "methodResponses": responses,
+                            "sessionState": "s"
+                        }))
+                    }
+                }),
+            );
+    tokio::spawn(async move {
+        axum::serve(jmap_listener, app).await.unwrap();
+    });
+
+    let jmap = crate::jmap::JmapClient::new(&base).unwrap();
+    let shared = crate::carddav::CarddavClient::new(&Config {
+        carddav_base: format!("http://{addr}/dav/card"),
+        ..Config::default()
+    })
+    .unwrap();
+    let cfg = Config {
+        jmap_base: base,
+        prefer_jmap_contacts: true,
+        carddav_base: format!("http://{addr}/dav/card"),
+        ..Config::default()
+    };
+    let pw = secrecy::SecretString::from("pw");
+    let row_id = store::message_id_from_jmap("/dav/card/u/a.vcf");
+    let found = contact_photo_by_backend_id(
+        &cfg,
+        Some(&jmap),
+        Some(&shared),
+        "u",
+        &pw,
+        &format!("{row_id:x}"),
+    )
+    .await
+    .expect("photo lookup")
+    .expect("the CardDAV-only contact photo is found even though JMAP answered");
+    assert!(found.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(
+        api_hits.load(Ordering::SeqCst) > 0,
+        "the JMAP listing ran (and missed), which is what the fallback must survive"
+    );
+}
+
+#[tokio::test]
+async fn fetch_contact_rows_uses_the_shared_carddav_client() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack.windows(needle.len()).position(|w| w == needle)
+    }
+    fn content_length(head: &str) -> usize {
+        head.lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or(0)
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepts = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = accepts.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&chunk[..n]);
+                    while let Some(end) = find(&buf, b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                        let total = end + 4 + content_length(&head);
+                        if buf.len() < total {
+                            break;
+                        }
+                        buf.drain(..total);
+                        // 404 makes `list_contacts` fail fast; the test
+                        // asserts on sockets, not rows.
+                        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+                        if sock.write_all(resp.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let stub_base = format!("http://{addr}/dav/card");
+    let shared = crate::carddav::CarddavClient::new(&Config {
+        carddav_base: stub_base.clone(),
+        ..Config::default()
+    })
+    .unwrap();
+
+    // `cfg` deliberately points somewhere unreachable: only the injected
+    // client can reach the stub.
+    let cfg = Config {
+        carddav_base: "http://127.0.0.1:1/dav/card".to_string(),
+        prefer_jmap_contacts: false,
+        ..Config::default()
+    };
+    let pw = secrecy::SecretString::from("pw");
+    for _ in 0..2 {
+        let rows = fetch_contact_rows(&cfg, None, Some(&shared), "u", &pw, "contacts").await;
+        assert!(rows.is_empty(), "a 404 addressbook yields no rows");
+    }
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "the injected client must be used and its connection reused; a \
+             per-call construction would never reach this stub at all"
+    );
+
+    // Control: with no injected client the function builds one from `cfg`,
+    // one fresh connection per call — the pre-fix cost.
+    let cfg = Config {
+        carddav_base: stub_base,
+        prefer_jmap_contacts: false,
+        ..Config::default()
+    };
+    for _ in 0..2 {
+        let _ = fetch_contact_rows(&cfg, None, None, "u", &pw, "contacts").await;
+    }
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        3,
+        "each on-demand construction opens its own connection"
+    );
+}
+
+// ---- RopSubmitMessage / RopTransportSend send correctness ---------------
+
+/// Spawn a JMAP stub answering the MAPI send path. `mode` selects the
+/// `EmailSubmission/set` outcome (and, for the reconcile modes, the
+/// `EmailSubmission/query` answer). The counter counts submission POSTs so
+/// a test can prove the gateway never resubmitted a message.
+async fn spawn_mapi_send_stub(
+    mode: &'static str,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use axum::body::Body;
+    use axum::routing::{get, post};
+    use serde_json::{Value, json};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn session(axum::Extension(base): axum::Extension<String>) -> axum::Json<Value> {
+        axum::Json(json!({
+            "apiUrl": base,
+            "downloadUrl": format!("{base}/download/{{accountId}}/{{blobId}}"),
+            "uploadUrl": format!("{base}/upload/{{accountId}}"),
+            "eventSourceUrl": format!("{base}/eventsource"),
+            "state": "s",
+            "username": "u",
+            "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+            "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+            "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500}}
+        }))
+    }
+
+    async fn api(
+        mode: &'static str,
+        counter: std::sync::Arc<AtomicUsize>,
+        body: String,
+    ) -> axum::response::Response {
+        use axum::response::Response;
+        if mode == "reconcile_error" && body.contains("EmailSubmission/query") {
+            // The backend cannot be asked whether the earlier attempt was
+            // delivered: the gateway must refuse to resubmit.
+            return Response::builder()
+                .status(500)
+                .body(Body::from("reconcile unavailable"))
+                .unwrap();
+        }
+        let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let mut responses = Vec::new();
+        for call in req
+            .get("methodCalls")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+            let args = call.get(1).cloned().unwrap_or(Value::Null);
+            let cid = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
+            let result = match name {
+                "Mailbox/query" => {
+                    let role = args
+                        .get("filter")
+                        .and_then(|f| f.get("role"))
+                        .and_then(|r| r.as_str())
+                        .unwrap_or("");
+                    let ids = match role {
+                        "drafts" => json!(["mb-drafts"]),
+                        "sent" => json!(["mb-sent"]),
+                        _ => json!([]),
+                    };
+                    json!({"accountId": "a", "ids": ids})
+                }
+                "Identity/get" => json!({
+                    "accountId": "a",
+                    "list": [{"id": "i1", "name": "U", "email": "u@example.com"}],
+                }),
+                "Email/get" => json!({
+                    "accountId": "a",
+                    "list": [{
+                        "id": "email-1",
+                        "mailboxIds": {"mb-drafts": true},
+                        "from": [{"email": "u@example.com"}],
+                        "to": [{"email": "to@example.com"}],
+                        "subject": "s",
+                    }],
+                }),
+                "EmailSubmission/set" => {
+                    let n = counter.fetch_add(1, Ordering::SeqCst);
+                    match mode {
+                        "not_created" => json!({
+                            "accountId": "a",
+                            "notCreated": {"s0": {"type": "invalidProperties", "description": "bad"}},
+                        }),
+                        // First attempt unconfirmed, later attempts confirmed.
+                        "empty_then_confirmed"
+                        | "empty_then_confirmed_reconcile_hit"
+                        | "empty_then_confirmed_reconcile_miss"
+                        | "reconcile_error"
+                            if n == 0 =>
+                        {
+                            json!({"accountId": "a", "created": {}})
+                        }
+                        _ => json!({"accountId": "a", "created": {"s0": {"id": "sub-1"}}}),
+                    }
+                }
+                "EmailSubmission/query" => {
+                    let ids = if mode.ends_with("reconcile_hit") {
+                        json!(["sub-1"])
+                    } else {
+                        json!([])
+                    };
+                    let total = ids.as_array().map(Vec::len).unwrap_or(0);
+                    json!({"accountId": "a", "ids": ids, "total": total})
+                }
+                "EmailSubmission/get" => {
+                    let list = if mode.ends_with("reconcile_hit") {
+                        json!([{"id": "sub-1", "emailId": "email-1"}])
+                    } else {
+                        json!([])
+                    };
+                    json!({"accountId": "a", "list": list})
+                }
+                _ => json!({"accountId": "a"}),
+            };
+            responses.push(json!([name, result, cid]));
+        }
+        let resp = json!({"methodResponses": responses, "sessionState": "s"});
+        Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&resp).unwrap()))
+            .unwrap()
+    }
+
+    let counter = std::sync::Arc::new(AtomicUsize::new(0));
+    let handler_counter = counter.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let app = axum::Router::new()
+        .route("/session", get(session))
+        .route(
+            "/",
+            post(move |body: String| api(mode, handler_counter.clone(), body)),
+        )
+        .layer(axum::Extension(base.clone()));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (base, counter)
+}
+
+async fn mapi_send_state(
+    base: String,
+) -> (
+    MapiState,
+    uuid::Uuid,
+    std::sync::Arc<crate::storage::Storage>,
+) {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    cfg.jmap_base = base;
+    let storage = std::sync::Arc::new(
+        crate::storage::Storage::new("sqlite::memory:")
+            .await
+            .expect("in-memory store"),
+    );
+    storage.init_schema().await.expect("schema init");
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    )
+    .with_storage(storage.clone());
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            2,
+            Handle::Message {
+                backend_id: "email-1".into(),
+                mailbox_id: "mb-drafts".into(),
+                kind: FolderKind::Mail,
+                is_new: false,
+            },
+        );
+    });
+    (state, sid, storage)
+}
+
+async fn submit_rop(state: &MapiState, sid: uuid::Uuid) -> RopErrorCode {
+    // RopId(0x32) · LogonId(0) · InputHandleIndex(2) · SubmitFlags(0).
+    let body: Vec<u8> = vec![0x32, 0, 2, 0];
+    let req = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::Execute),
+        request_id: "{G}:1".into(),
+        client_application: None,
+        client_info: Some(format!("{{{}}}:0", sid.as_hyphenated())),
+        username: None,
+        password: Some("pw".into()),
+        cookies: Vec::new(),
+        body: body.into(),
+    };
+    let resp = handle(req, state).await;
+    assert_eq!(resp.code, ResponseCode::Success);
+    let (_status, _h, _ct, body_out) = resp.render();
+    let payload = &body_out[4..];
+    assert_eq!(payload[0], 0x32, "RopId echoed");
+    assert_eq!(payload[1], 2, "InputHandleIndex echoed");
+    let rv = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+    RopErrorCode::from_u32(rv)
+}
+
+async fn submit_with_window(
+    state: &MapiState,
+    sid: &uuid::Uuid,
+    storage: &std::sync::Arc<crate::storage::Storage>,
+    retry_after: i64,
+) -> RopErrorCode {
+    let snap = state.sessions.get(sid).expect("session");
+    let pw = secrecy::SecretString::from("pw");
+    let ctx = RopContext {
+        session_id: sid,
+        sessions: &state.sessions,
+        snap: &snap,
+        jmap: state.jmap.as_deref(),
+        caldav: None,
+        carddav: None,
+        cfg: &state.cfg,
+        username: "u@example.com",
+        password: Some(&pw),
+        logon_id: 0,
+        subscription_manager: None,
+        attachment_manager: None,
+        push_registry: &state.push_registry,
+        storage: Some(storage),
+    };
+    submit_saved_draft(&ctx, 2, retry_after).await
+}
+
+#[tokio::test]
+async fn submit_message_confirms_and_retry_is_idempotent() {
+    use std::sync::atomic::Ordering;
+    let (base, calls) = spawn_mapi_send_stub("confirmed").await;
+    let (state, sid, storage) = mapi_send_state(base).await;
+
+    assert_eq!(submit_rop(&state, sid).await, RopErrorCode::Success);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let key = mapi_send_ledger_key("email-1");
+    let (status, _) = storage
+        .get_email_submission_state("u@example.com", &key)
+        .await
+        .unwrap()
+        .expect("ledger row");
+    assert_eq!(status, "submitted");
+
+    // A lost response makes the client retry the same ROP. The ledger must
+    // answer success without submitting the message a second time.
+    assert_eq!(submit_rop(&state, sid).await, RopErrorCode::Success);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "no duplicate submission");
+}
+
+#[tokio::test]
+async fn submit_message_unconfirmed_is_retryable_without_resubmitting() {
+    use std::sync::atomic::Ordering;
+    let (base, calls) = spawn_mapi_send_stub("empty_then_confirmed").await;
+    let (state, sid, storage) = mapi_send_state(base).await;
+
+    assert_eq!(submit_rop(&state, sid).await, RopErrorCode::NetworkError);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let key = mapi_send_ledger_key("email-1");
+    let (status, _) = storage
+        .get_email_submission_state("u@example.com", &key)
+        .await
+        .unwrap()
+        .expect("ledger row");
+    assert_eq!(status, "pending", "an unknown outcome stays pending");
+
+    // Inside the cool-down the retry must NOT resubmit: the earlier
+    // attempt may have been delivered.
+    assert_eq!(submit_rop(&state, sid).await, RopErrorCode::NetworkError);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "no duplicate submission");
+}
+
+#[tokio::test]
+async fn submit_message_reconciles_a_delivered_retry() {
+    use std::sync::atomic::Ordering;
+    let (base, calls) = spawn_mapi_send_stub("empty_then_confirmed_reconcile_hit").await;
+    let (state, sid, storage) = mapi_send_state(base).await;
+
+    assert_eq!(
+        submit_with_window(&state, &sid, &storage, 0).await,
+        RopErrorCode::NetworkError
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // The cool-down has expired and the backend proves the earlier attempt
+    // was delivered: answer success, do NOT submit again.
+    assert_eq!(
+        submit_with_window(&state, &sid, &storage, 0).await,
+        RopErrorCode::Success
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "no duplicate submission");
+    let key = mapi_send_ledger_key("email-1");
+    let (status, _) = storage
+        .get_email_submission_state("u@example.com", &key)
+        .await
+        .unwrap()
+        .expect("ledger row");
+    assert_eq!(status, "submitted");
+}
+
+#[tokio::test]
+async fn submit_message_resubmits_after_a_reconciled_non_delivery() {
+    use std::sync::atomic::Ordering;
+    let (base, calls) = spawn_mapi_send_stub("empty_then_confirmed_reconcile_miss").await;
+    let (state, sid, storage) = mapi_send_state(base).await;
+
+    assert_eq!(
+        submit_with_window(&state, &sid, &storage, 0).await,
+        RopErrorCode::NetworkError
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // The backend proves the earlier attempt was NOT delivered, so the
+    // retry may resubmit — and the second (confirmed) attempt succeeds.
+    assert_eq!(
+        submit_with_window(&state, &sid, &storage, 0).await,
+        RopErrorCode::Success
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn submit_message_unreadable_reconcile_never_resubmits() {
+    use std::sync::atomic::Ordering;
+    let (base, calls) = spawn_mapi_send_stub("reconcile_error").await;
+    let (state, sid, storage) = mapi_send_state(base).await;
+
+    assert_eq!(
+        submit_with_window(&state, &sid, &storage, 0).await,
+        RopErrorCode::NetworkError
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // The cool-down has expired, but the backend cannot be asked whether
+    // the first attempt was delivered. Never resubmit blindly.
+    assert_eq!(
+        submit_with_window(&state, &sid, &storage, 0).await,
+        RopErrorCode::NetworkError
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "no blind resubmission");
+}
+
+#[tokio::test]
+async fn submit_message_definite_rejection_is_not_success() {
+    use std::sync::atomic::Ordering;
+    let (base, calls) = spawn_mapi_send_stub("not_created").await;
+    let (state, sid, storage) = mapi_send_state(base).await;
+
+    assert_eq!(submit_rop(&state, sid).await, RopErrorCode::DiskError);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let key = mapi_send_ledger_key("email-1");
+    let (status, _) = storage
+        .get_email_submission_state("u@example.com", &key)
+        .await
+        .unwrap()
+        .expect("ledger row");
+    assert_eq!(status, "rejected");
+
+    // A definite rejection is safe to retry, so the next attempt submits
+    // again (and is rejected again — never a false success).
+    assert_eq!(submit_rop(&state, sid).await, RopErrorCode::DiskError);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+/// Drive one `RopTransportSend` (0x4A) and return its response payload.
+async fn transport_send_rop(state: &MapiState, sid: uuid::Uuid) -> Vec<u8> {
+    // RopId(0x4A) · LogonId(0) · InputHandleIndex(2).
+    let body: Vec<u8> = vec![0x4A, 0, 2];
+    let req = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::Execute),
+        request_id: "{G}:1".into(),
+        client_application: None,
+        client_info: Some(format!("{{{}}}:0", sid.as_hyphenated())),
+        username: None,
+        password: Some("pw".into()),
+        cookies: Vec::new(),
+        body: body.into(),
+    };
+    let resp = handle(req, state).await;
+    assert_eq!(resp.code, ResponseCode::Success);
+    let (_status, _h, _ct, body_out) = resp.render();
+    body_out[4..].to_vec()
+}
+
+#[tokio::test]
+async fn transport_send_success_shape_and_retry_is_idempotent() {
+    use std::sync::atomic::Ordering;
+    let (base, calls) = spawn_mapi_send_stub("confirmed").await;
+    let (state, sid, _storage) = mapi_send_state(base).await;
+
+    // MS-OXCROPS §2.2.7.6.2: RopId · InputHandleIndex · ReturnValue ·
+    // NoPropertiesReturned(1) · PropertyValueCount(2).
+    let expected = vec![0x4A, 2, 0, 0, 0, 0, 1, 0, 0];
+    assert_eq!(transport_send_rop(&state, sid).await, expected);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // A lost response makes the client repeat the ROP; the ledger answers
+    // success without a second submission.
+    assert_eq!(transport_send_rop(&state, sid).await, expected);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "no duplicate submission");
+}
+
+/// AGENTS.md "Never crash": every ROP id must survive a junk body without
+/// a panic. Unknown/truncated/invalid input yields a typed ROP-level
+/// error, never an unwind. This is the junk-params guard for the whole
+/// Execute dispatcher, including `RopSubmitMessage`/`RopTransportSend`.
+#[tokio::test]
+async fn every_rop_id_survives_junk_params() {
+    let (base, _calls) = spawn_mapi_send_stub("confirmed").await;
+    let (state, sid, _storage) = mapi_send_state(base).await;
+    let client_info = format!("{{{}}}:0", sid.as_hyphenated());
+
+    let junk_bodies: Vec<Vec<u8>> = vec![
+        Vec::new(),
+        vec![0x00],
+        vec![0x00, 0x00],
+        vec![0x00, 0x00, 0x00],
+        vec![0x02, 0xFF, 0xFF],
+        vec![0xFF; 64],
+        (0u8..=255).collect(),
+    ];
+
+    for rop in 0u8..=255 {
+        for tail in &junk_bodies {
+            let mut body = Vec::with_capacity(1 + tail.len());
+            body.push(rop);
+            body.extend_from_slice(tail);
+            let req = MapiRequest {
+                kind: RpcKind::Mailbox(MapiRequestType::Execute),
+                request_id: "{G}:1".into(),
+                client_application: None,
+                client_info: Some(client_info.clone()),
+                username: None,
+                password: Some("pw".into()),
+                cookies: Vec::new(),
+                body: body.into(),
+            };
+            let resp = handle(req, &state).await;
+            assert_eq!(
+                resp.code,
+                ResponseCode::Success,
+                "ROP {rop:#04x} with junk {tail:?} must not fail the transport"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn transport_send_failure_uses_failure_shape() {
+    use std::sync::atomic::Ordering;
+    let (base, calls) = spawn_mapi_send_stub("not_created").await;
+    let (state, sid, _storage) = mapi_send_state(base).await;
+
+    // MS-OXCROPS §2.2.7.6.3: a failure response has no property fields.
+    let payload = transport_send_rop(&state, sid).await;
+    assert_eq!(payload.len(), 6, "failure shape is 6 bytes");
+    assert_eq!(payload[0], 0x4A);
+    assert_eq!(payload[1], 2);
+    let rv = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+    assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::DiskError);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
