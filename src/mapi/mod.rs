@@ -35,6 +35,7 @@ pub mod compose;
 pub mod converters;
 pub mod data;
 pub mod fxics;
+pub mod fxics_apply;
 pub mod handler;
 pub mod logon;
 pub mod namedprops;
@@ -49,6 +50,9 @@ pub mod transport;
 
 #[cfg(test)]
 mod compose_tests;
+
+#[cfg(test)]
+mod fxics_apply_tests;
 
 pub use handler::handle as handle_request;
 pub use transport::{AddressBookRpc, MapiRequest, MapiRequestType, MapiResponse, RpcKind};

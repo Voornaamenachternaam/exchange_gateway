@@ -1060,3 +1060,42 @@ People trust a mail server with years of correspondence; a crash loses their wor
   `storage::tests::update_folder_journaled_is_targeted_and_never_resurrects`).
   Suite: 1347 lib + 7 + 5 + 22 + 11 + 1 doc = 1393 green, clippy 0, fmt clean
   on touched files, release warning-free.
+
+- ROADMAP P0 item 4 (silent mutation loss — FastTransfer upload) is COMPLETE and
+  its row documents the delivered behavior. Design rule: a MAPI upload must
+  either apply EVERY mutation to Stalwart or fail BEFORE the ROP is
+  acknowledged — `RopFastTransferDestinationPutBuffer` answers Success only
+  after `mapi::fxics_apply::apply_fasttransfer_upload` confirmed each
+  create/change/delete/move (and a failed message's last successful write is
+  compensated back to the pre-upload value), a failure keeps the stream staged
+  (`FxDestinationState::RetryPending`) for a verbatim replay, and an empty
+  buffer finalises an empty stream cleanly (nothing to lose). The SOURCE-STREAM
+  roots are chosen from the configure's `SourceOperation` (`messageList` =
+  CopyMessages, `messageContent` = CopyProperties, `folderContent` = Folder
+  CopyTo); `CopyFolder`/`topFolder` (a folder create) is refused at CONFIGURE
+  time per §3.2.5.8.2.1. `PR_MESSAGE_FLAGS` maps `$seen` from `mfRead` ONLY
+  ([MS-OXCMSG] §2.2.1.6) — never `mfUnsent`/`mfSubmitted`, which would flip an
+  untouched draft to read. Refused rather than guessed: IDSET meta-properties
+  (`MetaTagIdset*`), `MetaTagNewFXFolder`, `MetaTagFXDelProp`, an undecodable
+  folder-id cell, an untranslatable body/recipient set, and a create without a
+  gateway `PR_MID`. A retried stream whose first attempt already moved a
+  message is idempotent (destination enumerated; move counted as applied).
+  Wire discipline: the classic `0x54` PutBuffer response keeps 2-byte
+  `InProgressCount`/`TotalStepCount` while the Extended `0x9D` widens BOTH to 4
+  bytes (§2.2.12.2.2 vs §2.2.12.3.2); `RopSynchronizationConfigure` decodes the
+  real §2.2.13.1.1 body (the `RopFastTransferSourceCopy*` grammar left the
+  restriction packet in the cursor and desynchronised every FOLLOWING ROP in
+  the Execute chain) and seeds an EMPTY destination buffer; each
+  `RopSynchronizationImport*` body is parsed with its exact §2.2.13.2–§2.2.13.6
+  grammar before answering `NoSupport` (the old `take_remaining()` swallowed
+  the rest of the chain, silently dropping the mutations those ROPs carried).
+  Tests: `src/mapi/fxics_apply_tests.rs` (53) +
+  `mapi::handler::tests::{put_buffer_fails_closed_and_keeps_the_stream_staged_for_retry,
+  put_buffer_response_carries_the_full_progress_tail,
+  put_buffer_extended_is_dispatched_like_the_classic_rop,
+  synchronization_configure_consumes_its_whole_body_and_leaves_the_chain_aligned,
+  synchronization_imports_consume_their_bodies_and_keep_the_chain_aligned}`.
+  Suite: 1800 lib + 56 + 15 + 11 + 10 + 10 + 10 + 8 + 8 + 6 + 5 + 3 + 1 + 1 doc
+  = 1944 green, clippy 0 (`-D warnings`, only the pre-existing unused-`headers`
+  manifest warning), rustfmt clean on touched files, no
+  `unwrap`/`expect`/`panic!` in new non-test code.
