@@ -1,4 +1,4 @@
-use super::*;
+use super::{Property, Vcard, parse_vcard_from_data};
 
 #[test]
 fn test_long_lines_fold_and_unfold_utf8_safely() {

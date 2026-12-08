@@ -272,7 +272,18 @@ fn mailbox_subtree_parent_first_orders_parents_before_children() {
     assert_eq!(ordered[0].1.as_deref(), Some("0"));
 }
 
-use super::*;
+use super::{
+    AuthVerifier, Buf, Config, DEL_FOLDERS, DEL_MESSAGES, DELETE_HARD_DELETE, FolderKind,
+    FxMessageBag, Handle, MapiRequest, MapiRequestType, MapiState, ResponseCode, RopContext,
+    RopErrorCode, RopId, RpcKind, apply_fasttransfer_upload, contact_photo_by_backend_id,
+    contact_table_row, delete_folder_partial_completion, encode_flagged_cell,
+    encode_tagged_property_value_row, execute_one_rop, fetch_contact_rows, fx_build_move_update,
+    fx_build_read_update, fx_decode_bool, fx_decode_i32, fx_decode_mid_cell, fx_decode_raw_mid,
+    fx_decode_string, fx_is_mid_cell, handle, handle_execute, mailbox_subtree_parent_first,
+    mapi_send_ledger_key, matcher_cells, outcome_to_code, parse_calendar_multistatus,
+    publish_item_modified, row_needs_flagged, store, submit_saved_draft, synth_folder_row,
+    try_fetch_contact_rows,
+};
 // The full transportŌåÆlogon plumbing is exercised in the integration
 // test target against the real AuthVerifier; the unit tests below cover
 // the dispatcher's co-validation failures.

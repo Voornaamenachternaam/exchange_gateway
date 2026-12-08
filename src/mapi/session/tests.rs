@@ -1,4 +1,8 @@
-use super::*;
+use super::{
+    Duration, FolderKind, Handle, HandleKind, MapiNotificationSink, NT_NEW_MAIL, NT_OBJECT_CREATED,
+    NT_OBJECT_MODIFIED, NT_OBJECT_MOVED, NotificationEvent, NotificationScope, SessionManager,
+    SessionPrincipal, Uuid, broadcast,
+};
 
 fn principal(email: &str) -> SessionPrincipal {
     SessionPrincipal {

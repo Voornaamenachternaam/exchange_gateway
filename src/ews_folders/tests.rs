@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    DistinguishedFolder, folder_id_for, render_folder_hierarchy_creates, render_folder_xml,
+    render_root_and_children, resolve_folder_id,
+};
 
 #[test]
 fn test_resolve_folder_id_roundtrip() {

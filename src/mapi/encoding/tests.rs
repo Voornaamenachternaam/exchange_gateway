@@ -1,4 +1,4 @@
-use super::*;
+use super::{read_u16, read_u32, read_utf16_string, write_u16, write_u32, write_utf16_string};
 
 #[test]
 fn roundtrip_u16() {

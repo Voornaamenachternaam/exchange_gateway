@@ -1,4 +1,4 @@
-use super::*;
+use super::{DelegateInfo, FromStr, PermissionLevel, PermissionRights};
 
 #[test]
 fn test_permission_rights_flags() {

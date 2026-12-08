@@ -1,4 +1,8 @@
-use super::*;
+use super::{
+    KNOWN_NAMED_PROPS, NamedPropertyName, PS_PUBLIC_STRINGS, PSETID_ADDRESS, PSETID_APPOINTMENT,
+    PSETID_COMMON, PSETID_LOG, PSETID_MEETING, PSETID_NOTE, PSETID_REPORT, PSETID_TASK,
+    all_named_property_ids, name_for_property_id, property_id_for_name,
+};
 
 #[test]
 fn categories_lid_round_trips() {

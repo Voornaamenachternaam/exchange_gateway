@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    Config, canonical_folder_ids, cfg_org_prefix, compose_email, dn_organisation,
+    recipient_local_name,
+};
 
 #[test]
 fn cfg_org_prefix_disabled_by_default() {

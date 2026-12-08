@@ -1,4 +1,8 @@
-use super::*;
+use super::{
+    Arc, JmapClient, JmapEmailPushMonitor, NotificationEvent, Ordering, PushMonitorRegistry,
+    SecretString, SseEvent, SubscriptionManager, is_email_frame, parse_sse_frames,
+    parse_state_change,
+};
 use serde_json::{Value, json};
 
 /// Stub JMAP backend for `handle_frame`: serves a session and answers

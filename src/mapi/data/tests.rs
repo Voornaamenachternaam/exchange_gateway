@@ -1,4 +1,4 @@
-use super::*;
+use super::{Buf, DecodeError, PropertyTag, PropertyType, PropertyValue, TaggedPropertyValue};
 
 #[test]
 fn property_type_roundtrips() {

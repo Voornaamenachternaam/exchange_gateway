@@ -1,4 +1,4 @@
-use super::*;
+use super::{NAME_TO_TAG, OPAQUE, TAG_TO_NAME, Wbxml, is_byte_array_element};
 
 /// MS-ASWBXML ResolveRecipients code page (10) tags.
 const CP10: u8 = 10;

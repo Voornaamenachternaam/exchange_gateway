@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    BitMaskRelOp, Buf, CellForMatcher, DecodeError, FuzzyLevel, MAX_RESTRICTION_DEPTH, PropertyTag,
+    PropertyValue, RelOp, RestrictionType, SRestriction, SizeRelOp,
+};
 
 fn tag(id: u16, ty: u16) -> PropertyTag {
     PropertyTag::new(crate::mapi::data::PropertyType::from_u16(ty), id)

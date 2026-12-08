@@ -1,4 +1,19 @@
-use super::*;
+use super::{
+    ENTRIESKIND_SMTP, ERR_INVALID_TYPE, FILETIME_EPOCH_OFFSET, JmapMailbox, MDB_PROVIDER_UID,
+    ONEOFF_PROVIDER_UID, PR_ALL_DAY, PR_APPOINTMENT_SUB_TYPE, PR_ATTACH_DATA_BIN,
+    PR_ATTACH_DATA_OBJ, PR_ATTACH_ENCODING, PR_ATTACH_EXTENSION, PR_ATTACH_FILENAME,
+    PR_ATTACH_FLAGS, PR_ATTACH_LONG_FILENAME, PR_ATTACH_METHOD, PR_ATTACH_MIME_TAG, PR_ATTACH_NUM,
+    PR_ATTACH_SIZE, PR_ATTACHMENT_CONTACTPHOTO, PR_BODY, PR_CHANGE_KEY, PR_CONTENT_COUNT,
+    PR_DISPLAY_NAME, PR_ENTRYID, PR_FLAG_STATUS, PR_FOLDER_ID, PR_IMPORTANCE,
+    PR_MESSAGE_DELIVERY_TIME, PR_MESSAGE_FLAGS, PR_PREDECESSOR_CHANGE_LIST, PR_READ, PR_SUBJECT,
+    PropertyTag, PropertyType, PropertyValue, STORE_CHANGE_KEY_NAMESPACE_GUID, all_attachment_tags,
+    attachment_to_cells, blob_body_parts, change_key_for, contact_photo_to_cells,
+    container_class_for, conversation_id_for, delete_tags_to_patch, email_attach_nums,
+    email_attachment_by_num, email_to_cells, flag_status_for, folder_display_name,
+    folder_id_from_backend, importance_for, inline_body_properties, iso8601_to_filetime,
+    mailbox_to_cells, message_entry_id, msgflag, oneoff_entry_id, predecessor_change_list_for,
+    set_values_to_patch,
+};
 use crate::jmap::JmapEmail;
 use crate::mapi::session::FolderKind;
 

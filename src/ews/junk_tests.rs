@@ -6,7 +6,7 @@
 //! a request must always answer with a typed status (never panic), and any
 //! XML body it returns must be well formed.
 
-use super::*;
+use super::{Engine, STANDARD, detect_action, handle, roxmltree};
 
 use std::sync::Arc;
 use std::time::Duration;

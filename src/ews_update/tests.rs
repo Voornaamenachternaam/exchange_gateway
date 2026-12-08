@@ -1,4 +1,6 @@
-use super::*;
+use super::{
+    CalendarItem, EwsRequestZone, EwsUpdateError, apply_field_changes, parse_item_changes,
+};
 
 fn base_item() -> CalendarItem {
     CalendarItem {

@@ -1,4 +1,4 @@
-use super::*;
+use super::{DEFAULT_VERSION_STRING, SUPPORTED_SCHEMAS, ServerVersion, current};
 
 #[test]
 fn default_is_exchange_server_se_15_2_2562_45() {

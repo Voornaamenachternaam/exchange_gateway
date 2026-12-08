@@ -1,4 +1,4 @@
-use super::*;
+use super::{AttendeeRole, AttendeeStatus, AttendeeTracker};
 
 #[test]
 fn test_attendee_status_conversion() {

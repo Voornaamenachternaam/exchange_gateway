@@ -1,4 +1,4 @@
-use super::*;
+use super::{DateTime, Utc, format_ical_datetime};
 
 #[test]
 fn test_format_ical_datetime() {

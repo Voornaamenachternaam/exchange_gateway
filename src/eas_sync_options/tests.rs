@@ -1,4 +1,8 @@
-use super::*;
+use super::{
+    EasBodyPartPreference, EasBodyPreference, EasSyncCollectionOptions, NativeBodyType,
+    html_to_plain_text, negotiate_body, parse_collection_options, preview_text,
+    truncate_utf8_bytes,
+};
 
 fn pref(body_type: u8) -> EasBodyPreference {
     EasBodyPreference {

@@ -8,7 +8,7 @@
 //! (never panic), and a server-side `error` must surface as a typed error
 //! value rather than being silently ignored.
 
-use super::*;
+use super::{JmapClient, JmapResponse};
 
 use std::time::Duration;
 

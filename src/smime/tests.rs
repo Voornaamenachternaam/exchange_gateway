@@ -1,4 +1,4 @@
-use super::*;
+use super::{Digest, certs_from_cms_blob, certs_from_pem_or_der, harvest_mime};
 use base64::Engine;
 
 // Test fixtures generated with OpenSSL: a self-signed X.509 certificate

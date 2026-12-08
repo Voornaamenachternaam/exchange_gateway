@@ -1,4 +1,8 @@
-use super::*;
+use super::{
+    CaldavClient, CredentialCheck, body_has_multistatus_root, dav_status_code,
+    multistatus_delete_confirmed, multistatus_displayname_ok, normalize_etag_to_internal,
+    parse_calendar_collection_hrefs, parse_calendar_query_items, parse_etag_from_multistatus,
+};
 
 #[test]
 fn test_format_etag_for_if_match_plain() {

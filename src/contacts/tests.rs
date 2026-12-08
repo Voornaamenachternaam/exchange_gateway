@@ -1,4 +1,12 @@
-use super::*;
+use super::{
+    CarddavContact, CarddavPhoto, ContactsMutation, EAS_CONTACT_PICTURE_MAX_BASE64,
+    EasContactFields, HashSet, K_NAME, K_NOTE, classify_carddav_photo, contact_address_records,
+    decode_photo_data_capped, jscard_has_email, merge_vcards, parse_contacts_mutations,
+    photo_blob_id, picture_exceeds_eas_limit, picture_media_type, render_eas_contact,
+    validate_image_structure, vcard, vcard_from_eas, verify_contact_photo_round_trip,
+    verify_contact_round_trip,
+};
+use base64::Engine;
 
 /// AUDIT.MD §29: the round-trip guard must tolerate the structural
 /// reshaping Stalwart performs (map re-keying, array reordering, phone

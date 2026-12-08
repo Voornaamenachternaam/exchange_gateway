@@ -1,4 +1,8 @@
-use super::*;
+use super::{
+    UnicodeNormalization, canonicalize_username, escape_ical_text, format_ews_datetime,
+    normalize_email, normalize_username, redact_email, sanitize_path_segment, truncate_string,
+    xml_escape, xml_escape_text,
+};
 
 #[test]
 fn test_xml_escape() {

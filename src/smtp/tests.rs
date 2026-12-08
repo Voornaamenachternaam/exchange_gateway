@@ -1,4 +1,4 @@
-use super::*;
+use super::{SmtpClient, build_imip_tnef, parse_addr};
 
 #[test]
 fn test_smtp_client_new_465_implicit_tls() {

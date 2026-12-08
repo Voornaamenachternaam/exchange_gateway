@@ -1,4 +1,4 @@
-use super::*;
+use super::{DecodeError, FxEvent, IcsStreamBuilder, Marker, Tokenizer, is_known_marker_value};
 
 #[test]
 fn marker_table_roundtrips() {

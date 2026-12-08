@@ -1,4 +1,4 @@
-use super::*;
+use super::{TokenVerifier, VerifyError};
 
 #[test]
 fn verify_error_kinds_distinguishable() {

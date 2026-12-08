@@ -1,4 +1,12 @@
-use super::*;
+use super::{
+    MutationKind, NoteMirror, NoteMutation, NoteRow, TaskMirror, TaskMutation, TaskRow,
+    VJOURNAL_MAPPED, VTODO_MAPPED, apply_note_mutations, apply_task_mutations, build_vjournal,
+    build_vtodo, class_to_sensitivity, eas_datetime_to_ical_utc, escape_ical_text,
+    fold_ical_document, ical_floating_to_eas, ical_utc_to_eas, importance_to_priority,
+    inventory_differs, note_mirror_from_vjournal, parse_note_mutations, parse_task_mutations,
+    patch_component_ics, priority_to_importance, render_eas_note, render_eas_task,
+    resource_filename, sensitivity_to_class, task_mirror_from_vtodo, unfolded_lines,
+};
 use std::sync::Arc;
 
 #[test]

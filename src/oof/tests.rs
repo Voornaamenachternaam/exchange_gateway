@@ -1,4 +1,8 @@
-use super::*;
+use super::{
+    ExternalAudience, NullOofManager, OofManager, OofSettings, SecretString, Utc,
+    build_sieve_script, oof_settings_from_vacation, parse_vacation_replies, parse_vacation_window,
+    vacation_from_oof,
+};
 use chrono::{Duration, Timelike};
 
 #[tokio::test]

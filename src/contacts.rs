@@ -3931,7 +3931,15 @@ mod tests;
 /// fixed by AUDIT3.MD #3.
 #[cfg(test)]
 pub(crate) mod contact_test_support {
-    use super::*;
+    use super::{
+        ContactsBackend, HashSet, K_FILEAS, K_NAME, contact_change_key, contact_hash,
+        contact_server_id, create_contact_jmap, create_contact_jmap_idempotent,
+        delete_contact_jmap, existing_contact_is_jmap, get_contact_vcard_jmap, jmap_contact_etag,
+        jmap_contacts_available, jmap_contacts_backend, list_contacts_jmap,
+        rollback_contact_create, select_contact_backend, sweep_contact_cleanup, sync_contacts,
+        update_contact_jmap,
+    };
+    use base64::Engine;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 

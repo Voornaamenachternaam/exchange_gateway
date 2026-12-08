@@ -6,7 +6,7 @@
 //! a command must always answer with a typed status (never panic), and any
 //! body it returns must be a well-formed XML/WBXML document.
 
-use super::*;
+use super::{BASE64, Engine, MAX_FIND_WINDOW, Wbxml, command_grammar, find_range_bounds, handle};
 
 use std::collections::HashMap;
 use std::sync::Arc;

@@ -1,4 +1,6 @@
-use super::*;
+use super::{
+    FromStr, Level, LogFormat, TimestampFormatter, build_env_filter, fmt, parse_global_level,
+};
 use tracing_subscriber::fmt::time::FormatTime;
 
 #[test]

@@ -1,4 +1,9 @@
-use super::*;
+use super::{
+    Buf, CELL_FLAG_VALUE, GalEntry, MAPI_MAILUSER, NspiDecodeError, PR_DISPLAY_NAME_ABOOK,
+    PR_ENTRYID_ABOOK, PR_OBJECT_TYPE, PR_SMTP_ADDRESS, PropertyValue, Stat, decode_pstring,
+    decode_tag_array, dn_local_part, encode_rowset, encode_scalar, encode_tag_array,
+    entry_property, handle_address_book, materialise_row, pack_tag, synth_dn,
+};
 use crate::auth::AuthVerifier;
 use crate::config::Config;
 use crate::mapi::data::{PropertyTag, PropertyType};

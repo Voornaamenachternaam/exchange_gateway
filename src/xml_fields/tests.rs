@@ -1,4 +1,4 @@
-use super::*;
+use super::{RequestFields, first_outer_text, first_tag_text, trim_owned};
 
 /// Documents that exercise every shape the per-tag helper distinguishes:
 /// plain text, nested same-name elements, child elements, references,

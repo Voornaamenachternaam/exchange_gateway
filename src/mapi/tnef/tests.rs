@@ -1,4 +1,8 @@
-use super::*;
+use super::{
+    Cur, Dtr, NamedPropSpec, TNEF_SIGNATURE, TNEF_VERSION_DATA, TnefAddress, TnefAttachment,
+    TnefError, TnefMessage, TnefProperty, TnefPropertyValue, build, checksum,
+    meeting_property_guid, parse, read_one_mv_element, tnef_correlation_property,
+};
 
 fn sample_message() -> TnefMessage {
     TnefMessage {

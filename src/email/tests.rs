@@ -1,4 +1,15 @@
-use super::*;
+use super::{
+    EasEmailMutation, EasEmailMutationResult, EwsMessage, HashMap, JmapEmail, MessageDisposition,
+    apply_eas_email_mutations, contains_ci_unfolded, eas_collection_id_to_mailbox_role,
+    eas_email_folders_xml, eas_folder_type, email_server_id_from_jmap_id,
+    email_server_id_from_send_result, extract_jmap_body, inject_collection_responses,
+    is_eas_email_collection_id, is_email_server_id, jmap_id_from_email_server_id,
+    mime_header_id_list, parse_eas_email_flag_patch, parse_eas_email_mutations, parse_eas_sendmail,
+    parse_ews_message, parse_mime_for_send, render_eas_email_mutation_responses,
+    render_ews_message_item_xml, render_jmap_email_as_eas_application_data,
+    render_jmap_email_as_ews_message, render_jmap_email_as_ews_message_with_mime,
+    rewrite_mime_headers, unescape_xml_text,
+};
 
 #[test]
 fn contains_ci_unfolded_matches_across_folding_and_case() {

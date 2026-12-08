@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    autodiscover_response, eas_folder_sync_response, eas_provision_response, eas_sync_response,
+    ews_soap_envelope_header, ews_soap_response,
+};
 
 #[test]
 fn test_ews_soap_response_wraps_inner() {

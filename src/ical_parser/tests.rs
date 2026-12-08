@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    parse_ical_duration_minutes, parse_ical_duration_parts, parse_ical_param, unescape_ical_text,
+    unfold_ical_content,
+};
 
 #[test]
 fn test_unescape_ical_text() {

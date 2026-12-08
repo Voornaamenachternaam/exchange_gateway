@@ -1,4 +1,4 @@
-use super::*;
+use super::{AppState, Arc, Config};
 use secrecy::SecretString;
 
 async fn state_for(cfg: Config) -> Arc<AppState> {

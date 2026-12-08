@@ -1,4 +1,4 @@
-use super::*;
+use super::{CarddavClient, Client};
 
 #[test]
 fn test_sanitize_base_url_removes_creds() {

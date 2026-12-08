@@ -1,4 +1,6 @@
-use super::*;
+use super::{
+    BASE64, Engine, HeaderMap, header, html_escape, parse_basic_auth, redact_email, render_ecp_page,
+};
 // Exercises the real autodiscover::ecp_url rather than a local
 // re-implementation, so the test cannot silently drift from the
 // advertised value.

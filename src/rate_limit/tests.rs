@@ -1,4 +1,4 @@
-use super::*;
+use super::{GLOBAL_KEY, header, is_unmetered_path, rate_limit_key};
 use axum::http::HeaderMap;
 
 /// §20: every health/metrics path container tooling can hit must skip

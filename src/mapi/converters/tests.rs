@@ -1,4 +1,11 @@
-use super::*;
+use super::{
+    CalendarItem, ContactSource, PR_BUSINESS_TEL, PR_BUSY_STATUS, PR_COMPANY_NAME, PR_DISPLAY_NAME,
+    PR_EMAIL_ADDRESS, PR_EMAIL1_DISPLAY_NAME, PR_EMAIL1_ORIGINAL_DISPLAY, PR_END, PR_FILE_AS,
+    PR_GIVEN_NAME, PR_GLOBAL_OBJECT_ID, PR_HAS_PICTURE, PR_HOME_ADDRESS_CITY,
+    PR_HOME_ADDRESS_STREET, PR_MOBILE, PR_RECURRENCE_PATTERN, PR_RECURRING, PR_START, PR_SUBJECT,
+    PR_SURNAME, PropertyType, calendar_to_cells, contact_change_key, contact_to_cells,
+    dt_to_filetime, parse_freq, parse_until, store,
+};
 use crate::mapi::data::{PropertyTag, PropertyValue};
 
 fn ttag(id: u16, ty: PropertyType) -> PropertyTag {
