@@ -1302,3 +1302,27 @@ async fn apply_email_mutations_empty_when_no_commands() {
         "no JMAP call for an empty Sync"
     );
 }
+
+/// Bcc recipients stored outside the message (a MAPI-composed draft keeps them
+/// in `mapi_draft_bcc`) must join the envelope without duplicating an address
+/// the message already carries.
+#[test]
+fn merge_envelope_bcc_dedupes_case_insensitively() {
+    let base = vec!["hidden@example.com".to_string()];
+    let extra = vec![
+        "HIDDEN@example.com".to_string(),
+        " second@example.com ".to_string(),
+        String::new(),
+    ];
+    assert_eq!(
+        crate::email::merge_envelope_bcc(&base, &extra),
+        vec![
+            "hidden@example.com".to_string(),
+            "second@example.com".to_string()
+        ]
+    );
+    assert_eq!(
+        crate::email::merge_envelope_bcc(&[], &[]),
+        Vec::<String>::new()
+    );
+}

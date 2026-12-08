@@ -9982,6 +9982,20 @@ async fn send_draft_item(
             ));
         }
     };
+    // A draft composed through MAPI keeps its Bcc recipients OUTSIDE the
+    // message (`mapi_draft_bcc`), so the envelope must be told about them here
+    // — the raw MIME carries none by design. A failed read refuses the send
+    // (nothing is lost, the user can retry) rather than silently dropping them.
+    let stored_bcc = match state.storage.get_mapi_draft_bcc(username, jmap_id).await {
+        Ok(bcc) => bcc,
+        Err(e) => {
+            tracing::warn!(error = %e, item_id = %jmap_id, "SendItem: cannot read the draft's Bcc recipients");
+            return Some((
+                "ErrorServerBusy",
+                "The mail backend is unavailable; retry later",
+            ));
+        }
+    };
     if let Err(e) = crate::email::send_eas_mime_message(
         state,
         username,
@@ -9990,6 +10004,7 @@ async fn send_draft_item(
         crate::email::EasSmartKind::SendMail,
         None,
         save_item,
+        &stored_bcc,
     )
     .await
     {
@@ -10006,6 +10021,11 @@ async fn send_draft_item(
         .await
     {
         tracing::warn!(error = %e, item_id = %jmap_id, "SendItem: sent draft could not be removed");
+    }
+    if !stored_bcc.is_empty()
+        && let Err(e) = state.storage.delete_mapi_draft_bcc(username, jmap_id).await
+    {
+        tracing::warn!(error = %e, item_id = %jmap_id, "SendItem: sent draft's Bcc row not cleared");
     }
     None
 }

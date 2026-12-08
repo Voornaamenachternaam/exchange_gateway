@@ -281,6 +281,13 @@ services:
       # only consulted when MAPI is enabled.
       # - GATEWAY_MAPI_CONTENTS_PAGE_SIZE=256
       # - GATEWAY_MAPI_MAX_CONTENTS_ROWS=100000
+      # Cumulative ceiling for the attachments staged on ONE message composed
+      # in Classic Outlook (default 64 MiB, floored at
+      # GATEWAY_MAX_ATTACHMENT_BYTES). Each attachment is additionally limited
+      # by GATEWAY_MAX_ATTACHMENT_BYTES; this caps their sum so a client cannot
+      # exhaust the container. Exceeding it answers NotEnoughMemory and the
+      # draft is not saved.
+      # - GATEWAY_MAPI_MAX_COMPOSE_BYTES=67108864
       # MAPI/HTTP request-body ceiling (90 MiB default). Do NOT raise above
       # 94371840: Cloudflare rejects request bodies above 100 MB before they
       # reach the gateway. Startup validation fails closed above the cap.

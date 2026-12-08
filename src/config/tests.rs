@@ -1,12 +1,13 @@
 use super::{
     Config, DEFAULT_AUTH_CACHE_NEGATIVE_TTL_SECS, DEFAULT_AUTH_PROBE_MIN_INTERVAL_MS,
-    DEFAULT_CLOUDFLARE_PING_CAP_SECS, DEFAULT_MAX_ATTACHMENT_BYTES,
+    DEFAULT_CLOUDFLARE_PING_CAP_SECS, DEFAULT_MAPI_MAX_COMPOSE_BYTES, DEFAULT_MAX_ATTACHMENT_BYTES,
     ENV_AUTH_BACKEND_FAILURE_THRESHOLD, ENV_AUTH_BACKEND_MAX_BACKOFF_SECS,
     ENV_AUTH_CACHE_NEGATIVE_TTL_SECS, ENV_AUTH_PROBE_MIN_INTERVAL_MS, ENV_BODY_TIMEOUT_LARGE_SECS,
     ENV_BODY_TIMEOUT_SECS, ENV_EAS_REQUIRE_POLICY_KEY, ENV_LOG_REDACT_QUERY,
-    ENV_MAX_PING_HEARTBEAT, ENV_REQUIRE_HTTPS_HEADER, ENV_TRUSTED_PROXY_HEADER,
-    MAX_MAPI_BODY_BYTES_CEILING, SecretString, apply_env_string, apply_environment_overrides,
-    derived_max_body_bytes, get_env_with_fallback, get_secret_env, is_placeholder_host,
+    ENV_MAPI_MAX_COMPOSE_BYTES, ENV_MAX_PING_HEARTBEAT, ENV_REQUIRE_HTTPS_HEADER,
+    ENV_TRUSTED_PROXY_HEADER, MAX_MAPI_BODY_BYTES_CEILING, SecretString, apply_env_string,
+    apply_environment_overrides, derived_max_body_bytes, get_env_with_fallback, get_secret_env,
+    is_placeholder_host,
 };
 use temp_env::with_var;
 
@@ -612,4 +613,28 @@ fn body_timeout_and_proxy_env_overrides_apply() {
             });
         });
     });
+}
+
+#[test]
+fn test_mapi_max_compose_bytes_env_override_and_floor() {
+    // ROADMAP item 3: the cumulative compose budget is operator-tunable and is
+    // never allowed below a single attachment's ceiling.
+    assert_eq!(
+        Config::default().mapi_max_compose_bytes(),
+        DEFAULT_MAPI_MAX_COMPOSE_BYTES
+    );
+    with_var(ENV_MAPI_MAX_COMPOSE_BYTES, Some("104857600"), || {
+        let mut cfg = Config::default();
+        apply_environment_overrides(&mut cfg);
+        assert_eq!(cfg.mapi_max_compose_bytes, 104_857_600);
+        assert_eq!(cfg.mapi_max_compose_bytes(), 104_857_600);
+    });
+    // A value below `max_attachment_bytes` is floored so one attachment always
+    // fits.
+    let cfg = Config {
+        max_attachment_bytes: 5_000_000,
+        mapi_max_compose_bytes: 10,
+        ..Config::default()
+    };
+    assert_eq!(cfg.mapi_max_compose_bytes(), 5_000_000);
 }

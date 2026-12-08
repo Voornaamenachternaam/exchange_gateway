@@ -396,3 +396,122 @@ async fn contact_cards_are_readable_when_advertised() {
         .expect("ContactCard/get");
     eprintln!("contacts: {} cards in the default book", cards.len());
 }
+
+/// ROADMAP item 3: a message composed through the MAPI staging model (subject,
+/// recipients, HTML body, inline CID image and a regular attachment) is
+/// serialised to ONE RFC 5322 document, imported, and read back from Stalwart
+/// with every part intact.
+#[tokio::test]
+async fn composed_draft_mime_roundtrip_via_import() {
+    use exchange_gateway::mapi::compose::{ComposeMessage, RECIPIENT_CC, RECIPIENT_TO};
+
+    let Some((client, user, pass)) = live() else {
+        return skip("composed_draft_mime_roundtrip_via_import");
+    };
+    let account = client.get_account_id(&user, &pass).await.expect("account");
+    let drafts = client
+        .get_mailbox_ids_for_role(&account, "drafts", &user, &pass)
+        .await
+        .expect("Mailbox/query drafts");
+    let Some(drafts_id) = drafts.into_iter().next() else {
+        eprintln!("SKIP composed_draft_mime_roundtrip_via_import: no Drafts mailbox");
+        return;
+    };
+
+    let subject = format!("gateway-compose-{}", std::process::id());
+    let mut compose = ComposeMessage::new();
+    compose.subject = subject.clone();
+    assert!(compose.upsert_recipient(0, RECIPIENT_TO, "Recipient".into(), user.clone()));
+    assert!(compose.upsert_recipient(1, RECIPIENT_CC, String::new(), user.clone()));
+    compose.set_body(
+        false,
+        b"plain body from the gateway compose path".to_vec(),
+        exchange_gateway::mapi::data::PropertyType::PTYP_STRING,
+    );
+    compose.set_body(
+        true,
+        b"<p>html body with <img src=\"cid:inline-1\"></p>".to_vec(),
+        exchange_gateway::mapi::data::PropertyType::PTYP_BINARY,
+    );
+    let inline = compose.add_attachment().expect("inline slot");
+    if let Some(att) = compose.attachment_mut(inline) {
+        att.name = "inline.png".into();
+        att.content_type = "image/png".into();
+        att.content_id = Some("inline-1".into());
+        att.disposition = Some("inline".into());
+        att.data = Some(std::sync::Arc::new(vec![0x89, b'P', b'N', b'G']));
+    }
+    let regular = compose.add_attachment().expect("attachment slot");
+    if let Some(att) = compose.attachment_mut(regular) {
+        att.name = "report.txt".into();
+        att.content_type = "text/plain".into();
+        att.data = Some(std::sync::Arc::new(b"attachment payload".to_vec()));
+    }
+    let message_id = format!("<compose-{}@localhost>", std::process::id());
+    let mime = compose
+        .build_mime(&user, &message_id)
+        .expect("the composed message serialises");
+
+    let blob = client
+        .upload_blob(&account, &mime, None, &user, &pass)
+        .await
+        .expect("Blob/upload of the composed message");
+    let email_id = client
+        .import_email_checked(
+            &account,
+            &blob,
+            &[drafts_id],
+            &["$draft"],
+            None,
+            &user,
+            &pass,
+        )
+        .await
+        .expect("Email/import of the composed message");
+
+    let stored = client
+        .get_email(&account, &email_id, &user, &pass, true)
+        .await
+        .expect("Email/get of the imported draft")
+        .expect("the imported draft exists");
+    assert_eq!(stored.subject.as_deref(), Some(subject.as_str()));
+    let to = stored.to.as_deref().unwrap_or_default();
+    assert!(
+        to.iter().any(|a| a.email.as_deref() == Some(user.as_str())),
+        "the To recipient must survive the import: {to:?}"
+    );
+    let cc = stored.cc.as_deref().unwrap_or_default();
+    assert!(
+        cc.iter().any(|a| a.email.as_deref() == Some(user.as_str())),
+        "the Cc recipient must survive the import: {cc:?}"
+    );
+    let attachments = stored.attachments.clone().unwrap_or_default();
+    assert_eq!(
+        attachments.len(),
+        2,
+        "both parts must be present: {attachments:?}"
+    );
+    assert!(
+        attachments
+            .iter()
+            .any(|a| a.name.as_deref() == Some("report.txt")),
+        "the regular attachment must keep its name: {attachments:?}"
+    );
+    assert!(
+        attachments
+            .iter()
+            .any(|a| a.cid.as_deref() == Some("inline-1")),
+        "the inline part must keep its Content-ID: {attachments:?}"
+    );
+    let html = stored
+        .body_values
+        .as_ref()
+        .map(|values| values.values().any(|v| v.value.contains("cid:inline-1")))
+        .unwrap_or(false);
+    assert!(html, "the HTML body must survive: {:?}", stored.body_values);
+
+    client
+        .destroy_emails(&account, &[email_id], &user, &pass)
+        .await
+        .expect("destroy the composed draft");
+}

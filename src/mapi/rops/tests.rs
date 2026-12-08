@@ -2,25 +2,26 @@ use super::{
     Buf, DecodeError, LogonFlags, NotificationData, OpenFlags, PropertyTag,
     READ_STREAM_EXTENDED_BYTECOUNT, RopCommitStreamRequest, RopCommitStreamResponse,
     RopCopyFolderRequest, RopCopyToRequest, RopCreateAttachmentRequest, RopCreateAttachmentSuccess,
-    RopCreateBookmarkRequest, RopCreateBookmarkResponse, RopDeleteAttachmentRequest,
-    RopDeleteAttachmentResponse, RopDeletePropertiesRequest, RopErrorCode, RopErrorResponse,
-    RopFastTransferDestinationConfigureRequest, RopFastTransferDestinationPutBufferRequest,
-    RopFastTransferDestinationPutBufferResponse, RopFastTransferSourceCopyMessagesRequest,
-    RopFastTransferSourceCopyToRequest, RopFastTransferSourceGetBufferRequest,
-    RopFastTransferSourceGetBufferSuccess, RopFastTransferSourceOpenResponse,
-    RopFreeBookmarkRequest, RopFreeBookmarkResponse, RopGetAttachmentTableRequest,
-    RopGetAttachmentTableSuccess, RopGetStreamSizeRequest, RopGetStreamSizeSuccess,
-    RopGetValidAttachmentsRequest, RopGetValidAttachmentsSuccess, RopHeader, RopId,
-    RopLogonRequest, RopLogonSuccess, RopNotifyResponse, RopOpenAttachmentRequest,
-    RopOpenAttachmentSuccess, RopOpenStreamRequest, RopOpenStreamSuccess, RopPendingResponse,
-    RopPropertyWriteSuccess, RopQueryPositionRequest, RopQueryPositionResponse,
-    RopReadStreamRequest, RopReadStreamSuccess, RopResetTableRequest, RopResetTableResponse,
-    RopRestrictRequest, RopSaveChangesAttachmentRequest, RopSaveChangesAttachmentResponse,
-    RopSeekRowBookmarkRequest, RopSeekRowBookmarkResponse, RopSeekRowFractionalRequest,
-    RopSeekRowFractionalResponse, RopSeekRowRequest, RopSeekStreamRequest, RopSeekStreamSuccess,
-    RopSetPropertiesRequest, RopSetStreamSizeRequest, RopSetStreamSizeResponse,
-    RopSortTableRequest, RopSynchronizationAckResponse, RopSynchronizationConfigureRequest,
-    RopWriteStreamRequest, RopWriteStreamSuccess, decode_every_rop_body,
+    RopCreateBookmarkRequest, RopCreateBookmarkResponse, RopCreateMessageSuccess,
+    RopDeleteAttachmentRequest, RopDeleteAttachmentResponse, RopDeletePropertiesRequest,
+    RopErrorCode, RopErrorResponse, RopFastTransferDestinationConfigureRequest,
+    RopFastTransferDestinationPutBufferRequest, RopFastTransferDestinationPutBufferResponse,
+    RopFastTransferSourceCopyMessagesRequest, RopFastTransferSourceCopyToRequest,
+    RopFastTransferSourceGetBufferRequest, RopFastTransferSourceGetBufferSuccess,
+    RopFastTransferSourceOpenResponse, RopFreeBookmarkRequest, RopFreeBookmarkResponse,
+    RopGetAttachmentTableRequest, RopGetAttachmentTableSuccess, RopGetStreamSizeRequest,
+    RopGetStreamSizeSuccess, RopGetValidAttachmentsRequest, RopGetValidAttachmentsSuccess,
+    RopHeader, RopId, RopLogonRequest, RopLogonSuccess, RopNotifyResponse,
+    RopOpenAttachmentRequest, RopOpenAttachmentSuccess, RopOpenStreamRequest, RopOpenStreamSuccess,
+    RopPendingResponse, RopPropertyWriteSuccess, RopQueryPositionRequest, RopQueryPositionResponse,
+    RopReadRecipientsSuccess, RopReadStreamRequest, RopReadStreamSuccess, RopResetTableRequest,
+    RopResetTableResponse, RopRestrictRequest, RopSaveChangesAttachmentRequest,
+    RopSaveChangesAttachmentResponse, RopSaveChangesMessageSuccess, RopSeekRowBookmarkRequest,
+    RopSeekRowBookmarkResponse, RopSeekRowFractionalRequest, RopSeekRowFractionalResponse,
+    RopSeekRowRequest, RopSeekStreamRequest, RopSeekStreamSuccess, RopSetPropertiesRequest,
+    RopSetStreamSizeRequest, RopSetStreamSizeResponse, RopSortTableRequest,
+    RopSynchronizationAckResponse, RopSynchronizationConfigureRequest, RopWriteStreamRequest,
+    RopWriteStreamSuccess, decode_every_rop_body,
 };
 
 /// MS-OXCROPS §2.2.4.8.1: the CopyFolder request is
@@ -891,13 +892,23 @@ fn rop_create_attachment_roundtrip() {
     let mut out = Vec::new();
     RopCreateAttachmentSuccess {
         output_handle_index: 6,
-        return_value: RopErrorCode::NoSupport,
+        return_value: RopErrorCode::Success,
         attachment_id: 0,
     }
     .encode(&mut out);
     assert_eq!(out[0], 0x23);
     assert_eq!(out[1], 6);
     assert_eq!(out.len(), 10);
+
+    // A failure response carries no AttachmentID (MS-OXCROPS §2.2.6.2.2).
+    let mut out = Vec::new();
+    RopCreateAttachmentSuccess {
+        output_handle_index: 6,
+        return_value: RopErrorCode::NoSupport,
+        attachment_id: 0,
+    }
+    .encode(&mut out);
+    assert_eq!(out.len(), 6);
 }
 
 #[test]
@@ -1595,4 +1606,95 @@ fn every_rop_request_decoder_survives_junk_bytes() {
     ] {
         decode_every_rop_body(seed);
     }
+}
+
+/// [MS-OXCROPS] §2.2.6.2.3 / §2.2.6.3.3 / §2.2.6.6.3 / §2.2.6.13.3: a failure
+/// response is `RopId · HandleIndex · ReturnValue` and NOTHING else. A success
+/// tail emitted on failure makes the client read the next ROP from the wrong
+/// offset and desynchronises the whole response chain.
+#[test]
+fn compose_rop_failure_buffers_are_exactly_six_bytes() {
+    let mut out = Vec::new();
+    RopSaveChangesMessageSuccess {
+        response_handle_index: 1,
+        return_value: RopErrorCode::DiskError,
+        input_handle_index: 2,
+        message_id: 0x1234,
+    }
+    .encode(&mut out);
+    assert_eq!(out.len(), 6, "6-byte failure buffer");
+    assert_eq!(&out[..2], &[0x0C, 1], "RopId + ResponseHandleIndex");
+    assert_eq!(
+        &out[2..6],
+        &RopErrorCode::DiskError.to_u32().to_le_bytes(),
+        "ReturnValue"
+    );
+
+    out.clear();
+    RopSaveChangesMessageSuccess {
+        response_handle_index: 1,
+        return_value: RopErrorCode::Success,
+        input_handle_index: 2,
+        message_id: 0x1234,
+    }
+    .encode(&mut out);
+    assert_eq!(
+        out.len(),
+        15,
+        "success carries InputHandleIndex + MessageId"
+    );
+    assert_eq!(&out[6..7], &[2]);
+    assert_eq!(&out[7..15], &0x1234u64.to_le_bytes());
+
+    out.clear();
+    RopCreateMessageSuccess {
+        output_handle_index: 3,
+        return_value: RopErrorCode::NotEnoughMemory,
+        has_message_id: 0,
+        message_id: 0,
+    }
+    .encode(&mut out);
+    assert_eq!(
+        out.len(),
+        6,
+        "CreateMessage failure has no HasMessageId byte"
+    );
+
+    out.clear();
+    RopCreateMessageSuccess {
+        output_handle_index: 3,
+        return_value: RopErrorCode::Success,
+        has_message_id: 0,
+        message_id: 0,
+    }
+    .encode(&mut out);
+    assert_eq!(out.len(), 7, "success always carries the HasMessageId byte");
+
+    out.clear();
+    RopCreateAttachmentSuccess {
+        output_handle_index: 4,
+        return_value: RopErrorCode::NotEnoughMemory,
+        attachment_id: 9,
+    }
+    .encode(&mut out);
+    assert_eq!(out.len(), 6, "CreateAttachment failure has no AttachmentID");
+
+    out.clear();
+    RopCreateAttachmentSuccess {
+        output_handle_index: 4,
+        return_value: RopErrorCode::Success,
+        attachment_id: 9,
+    }
+    .encode(&mut out);
+    assert_eq!(out.len(), 10, "success carries AttachmentID");
+
+    out.clear();
+    RopReadRecipientsSuccess {
+        input_handle_index: 5,
+        return_value: RopErrorCode::NotFound,
+        row_count: 0,
+        rows: Vec::new(),
+    }
+    .encode(&mut out);
+    assert_eq!(out.len(), 6, "ReadRecipients failure has no RowCount");
 }

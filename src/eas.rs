@@ -7239,6 +7239,7 @@ async fn handle_send_mail(
         smart_kind,
         reference_item_id,
         req_ref.map(|r| r.save_in_sent).unwrap_or(true),
+        &[],
     )
     .await;
     if let Some(client_id) = client_id {

@@ -33,17 +33,18 @@ use crate::mapi::logon::{LogonOutcome, logon_basic};
 // for the CalDAV/CardDAV `basic_auth` password (which take a plain `&str`).
 use crate::mapi::rops::{
     Buf, DecodeError, RopCommitStreamRequest, RopCommitStreamResponse, RopCopyToRequest,
-    RopCopyToSuccess, RopCreateAttachmentRequest, RopCreateMessageRequest, RopCreateMessageSuccess,
-    RopDeleteAttachmentRequest, RopDeleteAttachmentResponse, RopDeleteMessagesRequest,
-    RopDeleteMessagesResponse, RopDeletePropertiesRequest, RopErrorCode, RopErrorResponse,
-    RopGetAttachmentTableRequest, RopGetAttachmentTableSuccess, RopGetPropertiesAllRequest,
-    RopGetPropertiesSpecificRequest, RopGetStatusRequest, RopGetStreamSizeRequest,
-    RopGetStreamSizeSuccess, RopGetValidAttachmentsRequest, RopGetValidAttachmentsSuccess,
-    RopHeader4, RopId, RopLogonRequest, RopLogonSuccess, RopMoveCopyMessagesRequest,
-    RopMoveCopyMessagesResponse, RopOpenAttachmentRequest, RopOpenAttachmentSuccess,
-    RopOpenMessageRequest, RopOpenMessageSuccess, RopOpenStreamRequest, RopOpenStreamSuccess,
-    RopOpenTableRequest, RopPartialCompletionResponse, RopPropertyWriteSuccess,
-    RopQueryRowsRequest, RopReadStreamRequest, RopReadStreamSuccess,
+    RopCopyToSuccess, RopCreateAttachmentRequest, RopCreateAttachmentSuccess,
+    RopCreateMessageRequest, RopCreateMessageSuccess, RopDeleteAttachmentRequest,
+    RopDeleteAttachmentResponse, RopDeleteMessagesRequest, RopDeleteMessagesResponse,
+    RopDeletePropertiesRequest, RopErrorCode, RopErrorResponse, RopGetAttachmentTableRequest,
+    RopGetAttachmentTableSuccess, RopGetPropertiesAllRequest, RopGetPropertiesSpecificRequest,
+    RopGetStatusRequest, RopGetStreamSizeRequest, RopGetStreamSizeSuccess,
+    RopGetValidAttachmentsRequest, RopGetValidAttachmentsSuccess, RopHeader4, RopId,
+    RopLogonRequest, RopLogonSuccess, RopMoveCopyMessagesRequest, RopMoveCopyMessagesResponse,
+    RopOpenAttachmentRequest, RopOpenAttachmentSuccess, RopOpenMessageRequest,
+    RopOpenMessageSuccess, RopOpenStreamRequest, RopOpenStreamSuccess, RopOpenTableRequest,
+    RopPartialCompletionResponse, RopPropertyWriteSuccess, RopQueryRowsRequest,
+    RopReadRecipientsSuccess, RopReadStreamRequest, RopReadStreamSuccess,
     RopRegisterNotificationResponse, RopReleaseRequest, RopSaveChangesAttachmentRequest,
     RopSaveChangesAttachmentResponse, RopSaveChangesMessageRequest, RopSaveChangesMessageSuccess,
     RopSeekStreamRequest, RopSeekStreamSuccess, RopSetColumnsRequest, RopSetMessageReadFlagRequest,
@@ -103,12 +104,9 @@ pub struct MapiState {
     /// `None` in unit-test fixtures keeps them free of a live manager.
     pub subscription_manager: Option<std::sync::Arc<crate::notifications::SubscriptionManager>>,
     /// Optional gateway attachment store (the same `AttachmentManager` EWS /
-    /// EAS already use). When present, the MAPI attachment write path
-    /// (`RopSaveChangesAttachment` after `Blob/upload`, `RopDeleteAttachment`)
-    /// persists the (email_id ŌåÆ blob_id/name/content_type/attach_num) record so
-    /// `RopGetAttachmentTable` / `RopOpenAttachment` / `RopGetValidAttachments`
-    /// round-trip a MAPI-composed attachment against Stalwart. `None` in
-    /// unit-test fixtures keeps the write path free of an SQLite handle.
+    /// EAS use). Kept on the state so a future MAPI surface can persist
+    /// gateway-managed blobs; the composition path imports the whole MIME to
+    /// Stalwart instead and needs no side store.
     pub attachment_manager: Option<std::sync::Arc<crate::attachment::AttachmentManager>>,
     /// Optional directory service backing the NSPI address-book surface
     /// (`/mapi/nspi`) — the same `Arc<dyn DirectoryLookup>` the EWS
@@ -848,7 +846,6 @@ async fn handle_execute(req: MapiRequest, state: &MapiState) -> MapiResponse {
         password: password_secret.as_ref(),
         logon_id,
         subscription_manager: state.subscription_manager.as_ref(),
-        attachment_manager: state.attachment_manager.as_ref(),
         push_registry: &state.push_registry,
         storage: state.storage.as_ref(),
     };
@@ -919,7 +916,6 @@ struct RopContext<'a> {
     password: Option<&'a secrecy::SecretString>,
     logon_id: u8,
     subscription_manager: Option<&'a std::sync::Arc<crate::notifications::SubscriptionManager>>,
-    attachment_manager: Option<&'a std::sync::Arc<crate::attachment::AttachmentManager>>,
     push_registry: &'a std::sync::Arc<crate::jmap_push::PushMonitorRegistry>,
     storage: Option<&'a std::sync::Arc<crate::storage::Storage>>,
 }
@@ -2563,7 +2559,61 @@ async fn rop_arm_rop_get_attachment_table(
             .encode(out);
             return Ok(());
         }
-        if kind != FolderKind::Mail || email_id.is_empty() {
+        if kind != FolderKind::Mail {
+            RopErrorResponse {
+                rop_id,
+                output_handle_index: req.output_handle_index,
+                return_value: RopErrorCode::NoSupport,
+            }
+            .encode(out);
+            return Ok(());
+        }
+        // A message being composed (saved or not) enumerates its STAGED
+        // attachments, so an attachment added by `RopCreateAttachment`
+        // appears in the table before the message is first saved.
+        if let Some(state) = compose_snapshot(ctx, req.input_handle_index) {
+            let rows = state
+                .attachments
+                .iter()
+                .enumerate()
+                .map(|(num, att)| {
+                    let num = u32::try_from(num).unwrap_or(u32::MAX);
+                    crate::mapi::session::TableRow {
+                        row_id: u64::from(num),
+                        cells: Vec::new(),
+                        source: Some(std::sync::Arc::new(att.as_jmap())
+                            as std::sync::Arc<dyn std::any::Any + Send + Sync>),
+                    }
+                })
+                .collect::<Vec<_>>();
+            let total = rows.len() as u64;
+            sessions.with_session_mut(session_id, |s| {
+                s.set_handle(
+                    req.output_handle_index,
+                    Handle::Table {
+                        kind: FolderKind::Mail,
+                        parent_handle: req.input_handle_index as i16,
+                        parent_backend_id: email_id.clone(),
+                        column_set: Vec::new(),
+                        rows,
+                        cursor: 0,
+                        total,
+                        restriction: crate::mapi::restrict::SRestriction::default(),
+                        sort_orders: Vec::new(),
+                        next_bookmark: 0,
+                    },
+                );
+            });
+            RopGetAttachmentTableSuccess {
+                output_handle_index: req.output_handle_index,
+                return_value: RopErrorCode::Success,
+            }
+            .encode(out);
+            return Ok(());
+        }
+        if email_id.is_empty() {
+            // A message that has never been saved and has no staged state
+            // has no attachments.
             RopErrorResponse {
                 rop_id,
                 output_handle_index: req.output_handle_index,
@@ -2776,6 +2826,7 @@ async fn rop_arm_rop_open_attachment(
                         content_type: cp.mime,
                         size: Some(cp.bytes.len() as u64),
                         is_new: false,
+                        owner_handle: h4.input_handle_index,
                     },
                 );
             });
@@ -2890,6 +2941,7 @@ async fn rop_arm_rop_open_attachment(
                     content_type,
                     size,
                     is_new: false,
+                    owner_handle: h4.input_handle_index,
                 },
             );
         });
@@ -2973,7 +3025,30 @@ async fn rop_arm_rop_get_valid_attachments(
             .encode(out);
             return Ok(());
         }
-        if kind != FolderKind::Mail || email_id.is_empty() {
+        if kind != FolderKind::Mail {
+            RopErrorResponse {
+                rop_id,
+                output_handle_index: req.input_handle_index,
+                return_value: RopErrorCode::NoSupport,
+            }
+            .encode(out);
+            return Ok(());
+        }
+        // A message being composed lists its STAGED attachment ids so the
+        // client can open an attachment it just created.
+        if let Some(state) = compose_snapshot(ctx, req.input_handle_index) {
+            let ids = (0..state.attachments.len())
+                .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+                .collect::<Vec<_>>();
+            RopGetValidAttachmentsSuccess {
+                input_handle_index: req.input_handle_index,
+                return_value: RopErrorCode::Success,
+                attachment_ids: ids,
+            }
+            .encode(out);
+            return Ok(());
+        }
+        if email_id.is_empty() {
             RopErrorResponse {
                 rop_id,
                 output_handle_index: req.input_handle_index,
@@ -3186,15 +3261,23 @@ async fn rop_arm_rop_create_message(
     Ok(())
 }
 
-/// Persist the staged body of a `SaveChangesMessage` and create/update the
-/// backing email. Returns the ROP return code and the message id to echo.
-async fn save_changes_with_body(
-    req: &RopSaveChangesMessageRequest,
-    bytes: &[u8],
-    tag: &crate::mapi::data::PropertyTag,
+/// Commit a composed message.
+///
+/// JMAP cannot patch a stored Email's content (RFC 8621 §4.6), so the staged
+/// state is serialised to RFC 5322 and `Email/import`ed as a NEW message; the
+/// previous draft (when the handle was already saved) is destroyed only after
+/// the import has been confirmed AND the backend read-back proves every
+/// attachment part survived. The handle is then re-pointed at the new email,
+/// and the new MAPI message id is returned so the client follows it.
+///
+/// A lost `Email/import` response is reconciled by `Message-ID` before a
+/// retry, so a retry cannot import a second copy.
+async fn save_composed_message(
+    input_handle_index: u8,
     backend_id: &str,
     mailbox_id: &str,
     is_new: bool,
+    dirty_body: Option<(Vec<u8>, crate::mapi::data::PropertyTag)>,
     ctx: &RopContext<'_>,
 ) -> (RopErrorCode, u64) {
     let RopContext {
@@ -3203,227 +3286,489 @@ async fn save_changes_with_body(
         jmap,
         username,
         password,
+        cfg,
         ..
     } = *ctx;
-    // PR_RTF_COMPRESSED cannot become a JMAP body part: the bytes are a
-    // compressed RTF stream, not text, and storing them as a text body would
-    // corrupt the message. Fail closed so the client writes PR_BODY /
-    // PR_BODY_HTML instead.
-    let is_html = match tag.property_id {
-        store::PR_BODY => false,
-        store::PR_BODY_HTML => true,
-        _ => return (RopErrorCode::NoSupport, 0),
+    if let Err(code) = ensure_compose(ctx, input_handle_index).await {
+        return (code, 0);
+    }
+    // Apply the staged body stream, then take a snapshot to work on without
+    // holding the session lock across backend I/O. This happens BEFORE any
+    // backend check so a failed save (no backend, expired credentials) keeps
+    // the bytes the client already wrote instead of dropping them.
+    let mut state = {
+        let dirty = dirty_body.map(|(bytes, tag)| {
+            (
+                bytes,
+                tag.property_id == store::PR_BODY_HTML,
+                tag.property_type,
+            )
+        });
+        sessions
+            .with_session_mut(session_id, |s| {
+                let compose = s.compose_mut(input_handle_index);
+                if let Some((bytes, is_html, ptype)) = dirty {
+                    compose.set_body(is_html, bytes, ptype);
+                }
+                compose.dirty = true;
+                compose.clone()
+            })
+            .unwrap_or_else(crate::mapi::compose::ComposeMessage::new)
     };
-    let outcome: RopErrorCode;
-    let saved_mid: u64;
-    match (jmap, password) {
-        (Some(jc), Some(pw)) => {
-            let account_id = jc
-                .get_account_id(username, pw)
+    let (Some(jc), Some(pw)) = (jmap, password) else {
+        return if jmap.is_none() {
+            (RopErrorCode::NotFound, 0)
+        } else {
+            (RopErrorCode::AccessDenied, 0)
+        };
+    };
+    let account_id = jc
+        .get_account_id(username, pw)
+        .await
+        .ok()
+        .unwrap_or_default();
+    if account_id.is_empty() {
+        return (RopErrorCode::NotFound, 0);
+    }
+
+    let target_mailbox = if !mailbox_id.is_empty() {
+        mailbox_id.to_string()
+    } else {
+        resolve_drafts_mailbox(jc, &account_id, username, pw).await
+    };
+    if target_mailbox.is_empty() {
+        // Without a mailbox the import would address nothing; fail retryably
+        // rather than create a message that belongs to no folder.
+        return (RopErrorCode::NotFound, 0);
+    }
+
+    // Load the bytes of any attachment that is still only a backend blob.
+    let max_att = cfg.max_attachment_bytes();
+    for att in &mut state.attachments {
+        if att.data.is_some() {
+            continue;
+        }
+        let Some(blob_id) = att.blob_id.clone() else {
+            // A staged attachment whose bytes were never written: import it
+            // as an empty part rather than dropping the user's entry.
+            att.data = Some(std::sync::Arc::new(Vec::new()));
+            continue;
+        };
+        match jc
+            .download_blob_range(&account_id, &blob_id, username, pw, None, max_att)
+            .await
+        {
+            Ok(fetch) if fetch.complete => {
+                att.size = Some(fetch.data.len() as u64);
+                att.data = Some(std::sync::Arc::new(fetch.data));
+            }
+            Ok(_) => {
+                tracing::warn!(blob_id = %blob_id, "draft attachment exceeded the download budget");
+                return (RopErrorCode::NotEnoughMemory, 0);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, blob_id = %blob_id, "draft attachment download failed");
+                return (RopErrorCode::DiskError, 0);
+            }
+        }
+    }
+    state.recount();
+    let max_compose = cfg.mapi_max_compose_bytes();
+    if state.total_attachment_bytes > max_compose {
+        tracing::warn!(
+            total = state.total_attachment_bytes,
+            limit = max_compose,
+            "composed message exceeds the attachment budget"
+        );
+        return (RopErrorCode::NotEnoughMemory, 0);
+    }
+
+    let message_id = compose_message_id(&state.generation, username);
+    let mime = match state.build_mime(username, &message_id) {
+        Ok(mime) => mime,
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot serialise the composed message");
+            return (RopErrorCode::InvalidParameter, 0);
+        }
+    };
+    let blob_id = match jc
+        .upload_blob_bytes(&account_id, bytes::Bytes::from(mime), username, pw)
+        .await
+    {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::warn!(error = %e, "Blob/upload failed for the composed message");
+            return (RopErrorCode::DiskError, 0);
+        }
+    };
+
+    // A retry after a lost import response adopts the message it already
+    // created instead of importing a duplicate.
+    let existing = if state.import_attempted {
+        match jc
+            .find_email_id_by_message_id(&account_id, &target_mailbox, &message_id, username, pw)
+            .await
+        {
+            Ok(found) => found,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "cannot reconcile an unconfirmed draft import; importing a fresh copy"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut keywords: Vec<&str> = vec!["$draft"];
+    if state.important {
+        keywords.push("$important");
+    }
+    let new_id = match existing {
+        Some(id) => id,
+        None => {
+            sessions.with_session_mut(session_id, |s| {
+                if let Some(c) = s.compose.get_mut(&input_handle_index) {
+                    c.import_attempted = true;
+                }
+            });
+            let mailboxes = [target_mailbox.clone()];
+            match jc
+                .import_email_checked(
+                    &account_id,
+                    &blob_id,
+                    &mailboxes,
+                    &keywords,
+                    None,
+                    username,
+                    pw,
+                )
                 .await
-                .ok()
-                .unwrap_or_default();
-            if account_id.is_empty() {
-                outcome = RopErrorCode::NotFound;
-                saved_mid = 0;
-            } else if is_new {
-                // Create the draft with the body inline: RFC 8621 §4.1.4
-                // carries the text in `bodyValues` keyed by the `partId`
-                // that `textBody`/`htmlBody` reference (the same shape the
-                // EAS submit path uses), so the bytes need no blob round-trip.
-                let body_value = String::from_utf8_lossy(bytes).to_string();
-                // A create-message handle opened on the root folder carries
-                // no mailbox, so resolve Drafts the same way the body-less
-                // path does — an empty mailbox id is not a valid
-                // `mailboxIds` key.
-                let mbox = if mailbox_id.is_empty() {
-                    resolve_drafts_mailbox(jc, &account_id, username, pw).await
-                } else {
-                    mailbox_id.to_string()
-                };
-                let mut email_obj = serde_json::json!({
-                    "mailboxIds": { (mbox.clone()): true },
-                    "keywords": { "$draft": true },
-                });
-                if let (Some(obj), Some(body)) = (
-                    email_obj.as_object_mut(),
-                    store::inline_body_properties(&body_value, is_html)
-                        .as_object()
-                        .cloned(),
-                ) {
-                    for (key, value) in body {
-                        obj.insert(key, value);
-                    }
-                }
-                match jc.create_email(&account_id, email_obj, username, pw).await {
-                    Ok(new_id) => {
-                        saved_mid = store::message_id_from_jmap(&new_id);
-                        // Promote the handle to a saved, non-new message.
-                        sessions.with_session_mut(session_id, |s| {
-                            if let Some(Handle::Message {
-                                backend_id: bid,
-                                mailbox_id: mid,
-                                is_new: new_flag,
-                                ..
-                            }) = s.handle_mut(req.input_handle_index)
-                            {
-                                *bid = new_id.clone();
-                                *mid = mbox.clone();
-                                *new_flag = false;
-                            }
-                        });
-                        outcome = RopErrorCode::Success;
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            "JMAP Email/set create failed for save-changes-message with body"
-                        );
-                        outcome = RopErrorCode::DiskError;
-                        saved_mid = 0;
-                    }
-                }
-            } else {
-                // An EXISTING message with an edited body: the bytes travel
-                // as a blob that `textBody`/`htmlBody` reference (RFC 8621
-                // §4.1.4 — `bodyValues` is derived on a stored message). A
-                // refused update is surfaced as DiskError so the client
-                // retries instead of believing the body was saved.
-                let parts = match jc
-                    .upload_blob(&account_id, bytes, Some("message-body"), username, pw)
-                    .await
-                {
-                    Ok(blob_id) => store::blob_body_parts(&blob_id, is_html),
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            "Blob/upload failed for an edited message body"
-                        );
-                        serde_json::Value::Null
-                    }
-                };
-                if parts.is_null() {
-                    outcome = RopErrorCode::DiskError;
-                    saved_mid = 0;
-                } else {
-                    let update = serde_json::json!({
-                        backend_id.to_string(): parts,
-                    });
-                    match jc
-                        .update_email_checked(&account_id, &update, username, pw)
-                        .await
+            {
+                Ok(id) => id,
+                Err(e) => {
+                    if e.downcast_ref::<crate::jmap::SubmissionUnconfirmed>()
+                        .is_some()
                     {
-                        Ok(outcome_code) => {
-                            outcome =
-                                outcome_to_code(outcome_code, backend_id, "Email/set body update");
-                            saved_mid = store::message_id_from_jmap(backend_id);
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, "JMAP Email/set body update failed");
-                            outcome = RopErrorCode::DiskError;
-                            saved_mid = 0;
-                        }
+                        // The import may have been applied: keep the
+                        // generation so the retry can find it by Message-ID,
+                        // and answer a retryable transport error.
+                        tracing::warn!(error = %e, "draft import outcome unconfirmed");
+                        return (RopErrorCode::NetworkError, 0);
                     }
+                    tracing::warn!(error = %e, "Email/import of the composed message failed");
+                    sessions.with_session_mut(session_id, |s| {
+                        if let Some(c) = s.compose.get_mut(&input_handle_index) {
+                            c.import_attempted = false;
+                        }
+                    });
+                    return (RopErrorCode::DiskError, 0);
                 }
             }
         }
-        (None, _) | (_, None) => {
-            // The body is staged but the write-back bridge (or credentials)
-            // is unavailable, so the bytes cannot be persisted: surface
-            // `NoSupport` rather than a spurious `NotFound`.
-            outcome = RopErrorCode::NoSupport;
-            saved_mid = 0;
+    };
+
+    // Never acknowledge the save until the backend read-back proves every
+    // attachment part survived the import (RFC 8621 §4.7 `Email/import`
+    // takes the blob as-is, but a silently dropped part must not be reported
+    // as saved).
+    let stored_email: Option<crate::jmap::JmapEmail> = match jc
+        .get_email(&account_id, &new_id, username, pw, false)
+        .await
+    {
+        Ok(Some(stored)) => {
+            if let Err(reason) = verify_imported_message(&state, &stored) {
+                tracing::warn!(
+                    email_id = %new_id,
+                    reason = %reason,
+                    "imported draft does not match the composed message; rolling back"
+                );
+                let _ = jc
+                    .destroy_emails(&account_id, std::slice::from_ref(&new_id), username, pw)
+                    .await;
+                return (RopErrorCode::DiskError, 0);
+            }
+            Some(stored)
+        }
+        Ok(None) => {
+            tracing::warn!(email_id = %new_id, "imported draft vanished before read-back");
+            return (RopErrorCode::DiskError, 0);
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, email_id = %new_id, "read-back of the imported draft failed");
+            return (RopErrorCode::DiskError, 0);
+        }
+    };
+
+    // The new message supersedes the previous draft. A failed cleanup leaves
+    // a stale copy but must not fail the save (the content IS persisted).
+    if !is_new && !backend_id.is_empty() && backend_id != new_id {
+        match jc
+            .destroy_emails(&account_id, &[backend_id.to_string()], username, pw)
+            .await
+        {
+            Ok(n) if n > 0 => {}
+            Ok(_) => tracing::warn!(
+                old_id = %backend_id,
+                "superseded draft was not destroyed; a stale copy may remain"
+            ),
+            Err(e) => tracing::warn!(
+                error = %e,
+                old_id = %backend_id,
+                "destroying the superseded draft failed"
+            ),
         }
     }
-    (outcome, saved_mid)
+
+    // Bcc recipients are kept OUTSIDE the message: the stored MIME is what a
+    // submission transmits, so a `Bcc:` header there would disclose every Bcc
+    // address to every recipient (RFC 5322 §3.6.3). Recording them against the
+    // saved draft's id keeps them visible when the draft is reopened and lets
+    // `RopSubmitMessage` put them in the envelope. Best-effort: the message IS
+    // saved, and failing the ROP here would make the client retry a save that
+    // already happened (a duplicate draft).
+    persist_draft_bcc(
+        ctx,
+        &new_id,
+        (!is_new && !backend_id.is_empty() && backend_id != new_id).then_some(backend_id),
+        &state,
+    )
+    .await;
+
+    // Re-point the handle and reset the staged state to the saved message.
+    let saved_mid = store::message_id_from_jmap(&new_id);
+    sessions.with_session_mut(session_id, |s| {
+        if let Some(Handle::Message {
+            backend_id: bid,
+            mailbox_id: mid,
+            is_new: new_flag,
+            ..
+        }) = s.handle_mut(input_handle_index)
+        {
+            *bid = new_id.clone();
+            *mid = target_mailbox.clone();
+            *new_flag = false;
+        }
+        if let Some(c) = s.compose.get_mut(&input_handle_index) {
+            c.initialized = true;
+            c.dirty = false;
+            c.import_attempted = false;
+            c.generation = uuid::Uuid::new_v4().simple().to_string();
+            // The attachments now live in the backend. Adopt the READ-BACK
+            // parts (not the staged ones) so a later rebuild downloads each
+            // part from its stored blob; a staged attachment carries no blob
+            // id, and rebuilding from it would import an empty part and
+            // silently lose the user's attachment.
+            if let Some(stored) = &stored_email
+                && let Some(atts) = stored.attachments.as_deref()
+            {
+                c.attachments = atts
+                    .iter()
+                    .take(crate::mapi::compose::MAX_COMPOSE_ATTACHMENTS)
+                    .enumerate()
+                    .map(|(idx, att)| {
+                        crate::mapi::compose::ComposeAttachment::from_jmap(
+                            u32::try_from(idx).unwrap_or(u32::MAX),
+                            att,
+                        )
+                    })
+                    .collect();
+            } else {
+                c.attachments = state
+                    .attachments
+                    .iter()
+                    .map(|a| crate::mapi::compose::ComposeAttachment {
+                        data: None,
+                        ..a.clone()
+                    })
+                    .collect();
+            }
+            c.next_attach_num = u32::try_from(c.attachments.len()).unwrap_or(u32::MAX);
+            c.recount();
+        }
+    });
+    publish_item_modified(ctx.subscription_manager, username, &target_mailbox, &new_id);
+    (RopErrorCode::Success, saved_mid)
 }
 
-/// Create a plain draft (or acknowledge an already-saved message) when no
-/// dirty body stream is staged.
-async fn save_changes_without_body(
-    req: &RopSaveChangesMessageRequest,
-    backend_id: &str,
-    mailbox_id: &str,
-    is_new: bool,
+/// The Bcc recipients of a staged composition, in row order, deduplicated by
+/// address (a client may stage the same address twice).
+fn compose_bcc_recipients(state: &crate::mapi::compose::ComposeMessage) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    state
+        .recipients
+        .iter()
+        .filter(|r| r.recipient_type == crate::mapi::compose::RECIPIENT_BCC)
+        .map(|r| r.email.trim())
+        .filter(|e| !e.is_empty() && seen.insert(e.to_ascii_lowercase()))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Persist (or clear) the Bcc recipients of a saved MAPI draft, and forget the
+/// superseded draft's row. Failures are logged, never fatal: the save already
+/// succeeded, and answering an error would make the client re-save.
+async fn persist_draft_bcc(
     ctx: &RopContext<'_>,
-) -> (RopErrorCode, u64) {
-    let RopContext {
-        session_id,
-        sessions,
-        jmap,
-        username,
-        password,
-        ..
-    } = *ctx;
-    let outcome: RopErrorCode;
-    let saved_mid: u64;
-    // No dirty body stream — proceed with a plain draft create, as the body
-    // will be handled by the client UI or other path.
-    match (jmap, password, is_new) {
-        (Some(jc), Some(pw), true) => {
-            let account_id = jc
-                .get_account_id(username, pw)
-                .await
-                .ok()
-                .unwrap_or_default();
-            if account_id.is_empty() {
-                outcome = RopErrorCode::NotFound;
-                saved_mid = store::message_id_from_jmap(backend_id);
-            } else {
-                // Resolve the drafts mailbox id if the create-message handle
-                // didn't carry one (root folder).
-                let mbox = if mailbox_id.is_empty() {
-                    resolve_drafts_mailbox(jc, &account_id, username, pw).await
-                } else {
-                    mailbox_id.to_string()
-                };
-                let email_obj = serde_json::json!({
-                    "mailboxIds": { (mbox.clone()): true },
-                    "keywords": { "$draft": true },
-                });
-                match jc.create_email(&account_id, email_obj, username, pw).await {
-                    Ok(new_id) => {
-                        saved_mid = store::message_id_from_jmap(&new_id);
-                        // Promote the handle to a saved, non-new message.
-                        sessions.with_session_mut(session_id, |s| {
-                            if let Some(Handle::Message {
-                                backend_id: bid,
-                                mailbox_id: mid,
-                                is_new,
-                                ..
-                            }) = s.handle_mut(req.input_handle_index)
-                            {
-                                *bid = new_id.clone();
-                                *mid = mbox;
-                                *is_new = false;
-                            }
-                        });
-                        outcome = RopErrorCode::Success;
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "JMAP Email/set create (draft) failed");
-                        outcome = RopErrorCode::DiskError;
-                        saved_mid = 0;
+    draft_id: &str,
+    superseded: Option<&str>,
+    state: &crate::mapi::compose::ComposeMessage,
+) {
+    let Some(storage) = ctx.storage else {
+        return;
+    };
+    let bcc = compose_bcc_recipients(state);
+    if let Err(e) = storage
+        .set_mapi_draft_bcc(ctx.username, draft_id, &bcc)
+        .await
+    {
+        tracing::warn!(error = %e, draft_id, "failed to record the draft's Bcc recipients");
+    }
+    if let Some(old) = superseded
+        && let Err(e) = storage.delete_mapi_draft_bcc(ctx.username, old).await
+    {
+        tracing::warn!(error = %e, draft_id = %old, "failed to clear the superseded draft's Bcc");
+    }
+}
+
+/// Prove the backend stored the composed message as it was staged.
+///
+/// `Email/import` takes the blob as-is, but a server that drops a part, mangles
+/// a non-ASCII subject or rewrites an address would otherwise be reported to
+/// the client as a successful save — the user would lose data with no error.
+/// The comparison is deliberately conservative so a normalising backend never
+/// fails a legitimate save:
+///  * subject: exact after trimming trailing whitespace (header folding),
+///  * To/Cc: the address SETS, case-insensitively (display-name and order
+///    normalisation are allowed),
+///  * attachments: the (name, content type, size) multiset, plus the `cid` of
+///    an inline part when the backend reports one,
+///  * Bcc is NOT compared: it is never written to the message (RFC 5322
+///    §3.6.3) and is carried by `mapi_draft_bcc` instead.
+fn verify_imported_message(
+    state: &crate::mapi::compose::ComposeMessage,
+    stored: &crate::jmap::JmapEmail,
+) -> Result<(), String> {
+    let want_subject = state.subject.trim_end();
+    let got_subject = stored.subject.as_deref().unwrap_or("").trim_end();
+    if want_subject != got_subject {
+        return Err(format!(
+            "subject {:?} was stored as {:?}",
+            want_subject, got_subject
+        ));
+    }
+    verify_imported_recipients("To", &state.to_addrs(), stored.to.as_deref())?;
+    verify_imported_recipients("Cc", &state.cc_addrs(), stored.cc.as_deref())?;
+    verify_imported_attachments(state, stored)
+}
+
+/// Compare a staged recipient list (`Name <addr>` or a bare address) with the
+/// backend's address list as a case-insensitive address set.
+fn verify_imported_recipients(
+    label: &str,
+    staged: &[String],
+    stored: Option<&[crate::jmap::JmapEmailAddress]>,
+) -> Result<(), String> {
+    let normalize = |value: &str| -> String {
+        let value = value.trim();
+        let addr = match (value.rfind('<'), value.rfind('>')) {
+            (Some(open), Some(close)) if close > open => &value[open + 1..close],
+            _ => value,
+        };
+        addr.trim().to_ascii_lowercase()
+    };
+    let want: std::collections::BTreeSet<String> = staged
+        .iter()
+        .map(|s| normalize(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let got: std::collections::BTreeSet<String> = stored
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|a| a.email.as_deref())
+        .map(normalize)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if want != got {
+        return Err(format!(
+            "{label} recipients {:?} were stored as {:?}",
+            want, got
+        ));
+    }
+    Ok(())
+}
+
+/// Compare the (name, content type, size) multiset of the staged attachments
+/// with the stored parts, and the `cid` of every inline part whose stored
+/// counterpart reports one (a server that does not expose `cid` must not fail
+/// the save).
+fn verify_imported_attachments(
+    state: &crate::mapi::compose::ComposeMessage,
+    stored: &crate::jmap::JmapEmail,
+) -> Result<(), String> {
+    let got = stored.attachments.as_deref().unwrap_or_default();
+    if got.len() != state.attachments.len() {
+        return Err(format!(
+            "expected {} attachments, backend stored {}",
+            state.attachments.len(),
+            got.len()
+        ));
+    }
+    let mut remaining: Vec<&crate::jmap::JmapAttachment> = got.iter().collect();
+    for want in &state.attachments {
+        let want_type = base_content_type(&want.effective_content_type());
+        let want_size = want.len();
+        let idx = remaining.iter().position(|g| {
+            let type_ok = g
+                .content_type
+                .as_deref()
+                .map(base_content_type)
+                .map(|t| t == want_type)
+                .unwrap_or(want_type.is_empty());
+            let name_ok = want.name.is_empty() || g.name.as_deref() == Some(want.name.as_str());
+            let size_ok = g.size.map(|s| s == want_size).unwrap_or(true);
+            type_ok && name_ok && size_ok
+        });
+        match idx {
+            Some(i) => {
+                let part = remaining.swap_remove(i);
+                if let (Some(want_cid), Some(got_cid)) =
+                    (want.content_id.as_deref(), part.cid.as_deref())
+                {
+                    let trim = |v: &str| {
+                        v.trim()
+                            .trim_start_matches('<')
+                            .trim_end_matches('>')
+                            .to_string()
+                    };
+                    if trim(want_cid) != trim(got_cid) {
+                        return Err(format!(
+                            "attachment {:?} content-id {:?} was stored as {:?}",
+                            want.name, want_cid, got_cid
+                        ));
                     }
                 }
             }
-        }
-        (None, _, _) => {
-            outcome = RopErrorCode::NotFound;
-            saved_mid = 0;
-        }
-        (_, None, _) => {
-            outcome = RopErrorCode::AccessDenied;
-            saved_mid = 0;
-        }
-        (_, _, false) => {
-            // Already saved and nothing staged: idempotent success echoing
-            // the existing id.
-            outcome = RopErrorCode::Success;
-            saved_mid = store::message_id_from_jmap(backend_id);
+            None => {
+                return Err(format!(
+                    "attachment {:?} ({} bytes, {}) is missing or altered",
+                    want.name, want_size, want_type
+                ));
+            }
         }
     }
-    (outcome, saved_mid)
+    Ok(())
+}
+
+/// The type/subtype of a content type, lower-cased, without parameters.
+fn base_content_type(value: &str) -> String {
+    value
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
 }
 
 async fn rop_arm_rop_save_changes_message(
@@ -3446,53 +3791,67 @@ async fn rop_arm_rop_save_changes_message(
         // after LogonId is ResponseHandleIndex · InputHandleIndex ·
         // SaveFlags, so we pass a 0 sentinel (the decoder ignores it).
         let req = RopSaveChangesMessageRequest::decode(cur, 0)?;
-        // Resolve the message handle: must be `is_new` to drive an
-        // Email/set create. An already-saved message is a no-op success
-        // (Outlook re-saves after edits; an update is a separate Phase-3
-        // SetProperties + SaveChanges sequence, treated here as idempotent
-        // success to keep the client's state machine advancing).
-        let (backend_id, mailbox_id, is_new) = sessions
+        // Resolve the message handle. A mail message is saved by committing
+        // its staged composition (subject, body streams, attachments) as one
+        // RFC 5322 document; an already-saved message with nothing staged is
+        // an idempotent success echoing its current id, so Outlook's re-save
+        // after edits keeps advancing.
+        let (backend_id, mailbox_id, is_new, kind) = sessions
             .with_handle(session_id, req.input_handle_index, |h| match h {
                 Handle::Message {
                     backend_id,
                     mailbox_id,
                     is_new,
+                    kind,
                     ..
-                } => (backend_id.clone(), mailbox_id.clone(), *is_new),
-                _ => (String::new(), String::new(), false),
+                } => (backend_id.clone(), mailbox_id.clone(), *is_new, *kind),
+                _ => (String::new(), String::new(), false, FolderKind::Root),
             })
-            .unwrap_or((String::new(), String::new(), false));
-        // Extract the body content staged by a dirty stream owned by this
-        // message (PR_BODY / PR_BODY_HTML / PR_HTML). The tag travels with
-        // the bytes because it selects the MIME type of the body part —
-        // writing an HTML body as `text/plain` (or vice versa) corrupts
-        // how every client renders the message.
-        let body_stream: Option<(Vec<u8>, crate::mapi::data::PropertyTag)> = sessions
+            .unwrap_or((String::new(), String::new(), false, FolderKind::Root));
+        if kind != FolderKind::Mail {
+            // Calendar/Contacts messages are gateway mirrors of CalDAV/
+            // CardDAV objects and are written through EAS/EWS, not here.
+            RopSaveChangesMessageSuccess {
+                response_handle_index: req.response_handle_index,
+                return_value: RopErrorCode::NoSupport,
+                input_handle_index: req.input_handle_index,
+                message_id: 0,
+            }
+            .encode(out);
+            return Ok(());
+        }
+        // Take the body content staged by a dirty stream owned by this
+        // message (PR_BODY / PR_BODY_HTML). The tag travels with the bytes
+        // because it selects the MIME type of the body part — writing an HTML
+        // body as `text/plain` (or vice versa) corrupts how every client
+        // renders the message.
+        let body_stream = take_dirty_stream_bytes(ctx, req.input_handle_index, |tag| {
+            store::is_body_stream_tag(tag)
+        });
+        let compose_dirty = sessions
             .with_session_mut(session_id, |s| {
-                s.handles.values().find_map(|h| match h {
-                    Handle::Stream {
-                        source_handle_index,
-                        property_tag,
-                        is_dirty,
-                        read_only,
-                        data,
-                        ..
-                    } if *is_dirty
-                        && !*read_only
-                        && *source_handle_index == req.input_handle_index
-                        && store::is_body_stream_tag(property_tag) =>
-                    {
-                        data.as_ref().map(|bytes| (bytes.clone(), *property_tag))
-                    }
-                    _ => None,
-                })
+                s.compose(req.input_handle_index)
+                    .is_some_and(|c| c.dirty || !c.initialized)
             })
-            .flatten();
-        let (outcome, saved_mid) = if let Some((bytes, tag)) = &body_stream {
-            save_changes_with_body(&req, bytes, tag, &backend_id, &mailbox_id, is_new, ctx).await
-        } else {
-            save_changes_without_body(&req, &backend_id, &mailbox_id, is_new, ctx).await
-        };
+            .unwrap_or(false);
+        let (outcome, saved_mid) =
+            if !is_new && body_stream.is_none() && !compose_dirty && !backend_id.is_empty() {
+                // Nothing staged: echo the existing message id.
+                (
+                    RopErrorCode::Success,
+                    store::message_id_from_jmap(&backend_id),
+                )
+            } else {
+                save_composed_message(
+                    req.input_handle_index,
+                    &backend_id,
+                    &mailbox_id,
+                    is_new,
+                    body_stream,
+                    ctx,
+                )
+                .await
+            };
         RopSaveChangesMessageSuccess {
             response_handle_index: req.response_handle_index,
             return_value: outcome,
@@ -3884,6 +4243,7 @@ async fn rop_arm_rop_set_properties(
         username,
         password,
         subscription_manager,
+        cfg,
         ..
     } = *ctx;
     {
@@ -3952,43 +4312,196 @@ async fn rop_arm_rop_set_properties(
             return Ok(());
         }
         if matches!(target, SetPropsTarget::Attachment) {
-            // RFC 8621 §4.1 marks the Email's `attachments` list (and the
-            // body parts) immutable, so an attachment's content cannot be
-            // added to an EXISTING message over `Email/set`: a message
-            // update only carries `keywords`/`mailboxIds`. The compliant
-            // route is composition-time — RopCreateAttachment +
-            // RopSaveChangesAttachment stage the blob and the message is
-            // created with it — so this property write answers the
-            // documented per-property `MAPI_E_NO_SUPPORT` ([MS-OXCROPS]
-            // §2.2.8.6.1) instead of uploading a blob that no `Email/set`
-            // update could attach (the previous attempt sent a top-level
-            // `blobId` update, which is not a valid Email/set patch: a
-            // lenient backend would acknowledge it while attaching
-            // nothing).
-            let store::PropertyPatch { problems, .. } =
-                store::set_values_to_patch(&req.property_values);
+            // A MAPI-created attachment has no backend object yet, so its
+            // metadata (name, MIME type, content id, disposition) and even
+            // its bytes are STAGED and written into the message MIME by the
+            // next `RopSaveChangesMessage`. An attachment that already
+            // belongs to a stored Email is immutable (RFC 8621 §4.6), so a
+            // property write against it answers the documented
+            // `MAPI_E_NO_SUPPORT` instead of promising a change the backend
+            // cannot make.
+            let (is_new, owner, attach_num, att_kind) = sessions
+                .with_handle(session_id, input_handle_index, |h| match h {
+                    Handle::Attachment {
+                        is_new,
+                        owner_handle,
+                        attach_num,
+                        kind,
+                        ..
+                    } => (*is_new, *owner_handle, *attach_num, *kind),
+                    _ => (false, 0, 0, FolderKind::Root),
+                })
+                .unwrap_or((false, 0, 0, FolderKind::Root));
+            if !is_new || att_kind != FolderKind::Mail {
+                let store::PropertyPatch { problems, .. } =
+                    store::set_values_to_patch(&req.property_values);
+                RopPropertyWriteSuccess {
+                    rop_id,
+                    handle_index: input_handle_index,
+                    return_value: RopErrorCode::NoSupport,
+                    problems,
+                }
+                .encode(out);
+                return Ok(());
+            }
+            let staged = store::attachment_set_values_to_patch(&req.property_values);
+            if let Err(code) = ensure_compose(ctx, owner).await {
+                RopPropertyWriteSuccess {
+                    rop_id,
+                    handle_index: input_handle_index,
+                    return_value: code,
+                    problems: staged.problems,
+                }
+                .encode(out);
+                return Ok(());
+            }
+            let max_att = cfg.max_attachment_bytes();
+            let max_compose = cfg.mapi_max_compose_bytes();
+            if staged.data.as_ref().is_some_and(|d| d.len() > max_att) {
+                RopPropertyWriteSuccess {
+                    rop_id,
+                    handle_index: input_handle_index,
+                    return_value: RopErrorCode::NotEnoughMemory,
+                    problems: staged.problems,
+                }
+                .encode(out);
+                return Ok(());
+            }
+            let over_budget = staged.data.as_ref().is_some_and(|d| {
+                sessions
+                    .with_session_mut(session_id, |s| {
+                        let compose = s.compose_mut(owner);
+                        let current = compose
+                            .attachment(attach_num)
+                            .map_or(0, |a| a.len() as usize);
+                        let others = compose.total_attachment_bytes.saturating_sub(current);
+                        others.saturating_add(d.len()) > max_compose
+                    })
+                    .unwrap_or(false)
+            });
+            if over_budget {
+                RopPropertyWriteSuccess {
+                    rop_id,
+                    handle_index: input_handle_index,
+                    return_value: RopErrorCode::NotEnoughMemory,
+                    problems: staged.problems,
+                }
+                .encode(out);
+                return Ok(());
+            }
+            let applied = sessions
+                .with_session_mut(session_id, |s| {
+                    let compose = s.compose_mut(owner);
+                    let Some(entry) = compose.attachment_mut(attach_num) else {
+                        return false;
+                    };
+                    if let Some(name) = staged.name.clone() {
+                        entry.name = name;
+                    }
+                    if let Some(ct) = staged.content_type.clone() {
+                        entry.content_type = ct;
+                    }
+                    if let Some(cid) = staged.content_id.clone() {
+                        entry.content_id = Some(cid);
+                    }
+                    if let Some(d) = staged.disposition.clone() {
+                        entry.disposition = Some(d);
+                    }
+                    if let Some(data) = staged.data {
+                        entry.size = Some(data.len() as u64);
+                        entry.data = Some(std::sync::Arc::new(data));
+                    }
+                    let (name, ctype, len) = (
+                        entry.name.clone(),
+                        entry.effective_content_type(),
+                        entry.len(),
+                    );
+                    compose.recount();
+                    compose.dirty = true;
+                    if let Some(Handle::Attachment {
+                        name: hname,
+                        content_type,
+                        size,
+                        ..
+                    }) = s.handles.get_mut(&input_handle_index)
+                    {
+                        *hname = name;
+                        *content_type = ctype;
+                        *size = Some(len);
+                    }
+                    true
+                })
+                .unwrap_or(false);
             RopPropertyWriteSuccess {
                 rop_id,
                 handle_index: input_handle_index,
-                return_value: RopErrorCode::NoSupport,
-                problems,
+                return_value: if applied {
+                    RopErrorCode::Success
+                } else {
+                    RopErrorCode::NotFound
+                },
+                problems: staged.problems,
             }
             .encode(out);
             return Ok(());
         }
 
-        let (backend_id, mailbox_id) = match target {
+        let (backend_id, mailbox_id, is_mail) = match target {
             SetPropsTarget::Message {
                 backend_id,
                 mailbox_id,
-                ..
-            } => (backend_id, mailbox_id),
-            _ => (String::new(), String::new()),
+                kind,
+            } => (backend_id, mailbox_id, kind == FolderKind::Mail),
+            _ => (String::new(), String::new(), false),
         };
         let store::PropertyPatch { patch, problems } =
             store::set_values_to_patch(&req.property_values);
+        // A Mail message's content properties are STAGED, not patched: JMAP
+        // cannot change a stored Email's subject (RFC 8621 §4.6 — Stalwart
+        // answers `invalidProperties`), and an unsaved message has no Email
+        // at all. The staged values are persisted by the next
+        // `RopSaveChangesMessage` with the rest of the composition. Keyword
+        // patches (`$seen`, `$flagged`) stay a direct `Email/set` update.
+        let mut patch = patch;
+        let mut staged = false;
+        if is_mail {
+            let subject = patch.remove("subject");
+            let important = patch.remove("keywords/$important");
+            if subject.is_some() || important.is_some() {
+                if let Err(code) = ensure_compose(ctx, input_handle_index).await {
+                    RopPropertyWriteSuccess {
+                        rop_id,
+                        handle_index: input_handle_index,
+                        return_value: code,
+                        problems,
+                    }
+                    .encode(out);
+                    return Ok(());
+                }
+                sessions.with_session_mut(session_id, |s| {
+                    let compose = s.compose_mut(input_handle_index);
+                    if let Some(serde_json::Value::String(text)) = subject {
+                        compose.subject = text;
+                        compose.dirty = true;
+                    }
+                    if let Some(value) = important {
+                        compose.important = value.as_bool().unwrap_or(false);
+                        compose.dirty = true;
+                    }
+                });
+                staged = true;
+            }
+        }
         let return_value: RopErrorCode = match (jmap, password, backend_id.as_str()) {
-            (_, _, "") => RopErrorCode::NotFound, // message handle not bound
+            (_, _, "") => {
+                // An unsaved message has no backend object: its properties
+                // were staged above, so the write succeeded.
+                if is_mail && staged {
+                    RopErrorCode::Success
+                } else {
+                    RopErrorCode::NotFound
+                }
+            }
             (None, _, _) => RopErrorCode::NotFound, // no JMAP backend configured
             (_, None, _) => RopErrorCode::AccessDenied, // no credentials
             (Some(jc), Some(pw), id) => {
@@ -4326,6 +4839,193 @@ async fn rop_arm_rop_copy_to(
     Ok(())
 }
 
+// ---- Draft composition: staged message + attachment write path -----------
+//
+// Classic Outlook composes a message by staging state on an open message
+// handle (subject via RopSetProperties, body via a writable PR_BODY /
+// PR_BODY_HTML stream, attachments via RopCreateAttachment +
+// RopOpenStream(PR_ATTACH_DATA_BIN) + RopSaveChangesAttachment) and commits
+// it with one RopSaveChangesMessage. JMAP cannot patch a stored Email's
+// content (RFC 8621 §4.6), so the commit serialises the staged state to
+// RFC 5322 and Email/imports it. The staged state lives in
+// `Session::compose`, keyed by the message handle index.
+
+/// Resolve the message handle's staged composition, loading the current
+/// content of a stored draft on first use.
+///
+/// A backend read failure is a retryable `DiskError` (never an empty state):
+/// rebuilding a stored draft from an empty state would drop its recipients,
+/// body and attachments.
+async fn ensure_compose(ctx: &RopContext<'_>, msg_handle: u8) -> Result<(), RopErrorCode> {
+    let (backend_id, kind, is_new) = ctx
+        .sessions
+        .with_handle(ctx.session_id, msg_handle, |h| match h {
+            Handle::Message {
+                backend_id,
+                kind,
+                is_new,
+                ..
+            } => (backend_id.clone(), *kind, *is_new),
+            _ => (String::new(), FolderKind::Root, false),
+        })
+        .unwrap_or((String::new(), FolderKind::Root, false));
+    if kind != FolderKind::Mail {
+        return Err(RopErrorCode::NoSupport);
+    }
+    let ready = ctx
+        .sessions
+        .with_session_mut(ctx.session_id, |s| {
+            s.compose(msg_handle).is_some_and(|c| c.initialized)
+        })
+        .unwrap_or(false);
+    if ready {
+        return Ok(());
+    }
+    let mut state = if is_new || backend_id.is_empty() {
+        crate::mapi::compose::ComposeMessage::new()
+    } else {
+        let (Some(jc), Some(pw)) = (ctx.jmap, ctx.password) else {
+            return Err(if ctx.jmap.is_none() {
+                RopErrorCode::NotFound
+            } else {
+                RopErrorCode::AccessDenied
+            });
+        };
+        let account_id = jc
+            .get_account_id(ctx.username, pw)
+            .await
+            .ok()
+            .unwrap_or_default();
+        if account_id.is_empty() {
+            return Err(RopErrorCode::NotFound);
+        }
+        match jc
+            .get_email(&account_id, &backend_id, ctx.username, pw, true)
+            .await
+        {
+            Ok(Some(email)) => {
+                crate::mapi::compose::ComposeMessage::from_email(&email).map_err(|e| {
+                    tracing::warn!(
+                        error = %e,
+                        email_id = %backend_id,
+                        "cannot stage the draft for composition"
+                    );
+                    RopErrorCode::DiskError
+                })?
+            }
+            Ok(None) => return Err(RopErrorCode::NotFound),
+            Err(e) => {
+                tracing::warn!(error = %e, email_id = %backend_id, "JMAP get_email (compose) failed");
+                return Err(RopErrorCode::DiskError);
+            }
+        }
+    };
+    if !is_new && !backend_id.is_empty() {
+        seed_draft_bcc(ctx, &backend_id, &mut state).await;
+    }
+    ctx.sessions.with_session_mut(ctx.session_id, |s| {
+        s.compose.entry(msg_handle).or_insert(state);
+    });
+    Ok(())
+}
+
+/// Restore the Bcc recipients recorded for a saved draft into its staged
+/// composition, so reopening a draft shows the Bcc rows the user typed
+/// (the message itself never carries them — see `persist_draft_bcc`).
+async fn seed_draft_bcc(
+    ctx: &RopContext<'_>,
+    draft_id: &str,
+    state: &mut crate::mapi::compose::ComposeMessage,
+) {
+    let Some(storage) = ctx.storage else {
+        return;
+    };
+    let bcc = match storage.get_mapi_draft_bcc(ctx.username, draft_id).await {
+        Ok(bcc) => bcc,
+        Err(e) => {
+            tracing::warn!(error = %e, draft_id, "cannot read the draft's Bcc recipients");
+            return;
+        }
+    };
+    let mut next_row = state
+        .recipients
+        .iter()
+        .map(|r| r.row_id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    for addr in bcc {
+        let addr = addr.trim();
+        if addr.is_empty()
+            || state
+                .recipients
+                .iter()
+                .any(|r| r.email.eq_ignore_ascii_case(addr))
+        {
+            continue;
+        }
+        state.upsert_recipient(
+            next_row,
+            crate::mapi::compose::RECIPIENT_BCC,
+            String::new(),
+            addr.to_string(),
+        );
+        next_row = next_row.saturating_add(1);
+    }
+}
+
+/// The staged composition of a message handle, if any.
+fn compose_snapshot(
+    ctx: &RopContext<'_>,
+    msg_handle: u8,
+) -> Option<crate::mapi::compose::ComposeMessage> {
+    ctx.sessions
+        .with_session_mut(ctx.session_id, |s| s.compose(msg_handle).cloned())
+        .flatten()
+}
+
+/// Take the bytes a `RopWriteStream`/`RopSetStreamSize` staged on a dirty
+/// stream whose source handle is `source`, when `want` accepts its tag.
+fn take_dirty_stream_bytes(
+    ctx: &RopContext<'_>,
+    source: u8,
+    want: impl Fn(&crate::mapi::data::PropertyTag) -> bool,
+) -> Option<(Vec<u8>, crate::mapi::data::PropertyTag)> {
+    ctx.sessions
+        .with_session_mut(ctx.session_id, |s| {
+            s.handles.values_mut().find_map(|h| match h {
+                Handle::Stream {
+                    source_handle_index,
+                    property_tag,
+                    is_dirty,
+                    read_only,
+                    data,
+                    ..
+                } if *is_dirty
+                    && !*read_only
+                    && *source_handle_index == source
+                    && want(property_tag) =>
+                {
+                    *is_dirty = false;
+                    data.take().map(|bytes| (bytes, *property_tag))
+                }
+                _ => None,
+            })
+        })
+        .flatten()
+}
+
+/// Message-ID derived from a save generation. The local part is fixed so a
+/// retry can recognise its own message; the domain is the sender's.
+fn compose_message_id(generation: &str, username: &str) -> String {
+    let domain = username
+        .rsplit_once('@')
+        .map(|(_, d)| d)
+        .filter(|d| !d.is_empty() && d.len() <= 255)
+        .unwrap_or("exchange-gateway.invalid");
+    format!("<sgw.{generation}@{domain}>")
+}
+
 async fn rop_arm_rop_create_attachment(
     rop_id: RopId,
     cur: &mut Buf<'_>,
@@ -4335,23 +5035,16 @@ async fn rop_arm_rop_create_attachment(
     let RopContext {
         session_id,
         sessions,
-        attachment_manager,
         ..
     } = *ctx;
     {
-        // ┬¦2.2.6.13.1: header-only request (RopId ┬Ę LogonId ┬Ę
-        // InputHandleIndex ┬Ę OutputHandleIndex). The dispatcher consumed
-        // the RopId; decode the trailing LogonId ┬Ę Input ┬Ę Output via
-        // RopHeader4 (the same helper that handles the OutputHandleIndex
-        // field). The input handle MUST be a Message the client is
-        // composing the attachment against in the store.
+        // §2.2.6.13.1: header-only request (RopId · LogonId ·
+        // InputHandleIndex · OutputHandleIndex).
         let h4 = RopHeader4::decode_after_ropid(cur, rop_id)?;
         let req = RopCreateAttachmentRequest {
             input_handle_index: h4.input_handle_index,
             output_handle_index: h4.output_handle_index,
         };
-        // Resolve owning message; must be a mail Message (calendar/contact
-        // attachment composition over MAPI is not supported in this phase).
         let (email_id, mailbox_id, kind) = sessions
             .with_handle(session_id, req.input_handle_index, |h| match h {
                 Handle::Message {
@@ -4363,7 +5056,7 @@ async fn rop_arm_rop_create_attachment(
                 _ => (String::new(), String::new(), FolderKind::Root),
             })
             .unwrap_or((String::new(), String::new(), FolderKind::Root));
-        if kind != FolderKind::Mail || email_id.is_empty() {
+        if kind != FolderKind::Mail {
             RopErrorResponse {
                 rop_id,
                 output_handle_index: req.output_handle_index,
@@ -4372,18 +5065,52 @@ async fn rop_arm_rop_create_attachment(
             .encode(out);
             return Ok(());
         }
-        // The body write-back bridge that would persist a MAPI-composed
-        // attachment's bytes (RopWriteStream on PR_ATTACH_DATA_BIN ŌåÆ
-        // JMAP Blob/upload ŌåÆ Email/set patching attachments[]) is not yet
-        // wired. Surface `NoSupport` so a client gets a typed error rather
-        // than `NotFound`, and do not allocate a phantom attachment
-        // handle the save could not commit. (Audit ┬¦2a write-back follow-up)
-        let _ = attachment_manager;
-        let _ = mailbox_id;
-        RopErrorResponse {
-            rop_id,
+        if let Err(code) = ensure_compose(ctx, req.input_handle_index).await {
+            RopErrorResponse {
+                rop_id,
+                output_handle_index: req.output_handle_index,
+                return_value: code,
+            }
+            .encode(out);
+            return Ok(());
+        }
+        let attach_num = sessions
+            .with_session_mut(session_id, |s| {
+                s.compose_mut(req.input_handle_index).add_attachment()
+            })
+            .flatten();
+        let Some(attach_num) = attach_num else {
+            // The per-message attachment ceiling is reached: answer a typed
+            // memory error rather than growing the table without bound.
+            RopErrorResponse {
+                rop_id,
+                output_handle_index: req.output_handle_index,
+                return_value: RopErrorCode::NotEnoughMemory,
+            }
+            .encode(out);
+            return Ok(());
+        };
+        sessions.with_session_mut(session_id, |s| {
+            s.set_handle(
+                req.output_handle_index,
+                Handle::Attachment {
+                    email_id,
+                    mailbox_id,
+                    kind: FolderKind::Mail,
+                    attach_num,
+                    blob_id: String::new(),
+                    name: String::new(),
+                    content_type: String::new(),
+                    size: None,
+                    is_new: true,
+                    owner_handle: req.input_handle_index,
+                },
+            );
+        });
+        RopCreateAttachmentSuccess {
             output_handle_index: req.output_handle_index,
-            return_value: RopErrorCode::NoSupport,
+            return_value: RopErrorCode::Success,
+            attachment_id: attach_num,
         }
         .encode(out);
     }
@@ -4399,27 +5126,19 @@ async fn rop_arm_rop_delete_attachment(
     let RopContext {
         session_id,
         sessions,
-        attachment_manager,
         ..
     } = *ctx;
     {
-        // ┬¦2.2.6.14.1: RopId ┬Ę LogonId ┬Ę InputHandleIndex ┬Ę
-        // AttachmentID(4 LE). The dispatcher consumed only RopId, so
-        // consume LogonId here then let `decode_after_ropid` read
-        // InputHandleIndex + AttachmentID (body-only ŌĆö per-codec contract).
+        // §2.2.6.14.1: RopId · LogonId · InputHandleIndex · AttachmentID(4 LE).
         let _logon = cur.take_u8()?;
         let req = RopDeleteAttachmentRequest::decode_after_ropid(cur)?;
-        // The input handle MUST be a mail Message; AttachmentID is the
-        // PR_ATTACH_NUM the client wants to remove.
-        let (kind, email_id) = sessions
+        let kind = sessions
             .with_handle(session_id, req.input_handle_index, |h| match h {
-                Handle::Message {
-                    backend_id, kind, ..
-                } => (*kind, backend_id.clone()),
-                _ => (FolderKind::Root, String::new()),
+                Handle::Message { kind, .. } => *kind,
+                _ => FolderKind::Root,
             })
-            .unwrap_or((FolderKind::Root, String::new()));
-        if kind != FolderKind::Mail || email_id.is_empty() {
+            .unwrap_or(FolderKind::Root);
+        if kind != FolderKind::Mail {
             RopDeleteAttachmentResponse {
                 input_handle_index: req.input_handle_index,
                 return_value: RopErrorCode::NoSupport,
@@ -4427,17 +5146,27 @@ async fn rop_arm_rop_delete_attachment(
             .encode(out);
             return Ok(());
         }
-        // Deleting an attachment requires rewriting the owning message's
-        // MIME so Stalwart drops the body part; that write-back bridge is
-        // not wired, so surface `NoSupport`. (A MAPI-created attachment
-        // that was staged but not persisted needs no teardown; one that was
-        // saved would live in the gateway store and could be deleted via
-        // `AttachmentManager::delete_attachments_for_item` once the read
-        // path unions that store ŌĆö tracked with the body write-back bridge.)
-        let _ = attachment_manager;
+        if let Err(code) = ensure_compose(ctx, req.input_handle_index).await {
+            RopDeleteAttachmentResponse {
+                input_handle_index: req.input_handle_index,
+                return_value: code,
+            }
+            .encode(out);
+            return Ok(());
+        }
+        let removed = sessions
+            .with_session_mut(session_id, |s| {
+                s.compose_mut(req.input_handle_index)
+                    .remove_attachment(req.attachment_id)
+            })
+            .unwrap_or(false);
         RopDeleteAttachmentResponse {
             input_handle_index: req.input_handle_index,
-            return_value: RopErrorCode::NoSupport,
+            return_value: if removed {
+                RopErrorCode::Success
+            } else {
+                RopErrorCode::NotFound
+            },
         }
         .encode(out);
     }
@@ -4453,38 +5182,38 @@ async fn rop_arm_rop_save_changes_attachment(
     let RopContext {
         session_id,
         sessions,
-        jmap,
-        username,
-        password,
-        attachment_manager,
+        cfg,
         ..
     } = *ctx;
     {
-        // ┬¦2.2.6.15.1: RopId ┬Ę LogonId ┬Ę ResponseHandleIndex
-        // ┬Ę InputHandleIndex ┬Ę SaveFlags(1). The dispatcher consumed only
-        // RopId, so consume LogonId here then let `decode_after_ropid`
-        // read ResponseHandleIndex ┬Ę InputHandleIndex ┬Ę SaveFlags
-        // (body-only).
+        // §2.2.6.15.1: RopId · LogonId · ResponseHandleIndex ·
+        // InputHandleIndex · SaveFlags(1).
         let _logon = cur.take_u8()?;
         let req = RopSaveChangesAttachmentRequest::decode_after_ropid(cur)?;
-        // The input handle MUST be an Attachment handle (opened by
-        // RopCreateAttachment). A JMAP-native attachment opened by
-        // RopOpenAttachment is immutable, so SaveChangesAttachment on it
-        // is an idempotent Success (the client sometimes re-saves after a
-        // read-only OpenAttachment); a not-yet-persisted MAPI-created
-        // attachment needs the body write-back bridge (Blob/upload ŌåÆ
-        // Email/set) which is not wired, so it surfaces `NoSupport`.
-        let (is_jmap_native, email_id) = sessions
+        let (is_new, owner, attach_num, kind) = sessions
             .with_handle(session_id, req.input_handle_index, |h| match h {
                 Handle::Attachment {
-                    is_new, email_id, ..
-                } => (!is_new, email_id.clone()),
-                _ => (false, String::new()),
+                    is_new,
+                    owner_handle,
+                    attach_num,
+                    kind,
+                    ..
+                } => (*is_new, *owner_handle, *attach_num, *kind),
+                _ => (false, 0, 0, FolderKind::Root),
             })
-            .unwrap_or((false, String::new()));
-        if is_jmap_native {
-            // Idempotent success on an immutable JMAP attachment: report
-            // Success without persisting (there is nothing to write back).
+            .unwrap_or((false, 0, 0, FolderKind::Root));
+        if kind != FolderKind::Mail {
+            RopSaveChangesAttachmentResponse {
+                response_handle_index: req.response_handle_index,
+                return_value: RopErrorCode::NoSupport,
+            }
+            .encode(out);
+            return Ok(());
+        }
+        // A JMAP-native attachment is immutable content: re-saving it is an
+        // idempotent success (the client sometimes re-saves after a
+        // read-only OpenAttachment).
+        if !is_new {
             RopSaveChangesAttachmentResponse {
                 response_handle_index: req.response_handle_index,
                 return_value: RopErrorCode::Success,
@@ -4492,99 +5221,68 @@ async fn rop_arm_rop_save_changes_attachment(
             .encode(out);
             return Ok(());
         }
-        // MAPI-created attachment pending the body write-back bridge (Blob/upload).
-        let _ = attachment_manager;
-        let _ = email_id;
-        // Extract any dirty body stream data and persist via JMAP Blob/upload
-        let body_data = sessions
+        if let Err(code) = ensure_compose(ctx, owner).await {
+            RopSaveChangesAttachmentResponse {
+                response_handle_index: req.response_handle_index,
+                return_value: code,
+            }
+            .encode(out);
+            return Ok(());
+        }
+        // Commit whatever the client streamed into PR_ATTACH_DATA_BIN.
+        let bytes = take_dirty_stream_bytes(ctx, req.input_handle_index, |tag| {
+            tag.property_id == store::PR_ATTACH_DATA_BIN
+        });
+        let max_att = cfg.max_attachment_bytes();
+        let max_compose = cfg.mapi_max_compose_bytes();
+        let outcome = sessions
             .with_session_mut(session_id, |s| {
-                s.handles.values().find_map(|h| match h {
-                    Handle::Stream {
-                        source_handle_index,
-                        property_tag,
-                        is_dirty,
-                        read_only,
-                        data,
-                        ..
-                    } if *is_dirty
-                        && !*read_only
-                        && *source_handle_index == req.input_handle_index
-                        && store::is_body_stream_tag(property_tag) =>
-                    {
-                        data.clone()
+                let compose = s.compose_mut(owner);
+                let total_before = compose.total_attachment_bytes;
+                let (len, name, ctype) = {
+                    let Some(entry) = compose.attachment_mut(attach_num) else {
+                        return RopErrorCode::NotFound;
+                    };
+                    if let Some((data, _tag)) = bytes {
+                        if data.len() > max_att {
+                            return RopErrorCode::NotEnoughMemory;
+                        }
+                        let others = total_before.saturating_sub(entry.len() as usize);
+                        if others.saturating_add(data.len()) > max_compose {
+                            return RopErrorCode::NotEnoughMemory;
+                        }
+                        entry.size = Some(data.len() as u64);
+                        entry.data = Some(std::sync::Arc::new(data));
                     }
-                    _ => None,
-                })
-            })
-            .flatten();
-        if let Some(bytes) = &body_data {
-            // Persist the attachment bytes via JMAP Blob/upload. The backend
-            // client and password are bound here from the function parameters
-            // (they are not in scope outside this hand-off branch).
-            if let (Some(jc), Some(pw)) = (jmap, password) {
-                let account_id = jc
-                    .get_account_id(username, pw)
-                    .await
-                    .ok()
-                    .unwrap_or_default();
-                if !account_id.is_empty() {
-                    // Get the attachment name from the handle or use a default
-                    let attachment_name = sessions
-                        .with_handle(session_id, req.input_handle_index, |h| match h {
-                            Handle::Attachment { .. } => Some("attachment.bin".to_string()),
-                            _ => None,
-                        })
-                        .unwrap_or_else(|| Some("attachment.bin".to_string()));
-                    match jc
-                        .upload_blob(&account_id, bytes, attachment_name.as_deref(), username, pw)
-                        .await
-                    {
-                        Ok(blob_id) => {
-                            // Successfully uploaded - now update the email to reference the blob
-                            // Per RFC 8621, Email/set update must be keyed by email ID.
-                            // We use the email's backend_id as the key and update the
-                            // blobId property so the email references the uploaded blob.
-                            let update = serde_json::json!({
-                                email_id.clone(): serde_json::json!({
-                                    "blobId": blob_id,
-                                })
-                            });
-                            match jc
-                                .update_email_checked(&account_id, &update, username, pw)
-                                .await
-                            {
-                                Ok(_) => {
-                                    // Attachment persisted; surface success
-                                    RopSaveChangesAttachmentResponse {
-                                        response_handle_index: req.response_handle_index,
-                                        return_value: RopErrorCode::Success,
-                                    }
-                                    .encode(out);
-                                    return Ok(());
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        error = %e,
-                                        "JMAP Email/set update after Blob/upload failed for attachment"
-                                    );
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                error = %e,
-                                "Blob/upload failed for attachment in RopSaveChangesAttachment"
-                            );
-                        }
+                    (
+                        entry.len(),
+                        entry.name.clone(),
+                        entry.effective_content_type(),
+                    )
+                };
+                compose.recount();
+                compose.dirty = true;
+                if let Some(Handle::Attachment {
+                    size,
+                    name: hname,
+                    content_type,
+                    ..
+                }) = s.handles.get_mut(&req.input_handle_index)
+                {
+                    *size = Some(len);
+                    if hname.is_empty() {
+                        *hname = name;
+                    }
+                    if content_type.is_empty() {
+                        *content_type = ctype;
                     }
                 }
-            }
-        }
-        // If we get here without persisting, surface NoSupport so the client
-        // gets a meaningful error rather than silent success.
+                RopErrorCode::Success
+            })
+            .unwrap_or(RopErrorCode::NotFound);
         RopSaveChangesAttachmentResponse {
             response_handle_index: req.response_handle_index,
-            return_value: RopErrorCode::NoSupport,
+            return_value: outcome,
         }
         .encode(out);
     }
@@ -4594,7 +5292,15 @@ async fn rop_arm_rop_save_changes_attachment(
 /// Owning object resolved from an `OpenStream` input handle.
 enum StreamOwner {
     Message(String, String, FolderKind),
-    Attachment(String, String, FolderKind, String, Option<u64>),
+    Attachment {
+        email_id: String,
+        mailbox_id: String,
+        kind: FolderKind,
+        blob_id: String,
+        size: Option<u64>,
+        owner_handle: u8,
+        attach_num: u32,
+    },
     Other,
 }
 
@@ -4782,6 +5488,177 @@ async fn open_attachment_blob_stream(
 }
 
 /// Resolve the body/attachment stream payload for a Mail message handle.
+/// Staged-attachment stream path: a MAPI-created attachment
+/// (`RopCreateAttachment`) carries no blob id yet, so its bytes live in the
+/// staged composition. The stream is writable so the client can stream the
+/// payload in with `RopWriteStream`; `RopSaveChangesAttachment` commits it.
+async fn open_staged_attachment_stream(
+    rop_id: RopId,
+    req: &RopOpenStreamRequest,
+    owner_handle: u8,
+    attach_num: u32,
+    out: &mut Vec<u8>,
+    ctx: &RopContext<'_>,
+) -> RopOutcome {
+    let RopContext {
+        session_id,
+        sessions,
+        cfg,
+        ..
+    } = *ctx;
+    if let Err(code) = ensure_compose(ctx, owner_handle).await {
+        RopErrorResponse {
+            rop_id,
+            output_handle_index: req.output_handle_index,
+            return_value: code,
+        }
+        .encode(out);
+        return Ok(());
+    }
+    let max_att = cfg.max_attachment_bytes();
+    let entry = sessions
+        .with_session_mut(session_id, |s| {
+            s.compose(owner_handle)
+                .and_then(|c| c.attachment(attach_num).cloned())
+        })
+        .flatten();
+    let Some(entry) = entry else {
+        RopErrorResponse {
+            rop_id,
+            output_handle_index: req.output_handle_index,
+            return_value: RopErrorCode::NotFound,
+        }
+        .encode(out);
+        return Ok(());
+    };
+    let bytes = entry
+        .data
+        .as_ref()
+        .map(|d| d.as_ref().clone())
+        .unwrap_or_default();
+    if bytes.len() > max_att {
+        RopErrorResponse {
+            rop_id,
+            output_handle_index: req.output_handle_index,
+            return_value: RopErrorCode::NotEnoughMemory,
+        }
+        .encode(out);
+        return Ok(());
+    }
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    sessions.with_session_mut(session_id, |s| {
+        s.set_handle(
+            req.output_handle_index,
+            Handle::Stream {
+                source_handle_index: req.input_handle_index,
+                kind: FolderKind::Mail,
+                backend_id: String::new(),
+                mailbox_id: String::new(),
+                property_tag: req.property_tag,
+                data: Some(bytes),
+                known_len: Some(u64::from(len)),
+                cursor: 0,
+                is_dirty: false,
+                read_only: false,
+            },
+        );
+    });
+    RopOpenStreamSuccess {
+        output_handle_index: req.output_handle_index,
+        return_value: RopErrorCode::Success,
+        stream_size: len,
+    }
+    .encode(out);
+    Ok(())
+}
+
+/// Staged-body stream path for a message that has never been saved: its body
+/// lives in the staged composition, and the stream is writable so the client
+/// can write it in with `RopWriteStream`.
+async fn open_staged_body_stream(
+    rop_id: RopId,
+    req: &RopOpenStreamRequest,
+    out: &mut Vec<u8>,
+    ctx: &RopContext<'_>,
+) -> RopOutcome {
+    let RopContext {
+        session_id,
+        sessions,
+        cfg,
+        ..
+    } = *ctx;
+    let is_html = match req.property_tag.property_id {
+        store::PR_BODY => false,
+        store::PR_BODY_HTML => true,
+        _ => {
+            // PR_RTF_COMPRESSED / attachment data on an unsaved message has
+            // no staged bytes; answer the documented "cannot open" error.
+            RopErrorResponse {
+                rop_id,
+                output_handle_index: req.output_handle_index,
+                return_value: RopErrorCode::NoSupport,
+            }
+            .encode(out);
+            return Ok(());
+        }
+    };
+    if let Err(code) = ensure_compose(ctx, req.input_handle_index).await {
+        RopErrorResponse {
+            rop_id,
+            output_handle_index: req.output_handle_index,
+            return_value: code,
+        }
+        .encode(out);
+        return Ok(());
+    }
+    let max_body = cfg.mapi_max_body_bytes;
+    let bytes = sessions
+        .with_session_mut(session_id, |s| {
+            s.compose(req.input_handle_index).map(|c| {
+                let body = if is_html { &c.body_html } else { &c.body_text };
+                body.as_ref()
+                    .map(|b| b.as_bytes().to_vec())
+                    .unwrap_or_default()
+            })
+        })
+        .flatten()
+        .unwrap_or_default();
+    if bytes.len() > max_body {
+        RopErrorResponse {
+            rop_id,
+            output_handle_index: req.output_handle_index,
+            return_value: RopErrorCode::NotEnoughMemory,
+        }
+        .encode(out);
+        return Ok(());
+    }
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    sessions.with_session_mut(session_id, |s| {
+        s.set_handle(
+            req.output_handle_index,
+            Handle::Stream {
+                source_handle_index: req.input_handle_index,
+                kind: FolderKind::Mail,
+                backend_id: String::new(),
+                mailbox_id: String::new(),
+                property_tag: req.property_tag,
+                data: Some(bytes),
+                known_len: Some(u64::from(len)),
+                cursor: 0,
+                is_dirty: false,
+                read_only: false,
+            },
+        );
+    });
+    RopOpenStreamSuccess {
+        output_handle_index: req.output_handle_index,
+        return_value: RopErrorCode::Success,
+        stream_size: len,
+    }
+    .encode(out);
+    Ok(())
+}
+
 async fn resolve_message_stream_payload(
     src_backend: &str,
     req: &RopOpenStreamRequest,
@@ -4902,22 +5779,29 @@ async fn rop_arm_rop_open_stream(
                     kind,
                     blob_id,
                     size,
+                    owner_handle,
+                    attach_num,
                     ..
-                } => StreamOwner::Attachment(
-                    email_id.clone(),
-                    mailbox_id.clone(),
-                    *kind,
-                    blob_id.clone(),
-                    *size,
-                ),
+                } => StreamOwner::Attachment {
+                    email_id: email_id.clone(),
+                    mailbox_id: mailbox_id.clone(),
+                    kind: *kind,
+                    blob_id: blob_id.clone(),
+                    size: *size,
+                    owner_handle: *owner_handle,
+                    attach_num: *attach_num,
+                },
                 _ => StreamOwner::Other,
             })
             .unwrap_or(StreamOwner::Other);
         // Contacts: stream the contact photo bytes directly. The photo is
         // resolved from the contact vCard (no JMAP blob), so the bytes are
         // materialised here and carried on the read-only Stream handle.
-        if let StreamOwner::Attachment(email_id, _mailbox_id, kind, _blob_id, _size) = &owner
-            && *kind == FolderKind::Contacts
+        if let StreamOwner::Attachment {
+            email_id,
+            kind: FolderKind::Contacts,
+            ..
+        } = &owner
             && req.property_tag.property_id == store::PR_ATTACH_DATA_BIN
             && req.property_tag.property_type == crate::mapi::data::PropertyType::PTYP_BINARY
         {
@@ -4928,15 +5812,53 @@ async fn rop_arm_rop_open_stream(
         // already carries the JMAP blob id (Stalwart-assigned, captured at
         // `RopOpenAttachment`), so we install a read-only Stream resolved
         // to that specific blob without re-reading the message body.
-        if let StreamOwner::Attachment(email_id, mailbox_id, kind, blob_id, att_size) = &owner
-            && *kind == FolderKind::Mail
+        if let StreamOwner::Attachment {
+            email_id,
+            mailbox_id,
+            kind: FolderKind::Mail,
+            blob_id,
+            size: att_size,
+            ..
+        } = &owner
             && !email_id.is_empty()
             && !blob_id.is_empty()
             && req.property_tag.property_id == store::PR_ATTACH_DATA_BIN
             && req.property_tag.property_type == crate::mapi::data::PropertyType::PTYP_BINARY
         {
             return open_attachment_blob_stream(
-                rop_id, &req, email_id, mailbox_id, *kind, blob_id, *att_size, out, ctx,
+                rop_id,
+                &req,
+                email_id,
+                mailbox_id,
+                FolderKind::Mail,
+                blob_id,
+                *att_size,
+                out,
+                ctx,
+            )
+            .await;
+        }
+        // A MAPI-created attachment (`RopCreateAttachment`) has no blob id
+        // yet: its bytes live in the staged composition and the stream is
+        // writable so the client can stream the payload in.
+        if let StreamOwner::Attachment {
+            kind: FolderKind::Mail,
+            blob_id,
+            owner_handle,
+            attach_num,
+            ..
+        } = &owner
+            && blob_id.is_empty()
+            && req.property_tag.property_id == store::PR_ATTACH_DATA_BIN
+            && req.property_tag.property_type == crate::mapi::data::PropertyType::PTYP_BINARY
+        {
+            return open_staged_attachment_stream(
+                rop_id,
+                &req,
+                *owner_handle,
+                *attach_num,
+                out,
+                ctx,
             )
             .await;
         }
@@ -4944,15 +5866,16 @@ async fn rop_arm_rop_open_stream(
         // streamable bodies/attachments.
         let (src_backend, src_mailbox, src_kind) = match owner {
             StreamOwner::Message(b, m, k) => (b, m, k),
-            StreamOwner::Attachment(..) => (String::new(), String::new(), FolderKind::Root),
-            StreamOwner::Other => (String::new(), String::new(), FolderKind::Root),
+            StreamOwner::Attachment { .. } | StreamOwner::Other => {
+                (String::new(), String::new(), FolderKind::Root)
+            }
         };
         // Guard: only mail messages carry streamable bodies/attachments;
         // a stream opened on a folder/table/calendar/contact handle has
         // no backing property and reports `NoSupport` (the spec mandates a
         // ROP-level error rather than a transport success with empty bytes,
         // so Outlook does not wait on a stream that will never return data).
-        if src_kind != FolderKind::Mail || src_backend.is_empty() {
+        if src_kind != FolderKind::Mail {
             RopErrorResponse {
                 rop_id,
                 output_handle_index: req.output_handle_index,
@@ -4960,6 +5883,12 @@ async fn rop_arm_rop_open_stream(
             }
             .encode(out);
             return Ok(());
+        }
+        // A message that has never been saved (`RopCreateMessage`) has no
+        // backend id yet: its body is staged in the composition and the
+        // stream is writable so the client can write the body in.
+        if src_backend.is_empty() {
+            return open_staged_body_stream(rop_id, &req, out, ctx).await;
         }
         let (return_value, blob_id, data, read_only, known_len) =
             resolve_message_stream_payload(&src_backend, &req, jmap, password, username).await;
@@ -5154,6 +6083,7 @@ async fn rop_arm_rop_write_stream(
     let RopContext {
         session_id,
         sessions,
+        cfg,
         ..
     } = *ctx;
     {
@@ -5164,8 +6094,25 @@ async fn rop_arm_rop_write_stream(
         // stream, or an unbound handle, yields `AccessDenied`). Writes only
         // land on body streams of a draft mail message; the bytes are staged
         // in the handle's buffer and flushed at `RopSaveChangesMessage`.
+        //
+        // The buffer is capped HERE, not only at save time: an unbounded
+        // `RopWriteStream` (each request may carry 64 KiB) lets one client pin
+        // arbitrary memory across 256 handles, and the budget check that runs
+        // at `RopSaveChangesAttachment` would only see the allocation once it
+        // already exists. A stream may not exceed `max_attachment_bytes`, and
+        // the session's staged composition (writable streams + committed
+        // attachment bytes) may not exceed `mapi_max_compose_bytes`.
         let (return_value, written) = sessions
             .with_session_mut(session_id, |s| {
+                let per_stream_cap = cfg.max_attachment_bytes();
+                let compose_budget = cfg.mapi_max_compose_bytes();
+                let Some(existing) = s.handle(req.input_handle_index).and_then(|h| match h {
+                    Handle::Stream { data, .. } => Some(data.as_ref().map(Vec::len).unwrap_or(0)),
+                    _ => None,
+                }) else {
+                    return (RopErrorCode::NotFound, 0u16);
+                };
+                let staged_other = s.staged_compose_bytes().saturating_sub(existing);
                 let Some(Handle::Stream {
                     data,
                     cursor,
@@ -5179,19 +6126,26 @@ async fn rop_arm_rop_write_stream(
                 if *read_only {
                     return (RopErrorCode::AccessDenied, 0u16);
                 }
+                let start = usize::try_from(*cursor).unwrap_or(usize::MAX);
+                let n = req.data.len();
+                // `end` also bounds the zero-fill a seek past the current end
+                // would otherwise request (a cursor near u64::MAX used to
+                // translate into a `Vec::resize` of that size).
+                let end = start.saturating_add(n);
+                if end > per_stream_cap || staged_other.saturating_add(end) > compose_budget {
+                    return (RopErrorCode::NotEnoughMemory, 0u16);
+                }
                 let buf = data.get_or_insert_with(Vec::new);
-                let start = usize::try_from(*cursor).unwrap_or(buf.len());
                 if start > buf.len() {
                     buf.resize(start, 0);
                 }
                 // Overwrite from the cursor, extending the buffer when the
                 // write runs past the current end.
-                let n = req.data.len();
-                if start + n > buf.len() {
-                    buf.resize(start + n, 0);
+                if end > buf.len() {
+                    buf.resize(end, 0);
                 }
-                buf[start..start + n].copy_from_slice(&req.data);
-                *cursor = u64::try_from(start + n).unwrap_or(u64::MAX);
+                buf[start..end].copy_from_slice(&req.data);
+                *cursor = u64::try_from(end).unwrap_or(u64::MAX);
                 *is_dirty = true;
                 (RopErrorCode::Success, u16::try_from(n).unwrap_or(u16::MAX))
             })
@@ -5295,8 +6249,16 @@ async fn rop_arm_rop_set_stream_size(
             .encode(out);
             return Ok(());
         }
+        let compose_budget = cfg.mapi_max_compose_bytes();
         let return_value = sessions
             .with_session_mut(session_id, |s| {
+                let Some(existing) = s.handle(req.input_handle_index).and_then(|h| match h {
+                    Handle::Stream { data, .. } => Some(data.as_ref().map(Vec::len).unwrap_or(0)),
+                    _ => None,
+                }) else {
+                    return RopErrorCode::NotFound;
+                };
+                let staged_other = s.staged_compose_bytes().saturating_sub(existing);
                 let Some(Handle::Stream {
                     data,
                     cursor,
@@ -5312,6 +6274,11 @@ async fn rop_arm_rop_set_stream_size(
                 }
                 let buf = data.get_or_insert_with(Vec::new);
                 let new_len = usize::try_from(req.stream_size).unwrap_or(buf.len());
+                // Growing the stream must fit the session's compose budget as
+                // well as the per-stream ceiling checked above.
+                if new_len > buf.len() && staged_other.saturating_add(new_len) > compose_budget {
+                    return RopErrorCode::NotEnoughMemory;
+                }
                 if new_len <= buf.len() {
                     buf.truncate(new_len);
                 } else {
@@ -8526,23 +9493,102 @@ async fn rop_arm_rop_get_receive_folder(
     Ok(())
 }
 
+/// Classify the recipient ROP target: `Ok(false)` for a mail message whose
+/// recipients can be staged, `Ok(true)` for a non-mail message (a
+/// Calendar/Contacts mirror has no recipient table), `Err` for a missing
+/// handle or an attachment handle.
+fn recipient_target(ctx: &RopContext<'_>, handle: u8) -> Result<bool, RopErrorCode> {
+    let target = ctx
+        .sessions
+        .with_handle(ctx.session_id, handle, |h| match h {
+            Handle::Message { kind, .. } => Some(*kind != FolderKind::Mail),
+            Handle::Attachment { .. } => None,
+            _ => Some(true),
+        })
+        .flatten();
+    match target {
+        Some(non_mail) => Ok(non_mail),
+        None => Err(RopErrorCode::NoSupport),
+    }
+}
+
 async fn rop_arm_rop_modify_recipients(
     rop_id: RopId,
     cur: &mut Buf<'_>,
     out: &mut Vec<u8>,
-    _ctx: &RopContext<'_>,
+    ctx: &RopContext<'_>,
 ) -> RopOutcome {
     {
         let req = RopModifyRecipientsRequest::decode(cur)?;
-        let _ = req;
+        let code = match recipient_target(ctx, req.input_handle_index) {
+            Ok(false) => {
+                if let Err(code) = ensure_compose(ctx, req.input_handle_index).await {
+                    code
+                } else {
+                    stage_recipient_rows(ctx, req.input_handle_index, &req.rows)
+                }
+            }
+            Ok(true) => RopErrorCode::NoSupport,
+            Err(code) => code,
+        };
         RopErrorResponse {
             rop_id,
             output_handle_index: req.input_handle_index,
-            return_value: RopErrorCode::NoSupport,
+            return_value: code,
         }
         .encode(out);
     }
     Ok(())
+}
+
+/// Apply `ModifyRecipientRow` entries to the staged composition. A row with
+/// no body removes the recipient with that `RowId`; a row with an SMTP
+/// address upserts it. A non-SMTP row (an X500 DN the gateway cannot resolve)
+/// is skipped rather than failing the whole ROP.
+fn stage_recipient_rows(
+    ctx: &RopContext<'_>,
+    handle: u8,
+    rows: &[crate::mapi::rops::ModifyRecipientRow],
+) -> RopErrorCode {
+    use crate::mapi::compose::{RECIPIENT_BCC, RECIPIENT_CC, RECIPIENT_TO};
+    ctx.sessions
+        .with_session_mut(ctx.session_id, |s| {
+            let compose = s.compose_mut(handle);
+            for row in rows {
+                let Some(parsed) = row.row.as_ref() else {
+                    compose.remove_recipient(row.row_id);
+                    continue;
+                };
+                if !parsed.address_type.is_empty()
+                    && !parsed.address_type.eq_ignore_ascii_case("SMTP")
+                {
+                    tracing::warn!(
+                        address_type = %parsed.address_type,
+                        "skipping a recipient with a non-SMTP address type"
+                    );
+                    continue;
+                }
+                let email = parsed.best_email().trim();
+                if email.is_empty() {
+                    continue;
+                }
+                let recipient_type = match row.recipient_type {
+                    RECIPIENT_CC => RECIPIENT_CC,
+                    RECIPIENT_BCC => RECIPIENT_BCC,
+                    _ => RECIPIENT_TO,
+                };
+                if !compose.upsert_recipient(
+                    row.row_id,
+                    recipient_type,
+                    parsed.display_name.trim().to_string(),
+                    email.to_string(),
+                ) {
+                    return RopErrorCode::NotEnoughMemory;
+                }
+            }
+            RopErrorCode::Success
+        })
+        .unwrap_or(RopErrorCode::NotFound)
 }
 
 async fn rop_arm_rop_update_deferred_action_messages(
@@ -8692,15 +9738,29 @@ async fn rop_arm_rop_remove_all_recipients(
     rop_id: RopId,
     cur: &mut Buf<'_>,
     out: &mut Vec<u8>,
-    _ctx: &RopContext<'_>,
+    ctx: &RopContext<'_>,
 ) -> RopOutcome {
     {
         let (_, idx) = decode_header3(cur)?;
         let _reserved = cur.take_u32_le()?;
+        let code = match recipient_target(ctx, idx) {
+            Ok(false) => {
+                if let Err(code) = ensure_compose(ctx, idx).await {
+                    code
+                } else {
+                    ctx.sessions.with_session_mut(ctx.session_id, |s| {
+                        s.compose_mut(idx).clear_recipients();
+                    });
+                    RopErrorCode::Success
+                }
+            }
+            Ok(true) => RopErrorCode::NoSupport,
+            Err(code) => code,
+        };
         RopErrorResponse {
             rop_id,
             output_handle_index: idx,
-            return_value: RopErrorCode::NoSupport,
+            return_value: code,
         }
         .encode(out);
     }
@@ -9306,22 +10366,61 @@ async fn rop_arm_rop_expand_row(
     Ok(())
 }
 
+/// Cap on the number of recipient rows one `RopReadRecipients` response
+/// carries; a client pages with the starting `RowId`.
+const READ_RECIPIENTS_MAX_ROWS: usize = 1024;
+
 async fn rop_arm_rop_read_recipients(
     rop_id: RopId,
     cur: &mut Buf<'_>,
     out: &mut Vec<u8>,
-    _ctx: &RopContext<'_>,
+    ctx: &RopContext<'_>,
 ) -> RopOutcome {
     {
         let (_, idx) = decode_header3(cur)?;
-        let _row_id = cur.take_u32_le()?;
+        let row_id = cur.take_u32_le()?;
         let _reserved = cur.take_u16_le()?;
-        RopErrorResponse {
-            rop_id,
-            output_handle_index: idx,
-            return_value: RopErrorCode::NoSupport,
+        let result = match recipient_target(ctx, idx) {
+            Ok(false) => ensure_compose(ctx, idx).await.map(|()| {
+                let start = usize::try_from(row_id).unwrap_or(usize::MAX);
+                ctx.sessions
+                    .with_session_mut(ctx.session_id, |s| {
+                        let compose = s.compose_mut(idx);
+                        let mut rows = Vec::new();
+                        let mut count: u16 = 0;
+                        for recipient in compose.recipients.iter().skip(start) {
+                            if rows.len() >= READ_RECIPIENTS_MAX_ROWS {
+                                break;
+                            }
+                            crate::mapi::rops::encode_recipient_row(
+                                &recipient.name,
+                                &recipient.email,
+                                &mut rows,
+                            );
+                            count = count.saturating_add(1);
+                        }
+                        (count, rows)
+                    })
+                    .unwrap_or((0, Vec::new()))
+            }),
+            Ok(true) => Err(RopErrorCode::NoSupport),
+            Err(code) => Err(code),
+        };
+        match result {
+            Ok((row_count, rows)) => RopReadRecipientsSuccess {
+                input_handle_index: idx,
+                return_value: RopErrorCode::Success,
+                row_count,
+                rows,
+            }
+            .encode(out),
+            Err(code) => RopErrorResponse {
+                rop_id,
+                output_handle_index: idx,
+                return_value: code,
+            }
+            .encode(out),
         }
-        .encode(out);
     }
     Ok(())
 }
@@ -9625,6 +10724,49 @@ async fn submit_saved_draft(
     input_handle_index: u8,
     retry_after_secs: i64,
 ) -> RopErrorCode {
+    // A client may submit straight from the compose window, before the
+    // message was ever saved: persist the staged composition first so the
+    // send has a backend draft to submit. A save failure is retryable and
+    // leaves the staged state intact.
+    let (pre_id, pre_mailbox, pre_is_new, is_mail) = ctx
+        .sessions
+        .with_handle(ctx.session_id, input_handle_index, |h| match h {
+            Handle::Message {
+                backend_id,
+                mailbox_id,
+                is_new,
+                kind,
+                ..
+            } => (
+                backend_id.clone(),
+                mailbox_id.clone(),
+                *is_new,
+                *kind == FolderKind::Mail,
+            ),
+            _ => (String::new(), String::new(), false, false),
+        })
+        .unwrap_or((String::new(), String::new(), false, false));
+    let dirty = ctx
+        .sessions
+        .with_session_mut(ctx.session_id, |s| {
+            s.compose(input_handle_index)
+                .is_some_and(|c| c.dirty || !c.initialized)
+        })
+        .unwrap_or(false);
+    if pre_is_new || (is_mail && dirty) {
+        let (code, _mid) = save_composed_message(
+            input_handle_index,
+            &pre_id,
+            &pre_mailbox,
+            pre_is_new,
+            None,
+            ctx,
+        )
+        .await;
+        if code != RopErrorCode::Success {
+            return code;
+        }
+    }
     let backend_id = match saved_draft_backend(ctx, input_handle_index) {
         Ok(id) => id,
         Err(code) => return code,
@@ -9673,7 +10815,21 @@ async fn submit_saved_draft(
         .and_then(|v| v.first())
         .and_then(|a| a.email.clone())
         .unwrap_or_else(|| ctx.username.to_string());
-    let rcpts = email_recipients(&email);
+    let mut rcpts = email_recipients(&email);
+    // The draft's Bcc recipients live outside the message (see
+    // `persist_draft_bcc`): without them here the message would be delivered
+    // to every To/Cc recipient and silently skip every Bcc one.
+    if let Some(storage) = ctx.storage {
+        match storage.get_mapi_draft_bcc(ctx.username, &backend_id).await {
+            Ok(bcc) => merge_envelope_recipients(&mut rcpts, &bcc),
+            Err(e) => {
+                // Sending without the Bcc recipients would silently drop them;
+                // refusing the send keeps the draft intact for a retry.
+                tracing::warn!(error = %e, email_id = %backend_id, "cannot read the draft's Bcc recipients");
+                return RopErrorCode::DiskError;
+            }
+        }
+    }
     if rcpts.is_empty() {
         return RopErrorCode::InvalidParameter;
     }
@@ -9682,7 +10838,7 @@ async fn submit_saved_draft(
         return code;
     }
 
-    submit_draft_and_record(
+    let outcome = submit_draft_and_record(
         ctx,
         jc,
         pw,
@@ -9692,7 +10848,31 @@ async fn submit_saved_draft(
         &rcpts,
         &ledger_key,
     )
-    .await
+    .await;
+    if outcome == RopErrorCode::Success
+        && let Some(storage) = ctx.storage
+        && let Err(e) = storage
+            .delete_mapi_draft_bcc(ctx.username, &backend_id)
+            .await
+    {
+        tracing::warn!(error = %e, email_id = %backend_id, "failed to clear the sent draft's Bcc");
+    }
+    outcome
+}
+
+/// Add `extra` addresses (the draft's stored Bcc recipients) to an envelope
+/// recipient list, skipping duplicates and blanks. The To/Cc addresses are
+/// already present, so a client that also staged the address as Bcc does not
+/// produce a second RCPT.
+pub(crate) fn merge_envelope_recipients(rcpts: &mut Vec<String>, extra: &[String]) {
+    let mut seen: std::collections::HashSet<String> =
+        rcpts.iter().map(|a| a.to_ascii_lowercase()).collect();
+    for addr in extra {
+        let addr = addr.trim();
+        if !addr.is_empty() && seen.insert(addr.to_ascii_lowercase()) {
+            rcpts.push(addr.to_string());
+        }
+    }
 }
 
 /// Resolve the saved draft behind `input_handle_index` to its backend id.
@@ -10109,6 +11289,8 @@ async fn materialize_handle_properties(
                     size: *size,
                     content_type: Some(content_type.clone()),
                     name: Some(name.clone()),
+                    cid: None,
+                    disposition: None,
                 }),
             ),
             _ => (
@@ -10129,6 +11311,43 @@ async fn materialize_handle_properties(
             None,
         ));
     let row_id = store::message_id_from_jmap(&backend_id);
+    // A message being composed reports its STAGED state (subject, recipients,
+    // body, attachments) so the client reads back exactly what it wrote,
+    // including before the first save when there is no backend copy at all.
+    if handle_shape == HandleShape::Message
+        && kind == FolderKind::Mail
+        && let Some(state) = compose_snapshot(ctx, input_handle_index)
+    {
+        let view = state.as_jmap_email(username, &mailbox_id);
+        return Ok((
+            store::email_to_cells(&view, tags, kind, &mailbox_id),
+            row_id,
+        ));
+    }
+    // A MAPI-created attachment's metadata is staged on its message.
+    if handle_shape == HandleShape::Attachment && kind == FolderKind::Mail {
+        let staged = sessions
+            .with_handle(session_id, input_handle_index, |h| match h {
+                Handle::Attachment {
+                    is_new: true,
+                    owner_handle,
+                    attach_num,
+                    ..
+                } => Some((*owner_handle, *attach_num)),
+                _ => None,
+            })
+            .flatten();
+        if let Some((owner, num)) = staged
+            && let Some(att) = sessions
+                .with_session_mut(session_id, |s| {
+                    s.compose(owner)
+                        .and_then(|c| c.attachment(num).map(|a| a.as_jmap()))
+                })
+                .flatten()
+        {
+            return Ok((store::attachment_to_cells(&att, num, tags), row_id));
+        }
+    }
     let cells = match (handle_shape, jmap, password) {
         (HandleShape::Message, Some(jc), Some(pw))
             if kind == FolderKind::Mail && !backend_id.is_empty() =>
