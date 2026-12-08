@@ -55,6 +55,13 @@ pub const PR_CHILD_COUNT: u16 = 0x360D;
 
 /// PidTagMessageClass — 001A (String). "IPM.Note" / "IPM.Appointment" / "IPM.Contact".
 pub const PR_MESSAGE_CLASS: u16 = 0x001A;
+/// PidTagDisplayTo — 0E04 (String). The `; `-joined To line a client shows for
+/// a message or draft ([MS-OXOMSG] §2.2.1.2.1).
+pub const PR_DISPLAY_TO: u16 = 0x0E04;
+/// PidTagDisplayCc — 0E03 (String). The `; `-joined Cc line.
+pub const PR_DISPLAY_CC: u16 = 0x0E03;
+/// PidTagDisplayBcc — 0E02 (String). The `; `-joined Bcc line.
+pub const PR_DISPLAY_BCC: u16 = 0x0E02;
 /// PidTagSubject — 0037 (String).
 pub const PR_SUBJECT: u16 = 0x0037;
 /// PidTagSubjectPrefix + NormalizeSubject collapsed — 0x003D (String) is the
@@ -111,6 +118,18 @@ pub const PR_ATTACH_SIZE: u16 = 0x0E20;
 /// PidTagAttachFlags — 3714 (Integer32). Flags controlling display of the
 /// attachment; passed through opaquely ([MS-OXPROPS] §2.594).
 pub const PR_ATTACH_FLAGS: u16 = 0x3714;
+/// PidTagAttachContentId — 3712 (String). The `Content-ID` of an inline MIME
+/// part (without angle brackets), which an HTML body references via `cid:`.
+pub const PR_ATTACH_CONTENT_ID: u16 = 0x3712;
+/// PidTagAttachContentLocation — 3713 (String). The `Content-Location` of an
+/// inline MIME part.
+pub const PR_ATTACH_CONTENT_LOCATION: u16 = 0x3713;
+/// The `Content-Disposition` disposition of an inline MIME part
+/// (`inline` / `attachment`). Exchange assigns 0x3716 to this property, but
+/// the [MS-OXPROPS] revision vendored in `exchange_protocols/` does not list
+/// it, so it is not given a `PR_` name (that namespace is spec-checked) —
+/// only the value a client writes is accepted and carried into the MIME.
+pub const TAG_ATTACH_DISPOSITION: u16 = 0x3716;
 /// PidTagAttachmentContactPhoto — 7FFF (Boolean). Marks the single attachment
 /// on a contact that carries the contact's photo (AUDIT.MD §28).
 pub const PR_ATTACHMENT_CONTACTPHOTO: u16 = 0x7FFF;
@@ -861,6 +880,9 @@ fn cell_for_attachment(
             PropertyValue::Integer32(or_null!(1i32, T::PTYP_INTEGER32))
         }
         PR_ATTACH_FLAGS => PropertyValue::Integer32(or_null!(0i32, T::PTYP_INTEGER32)),
+        PR_ATTACH_CONTENT_ID => string_cell(att.cid.as_deref().unwrap_or(""), want),
+        PR_ATTACH_CONTENT_LOCATION => PropertyValue::Null,
+        TAG_ATTACH_DISPOSITION => string_cell(att.disposition.as_deref().unwrap_or(""), want),
         PR_ATTACH_ENCODING => PropertyValue::Binary(or_null!(Vec::new(), T::PTYP_BINARY)),
         // PR_ATTACH_DATA_BIN is stream-only ([MS-OXCMSG] §2.2.2.9): it can be
         // arbitrarily large and is fetched with RopOpenStream. A converter
@@ -899,6 +921,8 @@ pub fn contact_photo_to_cells(
         size: Some(cp.bytes.len() as u64),
         content_type: Some(cp.mime.clone()),
         name: Some(cp.name.clone()),
+        cid: None,
+        disposition: None,
     };
     let mut out = Vec::with_capacity(column_set.len());
     for tag in column_set {
@@ -968,6 +992,40 @@ pub fn email_to_cells(
     out
 }
 
+/// Render an address list as the `PidTagDisplay*` line: `Name <addr>`
+/// entries joined with `; ` (the separator Exchange uses).
+fn display_line(list: &Option<Vec<crate::jmap::JmapEmailAddress>>) -> String {
+    let mut out = String::new();
+    for addr in list.as_deref().unwrap_or_default() {
+        let Some(email) = addr
+            .email
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+        else {
+            continue;
+        };
+        if !out.is_empty() {
+            out.push_str("; ");
+        }
+        match addr
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        {
+            Some(name) => {
+                out.push_str(name);
+                out.push_str(" <");
+                out.push_str(email);
+                out.push('>');
+            }
+            None => out.push_str(email),
+        }
+    }
+    out
+}
+
 fn cell_for_email(
     email: &JmapEmail,
     tag: &PropertyTag,
@@ -1024,6 +1082,9 @@ fn cell_for_email(
                 .unwrap_or_default(),
             T::PTYP_STRING
         )),
+        PR_DISPLAY_TO => PropertyValue::String(or_null!(display_line(&email.to), T::PTYP_STRING)),
+        PR_DISPLAY_CC => PropertyValue::String(or_null!(display_line(&email.cc), T::PTYP_STRING)),
+        PR_DISPLAY_BCC => PropertyValue::String(or_null!(display_line(&email.bcc), T::PTYP_STRING)),
         PR_SENDER_EMAIL => PropertyValue::String(or_null!(
             email
                 .from
@@ -1368,6 +1429,87 @@ impl PropertyPatch {
             },
         );
     }
+}
+
+/// Staged-attachment property write, collected from a `RopSetProperties`
+/// against an attachment handle created by `RopCreateAttachment`.
+///
+/// An attachment being composed has no backend object yet, so its metadata
+/// (file name, MIME type, content id, disposition) and even its bytes can only
+/// be staged; the next `RopSaveChangesMessage` serialises them into the
+/// message MIME. Derived properties (`PR_ATTACH_SIZE`, `PR_ATTACH_METHOD`,
+/// `PR_ATTACH_NUM`) are accepted as no-ops because the gateway computes them.
+#[derive(Debug, Default)]
+pub struct AttachPatch {
+    pub name: Option<String>,
+    pub content_type: Option<String>,
+    pub content_id: Option<String>,
+    pub disposition: Option<String>,
+    /// Inline `PR_ATTACH_DATA_BIN` bytes (small attachments a client writes
+    /// with SetProperties instead of a stream).
+    pub data: Option<Vec<u8>>,
+    pub problems: Vec<crate::mapi::data::PropertyProblem>,
+}
+
+/// Translate a `RopSetProperties` tag/value array against a staged attachment
+/// into an [`AttachPatch`].
+pub fn attachment_set_values_to_patch(values: &[TaggedPropertyValue]) -> AttachPatch {
+    use crate::mapi::data::PropertyValue;
+    let mut out = AttachPatch::default();
+    let mut problem = |idx: usize, tag: PropertyTag, code: u32| {
+        let index = u16::try_from(idx).unwrap_or(u16::MAX);
+        out.problems.push(crate::mapi::data::PropertyProblem {
+            index,
+            tag,
+            error_code: code,
+        });
+    };
+    for (idx, tv) in values.iter().enumerate() {
+        let tag = tv.tag;
+        match (tag.property_id, &tv.value) {
+            (
+                PR_ATTACH_LONG_FILENAME | PR_ATTACH_FILENAME | PR_DISPLAY_NAME,
+                PropertyValue::String(s),
+            )
+            | (
+                PR_ATTACH_LONG_FILENAME | PR_ATTACH_FILENAME | PR_DISPLAY_NAME,
+                PropertyValue::String8(s),
+            ) => {
+                out.name = Some(s.clone());
+            }
+            (PR_ATTACH_MIME_TAG, PropertyValue::String(s))
+            | (PR_ATTACH_MIME_TAG, PropertyValue::String8(s)) => {
+                out.content_type = Some(s.clone());
+            }
+            (PR_ATTACH_CONTENT_ID, PropertyValue::String(s))
+            | (PR_ATTACH_CONTENT_ID, PropertyValue::String8(s)) => {
+                out.content_id = Some(s.trim().trim_matches(|c| c == '<' || c == '>').to_string());
+            }
+            (TAG_ATTACH_DISPOSITION, PropertyValue::String(s))
+            | (TAG_ATTACH_DISPOSITION, PropertyValue::String8(s)) => {
+                out.disposition = Some(s.clone());
+            }
+            (PR_ATTACH_DATA_BIN, PropertyValue::Binary(bytes)) => {
+                out.data = Some(bytes.clone());
+            }
+            // Derived or irrelevant for a staged attachment: accepted as a
+            // no-op so a client that sets them is not told the write failed.
+            (PR_ATTACH_SIZE | PR_ATTACH_METHOD | PR_ATTACH_NUM | PR_ATTACH_FLAGS, _) => {}
+            (_, PropertyValue::Null) => {}
+            (
+                PR_ATTACH_LONG_FILENAME
+                | PR_ATTACH_FILENAME
+                | PR_DISPLAY_NAME
+                | PR_ATTACH_MIME_TAG
+                | PR_ATTACH_CONTENT_ID
+                | TAG_ATTACH_DISPOSITION
+                | PR_ATTACH_DATA_BIN,
+                _,
+            ) => problem(idx, tag, ERR_INVALID_TYPE),
+            _ => problem(idx, tag, ERR_NO_SUPPORT),
+        }
+    }
+    out
 }
 
 /// Translate a RopDeleteProperties tag array into a JMAP Email/set update
@@ -1883,6 +2025,8 @@ pub fn all_attachment_tags() -> Vec<PropertyTag> {
         t(T::PTYP_STRING, PR_ATTACH_EXTENSION),
         t(T::PTYP_INTEGER32, PR_ATTACH_SIZE),
         t(T::PTYP_INTEGER32, PR_ATTACH_FLAGS),
+        t(T::PTYP_STRING, PR_ATTACH_CONTENT_ID),
+        t(T::PTYP_STRING, TAG_ATTACH_DISPOSITION),
         t(T::PTYP_BINARY, PR_ATTACH_ENCODING),
         t(T::PTYP_BINARY, PR_ATTACH_DATA_BIN),
     ]

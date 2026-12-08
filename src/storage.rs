@@ -5344,6 +5344,72 @@ impl Storage {
         }))
     }
 
+    /// Record the Bcc recipients of a MAPI-composed draft.
+    ///
+    /// They live outside the message on purpose: the stored MIME is what a
+    /// submission transmits, and a `Bcc:` header there would disclose every
+    /// Bcc address to every recipient (RFC 5322 §3.6.3). An empty list clears
+    /// the row, so a draft whose Bcc recipients were removed forgets them.
+    pub async fn set_mapi_draft_bcc(
+        &self,
+        owner: &str,
+        draft_id: &str,
+        bcc: &[String],
+    ) -> Result<()> {
+        if bcc.is_empty() {
+            return self.delete_mapi_draft_bcc(owner, draft_id).await;
+        }
+        let encoded = serde_json::to_string(bcc)
+            .map_err(|e| GatewayError::Storage(format!("Bcc encode error: {e}")))?;
+        sqlx::query(
+            "INSERT INTO mapi_draft_bcc (owner, draft_id, bcc) VALUES (?1, ?2, ?3)
+             ON CONFLICT(owner, draft_id) DO UPDATE SET bcc = ?3",
+        )
+        .bind(owner)
+        .bind(draft_id)
+        .bind(encoded)
+        .execute(self.pool.as_ref())
+        .await
+        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        Ok(())
+    }
+
+    /// The Bcc recipients recorded for a MAPI draft, or an empty list.
+    ///
+    /// A missing row and an undecodable one are both "no Bcc recipients": the
+    /// table only ever holds gateway-written JSON, and a draft must stay
+    /// readable (and sendable) even if that row is damaged.
+    pub async fn get_mapi_draft_bcc(&self, owner: &str, draft_id: &str) -> Result<Vec<String>> {
+        let row = sqlx::query("SELECT bcc FROM mapi_draft_bcc WHERE owner = ?1 AND draft_id = ?2")
+            .bind(owner)
+            .bind(draft_id)
+            .fetch_optional(self.pool.as_ref())
+            .await
+            .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        let Some(row) = row else {
+            return Ok(Vec::new());
+        };
+        let encoded: String = row.get("bcc");
+        match serde_json::from_str::<Vec<String>>(&encoded) {
+            Ok(list) => Ok(list),
+            Err(e) => {
+                tracing::warn!(error = %e, draft_id, "undecodable mapi_draft_bcc row ignored");
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// Forget the Bcc recipients of a MAPI draft (sent, superseded or deleted).
+    pub async fn delete_mapi_draft_bcc(&self, owner: &str, draft_id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM mapi_draft_bcc WHERE owner = ?1 AND draft_id = ?2")
+            .bind(owner)
+            .bind(draft_id)
+            .execute(self.pool.as_ref())
+            .await
+            .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        Ok(())
+    }
+
     /// Drop the pending calendar-create intent for `(owner, href)`.
     ///
     /// Called once the intent has been reconciled (mapping persisted) so the

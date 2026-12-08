@@ -3124,6 +3124,23 @@ pub fn rewrite_mime_headers(raw: &[u8], replacements: &[(&str, Option<String>)])
     out
 }
 
+/// The envelope's Bcc list: the message's own Bcc recipients plus the ones
+/// stored outside it (a MAPI-composed draft keeps them in `mapi_draft_bcc`
+/// because RFC 5322 §3.6.3 forbids putting them in the message), deduplicated
+/// case-insensitively so no address receives two copies.
+fn merge_envelope_bcc(base: &[String], extra: &[String]) -> Vec<String> {
+    let mut seen: std::collections::HashSet<String> =
+        base.iter().map(|a| a.to_ascii_lowercase()).collect();
+    let mut list = base.to_vec();
+    for addr in extra {
+        let addr = addr.trim();
+        if !addr.is_empty() && seen.insert(addr.to_ascii_lowercase()) {
+            list.push(addr.to_string());
+        }
+    }
+    list
+}
+
 /// Send an EAS SendMail / SmartReply / SmartForward message.
 ///
 /// The client transfers a complete MIME document in `MIMEData`
@@ -3142,6 +3159,7 @@ pub fn rewrite_mime_headers(raw: &[u8], replacements: &[(&str, Option<String>)])
 ///    only a minimal header rewrite (Bcc stripped; SmartReply threading
 ///    headers injected) and — when `save_in_sent` is set — the client copy
 ///    is imported into the Sent mailbox via JMAP `Email/import`.
+#[allow(clippy::too_many_arguments)]
 pub async fn send_eas_mime_message(
     state: &Arc<AppState>,
     username: &str,
@@ -3150,10 +3168,16 @@ pub async fn send_eas_mime_message(
     smart_kind: EasSmartKind,
     reference_item_id: Option<&str>,
     save_in_sent: bool,
+    extra_bcc: &[String],
 ) -> anyhow::Result<String> {
     let parsed = parse_mime_for_send(raw_mime)?;
 
-    if parsed.to.is_empty() && parsed.cc.is_empty() && parsed.bcc.is_empty() {
+    // `extra_bcc` carries Bcc recipients that are deliberately NOT in the
+    // message (a MAPI-composed draft keeps them in `mapi_draft_bcc`), so they
+    // must join the envelope here or the send would silently skip them.
+    let bcc = merge_envelope_bcc(&parsed.bcc, extra_bcc);
+
+    if parsed.to.is_empty() && parsed.cc.is_empty() && bcc.is_empty() {
         return Err(anyhow::anyhow!(
             "EAS MIME message has no To/Cc/Bcc recipients"
         ));
@@ -3195,7 +3219,7 @@ pub async fn send_eas_mime_message(
             },
             to_recipients: parsed.to.clone(),
             cc_recipients: parsed.cc.clone(),
-            bcc_recipients: parsed.bcc.clone(),
+            bcc_recipients: bcc.clone(),
             in_reply_to: if in_reply_to.is_empty() {
                 None
             } else {
@@ -3238,7 +3262,7 @@ pub async fn send_eas_mime_message(
     };
     let mut all_recipients = parsed.to.clone();
     all_recipients.extend(parsed.cc.iter().cloned());
-    all_recipients.extend(parsed.bcc.iter().cloned());
+    all_recipients.extend(bcc.iter().cloned());
 
     let bracketed_ids = |ids: &[String]| -> Option<String> {
         let v = ids
@@ -3282,7 +3306,7 @@ pub async fn send_eas_mime_message(
                         &from,
                         &parsed.to,
                         &parsed.cc,
-                        &parsed.bcc,
+                        &bcc,
                         save_in_sent,
                         username,
                         password,

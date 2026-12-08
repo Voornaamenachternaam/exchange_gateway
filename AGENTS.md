@@ -161,6 +161,84 @@ People trust a mail server with years of correspondence; a crash loses their wor
   conversion and retains custom preservation logic for backend-specific data.
 
 ## Session notes
+- ROADMAP P0 item 3 (MAPI/HTTP draft composition) hardening, delivered. Three defects fixed
+  on top of the existing staged-compose pipeline, each with regression tests:
+  (1) **Bcc fidelity** — Classic Outlook stages Bcc rows, but the MIME must never carry them
+  (RFC 5322 §3.6.3: the stored MIME is what the submission sends, so a `Bcc:` header would
+  disclose every Bcc address). New `mapi_draft_bcc` table (schema, keyed
+  `(owner, draft_id)`) + `Storage::{set,get,delete}_mapi_draft_bcc`; `persist_draft_bcc`
+  records them after a confirmed save (best-effort — the save already happened; failing the
+  ROP would duplicate the draft) and drops the superseded draft's row; `seed_draft_bcc`
+  restores them into the recipient table when a draft is reopened; `RopSubmitMessage` merges
+  them into the submission ENVELOPE via `merge_envelope_recipients` BEFORE the
+  empty-recipient check (a Bcc-only draft sends) and forgets the row after a confirmed send.
+  A failed row READ refuses the send (`DiskError`) instead of silently dropping the Bcc.
+  EWS `SendItem` of a MAPI-composed draft does the same: `send_draft_item` reads the row and
+  threads it through `send_eas_mime_message`'s new `extra_bcc` parameter
+  (`email::merge_envelope_bcc`, deduped) into BOTH branches — the lossless `send_email`
+  re-create (`bcc_recipients`) and the raw-MIME relay (`submit_raw_mime` + SMTP
+  `all_recipients`) — so a draft sent from another client still reaches its Bcc; a failed
+  read is `ErrorServerBusy` before anything is sent. `send_eas_mime_message` is now 8
+  arguments and carries the repo's accepted `#[allow(clippy::too_many_arguments)]`.
+  (2) **Read-back verification** — `verify_imported_message` now checks subject (trimmed),
+  To/Cc ADDRESS SETS (case-insensitive; display names/order normalised), the attachment
+  (name, base type, size) multiset and the `cid` of any inline part the backend reports; a
+  mismatch destroys the import and answers `DiskError`. Deliberately conservative so a
+  normalising backend never fails a legitimate save. The compose-test stub now PARSES the
+  MIME it was handed (`mail_parser`) and echoes its subject/to/cc, so the verification is
+  exercised against a faithful server instead of a fixed `"Hello"` subject.
+  (3) **Write-time memory bounds** — `RopWriteStream` enforces the per-attachment ceiling AND
+  the cumulative `GATEWAY_MAPI_MAX_COMPOSE_BYTES` budget on EVERY write (the old checks ran
+  only at commit, after the memory was allocated), and `RopSetStreamSize` applies both before
+  any allocation. `staged_compose_bytes` counts writable stream buffers + committed attachment
+  bytes (`take_dirty_stream_bytes` clears the stream on commit, so nothing is double-counted).
+  ROP failure buffers are exactly 6 bytes (§2.2.6.2.2/§2.2.6.3.2) — three older tests asserted
+  trailing fields on a FAILURE response and were corrected.
+  Tests: 6 new in `src/mapi/compose_tests.rs` (Bcc absent from MIME + recorded per draft,
+  restored on reopen, envelope merge/dedupe, altered-subject rollback, write-time per-stream
+  cap, session compose budget incl. `RopSetStreamSize`) + the 6-byte failure-buffer test in
+  `src/mapi/rops/tests.rs` + `src/email/tests.rs::merge_envelope_bcc_dedupes_case_insensitively`.
+  Suite: 1900 green (1756 lib + 56 + 15 + 11 + 10 + 10 + 8 + 8 + 6 + 5 + 3 + 1 + 1 + 10),
+  clippy 0 (`-D warnings`), rustfmt clean on all touched files, no
+  `unwrap`/`expect`/`panic!` in new non-test code.
+- ROADMAP.md item 3 (P0 incomplete mail composition) is COMPLETE and its row
+  now documents the delivered behavior. Design rule: JMAP `Email` content is
+  immutable (RFC 8621 §4.6 has no patch for the MIME body), so MAPI compose
+  STAGES everything on the message handle (`src/mapi/compose.rs`) and commits
+  with ONE `Email/import` of the whole RFC 5322 message, then verifies it with
+  `Email/get` before acknowledging. `RopCreateMessage` seeds the stage from the
+  stored email or an empty draft; `RopSetProperties` stages `PidTagSubject` and
+  `PidTagImportance` (an inline `PidTagBody`/`PidTagHtml` VALUE still reports
+  NO_SUPPORT — the body is written through the `RopOpenStream`/
+  `RopWriteStream` path, which decodes by the tag's type: `PT_UNICODE` streams
+  are UTF-16LE, `PT_BINARY`/`PT_STRING8` are UTF-8);
+  `RopModifyRecipients`/`RopRemoveAllRecipients`/`RopReadRecipients` keep a
+  RowId-keyed recipient table; `RopCreateAttachment`/`RopDeleteAttachment`/`RopSaveChangesAttachment`
+  stage/remove/commit attachment bytes (stream or inline property); the
+  attachment table and `RopGetPropertiesSpecific` read the stage back; a
+  recipient-less draft still serialises (lettre refuses an empty envelope, so a
+  `.invalid` Bcc placeholder is added — `Bcc` is never written to the headers);
+  inline parts with a `Content-ID` referenced as `cid:` become
+  `multipart/related`, everything else `multipart/mixed`. Failure discipline:
+  a read-back mismatch destroys the import and answers `DiskError`; a retry
+  after a lost import response ADOPTS the existing message by the
+  generation-derived `Message-ID` (never a duplicate); a re-save supersedes the
+  previous draft; no JMAP client / empty account / expired credentials /
+  backend error leave the stage intact (retryable), and the stage is dropped
+  with the handle. Budgets: `MAX_COMPOSE_ATTACHMENTS`,
+  `MAX_COMPOSE_RECIPIENTS` and the new cumulative
+  `GATEWAY_MAPI_MAX_COMPOSE_BYTES` (default 64 MiB, floored at
+  `GATEWAY_MAX_ATTACHMENT_BYTES`) all answer `NotEnoughMemory`. Tests:
+  `src/mapi/compose_tests.rs` (29 stub-JMAP ROP-chain tests, incl. multiple
+  attachments + inline CID, Unicode subject/filename, retry adoption, both
+  ceilings, PT_UNICODE body-stream decoding, and a second save re-downloading
+  the stored blobs instead of importing an empty part) + the gated live
+  `tests/stalwart_live_contract.rs::composed_draft_mime_roundtrip_via_import`.
+  NOTE the ROP wire bodies the tests use: `RopSaveChangesAttachment` is
+  `RopId·LogonId·ResponseHandleIndex·InputHandleIndex·SaveFlags` (5 bytes,
+  a 4-byte body decodes as `InvalidParameter`), `RopGetAttachmentTable` needs
+  the trailing `TableFlags` byte, and `RopGetPropertiesSpecific` is
+  `PropertySizeLimit(2)·WantUnicode(2)·TagCount(2)·Tags`.
 - AUDIT5.MD §2 (EAS folder-management commands) is COMPLETE and its section
   documents the delivered behavior. New module `src/eas_folders.rs` (schema
   v11 `folder_map`) implements `FolderCreate`/`FolderDelete`/`FolderUpdate`

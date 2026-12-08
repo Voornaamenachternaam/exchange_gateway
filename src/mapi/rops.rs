@@ -159,6 +159,10 @@ impl RopReadRecipientsSuccess {
         out.push(RopId::ROP_READ_RECIPIENTS.to_u8());
         out.push(self.input_handle_index);
         out.extend(&self.return_value.to_u32().to_le_bytes());
+        // §2.2.6.6.3: the failure buffer ends at ReturnValue (no RowCount).
+        if self.return_value != RopErrorCode::Success {
+            return;
+        }
         out.extend_from_slice(&self.row_count.to_le_bytes());
         out.extend_from_slice(&self.rows);
     }
@@ -1896,6 +1900,10 @@ impl RopCreateMessageSuccess {
         out.push(RopId::ROP_CREATE_MESSAGE.to_u8());
         out.push(self.output_handle_index);
         out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
+        // §2.2.6.2.3: the failure buffer ends at ReturnValue.
+        if self.return_value != RopErrorCode::Success {
+            return;
+        }
         out.push(self.has_message_id);
         if self.has_message_id != 0 {
             out.extend_from_slice(&self.message_id.to_le_bytes());
@@ -1943,8 +1951,14 @@ impl RopSaveChangesMessageSuccess {
         out.push(RopId::ROP_SAVE_CHANGES_MESSAGE.to_u8());
         out.push(self.response_handle_index);
         out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
-        out.push(self.input_handle_index);
-        out.extend_from_slice(&self.message_id.to_le_bytes());
+        // §2.2.6.3.3: the failure buffer ends at ReturnValue. Emitting the
+        // success tail (InputHandleIndex + MessageId) on failure makes the
+        // client read the next ROP from 9 bytes too late and desynchronises
+        // the whole response chain.
+        if self.return_value == RopErrorCode::Success {
+            out.push(self.input_handle_index);
+            out.extend_from_slice(&self.message_id.to_le_bytes());
+        }
     }
 }
 
@@ -2151,6 +2165,10 @@ impl RopCreateAttachmentSuccess {
         out.push(RopId::ROP_CREATE_ATTACHMENT.to_u8());
         out.push(self.output_handle_index);
         out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
+        // §2.2.6.13.3: the failure buffer ends at ReturnValue (no AttachmentID).
+        if self.return_value != RopErrorCode::Success {
+            return;
+        }
         out.extend_from_slice(&self.attachment_id.to_le_bytes());
     }
 }
@@ -4532,33 +4550,230 @@ impl RopGetReceiveFolderRequest {
     }
 }
 
-/// `RopModifyRecipients` (0x0E) request body (MS-OXCROPS §2.2.6.3.1).
+/// `PidTagSmtpAddress` (0x39FE) — a recipient column some clients use in
+/// place of the standard `PidTagEmailAddress` field.
+const SMTP_ADDRESS_PROP: u16 = 0x39FE;
+
+/// One `RecipientRow` as carried inside `RopModifyRecipients`
+/// ([MS-OXCDATA] §2.8.3). Only the standard fields the gateway needs are
+/// retained: the display name and the e-mail address. Column values are
+/// decoded only far enough to recover an address the standard fields did not
+/// carry (`PidTagSmtpAddress` / `PidTagEmailAddress` as explicit columns).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecipientRow {
+    /// `PidTagAddressType` when the `O` flag is set (a non-standard address
+    /// type), else empty.
+    pub address_type: String,
+    /// `PidTagEmailAddress` (the `E` flag).
+    pub email: String,
+    /// `PidTagDisplayName` (the `D` flag).
+    pub display_name: String,
+    /// `PidTagSmtpAddress` from an explicit column, when present.
+    pub column_smtp_address: Option<String>,
+    /// `PidTagEmailAddress` from an explicit column, when present.
+    pub column_email_address: Option<String>,
+}
+
+impl RecipientRow {
+    /// Best available e-mail address for the row: the standard
+    /// `PidTagEmailAddress`, else a column-provided address.
+    pub fn best_email(&self) -> &str {
+        let standard = self.email.trim();
+        if !standard.is_empty() {
+            return standard;
+        }
+        self.column_smtp_address
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.column_email_address
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_default()
+    }
+
+    /// Decode one row from its bounded byte slice, using the request's
+    /// `RecipientColumns` for the trailing column values.
+    pub fn decode(
+        cur: &mut Buf<'_>,
+        columns: &[crate::mapi::data::PropertyTag],
+    ) -> Result<Self, DecodeError> {
+        let flags = cur.take_u16_le()?;
+        let unicode = flags & 0x0200 != 0;
+        let has = |mask: u16| flags & mask != 0;
+        let address_type = flags & 0x0007;
+        let mut out = Self::default();
+        if address_type == 0x1 {
+            // X500DN: AddressPrefixUsed + DisplayType + X500DN.
+            let _prefix = cur.take_u8()?;
+            let _display_type = cur.take_u8()?;
+            let _x500 = take_recipient_string(cur, unicode)?;
+        } else if address_type == 0x6 || address_type == 0x7 {
+            // PersonalDistributionList1/2: EntryId + SearchKey.
+            let entry_len = usize::from(cur.take_u16_le()?);
+            let _ = cur.take_bytes(entry_len)?;
+            let search_len = usize::from(cur.take_u16_le()?);
+            let _ = cur.take_bytes(search_len)?;
+        } else if address_type == 0x0 && flags & 0x8000 != 0 {
+            out.address_type = take_recipient_string(cur, unicode)?;
+        }
+        if has(0x0008) {
+            out.email = take_recipient_string(cur, unicode)?;
+        }
+        if has(0x0010) {
+            out.display_name = take_recipient_string(cur, unicode)?;
+        }
+        if has(0x0400) {
+            let _simple = take_recipient_string(cur, unicode)?;
+        }
+        if has(0x0020) {
+            let _transmittable = take_recipient_string(cur, unicode)?;
+        }
+        let column_count = usize::from(cur.take_u16_le()?);
+        for index in 0..column_count {
+            // A row that declares more columns than the request listed is
+            // malformed; stop decoding it rather than guess value widths
+            // (the row is bounded by RecipientRowSize, so the chain stays
+            // aligned either way).
+            let Some(tag) = columns.get(index) else {
+                break;
+            };
+            let value = crate::mapi::data::PropertyValue::decode_row(cur, tag)?;
+            let text = match value {
+                crate::mapi::data::PropertyValue::String(s)
+                | crate::mapi::data::PropertyValue::String8(s) => s,
+                _ => continue,
+            };
+            match tag.property_id {
+                SMTP_ADDRESS_PROP => {
+                    out.column_smtp_address = Some(text);
+                }
+                crate::mapi::store::PR_EMAIL_ADDRESS => {
+                    out.column_email_address = Some(text);
+                }
+                crate::mapi::store::PR_DISPLAY_NAME if out.display_name.trim().is_empty() => {
+                    out.display_name = text;
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Read one NUL-terminated recipient-row string ([MS-OXCDATA] §2.8.3.2):
+/// UTF-16LE when the `U` flag is set, else a single-byte character set.
+fn take_recipient_string(cur: &mut Buf<'_>, unicode: bool) -> Result<String, DecodeError> {
+    if unicode {
+        let mut units = Vec::new();
+        loop {
+            let unit = cur.take_u16_le()?;
+            if unit == 0 {
+                break;
+            }
+            units.push(unit);
+        }
+        Ok(String::from_utf16_lossy(&units))
+    } else {
+        let mut bytes = Vec::new();
+        loop {
+            let byte = cur.take_u8()?;
+            if byte == 0 {
+                break;
+            }
+            bytes.push(byte);
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+/// One `ModifyRecipientRow` ([MS-OXCROPS] §2.2.6.5.1.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModifyRecipientRow {
+    pub row_id: u32,
+    /// `PidTagRecipientType`: 1 = To, 2 = Cc, 3 = Bcc ([MS-OXOMSG] §2.2.3.1.2).
+    pub recipient_type: u8,
+    /// `None` for a zero-size row, which removes the recipient with this id.
+    pub row: Option<RecipientRow>,
+}
+
+/// Encode one recipient row for `RopReadRecipients` ([MS-OXCDATA] §2.8.3):
+/// Unicode SMTP row with an optional display name and no extra columns.
+pub fn encode_recipient_row(name: &str, email: &str, out: &mut Vec<u8>) {
+    // U (0x0200) | D (0x0010) when named | E (0x0008) | Type SMTP (0x0003).
+    let mut flags: u16 = 0x0200 | 0x0008 | 0x0003;
+    if !name.trim().is_empty() {
+        flags |= 0x0010;
+    }
+    out.extend_from_slice(&flags.to_le_bytes());
+    for unit in email.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out.extend_from_slice(&0u16.to_le_bytes());
+    if !name.trim().is_empty() {
+        for unit in name.encode_utf16() {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out.extend_from_slice(&0u16.to_le_bytes());
+    }
+    out.extend_from_slice(&0u16.to_le_bytes()); // RecipientColumnCount
+}
+
+/// `RopModifyRecipients` (0x0E) request body (MS-OXCROPS §2.2.6.5.1).
 /// `ColumnCount` `PropertyTag` columns, then `RowCount` `ModifyRecipientRow`
 /// entries. Each row (MS-OXCROPS §2.2.6.5.1.1) is `RowId` + `RecipientType` +
 /// `RecipientRowSize` + that many `RecipientRow` bytes; walking them keeps the
 /// cursor byte-aligned so a trailing ROP is not swallowed by `take_remaining`.
+#[derive(Debug, Clone)]
 pub struct RopModifyRecipientsRequest {
     pub logon_id: u8,
     pub input_handle_index: u8,
+    pub rows: Vec<ModifyRecipientRow>,
 }
 
 impl RopModifyRecipientsRequest {
+    /// Upper bound on rows per request ([MS-OXCMSG] §2.2.3.5.1: < 0x7FEF).
+    const MAX_ROWS: usize = 0x7FEF;
+
     pub fn decode(cur: &mut Buf<'_>) -> Result<Self, DecodeError> {
         let (logon_id, input_handle_index) = decode_header3(cur)?;
         let column_count = usize::from(cur.take_u16_le()?);
+        if column_count > 0x7FEF {
+            return Err(DecodeError::ExcessLength);
+        }
+        let mut columns = Vec::with_capacity(column_count.min(16));
         for _ in 0..column_count {
-            let _tag = crate::mapi::data::PropertyTag::decode(cur)?;
+            columns.push(crate::mapi::data::PropertyTag::decode(cur)?);
         }
         let row_count = usize::from(cur.take_u16_le()?);
+        if row_count > Self::MAX_ROWS {
+            return Err(DecodeError::ExcessLength);
+        }
+        let mut rows = Vec::with_capacity(row_count.min(32));
         for _ in 0..row_count {
-            let _row_id = cur.take_u32_le()?;
-            let _recipient_type = cur.take_u8()?;
+            let row_id = cur.take_u32_le()?;
+            let recipient_type = cur.take_u8()?;
             let recipient_row_size = usize::from(cur.take_u16_le()?);
-            let _row = cur.take_bytes(recipient_row_size)?;
+            let row_bytes = cur.take_bytes(recipient_row_size)?;
+            let row = if recipient_row_size == 0 {
+                None
+            } else {
+                let mut sub = Buf::new(row_bytes);
+                Some(RecipientRow::decode(&mut sub, &columns)?)
+            };
+            rows.push(ModifyRecipientRow {
+                row_id,
+                recipient_type,
+                row,
+            });
         }
         Ok(Self {
             logon_id,
             input_handle_index,
+            rows,
         })
     }
 }

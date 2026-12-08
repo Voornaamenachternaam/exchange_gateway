@@ -104,6 +104,9 @@ const ENV_MAPI_MAX_CONTENTS_ROWS: &str = "GATEWAY_MAPI_MAX_CONTENTS_ROWS";
 /// Per audit §2f.1 — JMAP `Email/query` page size used while draining a folder
 /// contents table. See `mapi_contents_page_size`.
 const ENV_MAPI_CONTENTS_PAGE_SIZE: &str = "GATEWAY_MAPI_CONTENTS_PAGE_SIZE";
+/// Cumulative ceiling for the attachments staged on one message being composed
+/// through MAPI (ROADMAP item 3). See `mapi_max_compose_bytes`.
+const ENV_MAPI_MAX_COMPOSE_BYTES: &str = "GATEWAY_MAPI_MAX_COMPOSE_BYTES";
 /// Maximum server-side duration of a MAPI/HTTP `NotificationWait` long-poll
 /// (AUDIT.md §6). The spec ceiling is five minutes; an operator behind a
 /// stricter proxy can shorten it. Defaults to 300 seconds.
@@ -114,6 +117,9 @@ const ENV_MAPI_PENDING_PERIOD_MS: &str = "GATEWAY_MAPI_PENDING_PERIOD_MS";
 
 const DEFAULT_MAPI_MAX_CONTENTS_ROWS: usize = 10_000;
 const DEFAULT_MAPI_CONTENTS_PAGE_SIZE: usize = 256;
+/// 64 MiB of staged attachment bytes per composed message: comfortably above
+/// any real Outlook message, far below what would threaten the process.
+const DEFAULT_MAPI_MAX_COMPOSE_BYTES: usize = 64 * 1024 * 1024;
 /// Spec maximum for a `NotificationWait` long-poll (MS-OXCMAPIHTTP §3.2.5.5).
 const DEFAULT_MAPI_NOTIFICATION_WAIT_SECS: u64 = 300;
 /// Spec example keep-alive spacing for a chunked MAPI/HTTP response.
@@ -348,6 +354,17 @@ pub struct Config {
     /// via `GATEWAY_MAPI_CONTENTS_PAGE_SIZE`.
     #[serde(default = "default_mapi_contents_page_size")]
     pub mapi_contents_page_size: usize,
+    /// Cumulative ceiling, in bytes, for the attachments staged on ONE message
+    /// being composed through MAPI (`RopCreateAttachment` /
+    /// `RopSaveChangesAttachment` / `RopSetProperties` of
+    /// `P_ATTACH_DATA_BIN`). Each attachment is additionally held to
+    /// `max_attachment_bytes`; this caps their SUM so a client cannot stage
+    /// hundreds of large attachments and exhaust the process (ROADMAP item 3).
+    /// Exceeding it answers `NotEnoughMemory` and the message is not imported.
+    /// Defaults to 64 MiB; configurable via `GATEWAY_MAPI_MAX_COMPOSE_BYTES`
+    /// (floored at `max_attachment_bytes`).
+    #[serde(default = "default_mapi_max_compose_bytes")]
+    pub mapi_max_compose_bytes: usize,
     /// Maximum server-side duration of a MAPI/HTTP `NotificationWait`
     /// long-poll, in seconds (AUDIT.md §6). The gateway streams the spec's
     /// chunked response (PROCESSING/PENDING/DONE) so a request can exceed the
@@ -414,6 +431,10 @@ fn default_mapi_max_contents_rows() -> usize {
 
 fn default_mapi_contents_page_size() -> usize {
     DEFAULT_MAPI_CONTENTS_PAGE_SIZE
+}
+
+fn default_mapi_max_compose_bytes() -> usize {
+    DEFAULT_MAPI_MAX_COMPOSE_BYTES
 }
 
 fn default_mapi_notification_wait_secs() -> u64 {
@@ -685,6 +706,13 @@ impl Config {
 
     pub fn max_attachment_bytes(&self) -> usize {
         self.max_attachment_bytes.max(1024)
+    }
+
+    /// Cumulative budget for the attachments staged on one composed message.
+    /// Never below a single attachment's ceiling, so one attachment can always
+    /// be staged.
+    pub fn mapi_max_compose_bytes(&self) -> usize {
+        self.mapi_max_compose_bytes.max(self.max_attachment_bytes())
     }
 
     /// AUDIT.md §18 — recompute every derived ceiling from the single
@@ -1423,6 +1451,9 @@ fn apply_environment_overrides(cfg: &mut Config) {
     apply_env_usize(cfg, ENV_MAPI_CONTENTS_PAGE_SIZE, |c, v| {
         c.mapi_contents_page_size = v;
     });
+    apply_env_usize(cfg, ENV_MAPI_MAX_COMPOSE_BYTES, |c, v| {
+        c.mapi_max_compose_bytes = v;
+    });
     // AUDIT.md §6 — chunked NotificationWait bounds.
     if let Some(val) = get_env_with_fallback(ENV_MAPI_NOTIFICATION_WAIT_SECS, None) {
         match val.trim().parse::<u64>() {
@@ -1791,6 +1822,7 @@ impl Default for Config {
             mapi_oidc_audience: String::new(),
             mapi_org: String::new(),
             mapi_max_contents_rows: DEFAULT_MAPI_MAX_CONTENTS_ROWS,
+            mapi_max_compose_bytes: DEFAULT_MAPI_MAX_COMPOSE_BYTES,
             mapi_contents_page_size: DEFAULT_MAPI_CONTENTS_PAGE_SIZE,
             mapi_notification_wait_secs: DEFAULT_MAPI_NOTIFICATION_WAIT_SECS,
             mapi_pending_period_ms: DEFAULT_MAPI_PENDING_PERIOD_MS,

@@ -694,7 +694,7 @@ pub struct JmapBodyPart {
     pub charset: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct JmapAttachment {
     #[serde(default)]
@@ -708,6 +708,14 @@ pub struct JmapAttachment {
     pub content_type: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
+    /// RFC 8621 §4.1.3 `cid`: the `Content-Id` of an inline part, without
+    /// angle brackets. Used to reconstruct `PR_ATTACH_CONTENT_ID`.
+    #[serde(default)]
+    pub cid: Option<String>,
+    /// RFC 8621 §4.1.3 `disposition`: `inline` or `attachment`. Used to
+    /// reconstruct `PR_ATTACH_DISPOSITION`.
+    #[serde(default)]
+    pub disposition: Option<String>,
 }
 
 /// JMAP Mailbox object (RFC 8621 §5.1)
@@ -2532,6 +2540,25 @@ impl JmapClient {
         username: &str,
         password: &SecretString,
     ) -> Result<String> {
+        self.upload_blob_bytes(
+            account_id,
+            bytes::Bytes::copy_from_slice(data),
+            username,
+            password,
+        )
+        .await
+    }
+
+    /// [`Self::upload_blob`] taking ownership of the payload, so a caller that
+    /// already holds a `Bytes` buffer (a serialised composed message) does not
+    /// pay for another full copy on the way to the wire.
+    pub async fn upload_blob_bytes(
+        &self,
+        account_id: &str,
+        data: bytes::Bytes,
+        username: &str,
+        password: &SecretString,
+    ) -> Result<String> {
         let session = self.get_session(username, password).await?;
         // RFC 8620 §3.2: the session uploadUrl is a URI Template containing
         // {accountId}; substitute it. Fall back to the legacy path layout if
@@ -2589,7 +2616,7 @@ impl JmapClient {
         let resp = self
             .client
             .post(&url)
-            .body(data.to_vec())
+            .body(data)
             .header("Content-Type", "application/octet-stream")
             .header(AUTHORIZATION, &auth)
             .send()
@@ -6834,6 +6861,87 @@ impl JmapClient {
         username: &str,
         password: &SecretString,
     ) -> Result<String> {
+        self.import_email_full(
+            account_id,
+            blob_id,
+            mailbox_ids,
+            keywords,
+            None,
+            username,
+            password,
+        )
+        .await
+    }
+
+    /// Import a raw RFC 5322 blob into `mailbox_ids`, optionally pinning
+    /// `receivedAt` (RFC 8621 §4.7 `EmailImport`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn import_email_full(
+        &self,
+        account_id: &str,
+        blob_id: &str,
+        mailbox_ids: &[String],
+        keywords: &[&str],
+        received_at: Option<chrono::DateTime<chrono::Utc>>,
+        username: &str,
+        password: &SecretString,
+    ) -> Result<String> {
+        self.import_email_impl(
+            account_id,
+            blob_id,
+            mailbox_ids,
+            keywords,
+            received_at,
+            username,
+            password,
+            false,
+        )
+        .await
+    }
+
+    /// [`Self::import_email_full`] that classifies an unconfirmed outcome.
+    ///
+    /// An `Err` carrying [`SubmissionUnconfirmed`] means the request may have
+    /// reached the server (a mid-flight transport error, a 5xx, or an
+    /// undecodable 2xx body): the caller must reconcile — e.g. look the
+    /// message up by its `Message-ID` — before retrying, or it will import a
+    /// second copy. A connect failure and a 4xx stay plain errors.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn import_email_checked(
+        &self,
+        account_id: &str,
+        blob_id: &str,
+        mailbox_ids: &[String],
+        keywords: &[&str],
+        received_at: Option<chrono::DateTime<chrono::Utc>>,
+        username: &str,
+        password: &SecretString,
+    ) -> Result<String> {
+        self.import_email_impl(
+            account_id,
+            blob_id,
+            mailbox_ids,
+            keywords,
+            received_at,
+            username,
+            password,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn import_email_impl(
+        &self,
+        account_id: &str,
+        blob_id: &str,
+        mailbox_ids: &[String],
+        keywords: &[&str],
+        received_at: Option<chrono::DateTime<chrono::Utc>>,
+        username: &str,
+        password: &SecretString,
+        unconfirmed_on_transport: bool,
+    ) -> Result<String> {
         if mailbox_ids.is_empty() {
             return Err(anyhow!("Email/import requires at least one mailbox"));
         }
@@ -6848,6 +6956,9 @@ impl JmapClient {
             .iter()
             .map(|k| ((*k).to_string(), json!(true)))
             .collect();
+        let received_at = received_at
+            .unwrap_or_else(chrono::Utc::now)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
         let method_calls = vec![(
             "Email/import",
@@ -6858,7 +6969,7 @@ impl JmapClient {
                         "blobId": blob_id,
                         "mailboxIds": serde_json::Value::Object(mailbox_json),
                         "keywords": serde_json::Value::Object(keyword_json),
-                        "receivedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                        "receivedAt": received_at,
                     },
                 },
             }),
@@ -6866,12 +6977,13 @@ impl JmapClient {
         )];
 
         let response = self
-            .api_call(
+            .api_call_impl(
                 api_url,
                 &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
                 method_calls,
                 username,
                 password,
+                unconfirmed_on_transport,
             )
             .await?;
 
@@ -6889,6 +7001,8 @@ impl JmapClient {
                 {
                     return Ok(id.to_string());
                 }
+                // A 2xx without a `created` entry: the import may or may not
+                // have been applied.
                 return Err(anyhow!("Email/import returned no created id"));
             }
         }
@@ -6896,6 +7010,66 @@ impl JmapClient {
         Err(anyhow!(
             "Unexpected JMAP response structure for Email/import"
         ))
+    }
+
+    /// Find the newest email in `mailbox_id` whose `Message-ID` header equals
+    /// `message_id` (angle brackets included), via the RFC 8621 §4.4.1
+    /// `header` filter. Stalwart maps a `Message-ID` filter to an exact
+    /// headers-index match, so this is one `Email/query` round trip.
+    ///
+    /// Used to reconcile an `Email/import` whose response was lost: the
+    /// gateway pins a unique `Message-ID` on every composed message, so a
+    /// retry can adopt the message it already created instead of importing a
+    /// duplicate.
+    pub async fn find_email_id_by_message_id(
+        &self,
+        account_id: &str,
+        mailbox_id: &str,
+        message_id: &str,
+        username: &str,
+        password: &SecretString,
+    ) -> Result<Option<String>> {
+        let session = self.get_session(username, password).await?;
+        let api_url = &session.api_url;
+        let method_calls = vec![(
+            "Email/query",
+            json!({
+                "accountId": account_id,
+                "filter": {
+                    "operator": "AND",
+                    "conditions": [
+                        { "inMailbox": mailbox_id },
+                        { "header": ["Message-ID", message_id] },
+                    ],
+                },
+                "sort": [{ "property": "receivedAt", "isAscending": false }],
+                "limit": 1,
+            }),
+            "mq0",
+        )];
+        let response = self
+            .api_call(
+                api_url,
+                &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+                method_calls,
+                username,
+                password,
+            )
+            .await?;
+        for (method, data, _) in response.method_responses {
+            if method == "Email/query" {
+                if let Some(err) = data.get("error").filter(|e| !e.is_null()) {
+                    return Err(anyhow!("Email/query (Message-ID lookup) failed: {}", err));
+                }
+                return Ok(data
+                    .get("ids")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string));
+            }
+        }
+        Err(anyhow!("Email/query response missing"))
     }
 
     /// Resolve the Drafts and Sent mailboxes required to submit an email.
