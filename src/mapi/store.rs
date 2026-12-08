@@ -314,6 +314,10 @@ pub const PR_MIDDLE_NAME: u16 = 0x3A44;
 pub const PR_GENERATION: u16 = 0x3A05;
 /// PidTagEmailAddress — `0x3003` (String). The primary SMTP address.
 pub const PR_EMAIL_ADDRESS: u16 = 0x3003;
+/// PidTagRecipientType — `0x0C15` (Integer32). 1 = To, 2 = Cc, 3 = Bcc
+/// ([MS-OXOMSG] §2.2.3.1.2). Carried inside an FXICS recipient sub-object so
+/// a bulk upload's new message can be reconstructed with the right class.
+pub const PR_RECIPIENT_TYPE: u16 = 0x0C15;
 /// PidTagAddressType — `0x3002` (String). "SMTP" for the contact addresses.
 pub const PR_ADDRESS_TYPE: u16 = 0x3002;
 /// PidTagPrimaryTelephoneNumber — `0x3A1A` (String).
@@ -528,7 +532,7 @@ fn iso8601_to_filetime(iso: Option<&str>) -> Option<u64> {
 /// MS-OXCMSG §2.2.1.6). Only the bits the Phase-1 conversion code actually
 /// branches on are defined here; the remaining ``mf*`` values are documented in
 /// the protocol specification and not emitted by the gateway.
-mod msgflag {
+pub(crate) mod msgflag {
     pub const READ: u32 = 0x0000_0001; // mfRead
     pub const UNSENT: u32 = 0x0000_0008; // mfUnsent
     pub const HAS_ATTACH: u32 = 0x0000_0010; // mfHasAttach

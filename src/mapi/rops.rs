@@ -1044,6 +1044,10 @@ impl RopId {
     pub const ROP_HARD_DELETE_MESSAGES: Self = Self(0x91);
     pub const ROP_HARD_DELETE_MESSAGES_AND_SUBFOLDERS: Self = Self(0x92);
     pub const ROP_SET_LOCAL_REPLICA_MIDSET_DELETED: Self = Self(0x93);
+    /// [MS-OXCROPS] §2.2.12.3: same wire shape as
+    /// `RopFastTransferDestinationPutBuffer`; Outlook uses it for a buffer
+    /// whose transfer data exceeds the 16-bit size of the classic ROP.
+    pub const ROP_FAST_TRANSFER_DESTINATION_PUT_BUFFER_EXTENDED: Self = Self(0x9D);
     pub const ROP_BACKOFF: Self = Self(0xF9);
     pub const ROP_LOGON: Self = Self(0xFE);
     pub const ROP_BUFFER_TOO_SMALL: Self = Self(0xFF);
@@ -4023,27 +4027,25 @@ impl RopFastTransferSourceGetBufferSuccess {
     }
 }
 
-/// `RopFastTransferDestinationConfigure` request (0x53, MS-OXCFXICS
-/// §3.1.2.1). Body after the 4-byte header: `Source_FMT(1) · SyncFlags(1)`.
-/// The gateway accepts the configure; the upload stream is fed by
+/// `RopFastTransferDestinationConfigure` request body
+/// ([MS-OXCROPS] §2.2.12.1.1): `SourceOperation(1) · CopyFlags(1)`. The
+/// handle indexes live in the ROP header the dispatcher already consumed.
+/// `SourceOperation` selects the stream root the client will upload
+/// ([MS-OXCFXICS] §2.2.3.1.2.1.1); the upload itself is fed by
 /// `RopFastTransferDestinationPutBuffer`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RopFastTransferDestinationConfigureRequest {
-    pub input_handle_index: u8,
-    pub output_handle_index: u8,
-    pub source_fmt: u8,
-    pub sync_flags: u8,
+    pub source_operation: u8,
+    pub copy_flags: u8,
 }
 
 impl RopFastTransferDestinationConfigureRequest {
     pub fn decode_after_ropid(cur: &mut Buf<'_>) -> Result<Self, DecodeError> {
-        let source_fmt = cur.take_u8()?;
-        let sync_flags = cur.take_u8()?;
+        let source_operation = cur.take_u8()?;
+        let copy_flags = cur.take_u8()?;
         Ok(Self {
-            input_handle_index: 0,
-            output_handle_index: 0,
-            source_fmt,
-            sync_flags,
+            source_operation,
+            copy_flags,
         })
     }
 }
@@ -4070,32 +4072,44 @@ impl RopFastTransferDestinationPutBufferRequest {
     }
 }
 
-/// `RopFastTransferDestinationPutBuffer` success response (§3.1.2.2.2):
-///   `RopId · InputHandleIndex · ReturnValue(4) · TransferStatus(1) ·
-///   DataRemaining(4 LE)`.
+/// `RopFastTransferDestinationPutBuffer` / `...Extended` response
+/// ([MS-OXCROPS] §2.2.12.2.2, §2.2.12.3.2): the progress tail is present on
+/// EVERY response, whatever the `ReturnValue` — `TransferStatus(2) ·
+/// InProgressCount(2) · TotalStepCount(2) · Reserved(1) · BufferUsedSize(2)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RopFastTransferDestinationPutBufferResponse {
     pub input_handle_index: u8,
     pub return_value: RopErrorCode,
-    pub transfer_status: u8,
-    pub data_remaining: u32,
+    pub transfer_status: u16,
+    pub in_progress_count: u16,
+    pub total_step_count: u16,
+    pub buffer_used_size: u16,
 }
 
 impl RopFastTransferDestinationPutBufferResponse {
-    pub fn encode(&self, out: &mut Vec<u8>) {
-        out.push(RopId::ROP_FAST_TRANSFER_DESTINATION_PUT_BUFFER.to_u8());
+    /// Encode the response for `rop_id`.
+    ///
+    /// The two ROPs share a field order but NOT the counter widths:
+    /// §2.2.12.2.2 (`0x54`) uses 2-byte InProgressCount/TotalStepCount, while
+    /// §2.2.12.3.2 (`0x9D`) widens both to 4 bytes. Emitting the classic
+    /// layout for the Extended ROP would shift Reserved/BufferUsedSize and
+    /// leave the client reading garbage.
+    pub fn encode(&self, out: &mut Vec<u8>, rop_id: RopId) {
+        out.push(rop_id.to_u8());
         out.push(self.input_handle_index);
         out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
-        // On a non-Success `ReturnValue` the body (TransferStatus +
-        // DataRemaining) is omitted so the client stops parsing the stream
-        // rather than consuming a stale transfer-status byte. These fields
-        // are present IFF ReturnValue == success per the FastTransfer
-        // success-shape contract (matches the stream-success encoders).
-        if self.return_value != RopErrorCode::Success {
-            return;
+        out.extend_from_slice(&self.transfer_status.to_le_bytes());
+        let wide = rop_id == RopId::ROP_FAST_TRANSFER_DESTINATION_PUT_BUFFER_EXTENDED;
+        if wide {
+            out.extend_from_slice(&u32::from(self.in_progress_count).to_le_bytes());
+            out.extend_from_slice(&u32::from(self.total_step_count).to_le_bytes());
+        } else {
+            out.extend_from_slice(&self.in_progress_count.to_le_bytes());
+            out.extend_from_slice(&self.total_step_count.to_le_bytes());
         }
-        out.push(self.transfer_status);
-        out.extend_from_slice(&self.data_remaining.to_le_bytes());
+        // §2.2.12.2.2/§2.2.12.3.2: Reserved MUST be 0x00.
+        out.push(0);
+        out.extend_from_slice(&self.buffer_used_size.to_le_bytes());
     }
 }
 
@@ -4117,32 +4131,175 @@ impl RopFastTransferSourceOpenResponse {
     }
 }
 
-/// `RopSynchronizationConfigure` request (0x70, §3.3.1.1). Body after the
-/// 4-byte header: `SyncFlags(1) · SyncType(1) · SynchronizationStateLength(2
-/// LE) · SynchronizationState(...)`. The gateway accepts the configured
-/// upload/download context; the state blob (Outlook's last sync watermark)
-/// is carried on the destination/source handle for replay.
+/// Upper bound on the property values a single §2.2.13 `Import*` body may
+/// declare. The gateway refuses those ROPs, so the values are decoded only to
+/// advance the chain cursor exactly; the cap keeps a hostile count from
+/// driving a large preallocation.
+const MAX_IMPORT_PROPERTY_VALUES: usize = 1024;
+
+/// Consume `count` `TaggedPropertyValue` structures ([MS-OXCDATA] §2.11.4).
+///
+/// These ROPs are answered `NoSupport`, but their bodies are still parsed so
+/// the NEXT ROP in the `Execute` chain decodes from the correct offset — a
+/// `take_remaining()` here silently discarded every following ROP (and the
+/// mutations it carried).
+fn skip_tagged_property_values(cur: &mut Buf<'_>, count: u16) -> Result<(), DecodeError> {
+    let count = usize::from(count);
+    if count > MAX_IMPORT_PROPERTY_VALUES {
+        return Err(DecodeError::ExcessLength);
+    }
+    for _ in 0..count {
+        let _ = TaggedPropertyValue::decode(cur)?;
+    }
+    Ok(())
+}
+
+/// `RopSynchronizationImportMessageChange` body ([MS-OXCROPS] §2.2.13.2.1):
+/// `OutputHandleIndex(1) · ImportFlag(1) · PropertyValueCount(2) ·
+/// PropertyValues[]`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RopSynchronizationImportMessageChangeRequest {
+    pub output_handle_index: u8,
+    pub import_flag: u8,
+    pub property_value_count: u16,
+}
+
+impl RopSynchronizationImportMessageChangeRequest {
+    pub fn decode_after_ropid(cur: &mut Buf<'_>) -> Result<Self, DecodeError> {
+        let output_handle_index = cur.take_u8()?;
+        let import_flag = cur.take_u8()?;
+        let property_value_count = cur.take_u16_le()?;
+        skip_tagged_property_values(cur, property_value_count)?;
+        Ok(Self {
+            output_handle_index,
+            import_flag,
+            property_value_count,
+        })
+    }
+}
+
+/// `RopSynchronizationImportReadStateChanges` body ([MS-OXCROPS]
+/// §2.2.13.3.1): `MessageReadStatesSize(2) · MessageReadStates(...)`. The
+/// block is size-prefixed, so it can be skipped without parsing each
+/// `MessageReadState`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RopSynchronizationImportReadStateChangesRequest {
+    pub message_read_states_size: u16,
+}
+
+impl RopSynchronizationImportReadStateChangesRequest {
+    pub fn decode_after_ropid(cur: &mut Buf<'_>) -> Result<Self, DecodeError> {
+        let message_read_states_size = cur.take_u16_le()?;
+        let _ = cur.take_bytes(usize::from(message_read_states_size))?;
+        Ok(Self {
+            message_read_states_size,
+        })
+    }
+}
+
+/// `RopSynchronizationImportHierarchyChange` body ([MS-OXCROPS]
+/// §2.2.13.4.1): `HierarchyValueCount(2) · HierarchyValues[] ·
+/// PropertyValueCount(2) · PropertyValues[]`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RopSynchronizationImportHierarchyChangeRequest {
+    pub hierarchy_value_count: u16,
+    pub property_value_count: u16,
+}
+
+impl RopSynchronizationImportHierarchyChangeRequest {
+    pub fn decode_after_ropid(cur: &mut Buf<'_>) -> Result<Self, DecodeError> {
+        let hierarchy_value_count = cur.take_u16_le()?;
+        skip_tagged_property_values(cur, hierarchy_value_count)?;
+        let property_value_count = cur.take_u16_le()?;
+        skip_tagged_property_values(cur, property_value_count)?;
+        Ok(Self {
+            hierarchy_value_count,
+            property_value_count,
+        })
+    }
+}
+
+/// `RopSynchronizationImportDeletes` body ([MS-OXCROPS] §2.2.13.5.1):
+/// `ImportDeleteFlags(1) · PropertyValueCount(2) · PropertyValues[]`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RopSynchronizationImportDeletesRequest {
+    pub import_delete_flags: u8,
+    pub property_value_count: u16,
+}
+
+impl RopSynchronizationImportDeletesRequest {
+    pub fn decode_after_ropid(cur: &mut Buf<'_>) -> Result<Self, DecodeError> {
+        let import_delete_flags = cur.take_u8()?;
+        let property_value_count = cur.take_u16_le()?;
+        skip_tagged_property_values(cur, property_value_count)?;
+        Ok(Self {
+            import_delete_flags,
+            property_value_count,
+        })
+    }
+}
+
+/// `RopSynchronizationImportMessageMove` body ([MS-OXCROPS] §2.2.13.6.1):
+/// five 2-byte-length-prefixed blobs — `SourceFolderId`,
+/// `SourceMessageId`, `PredecessorChangeList`, `DestinationMessageId`,
+/// `ChangeNumber`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RopSynchronizationImportMessageMoveRequest {
+    pub blob_sizes: [u16; 5],
+}
+
+impl RopSynchronizationImportMessageMoveRequest {
+    pub fn decode_after_ropid(cur: &mut Buf<'_>) -> Result<Self, DecodeError> {
+        let mut blob_sizes = [0u16; 5];
+        for size in &mut blob_sizes {
+            *size = cur.take_u16_le()?;
+            let _ = cur.take_bytes(usize::from(*size))?;
+        }
+        Ok(Self { blob_sizes })
+    }
+}
+
+/// `RopSynchronizationConfigure` request body ([MS-OXCROPS] §2.2.13.1.1):
+/// `SynchronizationType(1) · SendOptions(1) · SynchronizationFlags(2) ·
+/// RestrictionDataSize(2) · RestrictionData · SynchronizationExtraFlags(4) ·
+/// PropertyTagCount(2) · PropertyTags(4 each)`.
+///
+/// The body MUST be consumed in full: `Execute` parses the ROP chain
+/// sequentially, so leaving the restriction packet in the buffer makes every
+/// following ROP decode from the wrong offset. (An earlier revision decoded
+/// the `RopFastTransferSourceCopy*` grammar instead — a 2-byte state length
+/// where this ROP has a 2-byte restriction length — and desynchronised the
+/// chain whenever the client sent a non-empty restriction.)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RopSynchronizationConfigureRequest {
-    pub input_handle_index: u8,
-    pub output_handle_index: u8,
-    pub sync_flags: u8,
-    pub sync_type: u8,
-    pub sync_state: Vec<u8>,
+    pub synchronization_type: u8,
+    pub send_options: u8,
+    pub synchronization_flags: u16,
+    pub restriction_data: Vec<u8>,
+    pub synchronization_extra_flags: u32,
+    pub property_tags: Vec<u32>,
 }
 
 impl RopSynchronizationConfigureRequest {
     pub fn decode_after_ropid(cur: &mut Buf<'_>) -> Result<Self, DecodeError> {
-        let sync_flags = cur.take_u8()?;
-        let sync_type = cur.take_u8()?;
-        let len = usize::from(cur.take_u16_le()?);
-        let sync_state = cur.take_bytes(len)?.to_vec();
+        let synchronization_type = cur.take_u8()?;
+        let send_options = cur.take_u8()?;
+        let synchronization_flags = cur.take_u16_le()?;
+        let restriction_len = usize::from(cur.take_u16_le()?);
+        let restriction_data = cur.take_bytes(restriction_len)?.to_vec();
+        let synchronization_extra_flags = cur.take_u32_le()?;
+        let tag_count = usize::from(cur.take_u16_le()?);
+        let mut property_tags = Vec::with_capacity(tag_count.min(256));
+        for _ in 0..tag_count {
+            property_tags.push(cur.take_u32_le()?);
+        }
         Ok(Self {
-            input_handle_index: 0,
-            output_handle_index: 0,
-            sync_flags,
-            sync_type,
-            sync_state,
+            synchronization_type,
+            send_options,
+            synchronization_flags,
+            restriction_data,
+            synchronization_extra_flags,
+            property_tags,
         })
     }
 }
@@ -5017,6 +5174,23 @@ pub fn decode_every_rop_body(data: &[u8]) {
     decode!(RopSortTableRequest, decode);
     decode!(RopSubmitMessageRequest, decode_after_ropid);
     decode!(RopSynchronizationConfigureRequest, decode_after_ropid);
+    decode!(RopSynchronizationImportDeletesRequest, decode_after_ropid);
+    decode!(
+        RopSynchronizationImportHierarchyChangeRequest,
+        decode_after_ropid
+    );
+    decode!(
+        RopSynchronizationImportMessageChangeRequest,
+        decode_after_ropid
+    );
+    decode!(
+        RopSynchronizationImportMessageMoveRequest,
+        decode_after_ropid
+    );
+    decode!(
+        RopSynchronizationImportReadStateChangesRequest,
+        decode_after_ropid
+    );
     decode!(RopTransportSendRequest, decode_after_ropid);
     decode!(RopUpdateDeferredActionMessagesRequest, decode);
     decode!(RopWriteAndCommitStreamRequest, decode);

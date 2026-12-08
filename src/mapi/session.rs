@@ -285,17 +285,47 @@ pub enum Handle {
     FastTransferDestination {
         /// Accumulated upload bytes pending tokenisation.
         buffer: Vec<u8>,
-        /// `SourceFmt` from the configure (0 = contents+property, 1 =
-        /// property-only, ...). Preserved for the apply step's diagnostics.
-        source_fmt: u8,
+        /// `SourceOperation` from the configure
+        /// ([MS-OXCFXICS] §2.2.3.1.2.1.1). It selects the root element the
+        /// client uploads (`messageList`, `messageContent`, `folderContent`,
+        /// `topFolder`), which the apply step needs to parse the stream
+        /// correctly. `0` means "not declared": the parser sniffs the root.
+        source_operation: u8,
         /// The JMAP mailbox id / folder href of the destination folder, lifted
         /// from the configure's input handle so the apply step knows where to
         /// write message changes.
         parent_backend_id: String,
-        /// Whether the destination has already been finalised (tokenised +
-        /// applied) so a duplicate PutBuffer after completion is a no-op.
-        finalised: bool,
+        /// The kind of the folder the destination was configured against. A
+        /// non-`Mail` destination has no JMAP `Email` analogue, so the apply
+        /// refuses it instead of addressing a CalDAV/CardDAV id with
+        /// `Email/set` (which would silently no-op).
+        kind: FolderKind,
+        /// Upload lifecycle (see [`FxDestinationState`]).
+        state: FxDestinationState,
     },
+}
+
+/// Lifecycle of a `RopFastTransferDestinationConfigure` handle.
+///
+/// The apply runs OUTSIDE the session write lock (a long FXICS pass must not
+/// block other sessions), so the handle carries enough state for a retry to
+/// replay the exact same stream after a failed apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FxDestinationState {
+    /// Accepting `RopFastTransferDestinationPutBuffer` chunks.
+    #[default]
+    Staging,
+    /// A zero-length PutBuffer finalised the stream and the apply is running.
+    /// A concurrent PutBuffer is answered with a retryable error rather than
+    /// appending to a buffer the apply already took.
+    Applying,
+    /// The last apply FAILED. `buffer` still holds the exact stream the client
+    /// must retry: a zero-length PutBuffer re-applies it verbatim (identical
+    /// replay), while a non-empty chunk means the client restarted the
+    /// transfer, so the stale buffer is dropped and staging begins anew.
+    RetryPending,
+    /// The stream was applied in full; a duplicate final PutBuffer is a no-op.
+    Applied,
 }
 
 impl Handle {
@@ -310,6 +340,115 @@ impl Handle {
             Self::FastTransferDestination { .. } => HandleKind::FastTransferDestination,
         }
     }
+
+    /// Stage one `RopFastTransferDestinationPutBuffer` chunk
+    /// ([MS-OXCROPS] §3.1.2.2). A zero-length chunk finalises the stream and
+    /// hands it back for the (lock-free) apply; see [`FxDestinationState`] for
+    /// the retry contract.
+    pub fn fast_transfer_put_buffer(
+        &mut self,
+        data: &[u8],
+        cap: usize,
+    ) -> Result<PutBufferOutcome, PutBufferReject> {
+        let Self::FastTransferDestination {
+            buffer,
+            source_operation,
+            parent_backend_id,
+            kind,
+            state,
+        } = self
+        else {
+            return Err(PutBufferReject::NotADestination);
+        };
+        match (*state, data.is_empty()) {
+            // An apply is running for this handle: answer a retryable error
+            // rather than appending to a buffer the apply has taken.
+            (FxDestinationState::Applying, _) => Err(PutBufferReject::Busy),
+            // The stream was applied in full; a duplicate finaliser is a
+            // no-op, and a fresh chunk means the client restarted the transfer.
+            (FxDestinationState::Applied, true) => Ok(PutBufferOutcome::Staged),
+            (FxDestinationState::Applied, false) => {
+                if data.len() > cap {
+                    return Err(PutBufferReject::TooLarge);
+                }
+                buffer.clear();
+                buffer.extend_from_slice(data);
+                *state = FxDestinationState::Staging;
+                Ok(PutBufferOutcome::Staged)
+            }
+            // A retried finaliser replays the retained stream exactly.
+            (FxDestinationState::RetryPending, true) | (FxDestinationState::Staging, true) => {
+                *state = FxDestinationState::Applying;
+                Ok(PutBufferOutcome::Apply(FastTransferStream {
+                    buffer: std::mem::take(buffer),
+                    source_operation: *source_operation,
+                    parent_backend_id: parent_backend_id.clone(),
+                    kind: *kind,
+                }))
+            }
+            // A non-empty chunk after a failure means the client restarted the
+            // transfer: drop the stale stream and stage the new one.
+            (FxDestinationState::RetryPending, false) | (FxDestinationState::Staging, false) => {
+                if buffer.len().saturating_add(data.len()) > cap {
+                    return Err(PutBufferReject::TooLarge);
+                }
+                if matches!(*state, FxDestinationState::RetryPending) {
+                    buffer.clear();
+                    *state = FxDestinationState::Staging;
+                }
+                buffer.extend_from_slice(data);
+                Ok(PutBufferOutcome::Staged)
+            }
+        }
+    }
+
+    /// Record the outcome of an apply started by
+    /// [`Handle::fast_transfer_put_buffer`]. On failure the stream is put back
+    /// so the client's retry replays it verbatim; on success the handle moves
+    /// to `Applied` and further finalisers are no-ops.
+    pub fn finish_fast_transfer_apply(&mut self, applied: bool, stream: Vec<u8>) {
+        if let Self::FastTransferDestination { buffer, state, .. } = self
+            && *state == FxDestinationState::Applying
+        {
+            if applied {
+                *state = FxDestinationState::Applied;
+                buffer.clear();
+            } else {
+                *buffer = stream;
+                *state = FxDestinationState::RetryPending;
+            }
+        }
+    }
+}
+
+/// Outcome of staging one upload chunk ([`Handle::fast_transfer_put_buffer`]).
+#[derive(Debug, PartialEq, Eq)]
+pub enum PutBufferOutcome {
+    /// The chunk was staged, or the stream was already applied: acknowledge.
+    Staged,
+    /// A finalised stream is ready to apply outside the session lock.
+    Apply(FastTransferStream),
+}
+
+/// A finalised FastTransfer upload stream lifted out of its handle.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FastTransferStream {
+    pub buffer: Vec<u8>,
+    /// `SourceOperation` from the configure ([MS-OXCFXICS] §2.2.3.1.2.1.1).
+    pub source_operation: u8,
+    pub parent_backend_id: String,
+    pub kind: FolderKind,
+}
+
+/// Why a chunk was refused ([`Handle::fast_transfer_put_buffer`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutBufferReject {
+    /// The handle is not a FastTransfer destination.
+    NotADestination,
+    /// An apply is already running for this handle.
+    Busy,
+    /// The accumulated stream would exceed the configured cap.
+    TooLarge,
 }
 
 /// Which backend owns a mailbox object â€” drives the ROPâ†’backend routing in

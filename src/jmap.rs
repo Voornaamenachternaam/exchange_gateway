@@ -1833,6 +1833,11 @@ pub struct EmailSetOutcome {
     /// (`id`, `description`) pairs the server refused to update
     /// (the `notUpdated` map, RFC 8621 §4.5).
     pub not_updated: Vec<(String, String)>,
+    /// (`id`, SetError `type`) for each `notUpdated` entry, when the server
+    /// supplied one. Lets a caller treat `notFound` as the desired end state
+    /// (RFC 8620 §5.3) instead of a failure — e.g. a read-state change for a
+    /// message another client deleted concurrently.
+    pub not_updated_types: Vec<(String, Option<String>)>,
     /// Non-empty when the server rejected the whole method (e.g. rate limit,
     /// `accountNotFound`). `None` means no method-level error.
     pub method_error: Option<String>,
@@ -1840,6 +1845,39 @@ pub struct EmailSetOutcome {
     /// `serverPartialFail`), when the server supplied a usable one. Callers use
     /// it to tell a TRANSIENT whole-method failure from a permanent rejection.
     pub method_error_type: Option<String>,
+}
+
+impl EmailSetOutcome {
+    /// Whether `id` was rejected with the RFC 8620 §5.3 `notFound` SetError —
+    /// the object is already absent, so the desired end state holds.
+    pub fn rejected_as_not_found(&self, id: &str) -> bool {
+        self.not_updated_types
+            .iter()
+            .any(|(rid, ty)| rid == id && ty.as_deref() == Some("notFound"))
+    }
+}
+
+/// Outcome of a JMAP `Email/set` `destroy`, surfaced by
+/// [`JmapClient::destroy_emails_checked`]. Mirrors [`MailboxDestroyOutcome`]:
+/// a `notFound` entry means the message was already absent (RFC 8620 §5.3),
+/// which is the desired end state and must not fail a retried upload.
+#[derive(Debug, Clone, Default)]
+pub struct EmailDestroyOutcome {
+    /// Ids the server listed in `destroyed`.
+    pub destroyed: Vec<String>,
+    /// (`id`, SetError `type`) pairs the server refused to destroy.
+    pub not_destroyed: Vec<(String, Option<String>)>,
+    /// Non-empty when the server rejected the whole method.
+    pub method_error: Option<String>,
+}
+
+impl EmailDestroyOutcome {
+    /// Whether `id` was refused with `notFound` (already absent).
+    pub fn rejected_as_not_found(&self, id: &str) -> bool {
+        self.not_destroyed
+            .iter()
+            .any(|(rid, ty)| rid == id && ty.as_deref() == Some("notFound"))
+    }
 }
 
 /// A stored Sieve script's identity, as returned by `SieveScript/get`.
@@ -4576,6 +4614,43 @@ impl JmapClient {
             }
         }
         Ok(destroyed)
+    }
+
+    /// Inspectable `Email/set` destroy: returns an [`EmailDestroyOutcome`] so a
+    /// bulk upload can tell an already-absent message (`notFound`, the desired
+    /// end state) from a real refusal instead of counting a short `destroyed`
+    /// list as success. Parsing is delegated to the pure module-level
+    /// [`parse_email_destroy_outcome`] so the matrix is unit-testable.
+    pub async fn destroy_emails_checked(
+        &self,
+        account_id: &str,
+        destroy: &[String],
+        username: &str,
+        password: &SecretString,
+    ) -> Result<EmailDestroyOutcome> {
+        let session = self.get_session(username, password).await?;
+        let api_url = &session.api_url;
+
+        let method_calls = vec![(
+            "Email/set",
+            serde_json::json!({
+                "accountId": account_id,
+                "destroy": destroy,
+            }),
+            "es0",
+        )];
+
+        let resp = self
+            .api_call(
+                api_url,
+                &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+                method_calls,
+                username,
+                password,
+            )
+            .await?;
+
+        Ok(parse_email_destroy_outcome(resp.method_responses))
     }
 
     /// Create a draft email via JMAP `Email/set` (RFC 8621 §4.5), returning
@@ -10065,6 +10140,13 @@ pub fn parse_email_set_outcome(
                     .unwrap_or("unknown")
                     .to_string();
                 out.not_updated.push((id.clone(), desc));
+                out.not_updated_types.push((
+                    id.clone(),
+                    err.get("type")
+                        .and_then(|v| v.as_str())
+                        .filter(|t| !t.is_empty())
+                        .map(str::to_string),
+                ));
             }
         }
         if let Some(err) = data.get("error")
@@ -10082,6 +10164,53 @@ pub fn parse_email_set_outcome(
                 .filter(|t| !t.is_empty())
                 .map(str::to_string);
             out.method_error = Some(desc);
+        }
+    }
+    out
+}
+
+/// Pure parser: extract `destroyed` / `notDestroyed` / method-level `error`
+/// from the Email/set method responses into an [`EmailDestroyOutcome`]. Mirrors
+/// [`parse_email_set_outcome`] so the destroy matrix is unit-testable without a
+/// live server.
+pub fn parse_email_destroy_outcome(
+    method_responses: Vec<(String, serde_json::Value, String)>,
+) -> EmailDestroyOutcome {
+    let mut out = EmailDestroyOutcome::default();
+    for (method, data, _) in method_responses {
+        if method != "Email/set" {
+            continue;
+        }
+        if let Some(arr) = data.get("destroyed").and_then(|v| v.as_array()) {
+            out.destroyed = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+        }
+        if let Some(nd) = data.get("notDestroyed")
+            && !nd.is_null()
+            && let Some(obj) = nd.as_object()
+        {
+            for (id, err) in obj {
+                out.not_destroyed.push((
+                    id.clone(),
+                    err.get("type")
+                        .and_then(|v| v.as_str())
+                        .filter(|t| !t.is_empty())
+                        .map(str::to_string),
+                ));
+            }
+        }
+        if let Some(err) = data.get("error")
+            && !err.is_null()
+        {
+            out.method_error = Some(
+                err.get("description")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| err.as_str())
+                    .unwrap_or("Email/set destroy method rejected")
+                    .to_string(),
+            );
         }
     }
     out

@@ -1252,13 +1252,43 @@ fn rop_fast_transfer_destination_put_buffer_roundtrip() {
     RopFastTransferDestinationPutBufferResponse {
         input_handle_index: 3,
         return_value: RopErrorCode::Success,
-        transfer_status: 1,
-        data_remaining: 0,
+        transfer_status: 3,
+        in_progress_count: 0,
+        total_step_count: 0,
+        buffer_used_size: 0,
     }
-    .encode(&mut out);
+    .encode(&mut out, RopId::ROP_FAST_TRANSFER_DESTINATION_PUT_BUFFER);
     assert_eq!(out[0], 0x54);
     assert_eq!(out[1], 3);
-    assert_eq!(out.len(), 2 + 4 + 1 + 4);
+    // §2.2.12.2.2: RopId(1) · InputHandleIndex(1) · ReturnValue(4) ·
+    // TransferStatus(2) · InProgressCount(2) · TotalStepCount(2) ·
+    // Reserved(1) · BufferUsedSize(2).
+    assert_eq!(out.len(), 15);
+    assert_eq!(u16::from_le_bytes([out[6], out[7]]), 3);
+    assert_eq!(out[12], 0, "Reserved MUST be 0");
+
+    // The Extended variant keeps the identical layout and echoes its RopId.
+    let mut out = Vec::new();
+    RopFastTransferDestinationPutBufferResponse {
+        input_handle_index: 4,
+        return_value: RopErrorCode::DiskError,
+        transfer_status: 0,
+        in_progress_count: 0,
+        total_step_count: 0,
+        buffer_used_size: 0,
+    }
+    .encode(
+        &mut out,
+        RopId::ROP_FAST_TRANSFER_DESTINATION_PUT_BUFFER_EXTENDED,
+    );
+    assert_eq!(out[0], 0x9D);
+    // §2.2.12.3.2: the Extended ROP widens BOTH counters to 4 bytes, so the
+    // tail is 2 bytes longer than the classic layout.
+    assert_eq!(out.len(), 19);
+    assert_eq!(u32::from_le_bytes([out[8], out[9], out[10], out[11]]), 0);
+    assert_eq!(u32::from_le_bytes([out[12], out[13], out[14], out[15]]), 0);
+    assert_eq!(out[16], 0, "Reserved MUST be 0");
+    assert_eq!(u16::from_le_bytes([out[17], out[18]]), 0);
 }
 
 #[test]
@@ -1268,8 +1298,8 @@ fn rop_fast_transfer_destination_configure_decode() {
     let mut cur = Buf::new(&body);
     let req =
         RopFastTransferDestinationConfigureRequest::decode_after_ropid(&mut cur).expect("decode");
-    assert_eq!(req.source_fmt, 0);
-    assert_eq!(req.sync_flags, 1);
+    assert_eq!(req.source_operation, 0);
+    assert_eq!(req.copy_flags, 1);
     assert_eq!(cur.remaining(), 0);
 }
 
@@ -1308,18 +1338,38 @@ fn rop_fast_transfer_source_copy_to_decode() {
 
 #[test]
 fn rop_synchronization_configure_decode() {
-    // SyncFlags(1) + SyncType(1) + StateLen(2)=3 + state bytes.
+    // §2.2.13.1.1: SynchronizationType(1) + SendOptions(1) +
+    // SynchronizationFlags(2) + RestrictionDataSize(2) + RestrictionData +
+    // SynchronizationExtraFlags(4) + PropertyTagCount(2) + PropertyTags.
     let mut body = Vec::new();
-    body.push(0x01);
-    body.push(0x02);
-    body.extend_from_slice(&3u16.to_le_bytes());
-    body.extend_from_slice(&[0xDE, 0xAD, 0xBE]);
+    body.push(0x02); // SynchronizationType
+    body.push(0x01); // SendOptions
+    body.extend_from_slice(&0x0003u16.to_le_bytes()); // SynchronizationFlags
+    body.extend_from_slice(&2u16.to_le_bytes()); // RestrictionDataSize
+    body.extend_from_slice(&[0xDE, 0xAD]); // RestrictionData
+    body.extend_from_slice(&0x0000_0004u32.to_le_bytes()); // ExtraFlags
+    body.extend_from_slice(&1u16.to_le_bytes()); // PropertyTagCount
+    body.extend_from_slice(&0x0037_0003u32.to_le_bytes()); // PropertyTag
     let mut cur = Buf::new(&body);
     let req = RopSynchronizationConfigureRequest::decode_after_ropid(&mut cur).expect("decode");
-    assert_eq!(req.sync_flags, 1);
-    assert_eq!(req.sync_type, 2);
-    assert_eq!(req.sync_state, vec![0xDE, 0xAD, 0xBE]);
-    assert_eq!(cur.remaining(), 0);
+    assert_eq!(req.synchronization_type, 0x02);
+    assert_eq!(req.send_options, 0x01);
+    assert_eq!(req.synchronization_flags, 0x0003);
+    assert_eq!(req.restriction_data, vec![0xDE, 0xAD]);
+    assert_eq!(req.synchronization_extra_flags, 4);
+    assert_eq!(req.property_tags, vec![0x0037_0003]);
+    assert_eq!(cur.remaining(), 0, "the whole body is consumed");
+
+    // A restriction length past the buffer is a decode error, never a
+    // silently short read that would misalign the following ROPs.
+    let mut truncated = Vec::new();
+    truncated.push(0x02);
+    truncated.push(0x00);
+    truncated.extend_from_slice(&0u16.to_le_bytes());
+    truncated.extend_from_slice(&64u16.to_le_bytes());
+    truncated.extend_from_slice(&[0u8; 4]);
+    let mut cur = Buf::new(&truncated);
+    assert!(RopSynchronizationConfigureRequest::decode_after_ropid(&mut cur).is_err());
 }
 
 #[test]
