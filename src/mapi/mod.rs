@@ -31,6 +31,7 @@
 // `usize::try_from` (no `as` casts on untrusted data). Sessions are held in a
 // `parking_lot`-guarded map with an idle TTL and are zeroized on drop.
 
+pub mod compose;
 pub mod converters;
 pub mod data;
 pub mod fxics;
@@ -45,6 +46,9 @@ pub mod session;
 pub mod store;
 pub mod tnef;
 pub mod transport;
+
+#[cfg(test)]
+mod compose_tests;
 
 pub use handler::handle as handle_request;
 pub use transport::{AddressBookRpc, MapiRequest, MapiRequestType, MapiResponse, RpcKind};

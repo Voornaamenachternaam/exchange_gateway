@@ -619,6 +619,8 @@ fn att(name: Option<&str>, ct: Option<&str>, size: Option<u64>) -> crate::jmap::
         size,
         content_type: ct.map(String::from),
         name: name.map(String::from),
+        cid: None,
+        disposition: None,
     }
 }
 

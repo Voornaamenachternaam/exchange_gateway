@@ -909,5 +909,21 @@ CREATE TABLE IF NOT EXISTS email_submission_log (
 
 CREATE INDEX IF NOT EXISTS idx_email_submission_log_owner ON email_submission_log(owner, updated_at);
 
+-- Bcc recipients of a MAPI-composed draft.
+--
+-- Classic Outlook keeps Bcc recipients in the message's recipient table, but
+-- RFC 5322 §3.6.3 means they must never be transmitted: the stored MIME is
+-- what the submission sends, so a `Bcc:` header in the draft would disclose
+-- every Bcc address to every recipient. The gateway therefore keeps them here
+-- (keyed by the draft's backend id, which is stable across a re-save) so a
+-- reopened draft still shows its Bcc recipients and the send envelope carries
+-- them, while the message itself never contains them.
+CREATE TABLE IF NOT EXISTS mapi_draft_bcc (
+    owner TEXT NOT NULL,
+    draft_id TEXT NOT NULL,
+    bcc TEXT NOT NULL,
+    PRIMARY KEY (owner, draft_id)
+);
+
 INSERT OR IGNORE INTO schema_version (version, description)
 VALUES (16, 'v16: email_submission_log deduplicates EAS SendMail by ClientId so a retry cannot submit the same message twice');

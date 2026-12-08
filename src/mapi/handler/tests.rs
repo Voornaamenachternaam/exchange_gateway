@@ -905,6 +905,7 @@ async fn get_properties_specific_propagates_contact_photo_lookup_failure() {
                 content_type: "image/jpeg".into(),
                 size: None,
                 is_new: false,
+                owner_handle: 0,
             },
         );
     });
@@ -939,7 +940,6 @@ async fn get_properties_specific_propagates_contact_photo_lookup_failure() {
             password: Some(&pw),
             logon_id: 0,
             subscription_manager: None,
-            attachment_manager: None,
             push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
             storage: None,
         },
@@ -1035,7 +1035,6 @@ async fn set_columns_after_query_rows_rematerialises_from_retained_source() {
                     password: None,
                     logon_id: 0,
                     subscription_manager: None,
-                    attachment_manager: None,
                     push_registry: &std::sync::Arc::new(
                         crate::jmap_push::PushMonitorRegistry::new(),
                     ),
@@ -1190,7 +1189,6 @@ async fn query_rows_materialises_email_subject_and_mid() {
         password: None,
         logon_id: 0,
         subscription_manager: None,
-        attachment_manager: None,
         push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
         storage: None,
     };
@@ -1226,7 +1224,6 @@ async fn query_rows_materialises_email_subject_and_mid() {
             password: None,
             logon_id: 0,
             subscription_manager: None,
-            attachment_manager: None,
             push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
             storage: None,
         },
@@ -1338,7 +1335,6 @@ async fn execute_rop_open_folder_handles_header_after_ropid() {
             password: None,
             logon_id: 0,
             subscription_manager: None,
-            attachment_manager: None,
             push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
             storage: None,
         },
@@ -1493,7 +1489,6 @@ async fn execute_rop_open_folder_resolves_folder_id_not_input_handle() {
             password: Some(&password),
             logon_id: 0,
             subscription_manager: None,
-            attachment_manager: None,
             push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
             storage: None,
         },
@@ -1545,7 +1540,6 @@ async fn execute_rop_open_folder_resolves_folder_id_not_input_handle() {
             password: Some(&password),
             logon_id: 0,
             subscription_manager: None,
-            attachment_manager: None,
             push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
             storage: None,
         },
@@ -1699,7 +1693,11 @@ async fn execute_rop_save_changes_message_without_backend_emits_not_found() {
         RopErrorCode::NotFound,
         "no JMAP backend ŌćÆ NotFound, not silent Success"
     );
-    assert_eq!(payload[6], INPUT_HANDLE, "input handle echoed");
+    assert_eq!(
+        payload.len(),
+        6,
+        "a failure response carries no InputHandleIndex/MessageId (MS-OXCROPS §2.2.6.3.2)"
+    );
 }
 
 /// `RopSetProperties` on a Contacts/Calendar message handle must answer
@@ -1769,12 +1767,12 @@ async fn execute_rop_set_properties_rejects_contact_and_calendar_messages() {
     }
 }
 
-/// `RopSaveChangesMessage` with a dirty body stream on the message must
-/// surface `RopNoSupport` (not a silent Success) because the body write-back
-/// bridge is not yet wired; the client is told the save did not commit the
-/// staged bytes rather than being faked success.
+/// `RopSaveChangesMessage` with a dirty body stream commits the staged bytes
+/// as an RFC 5322 `Email/import`; with no JMAP backend configured the save
+/// answers the retryable `NotFound` (never a silent Success) and the body
+/// stays staged on the message for the retry.
 #[tokio::test]
-async fn execute_rop_save_changes_message_dirty_body_stream_emits_no_support() {
+async fn execute_rop_save_changes_message_dirty_body_stream_is_staged() {
     let (state, sid) = state_with_session();
     const RESPONSE_HANDLE: u8 = 2;
     const INPUT_HANDLE: u8 = 4;
@@ -1836,10 +1834,24 @@ async fn execute_rop_save_changes_message_dirty_body_stream_emits_no_support() {
     let rv = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
     assert_eq!(
         RopErrorCode::from_u32(rv),
-        RopErrorCode::NoSupport,
-        "dirty body stream -> NoSupport, not silent Success"
+        RopErrorCode::NotFound,
+        "no backend -> retryable NotFound, not silent Success"
     );
-    assert_eq!(payload[6], INPUT_HANDLE, "input handle echoed");
+    assert_eq!(
+        payload.len(),
+        6,
+        "a failure response carries no InputHandleIndex/MessageId (MS-OXCROPS §2.2.6.3.2)"
+    );
+    let staged = state
+        .sessions
+        .with_session_mut(&sid, |s| s.compose(INPUT_HANDLE).cloned())
+        .flatten()
+        .expect("the staged composition");
+    assert_eq!(
+        staged.body_text.as_deref(),
+        Some("new body"),
+        "the dirty stream bytes survive a failed save"
+    );
 }
 
 /// `RopSaveChangesMessage` with NO dirty body stream still proceeds to the
@@ -1943,12 +1955,12 @@ async fn execute_rop_delete_messages_non_mail_folder_emits_no_support() {
     assert_eq!(payload[6], 0, "PartialCompletion=0");
 }
 
-/// `RopSubmitMessage` against an unsaved (`is_new`) draft must emit
-/// `InvalidParameter` rather than attempting to submit a draft with no
-/// backend id ŌĆö guarding the EmailSubmission path against an envelope
-/// built from an empty/stale email object.
+/// `RopSubmitMessage` against an unsaved (`is_new`) draft persists the
+/// composition first (so the send has a backend message), and with no JMAP
+/// backend configured answers the retryable `NotFound` rather than a fake
+/// success.
 #[tokio::test]
-async fn execute_rop_submit_message_unsaved_draft_emits_invalid_parameter() {
+async fn execute_rop_submit_message_unsaved_draft_saves_first() {
     let mut cfg = Config::test_with_mail_domain("example.com");
     cfg.mapi_enabled = true;
     let state = MapiState::new(
@@ -1994,8 +2006,15 @@ async fn execute_rop_submit_message_unsaved_draft_emits_invalid_parameter() {
     let rv = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
     assert_eq!(
         RopErrorCode::from_u32(rv),
-        RopErrorCode::InvalidParameter,
-        "unsaved draft ŌćÆ InvalidParameter"
+        RopErrorCode::NotFound,
+        "no backend -> retryable NotFound"
+    );
+    assert!(
+        state
+            .sessions
+            .with_session_mut(&sid, |s| s.compose(INPUT_HANDLE).is_some())
+            .unwrap_or(false),
+        "the composition was staged before the submit attempt"
     );
 }
 
@@ -2305,7 +2324,6 @@ async fn dispatch(state: &MapiState, sid: &uuid::Uuid, body: &[u8]) -> Vec<u8> {
             password: None,
             logon_id: 0,
             subscription_manager: None,
-            attachment_manager: None,
             push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
             storage: None,
         },
@@ -2739,6 +2757,7 @@ fn install_attachment(
                 content_type: "application/pdf".into(),
                 size,
                 is_new: false,
+                owner_handle: 0,
             },
         );
     });
@@ -5385,7 +5404,6 @@ async fn submit_with_window(
         password: Some(&pw),
         logon_id: 0,
         subscription_manager: None,
-        attachment_manager: None,
         push_registry: &state.push_registry,
         storage: Some(storage),
     };

@@ -525,6 +525,7 @@ curl -v https://calendar.example.com/autodiscover/autodiscover.xml
 | `GATEWAY_MAPI_PENDING_PERIOD_MS` | `X-PendingPeriod` keep-alive spacing for NotificationWait (ms) | No | `15000` |
 | `GATEWAY_MAPI_CONTENTS_PAGE_SIZE` | MAPI contents-table page size | No | `256` |
 | `GATEWAY_MAPI_MAX_CONTENTS_ROWS` | MAPI contents-table row ceiling | No | `10000` |
+| `GATEWAY_MAPI_MAX_COMPOSE_BYTES` | Cumulative attachment budget for one message composed through MAPI (bytes; floored at `GATEWAY_MAX_ATTACHMENT_BYTES`) | No | `67108864` |
 | `GATEWAY_MAPI_MAX_BODY_BYTES` | MAPI/HTTP request-body ceiling (bytes, max `94371840` = 90 MiB; Cloudflare rejects bodies above 100 MB) | No | `94371840` |
 | `GATEWAY_SMIME_CERT_STORE_DIR` | Directory of GAL S/MIME certificates imported at startup | No | - |
 | `GATEWAY_SERVER_VERSION` | Build string advertised in EAS/EWS responses | No | `15.2.2562.45` |

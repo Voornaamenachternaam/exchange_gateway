@@ -137,6 +137,11 @@ pub enum Handle {
         size: Option<u64>,
         // True when created via `RopCreateAttachment` and not yet saved.
         is_new: bool,
+        /// Session handle index of the Message handle this attachment belongs
+        /// to. Composition routes every attachment write into that message's
+        /// [`crate::mapi::compose::ComposeMessage`] so the bytes are persisted
+        /// by the next `RopSaveChangesMessage`.
+        owner_handle: u8,
     },
     /// A stream handle (`RopOpenStream`, MS-OXCROPS 2.2.9). Backs the
     /// `RopReadStream` / `RopWriteStream` / `RopSeekStream` /
@@ -412,6 +417,12 @@ pub struct Session {
     /// `[0, 255]`. The handle 0 is conventionally bound to the mailbox root
     /// at RopLogon time; `with_session_mut` is the supported mutation path.
     pub handles: HashMap<u8, Handle>,
+    /// Staged composition state, keyed by the Message handle index it belongs
+    /// to. A MAPI client composes a message by mutating this state (subject,
+    /// body streams, attachments) and persists it with one
+    /// `RopSaveChangesMessage`, because JMAP cannot patch a stored Email's
+    /// content (RFC 8621 §4.6).
+    pub compose: HashMap<u8, crate::mapi::compose::ComposeMessage>,
     /// Last-seen timestamp encoded as nanos since `EPOCH` to avoid a
     /// `parking_lot::Mutex` here â€” read/written from paths that already
     /// hold the `SessionManager` `RwLock` guard.
@@ -451,14 +462,30 @@ impl Session {
 
     /// Drop a handle (called by `RopRelease`).
     pub fn free_handle(&mut self, idx: u8) -> bool {
+        self.compose.remove(&idx);
         self.handles.remove(&idx).is_some()
     }
 
     /// Install `handle` at the client-chosen `idx`, returning the displaced
     /// handle (almost always `None` in practice; MAPI clients reserve each
-    /// output index only once per connection).
+    /// output index only once per connection). Replacing a Message handle
+    /// discards its staged composition state.
     pub fn set_handle(&mut self, idx: u8, handle: Handle) -> Option<Handle> {
+        if matches!(self.handles.get(&idx), Some(Handle::Message { .. })) {
+            self.compose.remove(&idx);
+        }
         self.handles.insert(idx, handle)
+    }
+
+    /// Borrow the staged composition of the Message handle at `idx`, creating
+    /// an empty state for a message that has none yet.
+    pub fn compose_mut(&mut self, idx: u8) -> &mut crate::mapi::compose::ComposeMessage {
+        self.compose.entry(idx).or_default()
+    }
+
+    /// Borrow the staged composition of the Message handle at `idx`, if any.
+    pub fn compose(&self, idx: u8) -> Option<&crate::mapi::compose::ComposeMessage> {
+        self.compose.get(&idx)
     }
 
     /// Borrow the handle at `idx` mutably for an in-place update (e.g.
@@ -472,6 +499,39 @@ impl Session {
     /// to install the output handle, avoiding an aliased borrow).
     pub fn handle(&self, idx: u8) -> Option<&Handle> {
         self.handles.get(&idx)
+    }
+
+    /// Resident bytes of the composition this session is staging: the writable
+    /// stream buffers (body/attachment uploads in flight) plus the attachment
+    /// bytes already committed to a staged attachment.
+    ///
+    /// The MAPI compose budget is enforced against this total at write time —
+    /// checking only at `RopSaveChangesAttachment` would be too late, because
+    /// the memory has already been allocated by then (256 unbounded attachment
+    /// streams are enough to exhaust the container).
+    ///
+    /// Read-only streams are excluded on purpose: they are downloads of an
+    /// existing item, bounded per stream by `max_attachment_bytes` at open
+    /// time, and charging them to the compose budget would refuse a legitimate
+    /// large download while a draft is open.
+    pub fn staged_compose_bytes(&self) -> usize {
+        let streams = self
+            .handles
+            .values()
+            .filter_map(|h| match h {
+                Handle::Stream {
+                    data, read_only, ..
+                } if !*read_only => data.as_ref().map(Vec::len),
+                _ => None,
+            })
+            .sum::<usize>();
+        let attachments = self
+            .compose
+            .values()
+            .flat_map(|c| c.attachments.iter())
+            .filter_map(|a| a.data.as_ref().map(|d| d.len()))
+            .sum::<usize>();
+        streams.saturating_add(attachments)
     }
 }
 
@@ -519,6 +579,7 @@ impl SessionManager {
             principal,
             logon_id: None,
             handles: HashMap::new(),
+            compose: HashMap::new(),
             last_seen: AtomicU64::new(epoch_nanos(Instant::now())),
             created_at: Instant::now(),
         };
