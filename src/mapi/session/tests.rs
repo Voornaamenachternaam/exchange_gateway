@@ -546,3 +546,151 @@ async fn notification_registry_drain_caps_at_max() {
     let rest = mgr.notifications().drain_for_execute(&id, 32);
     assert_eq!(rest.len(), 3);
 }
+
+// ---------------------------------------------------------------------------
+// P0 background-task leak (ROADMAP item 9): a notification sink that requested
+// NewMail holds an RAII lease on the mailbox's JMAP push monitor. Every sink
+// drop path must release that lease, so an abandoned session can never leak the
+// EventSource monitor or its credentials.
+// ---------------------------------------------------------------------------
+
+fn acquire_lease(
+    registry: &std::sync::Arc<crate::jmap_push::PushMonitorRegistry>,
+    owner: &str,
+) -> crate::jmap_push::MonitorLease {
+    // Unroutable loopback: the monitor's connection attempt fails fast and its
+    // task exits, but the REGISTRY entry (the leak under test) survives until a
+    // lease is released. Tests assert on `monitor_count`, which is exactly the
+    // per-mailbox registration, independent of the task's own connect result.
+    let jmap = std::sync::Arc::new(
+        crate::jmap::JmapClient::new("http://127.0.0.1:1").expect("jmap client"),
+    );
+    let mgr = std::sync::Arc::new(crate::notifications::SubscriptionManager::new());
+    registry.acquire(
+        jmap,
+        owner.to_string(),
+        secrecy::SecretString::from("pw"),
+        mgr,
+    )
+}
+
+fn newmail_sink_with_lease(
+    owner: &str,
+    lease: crate::jmap_push::MonitorLease,
+    feed: &crate::notifications::SubscriptionManager,
+) -> MapiNotificationSink {
+    MapiNotificationSink::new(
+        owner.into(),
+        NT_NEW_MAIL,
+        NotificationScope::WholeStore,
+        0,
+        feed.subscribe_raw(),
+    )
+    .with_monitor_lease(Some(lease))
+}
+
+#[tokio::test]
+async fn rop_release_unregister_releases_push_monitor_lease() {
+    let registry = std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new());
+    let mgr = SessionManager::new();
+    let id = mgr.create(principal("u@example.com"));
+    let (feed, _rx) = feed();
+    let lease = acquire_lease(&registry, "u@example.com");
+    mgr.notifications().register(
+        id,
+        5,
+        newmail_sink_with_lease("u@example.com", lease, &feed),
+    );
+    assert_eq!(registry.monitor_count(), 1);
+    assert!(mgr.notifications().unregister(&id, 5));
+    assert_eq!(
+        registry.monitor_count(),
+        0,
+        "unregister (the RopRelease path) must release the monitor"
+    );
+    // The background task must actually exit after cancellation (which drops
+    // the monitor's SecretString credential), not merely be detached.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while registry.live_task_count() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the released monitor task must exit");
+    assert_eq!(registry.live_task_count(), 0);
+}
+
+#[tokio::test]
+async fn session_remove_releases_push_monitor_lease() {
+    // `SessionManager::remove` is the Disconnect path.
+    let registry = std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new());
+    let mgr = SessionManager::new();
+    let id = mgr.create(principal("u@example.com"));
+    let (feed, _rx) = feed();
+    let lease = acquire_lease(&registry, "u@example.com");
+    mgr.notifications().register(
+        id,
+        2,
+        newmail_sink_with_lease("u@example.com", lease, &feed),
+    );
+    assert_eq!(registry.monitor_count(), 1);
+    assert!(mgr.remove(&id));
+    assert_eq!(
+        registry.monitor_count(),
+        0,
+        "session removal (Disconnect) must release the monitor"
+    );
+}
+
+#[tokio::test]
+async fn idle_sweep_releases_push_monitor_lease() {
+    let registry = std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new());
+    // Zero TTL: any elapsed time makes the session idle.
+    let mgr = SessionManager::with_ttl(Duration::ZERO);
+    let id = mgr.create(principal("u@example.com"));
+    let (feed, _rx) = feed();
+    let lease = acquire_lease(&registry, "u@example.com");
+    mgr.notifications().register(
+        id,
+        3,
+        newmail_sink_with_lease("u@example.com", lease, &feed),
+    );
+    assert_eq!(registry.monitor_count(), 1);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert_eq!(mgr.sweep_idle(), 1);
+    assert_eq!(
+        registry.monitor_count(),
+        0,
+        "idle expiry must release the monitor"
+    );
+}
+
+#[tokio::test]
+async fn replacing_a_sink_releases_the_prior_monitor_lease() {
+    let registry = std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new());
+    let mgr = SessionManager::new();
+    let id = mgr.create(principal("u@example.com"));
+    let (feed, _rx) = feed();
+    let first = acquire_lease(&registry, "u@example.com");
+    mgr.notifications().register(
+        id,
+        4,
+        newmail_sink_with_lease("u@example.com", first, &feed),
+    );
+    assert_eq!(registry.monitor_count(), 1);
+    // Re-registering the same handle index acquires a second ref then drops
+    // the first sink; the monitor must survive (refcount 2 -> 1), not cancel.
+    let second = acquire_lease(&registry, "u@example.com");
+    mgr.notifications().register(
+        id,
+        4,
+        newmail_sink_with_lease("u@example.com", second, &feed),
+    );
+    assert_eq!(
+        registry.monitor_count(),
+        1,
+        "replacement keeps the shared monitor alive"
+    );
+    assert!(mgr.notifications().unregister(&id, 4));
+    assert_eq!(registry.monitor_count(), 0);
+}

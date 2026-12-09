@@ -1905,7 +1905,6 @@ async fn rop_arm_rop_release(
     let RopContext {
         session_id,
         sessions,
-        push_registry,
         ..
     } = *ctx;
     {
@@ -1914,20 +1913,17 @@ async fn rop_arm_rop_release(
         let input_handle_index = cur.take_u8()?;
         let _ = RopReleaseRequest::decode(cur)?;
         sessions.with_session_mut(session_id, |s| s.free_handle(input_handle_index));
-        // If the freed index was a registered notification sink, drop it
-        // too so its broadcast receiver is released (mirrors the spec's
-        // RopRelease tearing down the notification Server object installed
-        // by RopRegisterNotification; no-op for ordinary handle indices).
-        // When that sink requested NewMail, release the mailbox's live JMAP
-        // push monitor ref so the last registration tears the SSE connection
-        // down instead of leaking it (audit gap #11 teardown).
-        if let Some(removed) = sessions
+        // If the freed index was a registered notification sink, drop it too so
+        // its broadcast receiver is released (mirrors the spec's RopRelease
+        // tearing down the notification Server object installed by
+        // RopRegisterNotification; no-op for ordinary handle indices). When
+        // that sink carried a NewMail push-monitor lease, dropping it releases
+        // the mailbox reference, so the last registration tears the SSE
+        // connection down instead of leaking it (audit gap #11 teardown). The
+        // lease is RAII, so this path and every other sink drop are identical.
+        sessions
             .notifications()
-            .unregister_returning(session_id, input_handle_index)
-            && removed.notification_types & NT_NEW_MAIL != 0
-        {
-            push_registry.release_email_monitor(&removed.owner);
-        }
+            .unregister(session_id, input_handle_index);
         crate::mapi::rops::RopReleaseResponse {
             input_handle_index,
             return_value: RopErrorCode::Success,
@@ -8112,6 +8108,30 @@ async fn rop_arm_rop_register_notification(
         // instead of long-polling for events that can never arrive.
         if let Some(mgr) = subscription_manager {
             let receiver = mgr.subscribe_raw();
+            // Establish a live JMAP push subscription for NEW mail (audit
+            // gap #11): when a client requests NewMail notifications and a
+            // JMAP endpoint + the mailbox's own credentials are in hand, the
+            // gateway opens an EventSource push stream so new mail is
+            // injected into this shared subscription manager in real time,
+            // rather than only surfacing on the client's next poll/sync. The
+            // registry de-duplicates (one live stream per mailbox) and the
+            // monitor never persists the credential.
+            //
+            // The reference is held as an RAII lease ON THE SINK, so dropping
+            // the sink (RopRelease, Disconnect, idle sweep, replacement) is
+            // what releases the monitor — no teardown path can forget it.
+            let lease = if notification_types & NT_NEW_MAIL != 0
+                && let (Some(jc), Some(pw)) = (jmap, password)
+            {
+                Some(push_registry.acquire(
+                    std::sync::Arc::new((*jc).clone()),
+                    username.to_string(),
+                    (*pw).clone(),
+                    mgr.clone(),
+                ))
+            } else {
+                None
+            };
             sessions.notifications().register(
                 *session_id,
                 h4.output_handle_index,
@@ -8121,27 +8141,9 @@ async fn rop_arm_rop_register_notification(
                     scope,
                     h4.logon_id,
                     receiver,
-                ),
+                )
+                .with_monitor_lease(lease),
             );
-
-            // Establish a live JMAP push subscription for NEW mail (audit
-            // gap #11): when a client requests NewMail notifications and a
-            // JMAP endpoint + the mailbox's own credentials are in hand,
-            // the gateway opens an EventSource push stream so new mail is
-            // injected into this shared subscription manager in real time,
-            // rather than only surfacing on the client's next poll/sync.
-            // The registry de-duplicates (one live stream per mailbox) and
-            // the monitor never persists the credential.
-            if notification_types & NT_NEW_MAIL != 0
-                && let (Some(jc), Some(pw)) = (jmap, password)
-            {
-                push_registry.ensure_email_monitor(
-                    std::sync::Arc::new((*jc).clone()),
-                    username.to_string(),
-                    (*pw).clone(),
-                    mgr.clone(),
-                );
-            }
         }
         // Echo the spec response (RopId · OutputHandleIndex ·
         // ReturnValue=Success).

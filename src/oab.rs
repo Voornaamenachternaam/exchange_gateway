@@ -44,16 +44,53 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use parking_lot::Mutex;
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{debug, warn};
 
 /// Maximum number of directory contacts serialised into a single full OAB.
-/// Caps memory/size and bounds the work done per download; Outlook paginates
-/// the GAL anyway and a typical Stalwart deployment's GAL is well under this.
-const MAX_OAB_CONTACTS: usize = 5000;
+///
+/// This is the point at which the gateway REJECTS the snapshot instead of
+/// publishing a partial GAL: a truncated address book would let Outlook replace
+/// a complete cached GAL with an incomplete one (the same corruption an outage
+/// causes). The directory backend itself caps a single read at 10,000 accounts
+/// (`directory::MAX_ACCOUNTS`), so a larger directory is refused visibly
+/// (`503`) rather than silently cut. Operators with more than this many
+/// recipients need a directory-side paging implementation before the OAB can
+/// be served.
+const MAX_OAB_CONTACTS: usize = 10_000;
+
+/// Hard ceiling on one OAB v3 details payload.
+///
+/// The record COUNT is bounded, but each record carries four variable-length
+/// strings authored by the directory (display name, SMTP address, alias, DN).
+/// A bounded count therefore does NOT bound the serialised bytes: a hostile or
+/// broken directory could return 10,000 records with megabyte-long names and
+/// drive a multi-gigabyte allocation. [`oab_payload_size`] computes the exact
+/// output size with checked arithmetic and [`build_oab_from_records_bounded`]
+/// refuses the snapshot BEFORE allocating when it exceeds this ceiling, so the
+/// serve path is bounded. 64 MiB is far above a realistic GAL (10,000 records
+/// average a few hundred bytes) while staying a safe single-allocation size.
+const MAX_OAB_BYTES: usize = 64 * 1024 * 1024;
+
+/// Fixed per-record bytes in the OAB v3 details layout (MS-OXOAB §3.2.2):
+/// three `u32` header fields (12), two `u8` type fields (2), and five `u32`
+/// string offsets (20).
+const OAB_RECORD_FIXED_BYTES: usize = 34;
+
+/// Bytes in the OAB v3 file header: `ulVersion`, `ulSerial`, `ulTotRecs`.
+const OAB_HEADER_BYTES: usize = 12;
+
+/// Stable OAB header serial. The value is opaque to Outlook, so it is a
+/// constant rather than a clock-derived number: the payload bytes then change
+/// ONLY when the recipient set changes, which lets [`OabCache`] detect an
+/// unchanged snapshot and keep its content version stable (Outlook answers the
+/// poll with a 304 instead of re-downloading an identical GAL).
+const OAB_SERIAL: u32 = 1;
 
 /// MIME type the manifest advertises for the OAB data file. v3 details files
 /// are opaque binary blobs consumed only by Outlook, so `application/octet-stream`
@@ -97,6 +134,14 @@ fn unauth_response() -> Response {
 /// Format a `SystemTime` as an RFC 7231 HTTP-date (e.g.
 /// "Sun, 06 Nov 1994 08:49:37 GMT"). Returns a fixed sentinel for times
 /// before the UNIX epoch (which never occur here).
+/// `now - 60s` (the Last-Modified backdate), saturating to the epoch rather
+/// than panicking if the instant is not representable.
+fn last_modified_now() -> SystemTime {
+    SystemTime::now()
+        .checked_sub(Duration::from_secs(60))
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
 fn http_date(time: SystemTime) -> String {
     let secs = time
         .duration_since(UNIX_EPOCH)
@@ -107,25 +152,33 @@ fn http_date(time: SystemTime) -> String {
     dt.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
 }
 
-/// A content-version stamp for the served OAB. Derivation is bounded to the
-/// *day* so a fresh build on the same calendar day advertises the same
-/// content version — this lets Outlook's conditional-download logic treat
-/// repeated same-day polls as "no change" and answer 304, exactly mirroring
-/// real Exchange's once-per-day OAB generation cadence.
-fn content_version() -> u64 {
+/// Process-wide monotonic OAB content-version clock. Each ADOPTED snapshot
+/// (a complete directory read whose recipient set differs from the last) takes
+/// the next value, which is always strictly greater than both the wall clock
+/// and every prior value in this process. Seeding from the wall clock keeps the
+/// version increasing across a restart even though the counter itself is
+/// in-memory.
+static CONTENT_VERSION_CLOCK: AtomicU64 = AtomicU64::new(0);
+
+/// A fresh, strictly-increasing content version for an adopted OAB snapshot.
+fn next_content_version() -> u64 {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    // Whole-day granularity (86400 s/day): stable within a day.
-    now / 86_400
-}
-
-/// Serial number written into the OAB header; chosen as the content version
-/// rotated through a monotonic-ish counter. Outlook treats this as opaque.
-fn serial() -> u32 {
-    // Keep within u32 range and non-zero; clap to a sane window.
-    (content_version() as u32).wrapping_mul(2).wrapping_add(1)
+    let mut prev = CONTENT_VERSION_CLOCK.load(Ordering::Relaxed);
+    loop {
+        let next = prev.max(now).saturating_add(1);
+        match CONTENT_VERSION_CLOCK.compare_exchange_weak(
+            prev,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return next,
+            Err(actual) => prev = actual,
+        }
+    }
 }
 
 /// Drop the directory credentials never being logged: extract the password
@@ -137,6 +190,133 @@ fn to_secret(p: String) -> SecretString {
 /// The name of the served OAB data file. v3 details files historically carry
 /// a short, stable base name so clients can cache and diff by name.
 const OAB_DATA_FILE_NAME: &str = "oab.oab";
+
+/// A complete, immutable OAB snapshot. Both the manifest and the data file are
+/// rendered from the SAME snapshot bytes, so the advertised `<Size>`/`<Hash>`
+/// and the served `Content-Length`/`ETag` can never disagree. `payload` is a
+/// refcounted [`Bytes`], so cloning a snapshot (the cache hands out clones)
+/// copies no address-book data.
+#[derive(Clone)]
+pub struct OabSnapshot {
+    payload: Bytes,
+    etag: String,
+    content_version: u64,
+}
+
+impl std::fmt::Debug for OabSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OabSnapshot")
+            .field("len", &self.payload.len())
+            .field("etag", &self.etag)
+            .field("content_version", &self.content_version)
+            .finish()
+    }
+}
+
+impl OabSnapshot {
+    fn size(&self) -> usize {
+        self.payload.len()
+    }
+}
+
+/// Why the gateway could not produce a snapshot. Both variants are retryable:
+/// the caller must answer `503` so Outlook keeps its last cached GAL instead of
+/// overwriting it with an outage artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OabError {
+    /// The directory is configured but the backend read failed (outage,
+    /// permissions, timeout). The last known-good snapshot is served when one
+    /// exists; otherwise this error is returned.
+    DirectoryUnavailable,
+    /// The directory returned a TRUNCATED view (more recipients than the
+    /// gateway can serialise). Publishing it would corrupt the cached GAL, so
+    /// it is refused visibly.
+    DirectoryTooLarge,
+    /// A complete directory view whose serialised OAB would exceed
+    /// [`MAX_OAB_BYTES`]. Refused before the allocation so a hostile/oversized
+    /// directory cannot exhaust memory or corrupt the cached GAL.
+    SnapshotTooLarge,
+}
+
+impl OabError {
+    fn as_str(self) -> &'static str {
+        match self {
+            OabError::DirectoryUnavailable => "directory unavailable",
+            OabError::DirectoryTooLarge => "directory too large for one OAB",
+            OabError::SnapshotTooLarge => "OAB payload exceeds the size ceiling",
+        }
+    }
+}
+
+/// Process-wide last-known-good OAB cache.
+///
+/// The directory is global (the operator's GAL), so the cache is global too.
+/// It stores only COMPLETE snapshots: [`adopt`](Self::adopt) is called after a
+/// successful, non-truncated directory read. On an outage the handler serves
+/// the cached snapshot unchanged (same version, same ETag) so a client's poll
+/// cannot replace a good GAL with an empty one. The lock is held only for the
+/// byte comparison/swap — never across an await.
+pub struct OabCache {
+    snapshot: Mutex<Option<OabSnapshot>>,
+}
+
+impl OabCache {
+    pub fn new() -> Self {
+        Self {
+            snapshot: Mutex::new(None),
+        }
+    }
+
+    /// The stable empty OAB served when NO directory is configured. It is
+    /// deliberately versioned at a constant so repeated polls get a 304; a
+    /// directory that is configured but failing must NOT reach this path (that
+    /// would be the outage-to-empty corruption the cache exists to prevent).
+    fn empty_snapshot(&self) -> OabSnapshot {
+        let payload = Bytes::from(empty_oab());
+        OabSnapshot {
+            etag: payload_etag(&payload),
+            content_version: 1,
+            payload,
+        }
+    }
+
+    /// Adopt a freshly built payload if it differs from the cached one. An
+    /// identical payload keeps the existing snapshot (and therefore its
+    /// version and ETag), so an unchanged GAL never triggers a re-download.
+    fn adopt(&self, payload: Vec<u8>) -> OabSnapshot {
+        let mut guard = self.snapshot.lock();
+        if let Some(existing) = guard.as_ref()
+            && existing.payload.as_ref() == payload.as_slice()
+        {
+            return existing.clone();
+        }
+        let snapshot = OabSnapshot {
+            etag: payload_etag(&payload),
+            content_version: next_content_version(),
+            payload: Bytes::from(payload),
+        };
+        *guard = Some(snapshot.clone());
+        snapshot
+    }
+
+    /// The last complete snapshot, if any. Used to keep serving a good GAL
+    /// through a directory outage.
+    fn last_known_good(&self) -> Option<OabSnapshot> {
+        self.snapshot.lock().clone()
+    }
+
+    /// Test/observability hook: the current cached content version, if a
+    /// directory-backed snapshot has been adopted.
+    pub fn cached_version(&self) -> Option<u64> {
+        self.snapshot.lock().as_ref().map(|s| s.content_version)
+    }
+}
+
+impl Default for OabCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Entry point for `GET /OAB/{guid}/{name}` and `GET /OAB/{guid}` (manifest).
 ///
@@ -188,17 +368,141 @@ pub async fn handle_oab(
 fn payload_etag(payload: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(payload);
-    let digest: Vec<u8> = hasher.finalize().to_vec();
-    format!("\"{}\"", const_hex::encode(&digest))
+    let digest = hasher.finalize();
+    format!("\"{}\"", const_hex::encode(digest))
 }
 
-/// Build the current OAB payload once and derive both its byte size and its
-/// SHA-256 ETag from the *same* bytes — so the manifest's advertised `<Size>`
-/// and `<Hash>` always describe the exact bytes a client receives for the
-/// data file. Returns `(size, etag)`.
-async fn oab_size_and_etag(state: &AppState) -> (usize, String) {
-    let payload = build_oab_payload(state).await;
-    (payload.len(), payload_etag(&payload))
+/// Resolve the snapshot to serve for a request.
+///
+/// * No directory configured -> a stable empty OAB (documented behaviour; there
+///   is no GAL to serve and this is NOT an outage).
+/// * Directory configured -> attempt a COMPLETE read:
+///   - success, not truncated, within `MAX_OAB_BYTES` -> adopt it (the
+///     version changes only when the recipient set changed);
+///   - backend failure, a truncated view, or an oversized payload -> serve the
+///     last known-good snapshot if one exists, else return a retryable
+///     [`OabError`].
+async fn resolve_snapshot(state: &AppState) -> Result<OabSnapshot, OabError> {
+    resolve_from_directory(state.directory.clone(), &state.oab_cache).await
+}
+
+/// Core snapshot resolution, separated from `AppState` so it is unit-testable
+/// with a fake directory and a fresh cache.
+async fn resolve_from_directory(
+    directory: Option<Arc<dyn crate::directory::DirectoryLookup>>,
+    cache: &OabCache,
+) -> Result<OabSnapshot, OabError> {
+    let Some(dir) = directory else {
+        // No directory configured: serve the last known-good book if one was
+        // ever adopted (an operator removing admin credentials must not wipe a
+        // good GAL), else a stable empty book. This is NOT a directory failure
+        // and must not be confused with one.
+        return Ok(cache
+            .last_known_good()
+            .unwrap_or_else(|| cache.empty_snapshot()));
+    };
+    if !dir.is_available() {
+        // Configured but self-reported unavailable: never fabricate an empty
+        // GAL; keep the last known-good one or fail retryably.
+        return cache
+            .last_known_good()
+            .ok_or(OabError::DirectoryUnavailable);
+    }
+
+    // The directory trait is synchronous (blocking HTTP) — run it on the
+    // blocking pool so the async runtime is never stalled while fetching the
+    // GAL. The wildcard `"*"` enumerates the whole directory; an empty query is
+    // rejected by `search_blocking` as `InvalidQuery`.
+    let list = match tokio::task::spawn_blocking(move || {
+        dir.search_blocking("*", Some(MAX_OAB_CONTACTS))
+    })
+    .await
+    {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => {
+            warn!(target: "oab", error = %e, "Directory search failed; serving last known-good OAB");
+            return cache
+                .last_known_good()
+                .ok_or(OabError::DirectoryUnavailable);
+        }
+        Err(e) => {
+            warn!(target: "oab", error = %e, "Directory task join failed; serving last known-good OAB");
+            return cache
+                .last_known_good()
+                .ok_or(OabError::DirectoryUnavailable);
+        }
+    };
+
+    // A truncated view is an INCOMPLETE snapshot. Publishing it would let
+    // Outlook replace a complete cached GAL with a partial one, so it is
+    // refused visibly (503) rather than silently capped. The count guard is
+    // repeated here even though `is_truncated` should already reflect it: a
+    // directory implementation that forgets the flag must not bypass the
+    // gateway's own ceiling.
+    if list.is_truncated || list.contacts.len() > MAX_OAB_CONTACTS {
+        warn!(
+            target: "oab",
+            contacts = list.contacts.len(),
+            total_estimate = list.total_estimate,
+            max = MAX_OAB_CONTACTS,
+            "Directory listing truncated; refusing to publish a partial OAB"
+        );
+        return cache.last_known_good().ok_or(OabError::DirectoryTooLarge);
+    }
+
+    // Bound the OUTPUT before cloning the backend strings: a bounded record
+    // count does not bound the bytes, and a size check after
+    // `normalise_records` would not bound those clones. This is the guard that
+    // makes the later `normalise_records` allocation bounded.
+    match contacts_payload_size(&list.contacts) {
+        Some(size) if size <= MAX_OAB_BYTES => {}
+        _ => {
+            warn!(
+                target: "oab",
+                max = MAX_OAB_BYTES,
+                "OAB payload exceeds the size ceiling; refusing to publish"
+            );
+            return cache.last_known_good().ok_or(OabError::SnapshotTooLarge);
+        }
+    }
+
+    let mut recs = normalise_records(&list.contacts);
+    // Deterministic order so an unchanged recipient SET yields byte-identical
+    // payloads (and therefore no version churn) regardless of backend order.
+    recs.sort_by(|a, b| {
+        a.smtp
+            .cmp(&b.smtp)
+            .then_with(|| a.rdn.cmp(&b.rdn))
+            .then_with(|| a.display_name.cmp(&b.display_name))
+    });
+    match build_oab_from_records(&recs) {
+        Ok(payload) => Ok(cache.adopt(payload)),
+        Err(e) => {
+            warn!(
+                target: "oab",
+                error = e.as_str(),
+                "OAB payload refused; serving last known-good OAB"
+            );
+            cache.last_known_good().ok_or(e)
+        }
+    }
+}
+
+/// Build the 503 answer for a snapshot-resolution failure. No
+/// `WWW-Authenticate` (this is not an auth failure) and a `Retry-After` so the
+/// client retries later instead of treating the OAB as deleted. `503` is
+/// RFC 9110 §15.6.4; `Retry-After` is RFC 9110 §10.2.3.
+fn oab_unavailable_response(reason: OabError) -> Response {
+    debug!(target: "oab", reason = reason.as_str(), "OAB request answered 503");
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [
+            (header::RETRY_AFTER.as_str(), "300"),
+            (header::CACHE_CONTROL.as_str(), "no-store"),
+        ],
+        "Offline Address Book temporarily unavailable",
+    )
+        .into_response()
 }
 
 /// Build the manifest (`oab.xml`) and honour conditional GET. Per MS-OXWOAB,
@@ -206,18 +510,22 @@ async fn oab_size_and_etag(state: &AppState) -> (usize, String) {
 /// responds 304 with no body — the standard "OAB is unchanged" answer that
 /// keeps Outlook's 24h poll cheap.
 async fn serve_manifest(state: &AppState, headers: &HeaderMap) -> Response {
-    let (size, etag) = oab_size_and_etag(state).await;
-    let last_modified = http_date(SystemTime::now() - Duration::from_secs(60));
+    let snapshot = match resolve_snapshot(state).await {
+        Ok(snapshot) => snapshot,
+        Err(e) => return oab_unavailable_response(e),
+    };
+    let etag = snapshot.etag.as_str();
+    let last_modified = http_date(last_modified_now());
 
     if let Some(req_etag) = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
-        && etag_matches(req_etag, &etag)
+        && etag_matches(req_etag, etag)
     {
         return (
             StatusCode::NOT_MODIFIED,
             [
-                (header::ETAG.as_str(), etag.as_str()),
+                (header::ETAG.as_str(), etag),
                 (header::LAST_MODIFIED.as_str(), last_modified.as_str()),
             ],
         )
@@ -248,10 +556,10 @@ async fn serve_manifest(state: &AppState, headers: &HeaderMap) -> Response {
 </File>
 </Files>
 </OAB>"#,
-        content_version = content_version(),
+        content_version = snapshot.content_version,
         server_guid = crate::autodiscover::OAB_SERVER_GUID,
         file_name = OAB_DATA_FILE_NAME,
-        size = size,
+        size = snapshot.size(),
         data_url = data_url_escaped,
         hash = etag.trim_matches('"'),
     );
@@ -260,7 +568,7 @@ async fn serve_manifest(state: &AppState, headers: &HeaderMap) -> Response {
         StatusCode::OK,
         [
             ("Content-Type", "application/xml; charset=utf-8"),
-            (header::ETAG.as_str(), etag.as_str()),
+            (header::ETAG.as_str(), etag),
             (header::LAST_MODIFIED.as_str(), last_modified.as_str()),
             ("Cache-Control", "private, no-cache, must-revalidate"),
         ],
@@ -289,30 +597,31 @@ fn etag_matches(if_none_match: &str, etag: &str) -> bool {
 /// Serve the binary OAB data file. Honours conditional GET (304 on ETag
 /// match) and `Range` requests (single, contiguous range per RFC 7233 §2.1).
 async fn serve_data_file(state: &AppState, headers: &HeaderMap) -> Response {
-    // Build the payload once; derive its length and ETag from the SAME bytes
-    // so the response's Content-Length and ETag are guaranteed consistent.
-    let payload = build_oab_payload(state).await;
-    data_file_response(payload, headers)
+    let snapshot = match resolve_snapshot(state).await {
+        Ok(snapshot) => snapshot,
+        Err(e) => return oab_unavailable_response(e),
+    };
+    data_file_response(snapshot.payload, &snapshot.etag, headers)
 }
 
-/// Build the OAB data-file HTTP response from an already-built payload.
+/// Build the OAB data-file HTTP response from an already-resolved snapshot.
 ///
 /// Pure (no `AppState`) so the full/empty/range/conditional paths can be
 /// exercised directly. Every header value is OWNED — nothing is leaked into
-/// process-lifetime storage (a `Box::leak` here grew RSS on every poll).
-fn data_file_response(payload: Vec<u8>, headers: &HeaderMap) -> Response {
+/// process-lifetime storage (a `Box::leak` here grew RSS on every poll). The
+/// payload is a refcounted [`Bytes`], so the body is served without a copy.
+fn data_file_response(payload: Bytes, etag: &str, headers: &HeaderMap) -> Response {
     let total = payload.len() as u64;
-    let etag = payload_etag(&payload);
-    let last_modified = http_date(SystemTime::now() - Duration::from_secs(60));
+    let last_modified = http_date(last_modified_now());
 
     if let Some(req_etag) = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
-        && etag_matches(req_etag, &etag)
+        && etag_matches(req_etag, etag)
     {
         return Response::builder()
             .status(StatusCode::NOT_MODIFIED)
-            .header(header::ETAG, etag.as_str())
+            .header(header::ETAG, etag)
             .header(header::LAST_MODIFIED, last_modified.as_str())
             .body(Body::empty())
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
@@ -325,7 +634,7 @@ fn data_file_response(payload: Vec<u8>, headers: &HeaderMap) -> Response {
     if let Some(range_header) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
         && let Some((start, end)) = parse_single_range(range_header, total)
     {
-        return range_response(&payload, start, end, total, &etag, &last_modified);
+        return range_response(&payload, start, end, total, etag, &last_modified);
     }
 
     Response::builder()
@@ -333,10 +642,10 @@ fn data_file_response(payload: Vec<u8>, headers: &HeaderMap) -> Response {
         .header(header::CONTENT_TYPE, OAB_DATA_CONTENT_TYPE)
         .header(header::CONTENT_LENGTH, total)
         .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::ETAG, etag.as_str())
+        .header(header::ETAG, etag)
         .header(header::LAST_MODIFIED, last_modified.as_str())
         .header(header::CACHE_CONTROL, "private, no-cache, must-revalidate")
-        .body(Body::from(Bytes::from(payload)))
+        .body(Body::from(payload))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
@@ -421,76 +730,71 @@ struct OabHeader {
 
 const OAB_VERSION_3: u32 = 0x00000003;
 
-/// Build the full OAB v3 details payload synchronously from the directory.
-/// `AppState.directory` is `Option`; when `None` or unavailable this returns
-/// a header-only OAB (zero records) — a valid, empty address book.
-async fn build_oab_payload(state: &AppState) -> Vec<u8> {
-    let dir = match state.directory.as_ref() {
-        Some(dir) if dir.is_available() => dir.clone(),
-        _ => return empty_oab(),
-    };
-
-    // The directory trait is synchronous (blocking HTTP) — run it on the
-    // blocking pool, mirroring the EWS ResolveNames path, so the async
-    // runtime is never stalled while fetching the GAL. A bare empty string
-    // is rejected by `search_blocking` as `InvalidQuery`, so we probe with
-    // the conventional GAL "match all" wildcard `"*"`. If the backing
-    // directory rejects the wildcard the catch-all below falls back to an
-    // empty (header-only) OAB — the OAB endpoint still answers, never 404s.
-    let list =
-        match tokio::task::spawn_blocking(move || dir.search_blocking("*", Some(MAX_OAB_CONTACTS)))
-            .await
-        {
-            Ok(Ok(res)) => {
-                if res.is_truncated {
-                    warn!(
-                        target: "oab",
-                        total_estimate = res.total_estimate,
-                        max = MAX_OAB_CONTACTS,
-                        "Directory listing truncated; OAB will be capped"
-                    );
-                }
-                res.contacts
-            }
-            Ok(Err(e)) => {
-                warn!(target: "oab", error = %e, "Directory search failed; serving empty OAB");
-                Vec::new()
-            }
-            Err(e) => {
-                warn!(target: "oab", error = %e, "Directory task join failed; serving empty OAB");
-                Vec::new()
-            }
-        };
-
-    let recs = normalise_records(&list);
-    build_oab_from_records(&recs)
-}
-
 /// A header-only OAB (zero records) — a valid, empty address book used when
-/// no directory is configured or the directory is unavailable. Keeping the
-/// version-3 header lets a caching Outlook client treat this as a fully
-/// download rather than an error, then later pick up a populated OAB once a
-/// directory is configured.
+/// NO directory is configured. It is deliberately NOT used for a directory
+/// failure: serving an empty book then would let Outlook replace a good cached
+/// GAL with an outage artifact (see [`resolve_from_directory`]).
 fn empty_oab() -> Vec<u8> {
     let mut out = Vec::with_capacity(12);
     out.extend_from_slice(&OAB_VERSION_3.to_le_bytes());
-    out.extend_from_slice(&serial().to_le_bytes());
+    out.extend_from_slice(&OAB_SERIAL.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes()); // ulTotRecs = 0
     out
 }
 
+/// Exact serialised size of the OAB v3 payload for `recs`, or `None` on
+/// arithmetic overflow. Each record contributes a fixed 34-byte header plus a
+/// details blob of its four NUL-terminated strings; the file header is 12
+/// bytes. Used to enforce [`MAX_OAB_BYTES`] BEFORE any payload allocation.
+fn oab_payload_size(recs: &[OabRecordOwned]) -> Option<usize> {
+    let mut total = OAB_HEADER_BYTES;
+    for rec in recs {
+        let blob = rec
+            .rdn
+            .len()
+            .checked_add(1)?
+            .checked_add(rec.smtp.len())?
+            .checked_add(1)?
+            .checked_add(rec.display_name.len())?
+            .checked_add(1)?
+            .checked_add(rec.alias.len())?
+            .checked_add(1)?;
+        total = total
+            .checked_add(OAB_RECORD_FIXED_BYTES)?
+            .checked_add(blob)?;
+    }
+    Some(total)
+}
+
+/// Serialise the OAB v3 payload, refusing (before allocating) any snapshot
+/// larger than [`MAX_OAB_BYTES`].
+fn build_oab_from_records(recs: &[OabRecordOwned]) -> Result<Vec<u8>, OabError> {
+    build_oab_from_records_bounded(recs, MAX_OAB_BYTES)
+}
+
 /// Serialise the OAB v3 header + per-record B2 records from a prepared list
-/// of normalised fields. Pure and synchronous so it is unit-testable without
-/// an `AppState`.
-fn build_oab_from_records(recs: &[OabRecordOwned]) -> Vec<u8> {
+/// of normalised fields, enforcing an explicit byte ceiling.
+///
+/// The size is computed with checked arithmetic and compared to `max_bytes`
+/// BEFORE `Vec::with_capacity`, so an oversized snapshot never allocates its
+/// buffer. Pure and synchronous so it is unit-testable without an `AppState`.
+fn build_oab_from_records_bounded(
+    recs: &[OabRecordOwned],
+    max_bytes: usize,
+) -> Result<Vec<u8>, OabError> {
+    let size = oab_payload_size(recs).ok_or(OabError::SnapshotTooLarge)?;
+    if size > max_bytes {
+        return Err(OabError::SnapshotTooLarge);
+    }
     let total = recs.len() as u32;
     let header = OabHeader {
         ul_version: OAB_VERSION_3,
-        ul_serial: serial(),
+        ul_serial: OAB_SERIAL,
         ul_tot_recs: total,
     };
 
-    let mut out = Vec::with_capacity(64 + recs.len() * 96);
+    // Exact capacity: the size guard above proves this allocation is bounded.
+    let mut out = Vec::with_capacity(size);
     // OAB_HDR: ulVersion | ulSerial | ulTotRecs (all little-endian u32).
     out.extend_from_slice(&header.ul_version.to_le_bytes());
     out.extend_from_slice(&header.ul_serial.to_le_bytes());
@@ -513,9 +817,12 @@ fn build_oab_from_records(recs: &[OabRecordOwned]) -> Vec<u8> {
     // The variable-length strings themselves are stored, NUL-terminated, in a
     // trailing details blob; their offsets are measured relative to the
     // blob's start.
+    // One scratch buffer reused across records: the details blob is rebuilt
+    // per record, so this avoids 10,000 small allocations on a full GAL.
+    let mut blob = Vec::with_capacity(256);
     for rec in recs {
         // Build the details blob for this record: DN\0 SMTP\0 DispName\0 Alias\0
-        let mut blob = Vec::new();
+        blob.clear();
         let off_rdn = blob.len();
         blob.extend_from_slice(rec.rdn.as_bytes());
         blob.push(0);
@@ -543,8 +850,51 @@ fn build_oab_from_records(recs: &[OabRecordOwned]) -> Vec<u8> {
         out.extend_from_slice(&blob);
     }
 
+    // The computed size and the built buffer must agree; if they ever diverge
+    // the guard above would not bound the allocation, so fail closed rather
+    // than serve a buffer the ceiling did not cover.
+    if out.len() != size {
+        return Err(OabError::SnapshotTooLarge);
+    }
     debug!(target: "oab", records = total, bytes = out.len(), "OAB payload built");
-    out
+    Ok(out)
+}
+
+/// The legacyExchangeDN prefix every synthesised DN shares. Kept as a const so
+/// the size guard ([`contacts_payload_size`]) and [`synth_dn`] can never drift.
+const OAB_DN_PREFIX: &str =
+    "/o=Stalwart/ou=Exchange Administrative Group (FYDIBOHF23SPDLT)/cn=Recipients/cn=";
+
+/// Compute the exact serialised OAB size for raw directory contacts WITHOUT
+/// allocating the per-record strings. This runs BEFORE [`normalise_records`]
+/// so a hostile multi-megabyte field is rejected before its clone is built —
+/// a size check after the clone would not bound the clone.
+fn contacts_payload_size(contacts: &[crate::directory::Contact]) -> Option<usize> {
+    let mut total = OAB_HEADER_BYTES;
+    for c in contacts {
+        let local_len = email_local_part_str(&c.email)
+            .map(str::len)
+            .unwrap_or(c.email.len());
+        // `to_ascii_lowercase` changes ASCII bytes only, never the byte length.
+        let rdn_len = OAB_DN_PREFIX.len().checked_add(local_len)?;
+        let display_len = if c.display_name.is_empty() {
+            c.email.len()
+        } else {
+            c.display_name.len()
+        };
+        let blob = rdn_len
+            .checked_add(1)?
+            .checked_add(c.email.len())?
+            .checked_add(1)?
+            .checked_add(display_len)?
+            .checked_add(1)?
+            .checked_add(local_len)?
+            .checked_add(1)?;
+        total = total
+            .checked_add(OAB_RECORD_FIXED_BYTES)?
+            .checked_add(blob)?;
+    }
+    Some(total)
 }
 
 /// Convert directory `Contact`s into the (DN, SMTP, Display, Alias) tuples the
@@ -586,14 +936,18 @@ struct OabRecordOwned {
     alias: String,
 }
 
-/// Extract the local-part of an email address for use as the account alias.
-fn email_local_part(email: &str) -> Option<String> {
+/// Borrowed local-part of an email address, or `None` when there is no `@` or
+/// the local part is empty. Slices at the ASCII `@` byte index (a char
+/// boundary), so it never panics on non-ASCII input.
+fn email_local_part_str(email: &str) -> Option<&str> {
     let at = email.find('@')?;
     let local = &email[..at];
-    if local.is_empty() {
-        return None;
-    }
-    Some(local.to_string())
+    if local.is_empty() { None } else { Some(local) }
+}
+
+/// Extract the local-part of an email address for use as the account alias.
+fn email_local_part(email: &str) -> Option<String> {
+    email_local_part_str(email).map(str::to_string)
 }
 
 /// Synthesise a canonical legacyExchangeDN for a mailbox address. The CN
@@ -601,10 +955,11 @@ fn email_local_part(email: &str) -> Option<String> {
 /// and most Exchange lookalikes use for `/cn=Recipients/cn=...`.
 fn synth_dn(email: &str) -> String {
     let local = email_local_part(email).unwrap_or_else(|| email.to_string());
-    format!(
-        "/o=Stalwart/ou=Exchange Administrative Group (FYDIBOHF23SPDLT)/cn=Recipients/cn={}",
-        local.to_ascii_lowercase()
-    )
+    let lowered = local.to_ascii_lowercase();
+    let mut dn = String::with_capacity(OAB_DN_PREFIX.len() + lowered.len());
+    dn.push_str(OAB_DN_PREFIX);
+    dn.push_str(&lowered);
+    dn
 }
 
 #[cfg(test)]

@@ -211,20 +211,37 @@ impl JmapEmailPushMonitor {
     /// tears the reconnect loop down when `.cancel()` is called (e.g. by the
     /// registry when the last notification sink for the mailbox is released).
     pub fn spawn(self) -> CancellationToken {
+        self.spawn_tracked(None)
+    }
+
+    /// Spawn with an optional live-task counter that is decremented only after
+    /// the reconnect loop has actually exited. The registry uses this to prove
+    /// (in tests and via [`PushMonitorRegistry::live_task_count`]) that a
+    /// released monitor's task — and therefore its in-memory credential — is
+    /// gone, not merely cancelled-but-still-running.
+    fn spawn_tracked(self, live_tasks: Option<Arc<AtomicUsize>>) -> CancellationToken {
         let token = CancellationToken::new();
         let task_token = token.clone();
         tokio::spawn(async move {
+            // Decrement on NORMAL completion AND on panic unwinding: the task is
+            // gone either way, so `live_task_count` must reach baseline even if
+            // the reconnect loop ever panics (it is the "task is truly gone"
+            // assertion).
+            let _live = live_tasks.map(LiveTaskGuard);
             self.run(task_token).await;
         });
         token
     }
 
     async fn run(&self, cancel: CancellationToken) {
-        let account_id = match self
-            .jmap
-            .get_account_id(&self.username, &self.password)
-            .await
-        {
+        // The initial resolution calls are cancellation-aware: a released
+        // monitor must not linger on a slow/hung backend, or its task (and
+        // credential) would outlive the last sink for as long as the HTTP
+        // timeout. `live_task_count` therefore reaches baseline promptly.
+        let account_id = match tokio::select! {
+            _ = cancel.cancelled() => return,
+            id = self.jmap.get_account_id(&self.username, &self.password) => id,
+        } {
             Ok(id) => id,
             Err(e) => {
                 tracing::warn!(target: "jmap_push", error = %e, "cannot resolve JMAP account for push");
@@ -232,11 +249,13 @@ impl JmapEmailPushMonitor {
             }
         };
 
-        let mut current_state = self
-            .jmap
-            .get_email_state(&account_id, &self.username, &self.password)
-            .await
-            .unwrap_or_default();
+        let mut current_state = tokio::select! {
+            _ = cancel.cancelled() => return,
+            state = self
+                .jmap
+                .get_email_state(&account_id, &self.username, &self.password) => state,
+        }
+        .unwrap_or_default();
 
         let mut backoff = Duration::from_secs(1);
         loop {
@@ -487,12 +506,18 @@ struct MonitorHandle {
 /// its SSE connection and in-memory credential — when the last sink is gone.
 pub struct PushMonitorRegistry {
     monitors: dashmap::DashMap<String, MonitorHandle>,
+    /// Number of spawned monitor tasks that have not yet exited. Incremented at
+    /// spawn and decremented by the task itself after `run` returns, so it only
+    /// reaches baseline once cancellation has actually been observed (and the
+    /// monitor's `SecretString` credential dropped).
+    live_tasks: Arc<AtomicUsize>,
 }
 
 impl PushMonitorRegistry {
     pub fn new() -> Self {
         Self {
             monitors: dashmap::DashMap::new(),
+            live_tasks: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -508,7 +533,8 @@ impl PushMonitorRegistry {
             Entry::Vacant(v) => {
                 let monitor =
                     JmapEmailPushMonitor::new(jmap, username, password, subscription_manager);
-                let cancel = monitor.spawn();
+                self.live_tasks.fetch_add(1, Ordering::SeqCst);
+                let cancel = monitor.spawn_tracked(Some(self.live_tasks.clone()));
                 v.insert(MonitorHandle {
                     cancel,
                     sinks: AtomicUsize::new(1),
@@ -520,12 +546,38 @@ impl PushMonitorRegistry {
         }
     }
 
+    /// Ensure a monitor for `username` and return an RAII [`MonitorLease`]
+    /// that releases exactly one reference on drop. Callers that own a lease
+    /// (e.g. a MAPI notification sink) cannot leak the monitor: any teardown
+    /// path that drops the lease — explicit release, session removal, idle
+    /// sweep, or panic unwinding — decrements the reference exactly once.
+    pub fn acquire(
+        self: &Arc<Self>,
+        jmap: Arc<JmapClient>,
+        username: String,
+        password: SecretString,
+        subscription_manager: Arc<SubscriptionManager>,
+    ) -> MonitorLease {
+        self.ensure_email_monitor(jmap, username.clone(), password, subscription_manager);
+        MonitorLease {
+            registry: Arc::clone(self),
+            owner: username,
+        }
+    }
+
     pub fn release_email_monitor(&self, username: &str) {
-        let should_cancel = match self.monitors.get(username) {
-            Some(handle) => handle.sinks.fetch_sub(1, Ordering::AcqRel) == 1,
-            None => return,
-        };
-        if should_cancel && let Some((_, handle)) = self.monitors.remove(username) {
+        // The decrement and the removal MUST happen under the same shard write
+        // lock, otherwise a concurrent `ensure_email_monitor` can take the
+        // `Occupied` entry, increment the refcount, and then lose the monitor to
+        // this thread's `remove` (the new sink would hold a lease on a cancelled,
+        // removed monitor and NewMail delivery would silently stop). `remove_if`
+        // runs its predicate while holding the write lock, so it is serialized
+        // with `entry(...)`: the predicate decrements exactly once and removes
+        // only when the count reaches zero.
+        if let Some((_, handle)) = self
+            .monitors
+            .remove_if(username, |_, h| h.sinks.fetch_sub(1, Ordering::AcqRel) == 1)
+        {
             handle.cancel.cancel();
         }
     }
@@ -533,6 +585,48 @@ impl PushMonitorRegistry {
     /// Number of live monitors (test/observability hook).
     pub fn monitor_count(&self) -> usize {
         self.monitors.len()
+    }
+
+    /// Number of monitor tasks that have not yet exited. A released monitor's
+    /// task decrements this only after its reconnect loop returns, so a test
+    /// can assert the background work (and its credential) is truly gone.
+    pub fn live_task_count(&self) -> usize {
+        self.live_tasks.load(Ordering::SeqCst)
+    }
+}
+
+/// Decrements the live-task counter when the spawned monitor task ends. A
+/// `Drop` guard (rather than a line after `run`) means the counter also returns
+/// to baseline if the task unwinds, so `live_task_count` always reflects "the
+/// task is gone".
+struct LiveTaskGuard(Arc<AtomicUsize>);
+
+impl Drop for LiveTaskGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// An RAII reference to a per-mailbox push monitor. Dropping it releases the
+/// reference (cancelling the monitor when the last lease is gone). Storing a
+/// lease inside the notification sink makes monitor cleanup a consequence of
+/// dropping the sink, so no teardown path can bypass it.
+pub struct MonitorLease {
+    registry: Arc<PushMonitorRegistry>,
+    owner: String,
+}
+
+impl Drop for MonitorLease {
+    fn drop(&mut self) {
+        self.registry.release_email_monitor(&self.owner);
+    }
+}
+
+impl std::fmt::Debug for MonitorLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MonitorLease")
+            .field("owner", &self.owner)
+            .finish()
     }
 }
 

@@ -69,12 +69,12 @@ fn test_empty_oab_is_valid_header() {
 #[test]
 fn test_build_oab_from_records_encodes_one_recipient() {
     // Build a single-record OAB and verify the header + the B2 record wire
-    // layout. The fixed B2 record header written by `build_oab_from_records`
-    // is 7×u32 + 2×u8 = 30 bytes, in this exact order:
+    // layout. The fixed B2 record header is 8×u32 + 2×u8 = 34 bytes, in this
+    // exact order:
     //   oRDN, oDetails, cbDetails, bDispType, bObjType, oSmtp, oDispName,
     //   oAlias, oLocation, oSurname
     // (see MS-OXOAB §3.2.2). The variable-length details blob follows
-    // immediately at offset 30, holding NUL-terminated: DN, SMTP, Disp,
+    // immediately at offset 34, holding NUL-terminated: DN, SMTP, Disp,
     // Alias. Re-derive each offset from the actual bytes.
     let rec = OabRecordOwned {
         rdn: "/cn=x".to_string(),          // 5 bytes + NUL ⇒ ends at offset 6
@@ -82,7 +82,7 @@ fn test_build_oab_from_records_encodes_one_recipient() {
         display_name: "Alice".to_string(), // 5 + NUL ⇒ 6
         alias: "alice".to_string(),        // 5 + NUL ⇒ 6
     };
-    let out = build_oab_from_records(&[rec]);
+    let out = build_oab_from_records(&[rec]).expect("one record fits the ceiling");
     // Header.
     assert_eq!(&out[0..4], &OAB_VERSION_3.to_le_bytes());
     assert_eq!(&out[8..12], &1u32.to_le_bytes(), "ulTotRecs == 1");
@@ -133,7 +133,6 @@ fn http_date_handles_extreme_system_times_without_panicking() {
 
 #[tokio::test]
 async fn data_file_response_uses_owned_headers_for_full_empty_and_ranges() {
-    use super::data_file_response;
     use axum::body::to_bytes;
     use axum::http::{HeaderMap, HeaderValue};
 
@@ -151,7 +150,7 @@ async fn data_file_response_uses_owned_headers_for_full_empty_and_ranges() {
     let payload = b"0123456789abcdef".to_vec();
 
     // Full file (no Range): 200, Content-Length, Accept-Ranges, body bytes.
-    let full = data_file_response(payload.clone(), &HeaderMap::new());
+    let full = resp(&payload, &HeaderMap::new());
     assert_eq!(full.status(), StatusCode::OK);
     assert_eq!(header_str(&full, header::CONTENT_LENGTH), Some("16"));
     assert_eq!(
@@ -163,7 +162,7 @@ async fn data_file_response_uses_owned_headers_for_full_empty_and_ranges() {
     assert_eq!(&body[..], &payload[..]);
 
     // Empty file (no Range): 200 with Content-Length 0 and an empty body.
-    let empty = data_file_response(Vec::new(), &HeaderMap::new());
+    let empty = resp(&[], &HeaderMap::new());
     assert_eq!(empty.status(), StatusCode::OK);
     assert_eq!(header_str(&empty, header::CONTENT_LENGTH), Some("0"));
     let body = to_bytes(empty.into_body(), usize::MAX).await.expect("body");
@@ -172,7 +171,7 @@ async fn data_file_response_uses_owned_headers_for_full_empty_and_ranges() {
     // Normal range `bytes=2-5`.
     let mut h = HeaderMap::new();
     h.insert(header::RANGE, HeaderValue::from_static("bytes=2-5"));
-    let r = data_file_response(payload.clone(), &h);
+    let r = resp(&payload, &h);
     assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(header_str(&r, header::CONTENT_RANGE), Some("bytes 2-5/16"));
     assert_eq!(header_str(&r, header::CONTENT_LENGTH), Some("4"));
@@ -182,7 +181,7 @@ async fn data_file_response_uses_owned_headers_for_full_empty_and_ranges() {
     // Suffix range `bytes=-3` (last 3 bytes).
     let mut h = HeaderMap::new();
     h.insert(header::RANGE, HeaderValue::from_static("bytes=-3"));
-    let r = data_file_response(payload.clone(), &h);
+    let r = resp(&payload, &h);
     assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(
         header_str(&r, header::CONTENT_RANGE),
@@ -194,7 +193,7 @@ async fn data_file_response_uses_owned_headers_for_full_empty_and_ranges() {
     // Open-ended range `bytes=14-`.
     let mut h = HeaderMap::new();
     h.insert(header::RANGE, HeaderValue::from_static("bytes=14-"));
-    let r = data_file_response(payload.clone(), &h);
+    let r = resp(&payload, &h);
     assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(
         header_str(&r, header::CONTENT_RANGE),
@@ -204,14 +203,14 @@ async fn data_file_response_uses_owned_headers_for_full_empty_and_ranges() {
     // Unsatisfiable range falls back to the whole file (200), never a panic.
     let mut h = HeaderMap::new();
     h.insert(header::RANGE, HeaderValue::from_static("bytes=16-20"));
-    let r = data_file_response(payload.clone(), &h);
+    let r = resp(&payload, &h);
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(header_str(&r, header::CONTENT_LENGTH), Some("16"));
 
     // Empty file with any Range is unsatisfiable -> 200 + empty body.
     let mut h = HeaderMap::new();
     h.insert(header::RANGE, HeaderValue::from_static("bytes=0-"));
-    let r = data_file_response(Vec::new(), &h);
+    let r = resp(&[], &h);
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(header_str(&r, header::CONTENT_LENGTH), Some("0"));
 
@@ -222,7 +221,7 @@ async fn data_file_response_uses_owned_headers_for_full_empty_and_ranges() {
         header::IF_NONE_MATCH,
         HeaderValue::from_str(&etag).expect("etag is a valid header value"),
     );
-    let r = data_file_response(payload.clone(), &h);
+    let r = resp(&payload, &h);
     assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
     let body = to_bytes(r.into_body(), usize::MAX).await.expect("body");
     assert!(body.is_empty());
@@ -230,10 +229,417 @@ async fn data_file_response_uses_owned_headers_for_full_empty_and_ranges() {
     // A stale If-None-Match still serves the file.
     let mut h = HeaderMap::new();
     h.insert(header::IF_NONE_MATCH, HeaderValue::from_static("\"stale\""));
-    let r = data_file_response(payload, &h);
+    let r = resp(&payload, &h);
     assert_eq!(r.status(), StatusCode::OK);
+}
+
+fn resp(payload: &[u8], headers: &axum::http::HeaderMap) -> super::Response {
+    let bytes = super::Bytes::from(payload.to_vec());
+    let etag = super::payload_etag(&bytes);
+    super::data_file_response(bytes, &etag, headers)
 }
 
 fn header_str(resp: &super::Response, name: axum::http::header::HeaderName) -> Option<&str> {
     resp.headers().get(name).and_then(|v| v.to_str().ok())
+}
+
+// ---------------------------------------------------------------------------
+// P0 GAL corruption risk (ROADMAP item 10). A directory outage must never be
+// turned into a valid empty OAB: Outlook would replace a good cached GAL with
+// the outage artifact. These tests drive the pure resolver with a fake
+// directory so the outage / empty / truncated / last-known-good / version
+// behaviours are exercised without a live backend.
+// ---------------------------------------------------------------------------
+
+use super::{OabCache, OabError, resolve_from_directory};
+use crate::directory::{Contact, DirectoryError, DirectoryLookup, SearchResult};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone)]
+enum FakeOutcome {
+    Contacts(Vec<Contact>),
+    Failure,
+    Truncated(usize),
+}
+
+struct FakeDirectory {
+    outcomes: Mutex<VecDeque<FakeOutcome>>,
+    available: bool,
+}
+
+impl FakeDirectory {
+    fn new(outcomes: Vec<FakeOutcome>) -> Arc<Self> {
+        Arc::new(Self {
+            outcomes: Mutex::new(outcomes.into()),
+            available: true,
+        })
+    }
+
+    fn unavailable() -> Arc<Self> {
+        Arc::new(Self {
+            outcomes: Mutex::new(VecDeque::new()),
+            available: false,
+        })
+    }
+
+    fn next(&self) -> FakeOutcome {
+        let mut q = self.outcomes.lock().expect("fake outcomes lock");
+        q.pop_front().unwrap_or(FakeOutcome::Failure)
+    }
+}
+
+impl DirectoryLookup for FakeDirectory {
+    fn search_blocking(
+        &self,
+        _query: &str,
+        _limit: Option<usize>,
+    ) -> Result<SearchResult, DirectoryError> {
+        match self.next() {
+            FakeOutcome::Failure => Err(DirectoryError::NetworkError("backend down".into())),
+            FakeOutcome::Contacts(contacts) => Ok(SearchResult {
+                total_estimate: contacts.len(),
+                contacts,
+                distribution_lists: Vec::new(),
+                is_truncated: false,
+            }),
+            FakeOutcome::Truncated(total) => Ok(SearchResult {
+                contacts: Vec::new(),
+                distribution_lists: Vec::new(),
+                is_truncated: true,
+                total_estimate: total,
+            }),
+        }
+    }
+
+    fn resolve_email_blocking(&self, _email: &str) -> Result<Option<Contact>, DirectoryError> {
+        Ok(None)
+    }
+
+    fn expand_dl_blocking(&self, _email: &str) -> Result<Vec<Contact>, DirectoryError> {
+        Ok(Vec::new())
+    }
+
+    fn is_available(&self) -> bool {
+        self.available
+    }
+}
+
+fn contact(email: &str) -> Contact {
+    Contact {
+        display_name: email.to_string(),
+        email: email.to_string(),
+        title: None,
+        office: None,
+        phone: None,
+        department: None,
+        company: None,
+        last_modified: None,
+    }
+}
+
+fn directory(outcomes: Vec<FakeOutcome>) -> Option<Arc<dyn DirectoryLookup>> {
+    Some(FakeDirectory::new(outcomes) as Arc<dyn DirectoryLookup>)
+}
+
+fn record_count(snapshot: &super::OabSnapshot) -> u32 {
+    u32::from_le_bytes([
+        snapshot.payload[8],
+        snapshot.payload[9],
+        snapshot.payload[10],
+        snapshot.payload[11],
+    ])
+}
+
+#[tokio::test]
+async fn directory_outage_without_cache_is_a_retryable_error_not_an_empty_oab() {
+    let cache = OabCache::new();
+    let err = resolve_from_directory(directory(vec![FakeOutcome::Failure]), &cache)
+        .await
+        .expect_err("an outage must not produce a snapshot");
+    assert_eq!(err, OabError::DirectoryUnavailable);
+    assert_eq!(cache.cached_version(), None, "nothing adopted on failure");
+
+    // The failure maps to a 503 with Retry-After and no auth challenge (an
+    // auth challenge would make Outlook re-prompt for a password).
+    let resp = super::oab_unavailable_response(err);
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        resp.headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("300")
+    );
+    assert!(
+        resp.headers().get(header::WWW_AUTHENTICATE).is_none(),
+        "an outage must not be presented as an authentication failure"
+    );
+}
+
+#[tokio::test]
+async fn unavailable_directory_without_cache_is_retryable() {
+    let cache = OabCache::new();
+    let err = resolve_from_directory(
+        Some(FakeDirectory::unavailable() as Arc<dyn DirectoryLookup>),
+        &cache,
+    )
+    .await
+    .expect_err("self-reported unavailable must not produce an empty GAL");
+    assert_eq!(err, OabError::DirectoryUnavailable);
+}
+
+#[tokio::test]
+async fn empty_directory_is_a_valid_empty_book_distinct_from_failure() {
+    let cache = OabCache::new();
+    let snapshot =
+        resolve_from_directory(directory(vec![FakeOutcome::Contacts(Vec::new())]), &cache)
+            .await
+            .expect("an empty directory is a success");
+    assert_eq!(record_count(&snapshot), 0);
+    assert_eq!(snapshot.payload.len(), 12, "header-only OAB");
+    assert!(cache.cached_version().is_some(), "empty book is adopted");
+
+    // Contrast: a FAILURE with the same (empty) cache has no snapshot.
+    let cache2 = OabCache::new();
+    assert!(
+        resolve_from_directory(directory(vec![FakeOutcome::Failure]), &cache2)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn truncated_directory_is_refused_visibly() {
+    let cache = OabCache::new();
+    let err = resolve_from_directory(directory(vec![FakeOutcome::Truncated(25_000)]), &cache)
+        .await
+        .expect_err("a truncated GAL must not be published");
+    assert_eq!(err, OabError::DirectoryTooLarge);
+    assert_eq!(cache.cached_version(), None);
+}
+
+#[tokio::test]
+async fn directory_above_the_old_5000_cap_is_served_completely() {
+    // The old cap was 5,000; the OAB now supports up to the backend ceiling
+    // (10,000). 6,000 recipients must be serialised, not truncated.
+    let cache = OabCache::new();
+    let contacts = (0..6_000)
+        .map(|i| contact(&format!("user{i}@example.com")))
+        .collect();
+    let snapshot = resolve_from_directory(directory(vec![FakeOutcome::Contacts(contacts)]), &cache)
+        .await
+        .expect("6,000 recipients must be served");
+    assert_eq!(record_count(&snapshot), 6_000);
+}
+
+#[tokio::test]
+async fn outage_serves_last_known_good_with_stable_version_and_etag() {
+    let cache = OabCache::new();
+    let dir = directory(vec![
+        FakeOutcome::Contacts(vec![contact("a@example.com"), contact("b@example.com")]),
+        FakeOutcome::Failure,
+        FakeOutcome::Truncated(25_000),
+    ]);
+    let first = resolve_from_directory(dir.clone(), &cache)
+        .await
+        .expect("first read succeeds");
+    let version = first.content_version;
+    let etag = first.etag.clone();
+
+    // Both an outage and a truncated read fall back to the same good snapshot.
+    for _ in 0..2 {
+        let served = resolve_from_directory(dir.clone(), &cache)
+            .await
+            .expect("last known-good is served through the outage");
+        assert_eq!(served.content_version, version, "version must not move");
+        assert_eq!(served.etag, etag, "ETag must not move");
+        assert_eq!(
+            served.payload.as_ref(),
+            first.payload.as_ref(),
+            "the exact good GAL must be served"
+        );
+    }
+}
+
+#[tokio::test]
+async fn version_changes_only_when_the_recipient_set_changes() {
+    let cache = OabCache::new();
+    let a = contact("a@example.com");
+    let b = contact("b@example.com");
+    let dir = directory(vec![
+        FakeOutcome::Contacts(vec![a.clone(), b.clone()]),
+        // Same SET, reversed order: deterministic sorting keeps it unchanged.
+        FakeOutcome::Contacts(vec![b.clone(), a.clone()]),
+        // A genuinely changed set.
+        FakeOutcome::Contacts(vec![a.clone(), b.clone(), contact("c@example.com")]),
+    ]);
+    let first = resolve_from_directory(dir.clone(), &cache)
+        .await
+        .expect("first");
+    let reordered = resolve_from_directory(dir.clone(), &cache)
+        .await
+        .expect("second");
+    assert_eq!(
+        reordered.content_version, first.content_version,
+        "reordering the same recipients must not bump the version"
+    );
+    assert_eq!(reordered.etag, first.etag);
+
+    let changed = resolve_from_directory(dir.clone(), &cache)
+        .await
+        .expect("third");
+    assert!(
+        changed.content_version > first.content_version,
+        "a changed recipient set must bump the version"
+    );
+    assert_ne!(changed.etag, first.etag);
+}
+
+#[tokio::test]
+async fn no_directory_configured_serves_a_stable_empty_book() {
+    let cache = OabCache::new();
+    let first = resolve_from_directory(None, &cache)
+        .await
+        .expect("empty book");
+    let second = resolve_from_directory(None, &cache)
+        .await
+        .expect("empty book");
+    assert_eq!(first.content_version, 1);
+    assert_eq!(first.etag, second.etag);
+    assert_eq!(first.payload.as_ref(), second.payload.as_ref());
+    assert_eq!(
+        cache.cached_version(),
+        None,
+        "no directory snapshot is adopted when none is configured"
+    );
+}
+
+#[tokio::test]
+async fn max_oab_contacts_at_limit_is_served_and_one_past_is_refused() {
+    // AGENTS boundary rule: a cap needs a test AT the limit and one PAST it.
+    // The fake directory reports `is_truncated: false` in both cases, so the
+    // 10,001 case proves the gateway's OWN count guard (not just the backend
+    // flag) refuses an oversized view.
+    let at_limit: Vec<Contact> = (0..10_000)
+        .map(|i| contact(&format!("user{i}@example.com")))
+        .collect();
+    // Exact output size is a function of the input: prove the built payload
+    // equals it (and therefore stays within the documented ceiling).
+    let recs = super::normalise_records(&at_limit);
+    let expected_size = super::oab_payload_size(&recs).expect("size fits usize");
+    assert!(expected_size <= super::MAX_OAB_BYTES);
+
+    let cache = OabCache::new();
+    let snapshot = resolve_from_directory(directory(vec![FakeOutcome::Contacts(at_limit)]), &cache)
+        .await
+        .expect("exactly MAX_OAB_CONTACTS is served");
+    assert_eq!(record_count(&snapshot), 10_000);
+    assert_eq!(
+        snapshot.payload.len(),
+        expected_size,
+        "output size must equal the computed bound for the same input"
+    );
+    assert!(snapshot.payload.len() <= super::MAX_OAB_BYTES);
+
+    let one_past: Vec<Contact> = (0..=10_000)
+        .map(|i| contact(&format!("user{i}@example.com")))
+        .collect();
+    let err = resolve_from_directory(
+        directory(vec![FakeOutcome::Contacts(one_past)]),
+        &OabCache::new(),
+    )
+    .await
+    .expect_err("MAX_OAB_CONTACTS + 1 must be refused even if is_truncated is false");
+    assert_eq!(err, OabError::DirectoryTooLarge);
+}
+
+#[test]
+fn oab_payload_ceiling_allows_exact_size_and_refuses_one_byte_less() {
+    let rec = OabRecordOwned {
+        rdn: "/cn=alice".to_string(),
+        smtp: "alice@example.com".to_string(),
+        display_name: "Alice".to_string(),
+        alias: "alice".to_string(),
+    };
+    let size = super::oab_payload_size(std::slice::from_ref(&rec)).expect("size fits usize");
+    let exact = super::build_oab_from_records_bounded(std::slice::from_ref(&rec), size)
+        .expect("exactly at the ceiling is allowed");
+    assert_eq!(exact.len(), size, "computed size and built buffer agree");
+    let err = super::build_oab_from_records_bounded(std::slice::from_ref(&rec), size - 1)
+        .expect_err("one byte under the ceiling must refuse");
+    assert_eq!(err, OabError::SnapshotTooLarge);
+}
+
+#[test]
+fn oversized_field_is_refused_before_the_payload_is_built() {
+    // A bounded record COUNT does not bound the BYTES: one hostile 1 MiB
+    // display name must be rejected by the size guard, not allocated into a
+    // payload. The guard computes the size first and returns before
+    // `Vec::with_capacity`.
+    let rec = OabRecordOwned {
+        rdn: "/cn=x".to_string(),
+        smtp: "x@example.com".to_string(),
+        display_name: "x".repeat(1024 * 1024),
+        alias: "x".to_string(),
+    };
+    let err = super::build_oab_from_records_bounded(std::slice::from_ref(&rec), 1024)
+        .expect_err("oversized output must be refused");
+    assert_eq!(err, OabError::SnapshotTooLarge);
+}
+
+#[test]
+fn oab_payload_size_uses_checked_arithmetic() {
+    // Sanity-check the exact-size function on a known record so the ceiling
+    // test above is meaningful (header 12 + fixed 34 + 4 NULs + string bytes).
+    let rec = OabRecordOwned {
+        rdn: "R".to_string(),
+        smtp: "S".to_string(),
+        display_name: "D".to_string(),
+        alias: "A".to_string(),
+    };
+    assert_eq!(
+        super::oab_payload_size(std::slice::from_ref(&rec)),
+        Some(12 + 34 + 4 + 4)
+    );
+    assert_eq!(super::oab_payload_size(&[]), Some(12));
+}
+
+#[test]
+fn contacts_payload_size_matches_the_built_payload() {
+    // The pre-clone size guard must be exact, or it would either reject a GAL
+    // that fits or let an oversized one reach the cloning step. Cover the
+    // field-derivation edge cases: empty display name, no `@`, empty local
+    // part, and non-ASCII bytes (lowercasing must not change byte length).
+    let mut empty_display = contact("bob@example.com");
+    empty_display.display_name.clear();
+    let mut unicode = contact("üser@example.com");
+    unicode.display_name = "Ünïcode Nàme".to_string();
+    let cases = vec![
+        contact("alice@example.com"),
+        empty_display,
+        contact("no-at-sign"),
+        contact("@empty-local"),
+        unicode,
+    ];
+    let recs = super::normalise_records(&cases);
+    assert_eq!(
+        super::contacts_payload_size(&cases),
+        super::oab_payload_size(&recs),
+        "the allocation-free guard must equal the exact serialised size"
+    );
+}
+
+#[tokio::test]
+async fn duplicate_contacts_are_serialised_without_panic() {
+    // Boundary: duplicate recipient rows are the backend's view; the gateway
+    // must not panic or silently drop them. (Exchange GALs do not normally
+    // contain duplicates, so no dedup is attempted.)
+    let contacts = vec![contact("dup@example.com"), contact("dup@example.com")];
+    let snapshot = resolve_from_directory(
+        directory(vec![FakeOutcome::Contacts(contacts)]),
+        &OabCache::new(),
+    )
+    .await
+    .expect("duplicate rows are not an error");
+    assert_eq!(record_count(&snapshot), 2);
 }

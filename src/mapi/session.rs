@@ -991,6 +991,15 @@ pub struct MapiNotificationSink {
     /// `RopNotify` delivery. Bounded by [`SINK_PENDING_CAP`]; overflow drops the
     /// oldest.
     pending: std::collections::VecDeque<NotificationEvent>,
+    /// RAII lease on this sink's reference to the mailbox's live JMAP push
+    /// monitor. Present only when the registration actually spawned/joined a
+    /// monitor (NewMail requested with a JMAP client and credentials). Dropping
+    /// the sink releases the lease, so every teardown path — `RopRelease`,
+    /// `Disconnect`, idle sweep, or a replaced sink — cancels the monitor when
+    /// the last reference goes away. This is what closes the abandoned-session
+    /// leak: cleanup is a consequence of dropping the sink, not a separate step
+    /// a teardown path could forget.
+    monitor_lease: Option<crate::jmap_push::MonitorLease>,
 }
 
 /// The notification event the shared feed broadcasts; re-exported from
@@ -1021,7 +1030,16 @@ impl MapiNotificationSink {
             logon_id,
             receiver,
             pending: std::collections::VecDeque::new(),
+            monitor_lease: None,
         }
+    }
+
+    /// Attach the RAII lease on this sink's push-monitor reference. Set at
+    /// registration time only when a monitor was actually ensured; dropping the
+    /// sink then releases it. Consumes and returns `self` for builder-style use.
+    pub fn with_monitor_lease(mut self, lease: Option<crate::jmap_push::MonitorLease>) -> Self {
+        self.monitor_lease = lease;
+        self
     }
 
     /// Whether this sink is authorised/filtered to receive `event`. Mirrors
@@ -1150,7 +1168,8 @@ impl NotificationRegistry {
 
     /// Remove the sink at `(session_id, handle_index)` (called when the client
     /// `RopRelease`s the notification handle). Returns `true` iff a sink was
-    /// removed.
+    /// removed. Dropping the sink also drops its [`MonitorLease`], releasing
+    /// the mailbox push-monitor reference exactly once.
     pub fn unregister(&self, session_id: &Uuid, handle_index: u8) -> bool {
         let mut guard = self.inner.write();
         if let Some(per) = guard.get_mut(session_id)
@@ -1164,26 +1183,9 @@ impl NotificationRegistry {
         false
     }
 
-    /// Remove and return the sink at `(session_id, handle_index)`, so a caller
-    /// can inspect the removed sink (e.g. its `notification_types` or `owner`)
-    /// before it is dropped — used to tear down a per-mailbox push monitor only
-    /// when a NewMail sink is actually released. Returns `None` if no sink was
-    /// registered at that index.
-    pub fn unregister_returning(
-        &self,
-        session_id: &Uuid,
-        handle_index: u8,
-    ) -> Option<MapiNotificationSink> {
-        let mut guard = self.inner.write();
-        let per = guard.get_mut(session_id)?;
-        let removed = per.remove(&handle_index)?;
-        if per.is_empty() {
-            guard.remove(session_id);
-        }
-        Some(removed)
-    }
-
     /// Drop every sink for a session (called on `Disconnect` / idle expiry).
+    /// Each dropped sink releases its push-monitor lease, so the mailbox's
+    /// EventSource stream and credentials are torn down with the session.
     pub fn clear_session(&self, session_id: &Uuid) {
         self.inner.write().remove(session_id);
     }

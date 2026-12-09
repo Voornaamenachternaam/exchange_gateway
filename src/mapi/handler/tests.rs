@@ -6855,3 +6855,69 @@ async fn restrict_over_ceiling_is_not_enough_memory_not_truncation() {
     .await;
     assert_eq!(rop_rv(&out), RopErrorCode::NotEnoughMemory);
 }
+
+/// ROADMAP item 9 (P0 background-task leak): an abandoned MAPI session must
+/// not leak the mailbox's JMAP EventSource push monitor. A `NewMail`
+/// registration opens one monitor; `Disconnect` removes the session and must
+/// drop the sink's RAII lease, cancelling the monitor (and releasing the
+/// credential it held). Before the fix, `SessionManager::remove` only cleared
+/// sinks and the monitor refcount leaked for the process lifetime.
+#[tokio::test]
+async fn disconnect_releases_push_monitor_and_credentials() {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    cfg.jmap_base = "http://127.0.0.1:1".into();
+    let registry = std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new());
+    let mgr = std::sync::Arc::new(crate::notifications::SubscriptionManager::new());
+    let state = MapiState::with_subscription_manager(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+        mgr,
+    )
+    .with_push_registry(registry.clone());
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+
+    // RopRegisterNotification (0x29): RopId · LogonId · Input · Output ·
+    // NotificationTypes(2 LE) · WantWholeStore(1). NewMail + whole store.
+    let exec = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::Execute),
+        request_id: "{G}:1".into(),
+        client_application: None,
+        client_info: Some(format!("{{{}}}:0", sid.as_hyphenated())),
+        username: None,
+        password: Some("pw".into()),
+        cookies: Vec::new(),
+        body: vec![0x29, 0, 0, 4, 0x02, 0x00, 0x01].into(),
+    };
+    let resp = handle(exec, &state).await;
+    assert_eq!(resp.code, ResponseCode::Success);
+    assert_eq!(
+        registry.monitor_count(),
+        1,
+        "a NewMail registration must open one push monitor"
+    );
+
+    let disc = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::Disconnect),
+        request_id: "{G}:2".into(),
+        client_application: None,
+        client_info: Some(format!("{{{}}}:0", sid.as_hyphenated())),
+        username: None,
+        password: None,
+        cookies: Vec::new(),
+        body: Vec::new().into(),
+    };
+    let resp = handle(disc, &state).await;
+    assert_eq!(resp.code, ResponseCode::Success);
+    assert_eq!(state.sessions.len(), 0, "Disconnect drops the session");
+    assert_eq!(
+        registry.monitor_count(),
+        0,
+        "Disconnect must release the session's push monitor"
+    );
+}

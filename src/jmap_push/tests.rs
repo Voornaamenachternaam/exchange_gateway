@@ -272,3 +272,49 @@ async fn registry_deduplicates_and_cancels_when_last_sink_releases() {
         "release of absent mailbox is a no-op"
     );
 }
+
+/// AGENTS concurrency rule: a concurrent last-release must not remove a
+/// monitor that a simultaneous acquire just incremented. The old
+/// `fetch_sub`-then-`remove` sequence had a window where an `ensure` could
+/// bump the refcount to 1 and then lose the entry to the release's `remove`,
+/// silently stopping NewMail delivery for the new sink. `remove_if` performs
+/// the decrement and removal under one shard lock.
+///
+/// Invariant: while a lease is held, the registry MUST contain its monitor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_acquire_release_never_drops_a_live_monitor() {
+    let registry = Arc::new(PushMonitorRegistry::new());
+    let mut tasks = Vec::new();
+    for _ in 0..4 {
+        let registry = Arc::clone(&registry);
+        tasks.push(tokio::spawn(async move {
+            let jmap = Arc::new(JmapClient::new("http://127.0.0.1:1").unwrap());
+            let manager = Arc::new(SubscriptionManager::new());
+            for _ in 0..200 {
+                let lease = registry.acquire(
+                    Arc::clone(&jmap),
+                    "u@example.com".to_string(),
+                    SecretString::from("pw"),
+                    Arc::clone(&manager),
+                );
+                assert!(
+                    registry.monitor_count() >= 1,
+                    "a live lease must always be backed by a registry entry"
+                );
+                drop(lease);
+                tokio::task::yield_now().await;
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    assert_eq!(registry.monitor_count(), 0, "all leases released");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while registry.live_task_count() != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("released monitor tasks must exit");
+}
