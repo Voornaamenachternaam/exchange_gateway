@@ -28,6 +28,11 @@ pub struct AppState {
     pub auth_verifier: Arc<AuthVerifier>,
     /// Directory service for GAL/ResolveNames (None if not configured)
     pub directory: Option<Arc<dyn DirectoryLookup>>,
+    /// Last-known-good Offline Address Book snapshot (ROADMAP item 10). A
+    /// complete GAL is cached so a directory outage keeps serving it instead of
+    /// publishing an empty book that would overwrite Outlook's good cache. See
+    /// [`crate::oab::OabCache`].
+    pub oab_cache: Arc<crate::oab::OabCache>,
     /// OOF manager for Out of Office settings (None if not configured)
     pub oof_manager: Option<Arc<dyn OofManager>>,
     /// Notification subscription manager for streaming notifications
@@ -406,6 +411,7 @@ impl AppState {
             room_manager,
             auth_verifier,
             directory,
+            oab_cache: Arc::new(crate::oab::OabCache::new()),
             oof_manager,
             subscription_manager,
             smtp_client,

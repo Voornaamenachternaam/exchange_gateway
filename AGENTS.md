@@ -1228,3 +1228,56 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   + 1 doc = 1976 green, clippy 0 (`-D warnings`, only the pre-existing
   unused-`headers` manifest warning), never-crash lints 0, rustfmt clean
   on all touched files, no new crate dependency.
+
+- ROADMAP P0 item 9 (background-task leak) is COMPLETE and its row documents
+  the delivered behavior. Design rule: a notification sink that requests
+  `NewMail` OWNS an RAII lease on the mailbox's JMAP EventSource monitor
+  (`jmap_push::MonitorLease`), so dropping the sink releases exactly one
+  registry reference — `RopRelease` (`unregister`), `Disconnect`
+  (`SessionManager::remove` -> `NotificationRegistry::clear_session`), idle
+  expiry (`sweep_idle`), and a replaced registration all release it, and panic
+  unwinding cannot bypass cleanup. `PushMonitorRegistry::acquire` is the
+  lease-returning form of `ensure_email_monitor`; `NotificationRegistry::unregister_returning`
+  and the separate release in `RopRelease` were removed. `PushMonitorRegistry::live_task_count`
+  (incremented at spawn, decremented after `run` returns) proves the task and
+  its `SecretString` are gone, not merely cancelled. `release_email_monitor`
+  decrements AND removes under one DashMap shard lock (`remove_if`), so a
+  concurrent `ensure` cannot have its monitor removed by another sink's last
+  release (the old fetch_sub-then-remove window silently stalled NewMail);
+  `run`'s initial account/state resolution is cancellation-aware so a
+  released task exits promptly on a slow backend. Tests: 4 in
+  `src/mapi/session/tests.rs` (RopRelease/session-remove/idle-sweep/replaced
+  sink; the first waits for `live_task_count == 0`) + 1 in
+  `src/mapi/handler/tests.rs::disconnect_releases_push_monitor_and_credentials`
+  (end-to-end `RopRegisterNotification` then `Disconnect`) + 1 concurrency
+  stress in `src/jmap_push/tests.rs`. NOTE the monitor
+  tests point at `http://127.0.0.1:1`; the registry entry is what leaks, so
+  `monitor_count` is the assertion (the task itself exits fast on connection
+  refused).
+- ROADMAP P0 item 10 (GAL corruption risk) is COMPLETE and its row documents
+  the delivered behavior. Design rule: a directory OUTAGE must never be
+  serialised as a valid empty OAB. `oab::OabCache` (on `AppState`, global
+  because the GAL is global) holds the last COMPLETE snapshot; a directory
+  error, a self-reported unavailable directory, or a truncated read serves
+  that snapshot unchanged (same `ContentVersion`/ETag) or, with no snapshot
+  yet, answers `503` + `Retry-After: 300` with NO `WWW-Authenticate`. The
+  version comes from a process-wide monotonic clock and advances only when an
+  ADOPTED complete snapshot's bytes differ (deterministic smtp/rdn/display
+  sort + constant header serial), so an unchanged GAL is byte-identical and
+  Outlook gets a 304. `MAX_OAB_CONTACTS` is now 10,000 (the backend's
+  `directory::MAX_ACCOUNTS`) AND enforced by the gateway itself (a directory
+  that forgets `is_truncated` cannot bypass it); a truncated view is refused
+  (`OabError::DirectoryTooLarge`, 503) instead of published. A bounded count
+  does NOT bound the bytes, so an allocation-free pre-clone guard
+  (`contacts_payload_size`) and a post-build check (`oab_payload_size`)
+  enforce `MAX_OAB_BYTES` (64 MiB) with checked arithmetic BEFORE any payload
+  allocation; an oversized snapshot serves last-known-good or 503. A `None`
+  directory serves a stable empty book (or the last known-good book if one
+  was ever adopted). `build_oab_payload` is gone; `resolve_from_directory` is
+  the pure, testable core. Tests: 13 in `src/oab/tests.rs` (outage-without-cache,
+  unavailable directory, empty vs failed, truncated refusal, 6,000-recipient
+  support, last-known-good stable version/ETag through outage+truncation,
+  version changes only on a changed set, no-directory stable empty, 10,000
+  served / 10,001 refused, payload at the ceiling / one byte under, oversized
+  field refused before build, pre-clone size accuracy, duplicate rows). Reused
+  `parking_lot::Mutex`/`Bytes`; no new dependency.
