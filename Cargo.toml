@@ -13,7 +13,7 @@ tokio = { version = "^1.54.1", features = ["rt-multi-thread", "net", "time", "sy
 axum = { version = "^0.8.9", features = ["macros", "tracing", "json", "query", "matched-path", "original-uri"] }
 quick-xml = { version = "^0.42.0", features = ["serialize", "async-tokio", "encoding"] }
 nom = "^8.0.0"
-serde = { version = "^1.0.229", features = ["derive", "rc", "std"] }
+serde = { version = "^1.0.230", features = ["derive", "rc", "std"] }
 serde_json = "^1.0.157"
 toml = "^1.2.3"
 anyhow = "^1.0.105"
@@ -64,7 +64,7 @@ itertools = "^0.15.0"
 hex = "^0.4.3"
 derive_more = { version = "^2.1.1", features = ["full"] }
 sqlx = { version = "^0.8.6", features = ["runtime-tokio-rustls", "sqlite", "chrono", "uuid"] }
-lettre = { version = "^0.11.25", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
+lettre = { version = "^0.11.26", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
 prometheus = "^0.14.0"
 governor = "^0.10.4"
 mail-parser = "^1.0.4"
