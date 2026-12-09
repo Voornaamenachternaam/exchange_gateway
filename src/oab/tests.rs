@@ -2,6 +2,7 @@ use super::{
     OAB_VERSION_3, OabRecordOwned, build_oab_from_records, email_local_part, empty_oab,
     etag_matches, http_date, parse_single_range, synth_dn,
 };
+use axum::http::{StatusCode, header};
 
 #[test]
 fn test_email_local_part() {
@@ -128,4 +129,111 @@ fn http_date_handles_extreme_system_times_without_panicking() {
     assert!(!http_date(far_future).is_empty());
     let before_epoch = std::time::UNIX_EPOCH - std::time::Duration::from_secs(10);
     assert!(!http_date(before_epoch).is_empty());
+}
+
+#[tokio::test]
+async fn data_file_response_uses_owned_headers_for_full_empty_and_ranges() {
+    use super::data_file_response;
+    use axum::body::to_bytes;
+    use axum::http::{HeaderMap, HeaderValue};
+
+    // Item 8 (P0 - resource exhaustion): the OAB data responses used to
+    // `Box::leak` their `Content-Length` / `Content-Range` strings, so every
+    // authenticated poll added process-lifetime allocations. The response is
+    // now built from OWNED header values; the source must contain no
+    // `Box::leak(` (a leak would silently reintroduce the unbounded growth).
+    let src = include_str!("../oab.rs");
+    assert!(
+        !src.contains("Box::leak("),
+        "OAB responses must not leak header strings into 'static storage"
+    );
+
+    let payload = b"0123456789abcdef".to_vec();
+
+    // Full file (no Range): 200, Content-Length, Accept-Ranges, body bytes.
+    let full = data_file_response(payload.clone(), &HeaderMap::new());
+    assert_eq!(full.status(), StatusCode::OK);
+    assert_eq!(header_str(&full, header::CONTENT_LENGTH), Some("16"));
+    assert_eq!(
+        header_str(&full, header::CONTENT_TYPE),
+        Some(super::OAB_DATA_CONTENT_TYPE)
+    );
+    assert_eq!(header_str(&full, header::ACCEPT_RANGES), Some("bytes"));
+    let body = to_bytes(full.into_body(), usize::MAX).await.expect("body");
+    assert_eq!(&body[..], &payload[..]);
+
+    // Empty file (no Range): 200 with Content-Length 0 and an empty body.
+    let empty = data_file_response(Vec::new(), &HeaderMap::new());
+    assert_eq!(empty.status(), StatusCode::OK);
+    assert_eq!(header_str(&empty, header::CONTENT_LENGTH), Some("0"));
+    let body = to_bytes(empty.into_body(), usize::MAX).await.expect("body");
+    assert!(body.is_empty());
+
+    // Normal range `bytes=2-5`.
+    let mut h = HeaderMap::new();
+    h.insert(header::RANGE, HeaderValue::from_static("bytes=2-5"));
+    let r = data_file_response(payload.clone(), &h);
+    assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(header_str(&r, header::CONTENT_RANGE), Some("bytes 2-5/16"));
+    assert_eq!(header_str(&r, header::CONTENT_LENGTH), Some("4"));
+    let body = to_bytes(r.into_body(), usize::MAX).await.expect("body");
+    assert_eq!(&body[..], b"2345");
+
+    // Suffix range `bytes=-3` (last 3 bytes).
+    let mut h = HeaderMap::new();
+    h.insert(header::RANGE, HeaderValue::from_static("bytes=-3"));
+    let r = data_file_response(payload.clone(), &h);
+    assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        header_str(&r, header::CONTENT_RANGE),
+        Some("bytes 13-15/16")
+    );
+    let body = to_bytes(r.into_body(), usize::MAX).await.expect("body");
+    assert_eq!(&body[..], b"def");
+
+    // Open-ended range `bytes=14-`.
+    let mut h = HeaderMap::new();
+    h.insert(header::RANGE, HeaderValue::from_static("bytes=14-"));
+    let r = data_file_response(payload.clone(), &h);
+    assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        header_str(&r, header::CONTENT_RANGE),
+        Some("bytes 14-15/16")
+    );
+
+    // Unsatisfiable range falls back to the whole file (200), never a panic.
+    let mut h = HeaderMap::new();
+    h.insert(header::RANGE, HeaderValue::from_static("bytes=16-20"));
+    let r = data_file_response(payload.clone(), &h);
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(header_str(&r, header::CONTENT_LENGTH), Some("16"));
+
+    // Empty file with any Range is unsatisfiable -> 200 + empty body.
+    let mut h = HeaderMap::new();
+    h.insert(header::RANGE, HeaderValue::from_static("bytes=0-"));
+    let r = data_file_response(Vec::new(), &h);
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(header_str(&r, header::CONTENT_LENGTH), Some("0"));
+
+    // Conditional GET: a matching If-None-Match yields 304 with no body.
+    let etag = super::payload_etag(&payload);
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::IF_NONE_MATCH,
+        HeaderValue::from_str(&etag).expect("etag is a valid header value"),
+    );
+    let r = data_file_response(payload.clone(), &h);
+    assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
+    let body = to_bytes(r.into_body(), usize::MAX).await.expect("body");
+    assert!(body.is_empty());
+
+    // A stale If-None-Match still serves the file.
+    let mut h = HeaderMap::new();
+    h.insert(header::IF_NONE_MATCH, HeaderValue::from_static("\"stale\""));
+    let r = data_file_response(payload, &h);
+    assert_eq!(r.status(), StatusCode::OK);
+}
+
+fn header_str(resp: &super::Response, name: axum::http::header::HeaderName) -> Option<&str> {
+    resp.headers().get(name).and_then(|v| v.to_str().ok())
 }

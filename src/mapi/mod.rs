@@ -42,6 +42,7 @@ pub mod namedprops;
 pub mod nspi;
 pub mod restrict;
 pub mod rops;
+pub mod rtf;
 pub mod rules;
 pub mod session;
 pub mod store;
@@ -53,6 +54,9 @@ mod compose_tests;
 
 #[cfg(test)]
 mod fxics_apply_tests;
+
+#[cfg(test)]
+mod rtf_tests;
 
 pub use handler::handle as handle_request;
 pub use transport::{AddressBookRpc, MapiRequest, MapiRequestType, MapiResponse, RpcKind};

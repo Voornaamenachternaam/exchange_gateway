@@ -3589,25 +3589,30 @@ async fn save_composed_message(
     // holding the session lock across backend I/O. This happens BEFORE any
     // backend check so a failed save (no backend, expired credentials) keeps
     // the bytes the client already wrote instead of dropping them.
-    let mut state = {
-        let dirty = dirty_body.map(|(bytes, tag)| {
-            (
-                bytes,
-                tag.property_id == store::PR_BODY_HTML,
-                tag.property_type,
-            )
-        });
+    let (mut state, rtf_failed) = {
+        let dirty = dirty_body.map(|(bytes, tag)| (bytes, tag.property_id, tag.property_type));
         sessions
             .with_session_mut(session_id, |s| {
                 let compose = s.compose_mut(input_handle_index);
-                if let Some((bytes, is_html, ptype)) = dirty {
-                    compose.set_body(is_html, bytes, ptype);
+                let mut failed = false;
+                if let Some((bytes, id, ptype)) = dirty {
+                    if id == store::PR_RTF_COMPRESSED {
+                        failed = compose.set_rtf_body(&bytes).is_err();
+                    } else {
+                        compose.set_body(id == store::PR_BODY_HTML, bytes, ptype);
+                    }
                 }
                 compose.dirty = true;
-                compose.clone()
+                (compose.clone(), failed)
             })
-            .unwrap_or_else(crate::mapi::compose::ComposeMessage::new)
+            .unwrap_or_else(|| (crate::mapi::compose::ComposeMessage::new(), false))
     };
+    if rtf_failed {
+        // A malformed MS-OXRTFCP stream is a client error, not a backend one;
+        // report it without importing anything (the stage stays retryable).
+        tracing::warn!("cannot decode a client-written PR_RTF_COMPRESSED body stream");
+        return (RopErrorCode::InvalidParameter, 0);
+    }
     let (Some(jc), Some(pw)) = (jmap, password) else {
         return if jmap.is_none() {
             (RopErrorCode::NotFound, 0)
@@ -5880,21 +5885,21 @@ async fn open_staged_body_stream(
         cfg,
         ..
     } = *ctx;
-    let is_html = match req.property_tag.property_id {
-        store::PR_BODY => false,
-        store::PR_BODY_HTML => true,
-        _ => {
-            // PR_RTF_COMPRESSED / attachment data on an unsaved message has
-            // no staged bytes; answer the documented "cannot open" error.
-            RopErrorResponse {
-                rop_id,
-                output_handle_index: req.output_handle_index,
-                return_value: RopErrorCode::NoSupport,
-            }
-            .encode(out);
-            return Ok(());
+    let prop_id = req.property_tag.property_id;
+    if !matches!(
+        prop_id,
+        store::PR_BODY | store::PR_BODY_HTML | store::PR_RTF_COMPRESSED
+    ) {
+        // Attachment data on an unsaved message has no staged bytes here; the
+        // attachment path handles it. Answer the documented "cannot open" error.
+        RopErrorResponse {
+            rop_id,
+            output_handle_index: req.output_handle_index,
+            return_value: RopErrorCode::NoSupport,
         }
-    };
+        .encode(out);
+        return Ok(());
+    }
     if let Err(code) = ensure_compose(ctx, req.input_handle_index).await {
         RopErrorResponse {
             rop_id,
@@ -5907,11 +5912,26 @@ async fn open_staged_body_stream(
     let max_body = cfg.mapi_max_body_bytes;
     let bytes = sessions
         .with_session_mut(session_id, |s| {
-            s.compose(req.input_handle_index).map(|c| {
-                let body = if is_html { &c.body_html } else { &c.body_text };
-                body.as_ref()
+            s.compose(req.input_handle_index).map(|c| match prop_id {
+                store::PR_BODY => c
+                    .body_text
+                    .as_ref()
                     .map(|b| b.as_bytes().to_vec())
-                    .unwrap_or_default()
+                    .unwrap_or_default(),
+                store::PR_BODY_HTML => c
+                    .body_html
+                    .as_ref()
+                    .map(|b| b.as_bytes().to_vec())
+                    .unwrap_or_default(),
+                // PR_RTF_COMPRESSED: a writable MS-OXRTFCP stream seeded with
+                // the current body so a read-modify-write sees existing content.
+                _ => {
+                    let raw = crate::mapi::rtf::body_to_rtf(
+                        c.body_html.as_deref(),
+                        c.body_text.as_deref(),
+                    );
+                    crate::mapi::rtf::compress(&raw).unwrap_or_default()
+                }
             })
         })
         .flatten()

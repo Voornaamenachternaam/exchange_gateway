@@ -1289,3 +1289,112 @@ fn contact_photo_to_cells_answers_unspecified_types() {
         crate::mapi::data::PropertyValue::Integer32(3)
     ));
 }
+
+fn email_with_bodies(text: Option<&str>, html: Option<&str>) -> JmapEmail {
+    let mut e = email("subject", false);
+    let mut bv = std::collections::HashMap::new();
+    let mut text_body = None;
+    let mut html_body = None;
+    if let Some(t) = text {
+        bv.insert(
+            "text".to_string(),
+            crate::jmap::JmapBodyValue {
+                value: t.to_string(),
+                is_encoding_problem: None,
+                is_truncated: None,
+            },
+        );
+        text_body = Some(vec![crate::jmap::JmapBodyPart {
+            part_id: "text".to_string(),
+            blob_id: None,
+            size: None,
+            content_type: Some("text/plain".to_string()),
+            charset: Some("utf-8".to_string()),
+        }]);
+    }
+    if let Some(h) = html {
+        bv.insert(
+            "html".to_string(),
+            crate::jmap::JmapBodyValue {
+                value: h.to_string(),
+                is_encoding_problem: None,
+                is_truncated: None,
+            },
+        );
+        html_body = Some(vec![crate::jmap::JmapBodyPart {
+            part_id: "html".to_string(),
+            blob_id: None,
+            size: None,
+            content_type: Some("text/html".to_string()),
+            charset: Some("utf-8".to_string()),
+        }]);
+    }
+    e.body_values = Some(bv);
+    e.text_body = text_body;
+    e.html_body = html_body;
+    e
+}
+
+#[test]
+fn rtf_compressed_stream_is_a_valid_ms_oxrtfcp_blob() {
+    let e = email_with_bodies(Some("Hello world"), Some("<b>Hello</b> world"));
+    let tag = PropertyTag::new(PropertyType::PTYP_BINARY, super::PR_RTF_COMPRESSED);
+    let bytes = super::email_body_stream_bytes(&e, &tag).expect("rtf bytes");
+    // COMPTYPE (bytes 8..12) must be the LZFu compressed tag, proving this is a
+    // genuine MS-OXRTFCP stream and not the HTML bytes under the RTF tag.
+    assert_eq!(bytes.get(8..12), Some(&[0x4C, 0x5A, 0x46, 0x75][..]));
+    let raw = crate::mapi::rtf::decompress(&bytes).expect("valid compressed RTF");
+    assert!(raw.starts_with("{\\rtf1"));
+    assert!(raw.contains("\\b "), "HTML bold preserved in RTF: {raw}");
+    assert!(!raw.contains("<b>Hello</b>"), "must not be raw HTML");
+    let plain = crate::mapi::rtf::rtf_to_plain(&raw);
+    assert!(plain.contains("Hello world"), "got {plain}");
+}
+
+#[test]
+fn native_body_names_the_part_the_gateway_holds() {
+    use super::native_body_value;
+    assert_eq!(native_body_value(&email_with_bodies(None, None)), 0);
+    assert_eq!(native_body_value(&email_with_bodies(Some("text"), None)), 1);
+    assert_eq!(
+        native_body_value(&email_with_bodies(Some("text"), Some("<p>h</p>"))),
+        3
+    );
+}
+
+#[test]
+fn rtf_in_sync_is_false_for_an_over_budget_body() {
+    use super::rtf_in_sync;
+    // A body over the RTF budget has no synthesised PR_RTF_COMPRESSED stream,
+    // so it can never be "in sync" — and the check must not build the RTF.
+    let huge = "a".repeat(crate::mapi::rtf::MAX_RTF_BYTES + 1);
+    assert!(!rtf_in_sync(&email_with_bodies(Some(&huge), None)));
+}
+
+#[test]
+fn rtf_in_sync_is_true_and_rtf_compressed_cell_is_binary() {
+    use super::rtf_in_sync;
+    // Plain-only: the RTF is generated from the plain body, so they agree.
+    assert!(rtf_in_sync(&email_with_bodies(Some("text"), None)));
+    // HTML-only: `PidTagBody` falls back to markup, so the RTF text (stripped)
+    // does NOT equal it — the honest value is FALSE, not a false "in sync".
+    assert!(!rtf_in_sync(&email_with_bodies(None, Some("<p>h</p>"))));
+    // Both, with the same text: TRUE.
+    assert!(rtf_in_sync(&email_with_bodies(Some("h"), Some("<p>h</p>"))));
+    // Both, with different text: FALSE.
+    assert!(!rtf_in_sync(&email_with_bodies(
+        Some("different"),
+        Some("<p>h</p>")
+    )));
+
+    let e = email_with_bodies(Some("text"), None);
+    let in_sync = PropertyTag::new(PropertyType::PTYP_BOOLEAN, super::PR_RTF_IN_SYNC);
+    let cells = email_to_cells(&e, &[in_sync], FolderKind::Mail, "I");
+    assert!(matches!(cells[0], PropertyValue::Boolean(true)));
+    let rtf = PropertyTag::new(PropertyType::PTYP_BINARY, super::PR_RTF_COMPRESSED);
+    let cells = email_to_cells(&e, &[rtf], FolderKind::Mail, "I");
+    assert!(matches!(
+        &cells[0],
+        PropertyValue::Binary(b) if b.get(8..12) == Some(&[0x4C, 0x5A, 0x46, 0x75][..])
+    ));
+}

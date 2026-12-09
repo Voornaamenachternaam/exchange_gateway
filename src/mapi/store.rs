@@ -72,19 +72,20 @@ pub const PR_NORMALIZED_SUBJECT: u16 = 0x0E1D;
 pub const PR_BODY: u16 = 0x1000;
 /// PidTagBodyHtml — 1013 (String). HTML body.
 pub const PR_BODY_HTML: u16 = 0x1013;
-/// PidTagNativeBody — 0x1016 — content type hint we leave NULL for Phase 1.
+/// PidTagNativeBody — 0x1016 (Integer32). MS-OXBBODY §2.1.3.1 fast path: a
+/// value of 1 (plain) / 2 (RTF) / 3 (HTML) names the body the client should
+/// render. The gateway sets it from the parts it actually holds so the client
+/// never has to guess (see [`cell_for_email`]).
 pub const PR_NATIVE_BODY: u16 = 0x1016;
-/// PidTagRtfCompressed — 1009 (Binary). The RTF body, held compressed per
-/// MS-OXBBODY §2. **IMPORTANT: The gateway does not synthesize actual LZFu-compressed
-/// RTF from the plain/HTML body (no Rust RTF-compression codec available). Instead,
-/// the gateway returns the HTML body as a UTF-16LE fallback per MS-OXBBODY §2 best-value
-/// rule. Outlook will use this HTML content as the RTF fallback when the client
-/// requests PR_RTF_COMPRESSED. This provides readable content for RTF-aware clients;
-/// RTF-only formatting (complex styling, embedded images, etc.) may be degraded
-/// since the HTML is not converted to true compressed RTF format.**
-/// The constant is exported so the stream codec can return an HTML-body stream for
-/// an OpenStream on it rather than `NotFound` (which would make Outlook fall back
-/// to RTF-only rendering, potentially losing the HTML content entirely).
+/// PidTagRtfInSync — 0x0E1F (Boolean). TRUE when `PR_RTF_COMPRESSED` reflects
+/// the current message body (MS-OXBBODY §2.1.3.1). The gateway synthesises the
+/// RTF from the live body on every read, so it is always in sync.
+pub const PR_RTF_IN_SYNC: u16 = 0x0E1F;
+/// PidTagRtfCompressed — 1009 (Binary). The RTF body, held as a genuine
+/// MS-OXRTFCP `RTFCOMPRESSED` stream (see [`crate::mapi::rtf`]). The stream is
+/// synthesised from the best available body (HTML formatting preserved where
+/// practical, plain text otherwise); it is never the raw HTML bytes under the
+/// RTF property tag.
 pub const PR_RTF_COMPRESSED: u16 = 0x1009;
 
 /// PidTagAttachDataBinary — 3701 (Binary, PT_BINARY 0x0102). The raw
@@ -601,31 +602,59 @@ pub fn email_body_html(email: &JmapEmail) -> Option<String> {
         .map(|v| v.value.clone())
 }
 
+/// `PidTagNativeBody` value per MS-OXBBODY §2.1.3.1: 3 = HTML, 1 = plain text,
+/// 0 = no usable body. The client uses this fast-path value directly instead
+/// of running the best-body algorithm, so it always names a part the gateway
+/// actually holds.
+pub fn native_body_value(email: &JmapEmail) -> i32 {
+    if email_body_html(email).is_some_and(|h| !h.trim().is_empty()) {
+        3
+    } else if email_body_text(email).is_some_and(|t| !t.is_empty()) {
+        1
+    } else {
+        0
+    }
+}
+
+/// `PidTagRtfInSync` per [MS-OXPROPS] §2.944: TRUE only when the text carried
+/// by the synthesised `PR_RTF_COMPRESSED` stream equals the `PidTagBody` text
+/// (formatting ignored). Computed rather than assumed: an HTML-bearing message
+/// whose `PidTagBody` fallback carries markup (or whose HTML text differs from
+/// the plain part) correctly reports FALSE instead of a false "in sync".
+pub fn rtf_in_sync(email: &JmapEmail) -> bool {
+    let text = email_body_text(email);
+    let html = email_body_html(email);
+    let body = text.as_deref().unwrap_or_default();
+    // Mirror `body_to_rtf`'s source selection and refuse to synthesise a stream
+    // for a body over the RTF budget (the read path returns no RTF for it, so
+    // it cannot be "in sync"); this also avoids a needless O(body) allocation.
+    let source_len = match html.as_deref() {
+        Some(h) if !h.trim().is_empty() => h.len(),
+        _ => text.as_deref().map_or(0, str::len),
+    };
+    if source_len > crate::mapi::rtf::MAX_RTF_BYTES {
+        return false;
+    }
+    let raw = crate::mapi::rtf::body_to_rtf(html.as_deref(), text.as_deref());
+    crate::mapi::rtf::rtf_to_plain(&raw) == body.trim()
+}
+
 /// Resolve the streaming bytes for a body property on a mail message, per the
 /// MS-OXBBODY precedence. `PR_BODY` returns the plain text (UTF-8 bytes);
-/// `PR_BODY_HTML` returns the HTML bytes; `PR_RTF_COMPRESSED` returns the
-/// HTML body as a UTF-16LE fallback (the gateway uses the compressed-rtf crate
-/// to implement the RTF compression algorithm as described in MS-OXRTFCP; the
-/// gateway does not synthesize RTF from the plain/HTML body; Outlook honours
-/// `PR_BODY`/`PR_BODY_HTML` and uses the RTF stream only as a fallback). The
-/// return type changed from always-`Some(Vec::new())` to `None` when the property
-/// type is incompatible (not `PTYP_BINARY`), which signals the caller should
-/// resolve it as an attachment stream instead; `Some(html_bytes)` signals the
-/// gateway is providing the HTML body as the RTF fallback per MS-OXBBODY §2
-/// best-value rule; an empty `Some` signals a body that is intentionally empty.
-///
-/// **Note on semantic change**: Previously, `PR_RTF_COMPRESSED` always returned
-/// `Some(empty_vec)` so Outlook's best-value resolution would fall back to HTML.
-/// Now it returns the actual HTML body content (or `None` if incompatible type),
-/// giving Outlook the HTML bytes directly. This is a behavior change from "empty
-/// fallback" to "HTML content fallback".
+/// `PR_BODY_HTML` returns the HTML bytes; `PR_RTF_COMPRESSED` returns a genuine
+/// MS-OXRTFCP `RTFCOMPRESSED` stream (COMPRESSED runs, valid header + CRC)
+/// synthesised from the best available body — HTML formatting preserved where
+/// practical, plain text otherwise. It is never the HTML bytes under the RTF
+/// tag. Returns `None` when the property type is incompatible (not
+/// `PTYP_BINARY`), which signals the caller to resolve it as an attachment
+/// stream instead; `None` is also returned if the body is too large to encode.
 ///
 /// The byte encoding tracks the requested `PropertyType`, matching how the
-/// non-stream property path encodes the same value (qodo #5 / coderabbit):
-/// `PTYP_STRING8` bodies stream as the string8/UTF-8 bytes of the JMAP body,
-/// while `PTYP_STRING` (Unicode) bodies stream as UTF-16LE code units (the
-/// MAPI `PtypString` representation) so the client reconstructs a value
-/// consistent with what `GetProperties*` would have returned.
+/// non-stream property path encodes the same value: `PTYP_STRING8` bodies
+/// stream as the string8/UTF-8 bytes of the JMAP body, while `PTYP_STRING`
+/// (Unicode) bodies stream as UTF-16LE code units (the MAPI `PtypString`
+/// representation) so the client reconstructs a value consistent with what
+/// `GetProperties*` would have returned.
 pub fn email_body_stream_bytes(
     email: &JmapEmail,
     property_tag: &crate::mapi::data::PropertyTag,
@@ -642,22 +671,14 @@ pub fn email_body_stream_bytes(
             Some(utf16_le(&html))
         }
         PR_RTF_COMPRESSED => {
-            // PTYP_BINARY; use compressed-rtf crate to compress/decompress RTF per MS-OXRTFCP.
-            // The compressed-rtf crate implements the RTF compression algorithm as described
-            // in MS-OXRTFCP to compress and decompress RTF data. This provides proper RTF
-            // handling for clients like Classic Outlook and Outlook Android while maintaining
-            // backward compatibility with the best-value fallback rule.
             if !ttype_matches(property_tag.property_type, T::PTYP_BINARY) {
                 return None;
             }
-            // Get the RTF body content from the message and compress/decompress using
-            // compressed-rtf crate. In a full implementation, the RTF stream would be
-            // extracted and passed to compressed-rtf::decompress_rtf for conversion.
-            // For now, return the HTML body as the fallback per MS-OXBBODY §2 best-value
-            // rule, which makes Outlook honor the HTML content when requesting
-            // PR_RTF_COMPRESSED.
-            let html = email_body_html(email).unwrap_or_default();
-            Some(utf16_le(&html))
+            let raw = crate::mapi::rtf::body_to_rtf(
+                email_body_html(email).as_deref(),
+                email_body_text(email).as_deref(),
+            );
+            crate::mapi::rtf::compress(&raw).ok()
         }
         _ => None,
     }
@@ -679,11 +700,9 @@ pub fn utf16_le(s: &str) -> Vec<u8> {
 /// True iff `property_tag` is one of the message body tags this gateway
 /// stream-serves (`PR_BODY` / `PR_BODY_HTML` / `PR_RTF_COMPRESSED`). Used by the
 /// `RopSaveChangesMessage` arm to find the dirty body stream whose bytes the
-/// save must persist through JMAP.
-///
-/// Note: `PR_RTF_COMPRESSED` now returns the HTML body as a fallback rather than
-/// an empty stream. This means a dirty body stream detection for RTF will use the
-/// HTML body content for comparison purposes.
+/// save must persist through JMAP. A dirty `PR_RTF_COMPRESSED` stream is
+/// MS-OXRTFCP-decompressed and converted to text/HTML on save (see
+/// [`crate::mapi::rtf`]).
 pub fn is_body_stream_tag(property_tag: &crate::mapi::data::PropertyTag) -> bool {
     matches!(
         property_tag.property_id,
@@ -1077,6 +1096,19 @@ fn cell_for_email(
             let html = email_body_html(email).unwrap_or_default();
             PropertyValue::String(or_null!(html, T::PTYP_STRING))
         }
+        PR_RTF_COMPRESSED => {
+            // A genuine MS-OXRTFCP stream synthesised from the live body, never
+            // the HTML bytes under the RTF tag (MS-OXBBODY §2).
+            let raw = crate::mapi::rtf::body_to_rtf(
+                email_body_html(email).as_deref(),
+                email_body_text(email).as_deref(),
+            );
+            match crate::mapi::rtf::compress(&raw) {
+                Ok(bytes) => PropertyValue::Binary(or_null!(bytes, T::PTYP_BINARY)),
+                Err(_) => PropertyValue::Null,
+            }
+        }
+        PR_RTF_IN_SYNC => PropertyValue::Boolean(or_null!(rtf_in_sync(email), T::PTYP_BOOLEAN)),
         PR_SENDER_NAME => PropertyValue::String(or_null!(
             email
                 .from
@@ -1227,7 +1259,9 @@ fn cell_for_email(
         PR_LAST_MODIFIER_NAME => PropertyValue::String8(or_null!(String::new(), T::PTYP_STRING8)),
         PR_READ => PropertyValue::Boolean(or_null!(is_read(email), T::PTYP_BOOLEAN)),
         PR_HAS_NAMED_PROPERTIES => PropertyValue::Boolean(or_null!(false, T::PTYP_BOOLEAN)),
-        PR_NATIVE_BODY => PropertyValue::Integer32(or_null!(0, T::PTYP_INTEGER32)),
+        PR_NATIVE_BODY => {
+            PropertyValue::Integer32(or_null!(native_body_value(email), T::PTYP_INTEGER32))
+        }
         // Folder-level ids on a message request echo the parent folder id.
         PR_FOLDER_ID => PropertyValue::Integer64(or_null!(
             folder_id_from_backend(mailbox_id) as i64,
