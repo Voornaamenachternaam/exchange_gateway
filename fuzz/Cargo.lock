@@ -405,6 +405,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "compressed-rtf"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "51b7f2aaf6791c6517669240b82ef12c1283b39772f0cad3bc5c73f19f6e7f16"
+dependencies = [
+ "byteorder",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "compression-codecs"
 version = "0.4.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -868,6 +878,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "cms",
+ "compressed-rtf",
  "const-hex",
  "dashmap",
  "der 0.8.3",

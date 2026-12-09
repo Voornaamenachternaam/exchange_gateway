@@ -154,6 +154,42 @@ async fn stub_api(axum::Extension(ctl): axum::Extension<Arc<StubCtl>>, body: Str
                     if let Some(forced) = &ctl.subject_override {
                         subject = forced.clone();
                     }
+                    // Expose the imported bodies so the MAPI read path (e.g.
+                    // PR_RTF_COMPRESSED synthesis) is exercised against a
+                    // faithful server, not an empty body.
+                    let extract =
+                        |parts: Vec<mail_parser::MessagePart<'_>>, want: &str| -> Option<String> {
+                            parts
+                                .into_iter()
+                                .find(|p| match p.content_type() {
+                                    None => want == "plain",
+                                    Some(_) => p.is_content_type("text", want),
+                                })
+                                .and_then(|p| p.text().map(|t| t.to_string()))
+                        };
+                    let text_body = parsed
+                        .as_ref()
+                        .and_then(|m| extract(m.text_body().collect(), "plain"));
+                    let html_body = parsed
+                        .as_ref()
+                        .and_then(|m| extract(m.html_body().collect(), "html"));
+                    let mut body_values = serde_json::Map::new();
+                    let mut text_parts = Vec::new();
+                    let mut html_parts = Vec::new();
+                    if let Some(t) = &text_body {
+                        body_values.insert(
+                            "t".to_string(),
+                            json!({"value": t, "isEncodingProblem": false, "isTruncated": false}),
+                        );
+                        text_parts.push(json!({"partId": "t", "type": "text/plain"}));
+                    }
+                    if let Some(h) = &html_body {
+                        body_values.insert(
+                            "h".to_string(),
+                            json!({"value": h, "isEncodingProblem": false, "isTruncated": false}),
+                        );
+                        html_parts.push(json!({"partId": "h", "type": "text/html"}));
+                    }
                     json!({
                         "accountId": "a",
                         "list": [{
@@ -166,6 +202,9 @@ async fn stub_api(axum::Extension(ctl): axum::Extension<Arc<StubCtl>>, body: Str
                             "to": to,
                             "cc": cc,
                             "attachments": ctl.stored_attachments,
+                            "bodyValues": body_values,
+                            "textBody": text_parts,
+                            "htmlBody": html_parts,
                         }],
                         "state": "s"
                     })
@@ -1996,4 +2035,163 @@ async fn save_fails_closed_when_the_backend_alters_the_message() {
         "the altered import is rolled back: {:?}",
         rec.destroyed
     );
+}
+
+/// Classic Outlook composes rich text through `PR_RTF_COMPRESSED`: it opens
+/// the stream, writes an MS-OXRTFCP stream, and saves. The gateway must accept
+/// the stream (not reject it), persist readable content, and let the client
+/// read an equivalent RTF stream back.
+#[tokio::test]
+async fn rtf_body_stream_roundtrips_and_saves_rich_content() {
+    let (base, record) = spawn_stub(Vec::new(), None, Vec::new(), false).await;
+    let (state, sid) = compose_state(&base);
+    run(&state, &sid, create_message_body()).await;
+    let subject = vec![string_prop(store::PR_SUBJECT, "RTF draft")];
+    run(&state, &sid, set_properties_body(MESSAGE_HANDLE, &subject)).await;
+
+    // Open the RTF body stream (writable) and write a genuine compressed stream.
+    let payload = run(
+        &state,
+        &sid,
+        open_stream_body(
+            MESSAGE_HANDLE,
+            BODY_STREAM,
+            store::PR_RTF_COMPRESSED,
+            PropertyType::PTYP_BINARY,
+        ),
+    )
+    .await;
+    assert_eq!(
+        return_value(&payload, 2),
+        crate::mapi::rops::RopErrorCode::Success,
+        "opening the RTF body stream on a staged message must succeed"
+    );
+    let raw_rtf = "{\\rtf1\\ansi\\deff0 {\\fonttbl{\\f0 Calibri;}}\\f0 Rich \\b body\\b0  here}";
+    let compressed = crate::mapi::rtf::compress(raw_rtf).expect("compress");
+    run(&state, &sid, write_stream_body(BODY_STREAM, &compressed)).await;
+
+    // Save: the imported MIME must carry the readable content.
+    let payload = run(&state, &sid, save_changes_message_body(MESSAGE_HANDLE)).await;
+    assert_eq!(
+        return_value(&payload, 2),
+        crate::mapi::rops::RopErrorCode::Success,
+        "save must succeed"
+    );
+    {
+        let rec = record.lock().await;
+        let mime = String::from_utf8_lossy(&rec.uploads[0]).into_owned();
+        assert!(mime.contains("Rich"), "mime: {mime}");
+        assert!(mime.contains("body"), "mime: {mime}");
+        assert!(mime.contains("multipart/alternative"), "mime: {mime}");
+    }
+
+    // Read the RTF body back from the SAVED message: the gateway synthesises a
+    // genuine compressed stream from the stored body, so the content and bold
+    // formatting round-trip.
+    let payload = run(
+        &state,
+        &sid,
+        open_stream_body(
+            MESSAGE_HANDLE,
+            BODY_STREAM,
+            store::PR_RTF_COMPRESSED,
+            PropertyType::PTYP_BINARY,
+        ),
+    )
+    .await;
+    assert_eq!(
+        return_value(&payload, 2),
+        crate::mapi::rops::RopErrorCode::Success
+    );
+    let read = run(&state, &sid, vec![0x2C, 0, BODY_STREAM, 0xFF, 0xFF]).await;
+    assert_eq!(
+        return_value(&read, 2),
+        crate::mapi::rops::RopErrorCode::Success
+    );
+    let data_size = u16::from_le_bytes([read[6], read[7]]) as usize;
+    let read_bytes = read.get(8..8 + data_size).unwrap_or_default();
+    let roundtripped = crate::mapi::rtf::decompress(read_bytes).expect("valid compressed RTF");
+    assert!(roundtripped.contains("Rich"), "got {roundtripped}");
+    assert!(
+        roundtripped.contains("\\b "),
+        "bold preserved: {roundtripped}"
+    );
+}
+
+/// An UNCOMPRESSED (`MELA`) stream whose declared RAWSIZE runs past its actual
+/// contents must be a typed error, never a panic. The underlying codec slices
+/// `data[16..RAWSIZE+16]` verbatim, so the wrapper has to reject this first.
+#[tokio::test]
+async fn uncompressed_rtf_with_lying_rawsize_is_rejected_without_panic() {
+    let (base, record) = spawn_stub(Vec::new(), None, Vec::new(), false).await;
+    let (state, sid) = compose_state(&base);
+    run(&state, &sid, create_message_body()).await;
+    let payload = run(
+        &state,
+        &sid,
+        open_stream_body(
+            MESSAGE_HANDLE,
+            BODY_STREAM,
+            store::PR_RTF_COMPRESSED,
+            PropertyType::PTYP_BINARY,
+        ),
+    )
+    .await;
+    assert_eq!(
+        return_value(&payload, 2),
+        crate::mapi::rops::RopErrorCode::Success
+    );
+    // COMPSIZE=16 (12 + 4 content bytes), RAWSIZE=100 (lies), COMPTYPE=MELA,
+    // CRC=0, then only four content bytes.
+    let mut blob = Vec::new();
+    blob.extend_from_slice(&16u32.to_le_bytes());
+    blob.extend_from_slice(&100u32.to_le_bytes());
+    blob.extend_from_slice(&0x414C_454Du32.to_le_bytes());
+    blob.extend_from_slice(&0u32.to_le_bytes());
+    blob.extend_from_slice(b"abcd");
+    run(&state, &sid, write_stream_body(BODY_STREAM, &blob)).await;
+    let payload = run(&state, &sid, save_changes_message_body(MESSAGE_HANDLE)).await;
+    assert_eq!(
+        return_value(&payload, 2),
+        crate::mapi::rops::RopErrorCode::InvalidParameter,
+        "an UNCOMPRESSED stream with a lying RAWSIZE must be a typed error"
+    );
+    let rec = record.lock().await;
+    assert!(rec.uploads.is_empty(), "nothing may be imported");
+    assert!(rec.imports.is_empty(), "nothing may be imported");
+}
+
+/// A malformed RTF stream is a typed client error, never a panic, and nothing
+/// is imported.
+#[tokio::test]
+async fn malformed_rtf_body_stream_is_rejected_without_import() {
+    let (base, record) = spawn_stub(Vec::new(), None, Vec::new(), false).await;
+    let (state, sid) = compose_state(&base);
+    run(&state, &sid, create_message_body()).await;
+    let payload = run(
+        &state,
+        &sid,
+        open_stream_body(
+            MESSAGE_HANDLE,
+            BODY_STREAM,
+            store::PR_RTF_COMPRESSED,
+            PropertyType::PTYP_BINARY,
+        ),
+    )
+    .await;
+    assert_eq!(
+        return_value(&payload, 2),
+        crate::mapi::rops::RopErrorCode::Success
+    );
+    // 16 zero bytes: a header whose COMPTYPE is invalid.
+    run(&state, &sid, write_stream_body(BODY_STREAM, &[0u8; 16])).await;
+    let payload = run(&state, &sid, save_changes_message_body(MESSAGE_HANDLE)).await;
+    assert_eq!(
+        return_value(&payload, 2),
+        crate::mapi::rops::RopErrorCode::InvalidParameter,
+        "a malformed compressed RTF stream must be a typed error"
+    );
+    let rec = record.lock().await;
+    assert!(rec.uploads.is_empty(), "nothing may be imported");
+    assert!(rec.imports.is_empty(), "nothing may be imported");
 }
