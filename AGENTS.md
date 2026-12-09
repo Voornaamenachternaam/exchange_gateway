@@ -37,13 +37,30 @@ These are cross-cutting invariants, not owned by any single roadmap item: they a
 - **Audit dependencies on untrusted paths.** For any third-party crate that processes untrusted input, read the actual code path and enumerate its panics (indexing/slicing/`unwrap`/arithmetic), unbounded allocations and loops; if it cannot be proven safe within our bounds, wrap it, and cite the specific file/line/behaviour. Lesson: `compressed-rtf`'s UNCOMPRESSED branch slices `data[16..RAWSIZE+16]` unchecked — the wrapper must reject that before calling the codec.
 - **Every bound gets a boundary test.** Every `MAX_*`/cap/limit has tests at the limit and one past, asserting the observable (typed error / `None` / documented truncation). Every allocation bound has a test that drives the worst-case input and asserts the produced size stays within the bound (assert `.len()`/peak), not merely that it does not crash.
 
+## Concurrency, lifecycle & multi-request invariants (apply to every changed line)
+These are cross-cutting, not owned by any single roadmap item: they are checked against the whole diff, regardless of which item nominally owns the code.
+- **Ordering of shared state.** Any cache/registry fed by an external read must serialize refreshes or gate adoption by a generation/timestamp: a completion that STARTED earlier must never overwrite a result that started later. The lock makes each swap atomic; it does not order reads. Test with a deterministic completion order (barrier/test hook/loom model), not a stress loop.
+- **Cancellation completeness.** A spawned task that holds a credential must race EVERY await against its cancellation token — endpoint lookup, handshake, send, stream read, not only the initial lookups. A task that returns early on an error must remove or mark its registry entry so a later acquire starts a fresh task; otherwise the feature is dead until the last lease drops. `live_task_count` is asserted in every teardown test, and the fake must keep the task alive until cancellation (an unroutable URL is not a cancellation test).
+- **Insert vs teardown.** Any registry insert keyed by an owner id must be validated against the owner's liveness under the same lock/ordering that teardown uses, or teardown must re-run after the insert. "Snapshot the owner, then insert" is a leak window.
+- **Multi-request flows pin a snapshot.** If one client operation spans requests (OAB manifest→data, Autodiscover→EWS, list→get, list→fetch), both halves must serve the same immutable snapshot/version, or the second must be idempotent. Never re-read mutable state for the second half.
+- **Exact-limit ambiguity.** When a limit is also the truncation signal, request `limit + 1` or require a reliable total; `len == limit` means "possibly truncated", not "complete". Test exactly at the limit with an unknown total.
+- **Derived wire fields.** For every binary/wire format, enumerate every derived field (serial, version, count, sort key, offset, checksum) and cite the exact spec section. A constant serial, a wrong sort key, or a field-width mismatch is a spec bug even if the code's own inverse parser round-trips. Prefer a spec-table-driven conformance test (the WBXML full-table diff is the precedent) over a builder-inverse test.
+- **Transport bounds before parse.** Every external response body (JMAP JSON, CalDAV/CardDAV XML, OAB, SMTP) is size-bounded before decode and before retaining fields. A domain-level output guard does not protect the decode; state the response-body bound.
+- **Tests must be able to fail.** For every new guard/cancel/teardown test, state the mutation it catches (remove the guard, remove the cancel, bypass the handler) and assert the mechanism (handler path/resolver path/live count), not just the end state. Use a controllable fake (a listener that accepts and never answers) instead of an unroutable URL that lets the task exit on its own. Consider `cargo-mutants` on changed guard/cancel files.
+- **Docs/constants in sync.** When a limit/name changes, grep the repo for the old value and update every comment/doc in the same PR.
+
 ## General review checklist (recurring review findings)
 Run these against every changed function before submitting; they are the classes of defect reviews keep finding:
 - **Fail closed.** A backend/storage error must become a typed error, never a partial success or an empty/`Ok(empty)` value. Do not swallow errors with `.ok()`, `unwrap_or_default()` or `if let Ok` on a path whose failure would lose or corrupt data.
 - **Idempotency & atomicity.** Multi-step writes are one transaction or explicitly ordered so a retry completes (never duplicates, never leaves a half-applied state). Replays of the same client operation must be safe.
 - **Boundaries.** Empty/`None`/zero/duplicate/oversized inputs, first and last element, exactly-at-limit and one-past.
-- **Concurrency.** Lock/ordering/reentrancy; a concurrent request must not corrupt shared state or starve a writer.
-- **Spec fidelity.** Wire shapes, status codes and field types cite the exact `[MS-*]` section; do not guess.
+- **Concurrency & lifecycle.** Lock/ordering/reentrancy; a concurrent request must not corrupt shared state or starve a writer. Ask: can an older read overwrite a newer result; can a task be inserted after its owner was removed; is every await cancellable; does an early return remove the registry entry so a later acquire restarts?
+- **Multi-request consistency.** Do both requests in one client flow (manifest→data, discovery→fetch, list→get) serve the same snapshot/version, or is the second idempotent?
+- **Exact limit.** Does `len == limit` mean complete or truncated? If the limit is also the truncation signal, test exactly at the limit with an unknown total.
+- **Derived wire fields.** Are serial/version/count/sort/offset/checksum derived and spec-cited? Does an independent spec-based parser accept the bytes (not just the builder's inverse)?
+- **Transport bounds.** Is the external response body bounded BEFORE decode/retain? A domain output guard does not protect the decode.
+- **Test validity.** What mutation makes this test fail? Does it assert the mechanism (handler/resolver/live count), not just the end state?
+- **Spec fidelity.** Wire shapes, status codes and field types cite the exact `[MS-*]` section; do not guess. Every MUST clause the code deviates from is a risk-register row.
 - **Hygiene.** No dead code, no unused dependencies/params, no stale comments or commented-out code; new deps are the highest-quality available and documented in the PR.
 
 ## Definition of Done (self-review gate)
@@ -53,8 +70,12 @@ Do not declare a task done, commit, push, or open/update a PR until all of the f
 3. **What was NOT verified**, explicitly.
 4. **Gate evidence:** the exact commands and results (test counts, `clippy --all-targets`, the never-crash lints, release build, `rustfmt`).
 5. **No "exhaustive"/"complete"/"perfect"/"verified"** unless the covered matrix and the command/test evidence are listed right there. If a dimension is untested, say "untested".
+6. **Concurrency/lifecycle evidence.** For every shared cache/registry/background task changed: an ordering rule, a cancellation path, an early-exit cleanup/restart path, and a deterministic interleaving test (a stress loop does not satisfy this).
+7. **Wire-format evidence.** For every binary/wire format changed: a field-by-field table with exact spec sections, an independent spec-based parse test (not the builder's inverse), and every MUST-clause deviation in the risk register.
+8. **CI & coverage evidence.** Head-commit CI is green (link) and new-code coverage is reported (tool + %), not only local gates.
+9. **Review triage.** Every review finding is deduplicated by root cause and triaged as fixed / refuted with evidence / duplicate; each thread is resolved only after a reply. A bot summary that only says a human reviewer is needed is not itself a finding. Do not merge with unresolved findings.
 
-Then re-read the **entire `git diff`** and, for each changed function, answer the questions in "Untrusted input & resource bounds" and "General review checklist" above. Passing the test suite alone is not the bar: the adversarial self-review — externalising every "it's fine because …" and computing output-from-input for each transform — is the step that catches resource and correctness gaps.
+Then re-read the **entire `git diff`** and, for each changed function, answer the questions in "Untrusted input & resource bounds", "Concurrency, lifecycle & multi-request invariants" and "General review checklist" above. Passing the test suite alone is not the bar: the adversarial self-review — externalising every "it's fine because …" and computing output-from-input for each transform — is the step that catches resource and correctness gaps.
 
 ## Present conventions
 - **WBXML decode namespace rule (src/wbxml.rs)**: a document's ROOT code page
