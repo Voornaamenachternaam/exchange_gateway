@@ -53,6 +53,38 @@ fn epoch_nanos(t: Instant) -> u64 {
 /// (code 10) rather than serving stale state.
 pub const DEFAULT_SESSION_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
 
+/// The JMAP `Email/query` page source for a lazily paged MAPI mail contents
+/// table. The table holds only a bounded window of [`TableRow`]s; the ROP
+/// handler fetches more pages as the client pages, so a folder larger than
+/// the process could hold is still served completely instead of being
+/// silently truncated.
+///
+/// Sequential pages continue from [`next_anchor`](Self::next_anchor) (RFC
+/// 8620 §5.5 `anchor` + `anchorOffset: 1`) so a concurrent insert or delete
+/// above the window cannot shift a numeric offset and skip/duplicate a
+/// message. `frontier` is the numeric fallback when the anchor no longer
+/// exists.
+#[derive(Debug, Clone)]
+pub struct JmapMailPageSource {
+    /// The JMAP mailbox id the table enumerates.
+    pub mailbox_id: String,
+    /// Rows requested per JMAP `Email/query` page.
+    pub page_size: usize,
+    /// Authoritative folder size from the last page's `calculateTotal`.
+    pub source_total: u64,
+    /// Absolute index one past the last row fetched (the numeric `position`
+    /// to resume from when no anchor is available).
+    pub frontier: u64,
+    /// The id of the last fetched row, used as the RFC 8620 §5.5 `anchor`
+    /// with `anchorOffset: 1` for the next sequential page.
+    pub next_anchor: Option<String>,
+    /// True once JMAP returned the final page.
+    pub exhausted: bool,
+    /// Bumped by `ResetTable`/`Restrict`/`SortTable` so an in-flight page
+    /// fetch cannot install a window computed against a stale view.
+    pub generation: u64,
+}
+
 /// The kind of object a session handle indexes, plus the backend-resolved
 /// state the ROP dispatcher needs to drive the matching op against Stalwart.
 #[derive(Debug, Clone)]
@@ -225,8 +257,18 @@ pub enum Handle {
         /// Materialised rows: each row carries its 64-bit MAPI row id (a
         /// folder id / message id / contact href-hash) and the pre-resolved
         /// property values for the current column set, ready to serialise on
-        /// a `RopQueryRows`.
+        /// a `RopQueryRows`. For a lazily paged JMAP mail contents table this
+        /// is only the current WINDOW of rows; `window_start` is its absolute
+        /// offset and `page_source` describes how to fetch more.
         rows: Vec<TableRow>,
+        /// Absolute index (in the table's current view) of `rows[0]`. `0`
+        /// for a fully materialised table; the window offset for a lazily
+        /// paged one.
+        window_start: u64,
+        /// Present only for a lazily paged JMAP mail contents table. The
+        /// handler fetches the next/previous page on demand so the whole
+        /// folder is reachable without materialising it all at once.
+        page_source: Option<JmapMailPageSource>,
         /// Cursor position (absolute, 0-based) the next QueryRows continues from.
         cursor: usize,
         /// Total row count the backend reported when the table was opened.

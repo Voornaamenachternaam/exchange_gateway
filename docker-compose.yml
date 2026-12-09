@@ -279,8 +279,14 @@ services:
       - GATEWAY_EMAIL_ENABLED=1
       # MAPI tuning (defaults shown). The OIDC/org values are optional and are
       # only consulted when MAPI is enabled.
+      # RopQueryRows is lazily paged (a bounded window is held in memory), so
+      # a folder of any size is served completely, page by page.
+      # GATEWAY_MAPI_CONTENTS_PAGE_SIZE is the JMAP Email/query page size.
+      # GATEWAY_MAPI_MAX_CONTENTS_ROWS is the ceiling for a FULL-TABLE
+      # operation (Restrict, SortTable, FindRow, FastTransfer): exceeding it
+      # answers NotEnoughMemory instead of silently truncating the table.
       # - GATEWAY_MAPI_CONTENTS_PAGE_SIZE=256
-      # - GATEWAY_MAPI_MAX_CONTENTS_ROWS=100000
+      # - GATEWAY_MAPI_MAX_CONTENTS_ROWS=10000
       # Cumulative ceiling for the attachments staged on ONE message composed
       # in Classic Outlook (default 64 MiB, floored at
       # GATEWAY_MAX_ATTACHMENT_BYTES). Each attachment is additionally limited

@@ -993,6 +993,8 @@ async fn set_columns_after_query_rows_rematerialises_from_retained_source() {
                     source: Some(std::sync::Arc::new(email)
                         as std::sync::Arc<dyn std::any::Any + Send + Sync>),
                 }],
+                window_start: 0,
+                page_source: None,
                 cursor: 0,
                 total: 1,
                 restriction: crate::mapi::restrict::SRestriction::default(),
@@ -1139,6 +1141,8 @@ async fn query_rows_materialises_email_subject_and_mid() {
                 parent_backend_id: "I".into(),
                 column_set: Vec::new(),
                 rows: vec![row],
+                window_start: 0,
+                page_source: None,
                 cursor: 0,
                 total: 1,
                 restriction: crate::mapi::restrict::SRestriction::default(),
@@ -2716,6 +2720,8 @@ async fn open_stream_on_non_message_handle_is_no_support() {
                 parent_backend_id: "I".into(),
                 column_set: Vec::new(),
                 rows: Vec::new(),
+                window_start: 0,
+                page_source: None,
                 cursor: 0,
                 total: 0,
                 restriction: crate::mapi::restrict::SRestriction::default(),
@@ -2919,6 +2925,8 @@ fn install_mail_table_with_subject(state: &MapiState, sid: &uuid::Uuid, idx: u8)
                 parent_backend_id: "I".into(),
                 column_set: cs,
                 rows: vec![row],
+                window_start: 0,
+                page_source: None,
                 cursor: 0,
                 total: 1,
                 restriction: crate::mapi::restrict::SRestriction::default(),
@@ -3004,6 +3012,8 @@ async fn restrict_and_query_position_filter_table() {
                 parent_backend_id: "I".into(),
                 column_set: cs.clone(),
                 rows: vec![mk_row(1), mk_row(5)],
+                window_start: 0,
+                page_source: None,
                 cursor: 0,
                 total: 2,
                 restriction: crate::mapi::restrict::SRestriction::default(),
@@ -3063,6 +3073,8 @@ async fn seek_row_advances_and_clamps_cursor() {
                 parent_backend_id: "I".into(),
                 column_set: cs.clone(),
                 rows: vec![mk_row(1), mk_row(2), mk_row(3)],
+                window_start: 0,
+                page_source: None,
                 cursor: 0,
                 total: 3,
                 restriction: crate::mapi::restrict::SRestriction::default(),
@@ -3072,14 +3084,21 @@ async fn seek_row_advances_and_clamps_cursor() {
         );
     });
 
-    // SeekRow: RopId(0x18) ┬Ę LogonId(0) ┬Ę InHandle(8) ┬Ę SeekFlags(0) ┬Ę
-    // RowCount(4 LE = 2). Cursor should be 2 after.
+    // SeekRow: RopId(0x18) ┬Ę LogonId(0) ┬Ę InHandle(8) ┬Ę Origin(0) ┬Ę
+    // RowCount(4 LE = 2) ┬Ę WantRowMovedCount(1). Cursor should be 2 after.
     let mut body = vec![0x18, 0, 8, 0];
     body.extend_from_slice(&2i32.to_le_bytes());
+    body.push(1);
     let out = dispatch(&state, &sid, &body).await;
     assert_eq!(out[0], 0x18);
     let rv = u32::from_le_bytes([out[2], out[3], out[4], out[5]]);
     assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::Success);
+    assert_eq!(out[6], 0, "a fully satisfied seek reports no shortfall");
+    assert_eq!(
+        i32::from_le_bytes([out[7], out[8], out[9], out[10]]),
+        2,
+        "RowsSought echoes the rows actually moved"
+    );
 
     // QueryPosition should now report numerator=2, denominator=3.
     let qp = dispatch(&state, &sid, &[0x17, 0, 8]).await;
@@ -3087,12 +3106,34 @@ async fn seek_row_advances_and_clamps_cursor() {
     let den = u32::from_le_bytes([qp[10], qp[11], qp[12], qp[13]]);
     assert_eq!((num, den), (2, 3));
 
-    // Seek past the end: RowCount=10 should clamp cursor at 3 and report
-    // has_sought_less=1.
-    let mut body2 = vec![0x18, 0, 8, 0];
+    // Seek past the end from the CURRENT position (Origin=1): RowCount=10
+    // should clamp cursor at 3 and report has_sought_less=1.
+    let mut body2 = vec![0x18, 0, 8, 1];
     body2.extend_from_slice(&10i32.to_le_bytes());
+    body2.push(1);
     let out2 = dispatch(&state, &sid, &body2).await;
     assert_eq!(out2[6], 1, "has_sought_less when clamped");
+    assert_eq!(
+        i32::from_le_bytes([out2[7], out2[8], out2[9], out2[10]]),
+        1,
+        "RowsSought is the clamped distance"
+    );
+
+    // BOOKMARK_END (Origin=2) with a negative RowCount seeks back from the
+    // end of the table.
+    let mut body3 = vec![0x18, 0, 8, 2];
+    body3.extend_from_slice(&(-2i32).to_le_bytes());
+    body3.push(1);
+    let out3 = dispatch(&state, &sid, &body3).await;
+    assert_eq!(out3[0], 0x18);
+    assert_eq!(out3[6], 0);
+    assert_eq!(
+        i32::from_le_bytes([out3[7], out3[8], out3[9], out3[10]]),
+        -2
+    );
+    let qp = dispatch(&state, &sid, &[0x17, 0, 8]).await;
+    let num = u32::from_le_bytes([qp[6], qp[7], qp[8], qp[9]]);
+    assert_eq!(num, 1, "cursor moved two rows back from END");
 }
 
 #[tokio::test]
@@ -3117,6 +3158,8 @@ async fn sort_table_reorders_rows_descending() {
                 parent_backend_id: "I".into(),
                 column_set: cs.clone(),
                 rows: vec![mk_row(1), mk_row(5), mk_row(3)],
+                window_start: 0,
+                page_source: None,
                 cursor: 0,
                 total: 3,
                 restriction: crate::mapi::restrict::SRestriction::default(),
@@ -5869,4 +5912,946 @@ async fn import_hierarchy_change_echoes_the_input_handle_index() {
     assert_eq!(out[1], 1, "§2.2.13.4.2 echoes InputHandleIndex");
     assert_eq!(response_value(&out), RopErrorCode::NoSupport);
     assert_eq!(out.len(), 6);
+}
+
+// ---- ROADMAP P0 item 6: contents/hierarchy tables fail closed and page ----
+
+#[derive(Clone)]
+enum ContentsMutation {
+    InsertFront(String),
+    Remove(String),
+}
+
+#[derive(Default)]
+struct ContentsStubState {
+    ids: Vec<String>,
+    fail_calls: std::collections::HashSet<u64>,
+    mutations: std::collections::BTreeMap<u64, ContentsMutation>,
+    calls: u64,
+    max_objects_in_get: u64,
+    queries: Vec<(u64, Option<String>)>,
+    /// Deliberately report `total: 0` with a non-empty page (an inconsistent
+    /// server response the gateway must refuse rather than truncate to).
+    zero_total: bool,
+}
+
+#[derive(Clone)]
+struct ContentsStub {
+    state: std::sync::Arc<std::sync::Mutex<ContentsStubState>>,
+}
+
+#[derive(Clone)]
+struct ContentsStubCtl {
+    base: String,
+    stub: ContentsStub,
+}
+
+async fn contents_stub_session(
+    axum::Extension(ctl): axum::Extension<ContentsStubCtl>,
+) -> axum::Json<serde_json::Value> {
+    let max = ctl
+        .stub
+        .state
+        .lock()
+        .map(|s| s.max_objects_in_get)
+        .unwrap_or(500);
+    axum::Json(serde_json::json!({
+        "apiUrl": ctl.base,
+        "downloadUrl": format!("{}/download/{{accountId}}/{{blobId}}", ctl.base),
+        "uploadUrl": format!("{}/upload/{{accountId}}", ctl.base),
+        "eventSourceUrl": format!("{}/eventsource", ctl.base),
+        "state": "s",
+        "username": "u",
+        "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+        "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+        "capabilities": {"urn:ietf:params:jmap:core": {
+            "maxObjectsInGet": max,
+            "maxSizeRequest": 100_000_000u64,
+            "maxConcurrentRequests": 8u64,
+            "maxMethodCalls": 16u64
+        }}
+    }))
+}
+
+fn contents_error_response() -> axum::response::Response {
+    axum::response::Response::builder()
+        .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+        .body(axum::body::Body::from("stub failure"))
+        .unwrap_or_else(|_| axum::response::Response::new(axum::body::Body::empty()))
+}
+
+fn contents_json_response(resp: &serde_json::Value) -> axum::response::Response {
+    axum::response::Response::builder()
+        .status(200)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            serde_json::to_vec(resp).unwrap_or_default(),
+        ))
+        .unwrap_or_else(|_| contents_error_response())
+}
+
+async fn contents_stub_api(
+    axum::Extension(ctl): axum::Extension<ContentsStubCtl>,
+    body: String,
+) -> axum::response::Response {
+    use serde_json::json;
+    let req: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+    let Some(call) = req
+        .get("methodCalls")
+        .and_then(|v| v.as_array())
+        .and_then(|a| {
+            a.iter()
+                .find(|c| c.get(0).and_then(|v| v.as_str()) == Some("Email/query"))
+        })
+    else {
+        return contents_error_response();
+    };
+    let args = call.get(1).cloned().unwrap_or(serde_json::Value::Null);
+    let position = args.get("position").and_then(|v| v.as_u64()).unwrap_or(0);
+    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(256);
+    let anchor = args
+        .get("anchor")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let anchor_offset = args
+        .get("anchorOffset")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+
+    let mut guard = match ctl.stub.state.lock() {
+        Ok(g) => g,
+        Err(_) => return contents_error_response(),
+    };
+    guard.calls += 1;
+    let call_no = guard.calls;
+    if guard.fail_calls.contains(&call_no) {
+        return contents_error_response();
+    }
+    if let Some(m) = guard.mutations.remove(&call_no) {
+        match m {
+            ContentsMutation::InsertFront(id) => guard.ids.insert(0, id),
+            ContentsMutation::Remove(id) => guard.ids.retain(|x| x != &id),
+        }
+    }
+    guard.queries.push((position, anchor.clone()));
+    let start = match anchor.as_deref() {
+        Some(a) => match guard.ids.iter().position(|id| id == a) {
+            Some(i) => {
+                let shifted = i as i64 + anchor_offset;
+                u64::try_from(shifted.max(0)).unwrap_or(0)
+            }
+            None => {
+                // RFC 8620 §5.5: an unknown anchor is `anchorNotFound` on
+                // both the query and the back-referenced get.
+                let resp = json!({"methodResponses": [
+                    ["error", {"type": "anchorNotFound"}, "q0"],
+                    ["error", {"type": "anchorNotFound"}, "g0"]
+                ], "sessionState": "s"});
+                drop(guard);
+                return contents_json_response(&resp);
+            }
+        },
+        None => position,
+    };
+    let total = if guard.zero_total {
+        0
+    } else {
+        guard.ids.len() as u64
+    };
+    let start = usize::try_from(start)
+        .unwrap_or(usize::MAX)
+        .min(guard.ids.len());
+    let end = start
+        .saturating_add(usize::try_from(limit).unwrap_or(usize::MAX))
+        .min(guard.ids.len());
+    let page: Vec<String> = guard.ids[start..end].to_vec();
+    drop(guard);
+
+    let list: Vec<serde_json::Value> = page
+        .iter()
+        .map(|id| {
+            json!({
+                "id": id,
+                "subject": format!("subject-{id}"),
+                "receivedAt": "2026-01-01T00:00:00Z",
+                "size": 1
+            })
+        })
+        .collect();
+    let resp = json!({"methodResponses": [
+        ["Email/query", {
+            "accountId": "a",
+            "queryState": "qs",
+            "canCalculateChanges": false,
+            "position": start,
+            "ids": page,
+            "total": total
+        }, "q0"],
+        ["Email/get", {
+            "accountId": "a",
+            "state": "es",
+            "list": list,
+            "notFound": []
+        }, "g0"]
+    ], "sessionState": "s"});
+    contents_json_response(&resp)
+}
+
+async fn spawn_contents_stub(
+    ids: Vec<String>,
+    fail_calls: &[u64],
+    mutations: Vec<(u64, ContentsMutation)>,
+    max_objects_in_get: u64,
+) -> (String, ContentsStub) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let stub = ContentsStub {
+        state: std::sync::Arc::new(std::sync::Mutex::new(ContentsStubState {
+            ids,
+            fail_calls: fail_calls.iter().copied().collect(),
+            mutations: mutations.into_iter().collect(),
+            calls: 0,
+            max_objects_in_get,
+            queries: Vec::new(),
+            zero_total: false,
+        })),
+    };
+    let ctl = ContentsStubCtl {
+        base: base.clone(),
+        stub: stub.clone(),
+    };
+    let app = axum::Router::new()
+        .route("/session", axum::routing::get(contents_stub_session))
+        .route("/", axum::routing::post(contents_stub_api))
+        .layer(axum::Extension(ctl));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (base, stub)
+}
+
+fn table_test_state(base: &str, page_size: usize, max_rows: usize) -> (MapiState, uuid::Uuid) {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    cfg.jmap_base = base.to_string();
+    cfg.email_enabled = true;
+    cfg.mapi_contents_page_size = page_size;
+    cfg.mapi_max_contents_rows = max_rows;
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            3,
+            crate::mapi::session::Handle::Folder {
+                backend_id: "mbx".into(),
+                kind: FolderKind::Mail,
+            },
+        );
+        s.set_handle(
+            0,
+            crate::mapi::session::Handle::Folder {
+                backend_id: "ROOT".into(),
+                kind: FolderKind::Root,
+            },
+        );
+    });
+    (state, sid)
+}
+
+async fn dispatch_with_backend(
+    state: &MapiState,
+    sid: &uuid::Uuid,
+    jmap: Option<&crate::jmap::JmapClient>,
+    password: Option<&secrecy::SecretString>,
+    body: &[u8],
+) -> Vec<u8> {
+    let mut cur = Buf::new(body);
+    cur.take_u8().ok();
+    let mut out = Vec::new();
+    let snap = state.sessions.get(sid).expect("session");
+    execute_one_rop(
+        RopId::from_u8(body[0]),
+        &mut cur,
+        &mut out,
+        &RopContext {
+            session_id: sid,
+            sessions: &state.sessions,
+            snap: &snap,
+            jmap,
+            caldav: None,
+            carddav: None,
+            cfg: &state.cfg,
+            username: "u@example.com",
+            password,
+            logon_id: 0,
+            subscription_manager: None,
+            push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
+            storage: None,
+        },
+    )
+    .await
+    .expect("dispatch ok");
+    out
+}
+
+fn rop_rv(out: &[u8]) -> RopErrorCode {
+    RopErrorCode::from_u32(u32::from_le_bytes([
+        out.get(2).copied().unwrap_or(0),
+        out.get(3).copied().unwrap_or(0),
+        out.get(4).copied().unwrap_or(0),
+        out.get(5).copied().unwrap_or(0),
+    ]))
+}
+
+async fn open_contents(
+    state: &MapiState,
+    sid: &uuid::Uuid,
+    jmap: &crate::jmap::JmapClient,
+    pw: &secrecy::SecretString,
+) -> Vec<u8> {
+    dispatch_with_backend(state, sid, Some(jmap), Some(pw), &[0x05, 0, 3, 5, 0]).await
+}
+
+async fn set_mid_column(
+    state: &MapiState,
+    sid: &uuid::Uuid,
+    jmap: &crate::jmap::JmapClient,
+    pw: &secrecy::SecretString,
+) {
+    let mut body = vec![0x12u8, 0, 5, 0, 1, 0];
+    body.extend_from_slice(
+        &crate::mapi::data::PropertyType::PTYP_INTEGER64
+            .to_u16()
+            .to_le_bytes(),
+    );
+    body.extend_from_slice(&crate::mapi::store::PR_MID.to_le_bytes());
+    let out = dispatch_with_backend(state, sid, Some(jmap), Some(pw), &body).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success, "SetColumns");
+}
+
+async fn query_mids(
+    state: &MapiState,
+    sid: &uuid::Uuid,
+    jmap: &crate::jmap::JmapClient,
+    pw: &secrecy::SecretString,
+    row_count: u16,
+) -> (RopErrorCode, u16, Vec<i64>) {
+    let mut body = vec![0x15u8, 0, 5, 0, 0];
+    body.extend_from_slice(&row_count.to_le_bytes());
+    let out = dispatch_with_backend(state, sid, Some(jmap), Some(pw), &body).await;
+    let rv = rop_rv(&out);
+    let served = u16::from_le_bytes([
+        out.get(7).copied().unwrap_or(0),
+        out.get(8).copied().unwrap_or(0),
+    ]);
+    let mut mids = Vec::new();
+    let mut pos = 9usize;
+    for _ in 0..served {
+        let Some(chunk) = out.get(pos..pos.saturating_add(9)) else {
+            break;
+        };
+        if let Ok(bytes) = <[u8; 8]>::try_from(&chunk[1..9]) {
+            mids.push(i64::from_le_bytes(bytes));
+        }
+        pos = pos.saturating_add(9);
+    }
+    (rv, served, mids)
+}
+
+#[tokio::test]
+async fn contents_table_open_failure_is_disk_error_not_empty_snapshot() {
+    let (base, _stub) = spawn_contents_stub(vec!["m1".into()], &[1], Vec::new(), 500).await;
+    let (state, sid) = table_test_state(&base, 2, 100);
+    let jmap = crate::jmap::JmapClient::new(&base).unwrap();
+    let pw = secrecy::SecretString::from("pw");
+    let out = open_contents(&state, &sid, &jmap, &pw).await;
+    assert_eq!(out.len(), 6, "failure is the 6-byte ROP error envelope");
+    assert_eq!(rop_rv(&out), RopErrorCode::DiskError);
+}
+
+#[tokio::test]
+async fn contents_table_page_n_failure_is_disk_error_and_resumes() {
+    let ids: Vec<String> = (0..6).map(|i| format!("m{i}")).collect();
+    // Call 1 is the open (page 0..2); the first QueryRows is served from that
+    // window. Call 2 is the second page (2..4), call 3 the third page (4..6)
+    // which fails, and call 4 the retry.
+    let (base, stub) = spawn_contents_stub(ids, &[3], Vec::new(), 500).await;
+    let (state, sid) = table_test_state(&base, 2, 100);
+    let jmap = crate::jmap::JmapClient::new(&base).unwrap();
+    let pw = secrecy::SecretString::from("pw");
+
+    let open = open_contents(&state, &sid, &jmap, &pw).await;
+    assert_eq!(rop_rv(&open), RopErrorCode::Success);
+    let total = u32::from_le_bytes([open[6], open[7], open[8], open[9]]);
+    assert_eq!(total, 6, "the authoritative total is exposed on open");
+
+    set_mid_column(&state, &sid, &jmap, &pw).await;
+    let (rv, served, mids) = query_mids(&state, &sid, &jmap, &pw, 2).await;
+    assert_eq!(rv, RopErrorCode::Success);
+    assert_eq!(served, 2);
+    assert_eq!(
+        mids,
+        vec![
+            crate::mapi::store::message_id_from_jmap("m0") as i64,
+            crate::mapi::store::message_id_from_jmap("m1") as i64
+        ]
+    );
+
+    // The next page is fetched and served.
+    let (rv, served, mids) = query_mids(&state, &sid, &jmap, &pw, 2).await;
+    assert_eq!(rv, RopErrorCode::Success);
+    assert_eq!(served, 2);
+    assert_eq!(
+        mids,
+        vec![
+            crate::mapi::store::message_id_from_jmap("m2") as i64,
+            crate::mapi::store::message_id_from_jmap("m3") as i64
+        ]
+    );
+
+    // Page N fails: the 6-byte ROP error envelope with a typed DiskError and
+    // no partial row payload.
+    let mut body = vec![0x15u8, 0, 5, 0, 0];
+    body.extend_from_slice(&2u16.to_le_bytes());
+    let out = dispatch_with_backend(&state, &sid, Some(&jmap), Some(&pw), &body).await;
+    assert_eq!(
+        out.len(),
+        6,
+        "a failed QueryRows is the 6-byte error envelope, not a success body"
+    );
+    assert_eq!(rop_rv(&out), RopErrorCode::DiskError);
+
+    // The cursor did not advance, so the retry resumes at the same page and
+    // completes the folder.
+    let (rv, served, mids) = query_mids(&state, &sid, &jmap, &pw, 2).await;
+    assert_eq!(rv, RopErrorCode::Success);
+    assert_eq!(served, 2);
+    assert_eq!(
+        mids,
+        vec![
+            crate::mapi::store::message_id_from_jmap("m4") as i64,
+            crate::mapi::store::message_id_from_jmap("m5") as i64
+        ]
+    );
+    let (rv, served, _) = query_mids(&state, &sid, &jmap, &pw, 2).await;
+    assert_eq!(rv, RopErrorCode::Success);
+    assert_eq!(served, 0, "the walk terminates at the authoritative total");
+    assert_eq!(stub.state.lock().unwrap().calls, 4);
+}
+
+#[tokio::test]
+async fn hierarchy_table_query_failure_is_disk_error_not_empty() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let b = base.clone();
+    let app = axum::Router::new()
+        .route(
+            "/session",
+            axum::routing::get(move || {
+                let b = b.clone();
+                async move {
+                    axum::Json(serde_json::json!({
+                        "apiUrl": b,
+                        "downloadUrl": "D",
+                        "uploadUrl": "U",
+                        "eventSourceUrl": "E",
+                        "state": "s",
+                        "username": "u",
+                        "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+                        "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+                        "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500}}
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/",
+            axum::routing::post(|| async {
+                (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom")
+            }),
+        );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let (state, sid) = table_test_state(&base, 2, 100);
+    let jmap = crate::jmap::JmapClient::new(&base).unwrap();
+    let pw = secrecy::SecretString::from("pw");
+    let out =
+        dispatch_with_backend(&state, &sid, Some(&jmap), Some(&pw), &[0x04, 0, 0, 5, 0]).await;
+    assert_eq!(out.len(), 6);
+    assert_eq!(rop_rv(&out), RopErrorCode::DiskError);
+}
+
+#[tokio::test]
+async fn calendar_contents_outage_is_disk_error_not_empty() {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    cfg.jmap_base = "http://127.0.0.1:1".into();
+    // A configured CalDAV backend that cannot be reached is an OUTAGE, not an
+    // empty calendar (ROADMAP P0 item 6).
+    cfg.caldav_base = "http://127.0.0.1:1/dav/cal".into();
+    cfg.email_enabled = true;
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            3,
+            crate::mapi::session::Handle::Folder {
+                backend_id: "CAL".into(),
+                kind: FolderKind::Calendar,
+            },
+        );
+    });
+    let pw = secrecy::SecretString::from("pw");
+    let out = dispatch_with_backend(&state, &sid, None, Some(&pw), &[0x05, 0, 3, 5, 0]).await;
+    assert_eq!(out.len(), 6);
+    assert_eq!(rop_rv(&out), RopErrorCode::DiskError);
+}
+
+#[tokio::test]
+async fn attachment_table_account_lookup_failure_is_disk_error() {
+    // A failing JMAP session must not be read as "this message has no
+    // attachments" (ROADMAP P0 item 6): the client would cache an empty
+    // attachment table and never re-fetch the real attachments.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base = format!("http://{addr}");
+    let app = axum::Router::new().route(
+        "/session",
+        axum::routing::get(|| async { (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom") }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let (state, sid) = table_test_state(&base, 2, 100);
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            3,
+            crate::mapi::session::Handle::Message {
+                backend_id: "m1".into(),
+                mailbox_id: "mbx".into(),
+                kind: FolderKind::Mail,
+                is_new: false,
+            },
+        );
+    });
+    let jmap = crate::jmap::JmapClient::new(&base).expect("jmap");
+    let pw = secrecy::SecretString::from("pw");
+    // RopGetAttachmentTable: RopId · LogonId · InputHandleIndex ·
+    // OutputHandleIndex · TableFlags.
+    let out =
+        dispatch_with_backend(&state, &sid, Some(&jmap), Some(&pw), &[0x21, 0, 3, 5, 0]).await;
+    assert_eq!(out.len(), 6);
+    assert_eq!(rop_rv(&out), RopErrorCode::DiskError);
+}
+
+#[tokio::test]
+async fn contacts_contents_outage_is_disk_error_not_empty() {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    cfg.jmap_base = "http://127.0.0.1:1".into();
+    cfg.carddav_base = "http://127.0.0.1:1/dav/card".into();
+    cfg.email_enabled = true;
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            3,
+            crate::mapi::session::Handle::Folder {
+                backend_id: "CONTACTS".into(),
+                kind: FolderKind::Contacts,
+            },
+        );
+    });
+    let pw = secrecy::SecretString::from("pw");
+    let out = dispatch_with_backend(&state, &sid, None, Some(&pw), &[0x05, 0, 3, 5, 0]).await;
+    assert_eq!(out.len(), 6);
+    assert_eq!(rop_rv(&out), RopErrorCode::DiskError);
+}
+
+async fn page_through_all(total: usize) {
+    let ids: Vec<String> = (0..total).map(|i| format!("m{i:07}")).collect();
+    let (base, _stub) = spawn_contents_stub(ids, &[], Vec::new(), 5000).await;
+    // The DEFAULT full-drain ceiling (10,000) is deliberately below the
+    // folder size: lazy paging must still serve the whole folder.
+    let (state, sid) = table_test_state(&base, 1024, 10_000);
+    let jmap = crate::jmap::JmapClient::new(&base).unwrap();
+    let pw = secrecy::SecretString::from("pw");
+
+    let open = open_contents(&state, &sid, &jmap, &pw).await;
+    assert_eq!(rop_rv(&open), RopErrorCode::Success);
+    let reported = u32::from_le_bytes([open[6], open[7], open[8], open[9]]) as usize;
+    assert_eq!(
+        reported, total,
+        "open exposes the complete authoritative count"
+    );
+
+    set_mid_column(&state, &sid, &jmap, &pw).await;
+    let mut seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut served_total = 0usize;
+    for _ in 0..(total / 1024 + 8) {
+        let (rv, served, mids) = query_mids(&state, &sid, &jmap, &pw, 1024).await;
+        assert_eq!(rv, RopErrorCode::Success);
+        if served == 0 {
+            break;
+        }
+        for mid in mids {
+            assert!(seen.insert(mid), "a row id must never be delivered twice");
+        }
+        served_total = served_total.saturating_add(served as usize);
+    }
+    assert_eq!(
+        served_total, total,
+        "every row must be delivered exactly once"
+    );
+    assert_eq!(seen.len(), total, "all identities are stable and unique");
+}
+
+#[tokio::test]
+async fn contents_table_pages_ten_thousand_rows_completely() {
+    page_through_all(10_000).await;
+}
+
+#[tokio::test]
+async fn contents_table_pages_ten_thousand_and_one_rows_completely() {
+    page_through_all(10_001).await;
+}
+
+#[tokio::test]
+async fn contents_table_pages_over_one_hundred_thousand_rows_completely() {
+    page_through_all(100_001).await;
+}
+
+#[tokio::test]
+async fn contents_paging_uses_anchor_across_concurrent_insert_and_delete() {
+    let ids: Vec<String> = ["a", "b", "c", "d", "e", "f"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let (base, _stub) = spawn_contents_stub(
+        ids,
+        &[],
+        vec![
+            (2, ContentsMutation::InsertFront("x".into())),
+            (3, ContentsMutation::Remove("a".into())),
+        ],
+        500,
+    )
+    .await;
+    let (state, sid) = table_test_state(&base, 2, 100);
+    let jmap = crate::jmap::JmapClient::new(&base).unwrap();
+    let pw = secrecy::SecretString::from("pw");
+    let open = open_contents(&state, &sid, &jmap, &pw).await;
+    assert_eq!(rop_rv(&open), RopErrorCode::Success);
+    set_mid_column(&state, &sid, &jmap, &pw).await;
+
+    let mut seen: Vec<i64> = Vec::new();
+    for _ in 0..10 {
+        let (rv, served, mids) = query_mids(&state, &sid, &jmap, &pw, 2).await;
+        assert_eq!(rv, RopErrorCode::Success);
+        if served == 0 {
+            break;
+        }
+        seen.extend(mids);
+    }
+    let expected: std::collections::HashSet<i64> = ["a", "b", "c", "d", "e", "f"]
+        .iter()
+        .map(|s| crate::mapi::store::message_id_from_jmap(s) as i64)
+        .collect();
+    let delivered: std::collections::HashSet<i64> = seen.iter().copied().collect();
+    assert_eq!(seen.len(), delivered.len(), "no duplicate deliveries");
+    assert_eq!(
+        delivered, expected,
+        "every pre-existing message is delivered exactly once despite churn"
+    );
+}
+
+#[tokio::test]
+async fn contents_query_rows_reports_end_origin_on_the_last_page() {
+    let ids: Vec<String> = (0..4).map(|i| format!("m{i}")).collect();
+    let (base, _stub) = spawn_contents_stub(ids, &[], Vec::new(), 500).await;
+    let (state, sid) = table_test_state(&base, 2, 100);
+    let jmap = crate::jmap::JmapClient::new(&base).unwrap();
+    let pw = secrecy::SecretString::from("pw");
+    let open = open_contents(&state, &sid, &jmap, &pw).await;
+    assert_eq!(rop_rv(&open), RopErrorCode::Success);
+    set_mid_column(&state, &sid, &jmap, &pw).await;
+
+    let mut body = vec![0x15u8, 0, 5, 0, 1];
+    body.extend_from_slice(&2u16.to_le_bytes());
+    let first = dispatch_with_backend(&state, &sid, Some(&jmap), Some(&pw), &body).await;
+    assert_eq!(rop_rv(&first), RopErrorCode::Success);
+    assert_eq!(first[6], 1, "more rows remain: Origin is CURRENT");
+    assert_eq!(u16::from_le_bytes([first[7], first[8]]), 2);
+
+    let second = dispatch_with_backend(&state, &sid, Some(&jmap), Some(&pw), &body).await;
+    assert_eq!(rop_rv(&second), RopErrorCode::Success);
+    assert_eq!(second[6], 2, "no rows remain: Origin is END");
+    assert_eq!(u16::from_le_bytes([second[7], second[8]]), 2);
+
+    let third = dispatch_with_backend(&state, &sid, Some(&jmap), Some(&pw), &body).await;
+    assert_eq!(rop_rv(&third), RopErrorCode::Success);
+    assert_eq!(third[6], 2, "EOF stays END");
+    assert_eq!(u16::from_le_bytes([third[7], third[8]]), 0);
+}
+
+#[tokio::test]
+async fn contents_query_rows_no_advance_keeps_the_cursor() {
+    let ids: Vec<String> = (0..3).map(|i| format!("m{i}")).collect();
+    let (base, _stub) = spawn_contents_stub(ids, &[], Vec::new(), 500).await;
+    let (state, sid) = table_test_state(&base, 2, 100);
+    let jmap = crate::jmap::JmapClient::new(&base).unwrap();
+    let pw = secrecy::SecretString::from("pw");
+    let open = open_contents(&state, &sid, &jmap, &pw).await;
+    assert_eq!(rop_rv(&open), RopErrorCode::Success);
+    set_mid_column(&state, &sid, &jmap, &pw).await;
+
+    // QueryRowsFlags bit 0x01 = NoAdvance.
+    let mut body = vec![0x15u8, 0, 5, 1, 1];
+    body.extend_from_slice(&1u16.to_le_bytes());
+    let first = dispatch_with_backend(&state, &sid, Some(&jmap), Some(&pw), &body).await;
+    assert_eq!(rop_rv(&first), RopErrorCode::Success);
+    assert_eq!(u16::from_le_bytes([first[7], first[8]]), 1);
+    let again = dispatch_with_backend(&state, &sid, Some(&jmap), Some(&pw), &body).await;
+    assert_eq!(rop_rv(&again), RopErrorCode::Success);
+    assert_eq!(
+        first[9..],
+        again[9..],
+        "NoAdvance must re-serve the same row"
+    );
+
+    let (rv, served, mids) = query_mids(&state, &sid, &jmap, &pw, 1).await;
+    assert_eq!(rv, RopErrorCode::Success);
+    assert_eq!(served, 1);
+    assert_eq!(
+        mids,
+        vec![crate::mapi::store::message_id_from_jmap("m0") as i64],
+        "the cursor was never advanced, so the normal read starts at m0"
+    );
+    let (rv, served, mids) = query_mids(&state, &sid, &jmap, &pw, 1).await;
+    assert_eq!(rv, RopErrorCode::Success);
+    assert_eq!(served, 1);
+    assert_eq!(
+        mids,
+        vec![crate::mapi::store::message_id_from_jmap("m1") as i64],
+        "the advancing read moved the cursor"
+    );
+}
+
+#[tokio::test]
+async fn query_rows_on_a_non_table_handle_is_not_supported() {
+    let (state, sid) = state_with_session();
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            2,
+            crate::mapi::session::Handle::Folder {
+                backend_id: "mbx".into(),
+                kind: FolderKind::Mail,
+            },
+        );
+    });
+    let out = dispatch(&state, &sid, &[0x15, 0, 2, 0, 1, 2, 0]).await;
+    assert_eq!(
+        out.len(),
+        6,
+        "a non-table handle answers the 6-byte error envelope"
+    );
+    assert_eq!(out[0], 0x15);
+    assert_eq!(out[1], 2, "the InputHandleIndex is echoed");
+    assert_eq!(rop_rv(&out), RopErrorCode::NoSupport);
+}
+
+#[tokio::test]
+async fn set_columns_on_a_non_table_handle_is_not_supported() {
+    let (state, sid) = state_with_session();
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            2,
+            crate::mapi::session::Handle::Folder {
+                backend_id: "mbx".into(),
+                kind: FolderKind::Mail,
+            },
+        );
+    });
+    // RopSetColumns: RopId · LogonId · InputHandleIndex · SetColumnFlags ·
+    // PropertyTagCount.
+    let out = dispatch(&state, &sid, &[0x12, 0, 2, 0, 0, 0]).await;
+    assert_eq!(out.len(), 6);
+    assert_eq!(out[0], 0x12);
+    assert_eq!(out[1], 2);
+    assert_eq!(rop_rv(&out), RopErrorCode::NoSupport);
+}
+
+#[tokio::test]
+async fn contents_table_inconsistent_zero_total_fails_closed() {
+    let ids: Vec<String> = (0..3).map(|i| format!("m{i}")).collect();
+    let (base, stub) = spawn_contents_stub(ids, &[], Vec::new(), 500).await;
+    stub.state.lock().unwrap().zero_total = true;
+    let (state, sid) = table_test_state(&base, 2, 100);
+    let jmap = crate::jmap::JmapClient::new(&base).unwrap();
+    let pw = secrecy::SecretString::from("pw");
+    let out = open_contents(&state, &sid, &jmap, &pw).await;
+    assert_eq!(out.len(), 6);
+    assert_eq!(
+        rop_rv(&out),
+        RopErrorCode::DiskError,
+        "a zero total with a non-empty page must not cap the table at one page"
+    );
+}
+
+#[tokio::test]
+async fn bookmark_roundtrip_on_a_paged_contents_table() {
+    let ids: Vec<String> = (0..4).map(|i| format!("m{i}")).collect();
+    let (base, _stub) = spawn_contents_stub(ids, &[], Vec::new(), 500).await;
+    let (state, sid) = table_test_state(&base, 2, 100);
+    let jmap = crate::jmap::JmapClient::new(&base).unwrap();
+    let pw = secrecy::SecretString::from("pw");
+    let open = open_contents(&state, &sid, &jmap, &pw).await;
+    assert_eq!(rop_rv(&open), RopErrorCode::Success);
+    set_mid_column(&state, &sid, &jmap, &pw).await;
+    let (rv, served, _) = query_mids(&state, &sid, &jmap, &pw, 2).await;
+    assert_eq!((rv, served), (RopErrorCode::Success, 2), "cursor is at 2");
+
+    // RopCreateBookmark: RopId · LogonId · InputHandleIndex ·
+    // OutputHandleIndex. It must load the cursor row first.
+    let bookmark_out =
+        dispatch_with_backend(&state, &sid, Some(&jmap), Some(&pw), &[0x1B, 0, 5, 0]).await;
+    assert_eq!(rop_rv(&bookmark_out), RopErrorCode::Success);
+    let bookmark = u32::from_le_bytes([
+        bookmark_out[6],
+        bookmark_out[7],
+        bookmark_out[8],
+        bookmark_out[9],
+    ]);
+    assert_eq!(
+        bookmark,
+        (crate::mapi::store::message_id_from_jmap("m2") & 0xFFFF_FFFF) as u32,
+        "the bookmark pins the cursor row's stable id"
+    );
+
+    // RopSeekRowBookmark: BookmarkSize(2) · Bookmark(4) · RowCount(4) ·
+    // WantRowMovedCount(1). Seeking by 0 positions at the bookmarked row.
+    let mut seek = vec![0x19u8, 0, 5, 4, 0];
+    seek.extend_from_slice(&bookmark.to_le_bytes());
+    seek.extend_from_slice(&0i32.to_le_bytes());
+    seek.push(1);
+    let out = dispatch_with_backend(&state, &sid, Some(&jmap), Some(&pw), &seek).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    assert_eq!(out[6], 0, "the bookmark row is visible");
+    assert_eq!(out[7], 0, "a zero-distance seek is fully satisfied");
+    assert_eq!(i32::from_le_bytes([out[8], out[9], out[10], out[11]]), 0);
+    let qp = dispatch(&state, &sid, &[0x17, 0, 5]).await;
+    assert_eq!(
+        u32::from_le_bytes([qp[6], qp[7], qp[8], qp[9]]),
+        2,
+        "the cursor sits on the bookmarked row"
+    );
+
+    // An unknown bookmark is reported as no longer visible instead of seeking
+    // to a hash-derived unrelated row.
+    let mut seek = vec![0x19u8, 0, 5, 4, 0];
+    seek.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+    seek.extend_from_slice(&0i32.to_le_bytes());
+    seek.push(1);
+    let out = dispatch_with_backend(&state, &sid, Some(&jmap), Some(&pw), &seek).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    assert_eq!(out[6], 1, "unknown bookmark -> RowNoLongerVisible");
+    let qp = dispatch(&state, &sid, &[0x17, 0, 5]).await;
+    assert_eq!(
+        u32::from_le_bytes([qp[6], qp[7], qp[8], qp[9]]),
+        2,
+        "the cursor is unchanged"
+    );
+}
+
+fn importance_restrict_body() -> Vec<u8> {
+    // RopRestrict (0x14) · LogonId · InHandle(5) · RestrictFlags(0) ·
+    // RestrictionDataSize(2 LE) · SRestriction(Property: PR_IMPORTANCE == 5).
+    let mut rdata = vec![0x04u8, 2];
+    rdata.extend_from_slice(&0x0003u16.to_le_bytes());
+    rdata.extend_from_slice(&0x0017u16.to_le_bytes());
+    rdata.extend_from_slice(&5i32.to_le_bytes());
+    let mut body = vec![0x14u8, 0, 5, 0];
+    body.extend_from_slice(&u16::try_from(rdata.len()).unwrap().to_le_bytes());
+    body.extend_from_slice(&rdata);
+    body
+}
+
+#[tokio::test]
+async fn restrict_drains_paged_table_and_fails_closed() {
+    let ids: Vec<String> = (0..5).map(|i| format!("m{i}")).collect();
+    let (base, stub) = spawn_contents_stub(ids, &[2], Vec::new(), 500).await;
+    let (state, sid) = table_test_state(&base, 2, 100);
+    let jmap = crate::jmap::JmapClient::new(&base).unwrap();
+    let pw = secrecy::SecretString::from("pw");
+    let open = open_contents(&state, &sid, &jmap, &pw).await;
+    assert_eq!(rop_rv(&open), RopErrorCode::Success);
+
+    let body = importance_restrict_body();
+    let out = dispatch_with_backend(&state, &sid, Some(&jmap), Some(&pw), &body).await;
+    assert_eq!(
+        rop_rv(&out),
+        RopErrorCode::DiskError,
+        "drain failure is typed"
+    );
+
+    stub.state.lock().unwrap().fail_calls.clear();
+    let out = dispatch_with_backend(&state, &sid, Some(&jmap), Some(&pw), &body).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success, "restrict retry drains");
+    let total = state
+        .sessions
+        .with_handle(&sid, 5, |h| match h {
+            crate::mapi::session::Handle::Table { total, .. } => *total,
+            _ => u64::MAX,
+        })
+        .unwrap_or(u64::MAX);
+    assert_eq!(total, 0, "none of the stub rows report importance 5");
+}
+
+#[tokio::test]
+async fn restrict_over_ceiling_is_not_enough_memory_not_truncation() {
+    let ids: Vec<String> = (0..5).map(|i| format!("m{i}")).collect();
+    let (base, _stub) = spawn_contents_stub(ids, &[], Vec::new(), 500).await;
+    let (state, sid) = table_test_state(&base, 2, 3);
+    let jmap = crate::jmap::JmapClient::new(&base).unwrap();
+    let pw = secrecy::SecretString::from("pw");
+    let open = open_contents(&state, &sid, &jmap, &pw).await;
+    assert_eq!(rop_rv(&open), RopErrorCode::Success);
+    let out = dispatch_with_backend(
+        &state,
+        &sid,
+        Some(&jmap),
+        Some(&pw),
+        &importance_restrict_body(),
+    )
+    .await;
+    assert_eq!(rop_rv(&out), RopErrorCode::NotEnoughMemory);
 }

@@ -18,6 +18,8 @@ fn table_handle() -> Handle {
         parent_backend_id: String::new(),
         column_set: Vec::new(),
         rows: Vec::new(),
+        window_start: 0,
+        page_source: None,
         cursor: 0,
         total: 0,
         restriction: crate::mapi::restrict::SRestriction::default(),

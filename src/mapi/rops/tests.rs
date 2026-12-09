@@ -8,20 +8,21 @@ use super::{
     RopFastTransferDestinationPutBufferRequest, RopFastTransferDestinationPutBufferResponse,
     RopFastTransferSourceCopyMessagesRequest, RopFastTransferSourceCopyToRequest,
     RopFastTransferSourceGetBufferRequest, RopFastTransferSourceGetBufferSuccess,
-    RopFastTransferSourceOpenResponse, RopFreeBookmarkRequest, RopFreeBookmarkResponse,
-    RopGetAttachmentTableRequest, RopGetAttachmentTableSuccess, RopGetStreamSizeRequest,
-    RopGetStreamSizeSuccess, RopGetValidAttachmentsRequest, RopGetValidAttachmentsSuccess,
-    RopHeader, RopId, RopLogonRequest, RopLogonSuccess, RopNotifyResponse,
-    RopOpenAttachmentRequest, RopOpenAttachmentSuccess, RopOpenStreamRequest, RopOpenStreamSuccess,
-    RopPendingResponse, RopPropertyWriteSuccess, RopQueryPositionRequest, RopQueryPositionResponse,
-    RopReadRecipientsSuccess, RopReadStreamRequest, RopReadStreamSuccess, RopResetTableRequest,
-    RopResetTableResponse, RopRestrictRequest, RopSaveChangesAttachmentRequest,
-    RopSaveChangesAttachmentResponse, RopSaveChangesMessageSuccess, RopSeekRowBookmarkRequest,
-    RopSeekRowBookmarkResponse, RopSeekRowFractionalRequest, RopSeekRowFractionalResponse,
-    RopSeekRowRequest, RopSeekStreamRequest, RopSeekStreamSuccess, RopSetPropertiesRequest,
-    RopSetStreamSizeRequest, RopSetStreamSizeResponse, RopSortTableRequest,
-    RopSynchronizationAckResponse, RopSynchronizationConfigureRequest, RopWriteStreamRequest,
-    RopWriteStreamSuccess, decode_every_rop_body,
+    RopFastTransferSourceOpenResponse, RopFindRowRequest, RopFreeBookmarkRequest,
+    RopFreeBookmarkResponse, RopGetAttachmentTableRequest, RopGetAttachmentTableSuccess,
+    RopGetStreamSizeRequest, RopGetStreamSizeSuccess, RopGetValidAttachmentsRequest,
+    RopGetValidAttachmentsSuccess, RopHeader, RopId, RopLogonRequest, RopLogonSuccess,
+    RopNotifyResponse, RopOpenAttachmentRequest, RopOpenAttachmentSuccess, RopOpenStreamRequest,
+    RopOpenStreamSuccess, RopPendingResponse, RopPropertyWriteSuccess, RopQueryPositionRequest,
+    RopQueryPositionResponse, RopReadRecipientsSuccess, RopReadStreamRequest, RopReadStreamSuccess,
+    RopResetTableRequest, RopResetTableResponse, RopRestrictRequest,
+    RopSaveChangesAttachmentRequest, RopSaveChangesAttachmentResponse,
+    RopSaveChangesMessageSuccess, RopSeekRowBookmarkRequest, RopSeekRowBookmarkResponse,
+    RopSeekRowFractionalRequest, RopSeekRowFractionalResponse, RopSeekRowRequest,
+    RopSeekStreamRequest, RopSeekStreamSuccess, RopSetPropertiesRequest, RopSetStreamSizeRequest,
+    RopSetStreamSizeResponse, RopSortTableRequest, RopSynchronizationAckResponse,
+    RopSynchronizationConfigureRequest, RopWriteStreamRequest, RopWriteStreamSuccess,
+    decode_every_rop_body,
 };
 
 /// MS-OXCROPS §2.2.4.8.1: the CopyFolder request is
@@ -1016,20 +1017,23 @@ fn rop_query_position_roundtrip() {
 
 #[test]
 fn rop_seek_row_decode() {
-    // SeekFlags(1) + RowCount(4 LE signed). Forward-by-3.
-    let body: Vec<u8> = vec![0x00, 3, 0, 0, 0];
+    // Origin(1) + RowCount(4 LE signed) + WantRowMovedCount(1). Forward-by-3.
+    let body: Vec<u8> = vec![0x00, 3, 0, 0, 0, 1];
     let mut cur = Buf::new(&body);
     let req = RopSeekRowRequest::decode(&mut cur).expect("decode");
     assert_eq!(req.seek_flags, 0);
     assert_eq!(req.row_count, 3);
+    assert_eq!(req.want_row_moved_count, 1);
     assert_eq!(cur.remaining(), 0);
 
-    // Negative (seek-back 2) with FROM_BEGINNING flag (0x01).
-    let body2: Vec<u8> = vec![0x01, 0xFE, 0xFF, 0xFF, 0xFF];
+    // Negative (seek-back 2) from the END bookmark (0x02).
+    let body2: Vec<u8> = vec![0x02, 0xFE, 0xFF, 0xFF, 0xFF, 0];
     let mut cur2 = Buf::new(&body2);
     let req2 = RopSeekRowRequest::decode(&mut cur2).expect("decode neg");
-    assert_eq!(req2.seek_flags, 0x01);
+    assert_eq!(req2.seek_flags, 0x02);
     assert_eq!(req2.row_count, -2);
+    assert_eq!(req2.want_row_moved_count, 0);
+    assert_eq!(cur2.remaining(), 0);
 }
 
 #[test]
@@ -1052,24 +1056,31 @@ fn rop_seek_row_fractional_roundtrip() {
 
 #[test]
 fn rop_seek_row_bookmark_decode() {
-    // SeekFlags(1) + Bookmark(4 LE) + RowCount(4 LE signed) = forward 1 from bookmark 7.
-    let body: Vec<u8> = vec![0x00, 7, 0, 0, 0, 1, 0, 0, 0];
+    // BookmarkSize(2 LE) + Bookmark(4 LE) + RowCount(4 LE signed) +
+    // WantRowMovedCount(1) = forward 1 from bookmark 7.
+    let body: Vec<u8> = vec![4, 0, 7, 0, 0, 0, 1, 0, 0, 0, 1];
     let mut cur = Buf::new(&body);
     let req = RopSeekRowBookmarkRequest::decode(&mut cur).expect("decode");
-    assert_eq!(req.seek_flags, 0);
     assert_eq!(req.bookmark, 7);
     assert_eq!(req.row_count, 1);
+    assert_eq!(req.want_row_moved_count, 1);
+    assert_eq!(cur.remaining(), 0, "the whole body is consumed");
 
     let mut out = Vec::new();
     RopSeekRowBookmarkResponse {
         input_handle_index: 1,
         return_value: RopErrorCode::Success,
+        row_no_longer_visible: 0,
         rows_sought: 1,
         has_sought_less: 0,
     }
     .encode(&mut out);
     assert_eq!(out[0], 0x19);
-    assert_eq!(out.len(), 2 + 4 + 4 + 1);
+    // RopId + InputHandleIndex + ReturnValue + RowNoLongerVisible +
+    // HasSoughtLess + RowsSought.
+    assert_eq!(out.len(), 2 + 4 + 1 + 1 + 4);
+    assert_eq!(&out[6..8], &[0, 0]);
+    assert_eq!(&out[8..12], &1i32.to_le_bytes());
 }
 
 #[test]
@@ -1097,9 +1108,26 @@ fn rop_create_bookmark_roundtrip() {
 }
 
 #[test]
+fn rop_find_row_decode_consumes_the_bookmark_tail() {
+    // LogonId + InputHandleIndex + FindRowFlags + RestrictionSize(2 LE) +
+    // Restriction(1 byte) + BookmarkSize(2 LE) + Bookmark(4 LE).
+    let body: Vec<u8> = vec![0, 5, 0, 1, 0, 0xFF, 4, 0, 7, 0, 0, 0];
+    let mut cur = Buf::new(&body);
+    let req = RopFindRowRequest::decode(&mut cur).expect("decode");
+    assert_eq!(req.logon_id, 0);
+    assert_eq!(req.input_handle_index, 5);
+    assert_eq!(req.find_row_flags, 0);
+    assert_eq!(req.restriction, vec![0xFF]);
+    assert_eq!(req.bookmark, 7);
+    assert_eq!(cur.remaining(), 0, "the whole body is consumed");
+}
+
+#[test]
 fn rop_free_bookmark_roundtrip() {
     let bm: u32 = 0x1234_5678;
+    // BookmarkSize(2 LE) + Bookmark(4 LE).
     let mut body = Vec::new();
+    body.extend_from_slice(&4u16.to_le_bytes());
     body.extend_from_slice(&bm.to_le_bytes());
     let mut cur = Buf::new(&body);
     let req = RopFreeBookmarkRequest::decode(&mut cur).expect("decode");

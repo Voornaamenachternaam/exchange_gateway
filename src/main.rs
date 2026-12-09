@@ -1132,6 +1132,15 @@ async fn main() -> anyhow::Result<()> {
         config.gateway_host,
     );
 
+    if config.mapi_enabled {
+        tracing::info!(
+            "MAPI contents table: page_size={} max_materialised_rows={} \
+             (QueryRows is lazily paged and not limited by the ceiling)",
+            config.mapi_contents_page_size,
+            config.mapi_max_contents_rows,
+        );
+    }
+
     // A placeholder hostname means the operator left the compose template
     // unedited. Autodiscover would advertise a URL the clients cannot resolve,
     // so surface it as a loud, actionable warning rather than failing startup

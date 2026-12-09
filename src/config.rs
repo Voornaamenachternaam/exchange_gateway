@@ -98,11 +98,14 @@ const ENV_MAPI_OIDC_ISSUER: &str = "GATEWAY_MAPI_OIDC_ISSUER";
 const ENV_MAPI_OIDC_AUDIENCE: &str = "GATEWAY_MAPI_OIDC_AUDIENCE";
 const ENV_MAPI_ORG: &str = "GATEWAY_MAPI_ORG";
 const ENV_SMIME_CERT_STORE_DIR: &str = "GATEWAY_SMIME_CERT_STORE_DIR";
-/// Per audit §2f.1 — bounds the contents-table row materialisation so large
-/// mailboxes are not silently truncated. See `mapi_max_contents_rows`.
+/// ROADMAP P0 item 6 — ceiling for a FULL-TABLE MAPI operation (Restrict,
+/// SortTable, FindRow, FastTransfer) that must materialise every row of a
+/// folder. Normal `RopQueryRows` paging is bounded by a small window and is
+/// NOT limited by this value; exceeding the ceiling during a full drain
+/// answers `NotEnoughMemory` instead of silently truncating.
 const ENV_MAPI_MAX_CONTENTS_ROWS: &str = "GATEWAY_MAPI_MAX_CONTENTS_ROWS";
-/// Per audit §2f.1 — JMAP `Email/query` page size used while draining a folder
-/// contents table. See `mapi_contents_page_size`.
+/// ROADMAP P0 item 6 — JMAP `Email/query` page size used by the lazily
+/// paged MAPI contents table. See `mapi_contents_page_size`.
 const ENV_MAPI_CONTENTS_PAGE_SIZE: &str = "GATEWAY_MAPI_CONTENTS_PAGE_SIZE";
 /// Cumulative ceiling for the attachments staged on one message being composed
 /// through MAPI (ROADMAP item 3). See `mapi_max_compose_bytes`.
@@ -330,28 +333,26 @@ pub struct Config {
     /// rejecting every legitimate logon.
     #[serde(default)]
     pub mapi_org: String,
-    /// Upper bound on the number of message rows the MAPI contents-table
-    /// builder (`fetch_email_rows`) materialises for a single folder before
-    /// paging the JMAP `Email/query`/`Email/get` results. Audit §2f.1:
-    /// the contents-table was capped at a fixed 200 rows regardless of
-    /// folder size, so large mailboxes were silently truncated and Outlook
-    /// never saw the rest. A real Exchange mailbox exposes the full
-    /// contents set and lets `RopQueryRows` page it client-side, so the
-    /// gateway now pages JMAP in `mapi_contents_page_size` chunks until
-    /// the folder is drained (JMAP `Email/query` `calculateTotal=true`)
-    /// up to this hard ceiling, which protects the gateway against a
-    /// pathological mailbox. Defaults to 10,000 (a sane large mail
-    /// folder); configurable via `GATEWAY_MAPI_MAX_CONTENTS_ROWS`.
-    /// `mapi_contents_page_size` MUST be > 0 and the ceiling MUST be ≥ the
-    /// page size; both are validated in `Config::validate`.
+    /// Ceiling on the number of rows a FULL-TABLE MAPI operation may
+    /// materialise for one folder. `RopQueryRows` itself is lazily paged
+    /// (only a bounded window is held in memory) and is not limited by this
+    /// value, so a folder of any size is served completely, page by page.
+    /// Operations that need the whole row set — `RopRestrict`,
+    /// `RopSortTable`, `RopFindRow`, and the `FastTransfer` source ROPs —
+    /// drain the folder up to this ceiling; exceeding it answers
+    /// `NotEnoughMemory` (a typed ROP failure) instead of silently
+    /// truncating the table. Defaults to 10,000 (a bounded in-memory
+    /// snapshot); configurable via `GATEWAY_MAPI_MAX_CONTENTS_ROWS`.
+    /// `mapi_contents_page_size` MUST be non-zero and this ceiling MUST be at
+    /// least the page size; both are validated in `Config::validate`.
     #[serde(default = "default_mapi_max_contents_rows")]
     pub mapi_max_contents_rows: usize,
-    /// JMAP `Email/query` page size used while draining a folder's contents
-    /// table (audit §2f.1). Each round-trip fetches at most this many
-    /// `JmapEmail`s; the loop advances `position` until the folder is
-    /// drained or `mapi_max_contents_rows` is reached. Defaults to 256 (a
-    /// balance between request count and per-request payload); configurable
-    /// via `GATEWAY_MAPI_CONTENTS_PAGE_SIZE`.
+    /// JMAP `Email/query` page size used by the lazily paged MAPI contents
+    /// table. Each round-trip fetches at most this many rows; the table
+    /// keeps a bounded window and fetches the next page as the client
+    /// pages. Defaults to 256 (a balance between request count and
+    /// per-request payload); configurable via
+    /// `GATEWAY_MAPI_CONTENTS_PAGE_SIZE`.
     #[serde(default = "default_mapi_contents_page_size")]
     pub mapi_contents_page_size: usize,
     /// Cumulative ceiling, in bytes, for the attachments staged on ONE message
