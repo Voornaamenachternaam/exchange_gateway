@@ -19,6 +19,7 @@ gha-creds-*.json
 .vscode/
 *.swp
 *.swo
+*.md
 
 # Log files
 *.log
