@@ -1,4 +1,5 @@
 // src/sync.rs
+use crate::attachment::{FileAttachment, ParsedEasAttachmentAdd, PreparedAttachment};
 use crate::calendar::{
     Attendee, CalendarException, CalendarItem, EasSyncMutation, parse_datetime,
     parse_eas_sync_mutations, parse_ics_event, render_ics,
@@ -50,15 +51,28 @@ pub enum ClientMutationResult {
         client_id: Option<String>,
         server_id: Option<String>,
         status: &'static str,
+        /// Added attachments echoed back as `ClientId` + `FileReference`
+        /// ([MS-ASAIRS] §2.2.2.7/§2.2.2.14), so the client learns the
+        /// reference it needs to delete the attachment later.
+        attachments: Vec<AttachmentEcho>,
     },
     Change {
         server_id: String,
         status: &'static str,
+        attachments: Vec<AttachmentEcho>,
     },
     Delete {
         server_id: String,
         status: &'static str,
     },
+}
+
+/// One `Attachment` echo in a Sync `Responses` element ([MS-ASAIRS] §2.2.2.7):
+/// the only two children a response-side attachment carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentEcho {
+    pub client_id: String,
+    pub file_reference: String,
 }
 
 pub fn generate_server_id(secret: &str, resource_href: &str) -> String {
@@ -393,6 +407,30 @@ async fn folder_caldav_href(
     }
 }
 
+/// Validate and decode every EAS attachment add up front, before any backend
+/// write. A malformed or oversized attachment therefore fails the mutation
+/// without creating an event that can never carry its content.
+fn prepare_attachments(
+    state: &AppState,
+    adds: Vec<ParsedEasAttachmentAdd>,
+) -> Result<Vec<PreparedAttachment>> {
+    adds.into_iter()
+        .map(|att| state.attachment_manager.prepare_eas_attachment(att))
+        .collect()
+}
+
+/// Delete the attachments a Change removed. `delete_attachment` is idempotent
+/// (a missing id is `Ok(None)`), so replaying the request is safe.
+async fn apply_attachment_deletes(state: &AppState, owner: &str, ids: &[String]) -> Result<()> {
+    for id in ids {
+        state
+            .attachment_manager
+            .delete_attachment(owner, id)
+            .await?;
+    }
+    Ok(())
+}
+
 pub async fn apply_client_sync_mutations(
     state: Arc<AppState>,
     owner: &str,
@@ -446,10 +484,19 @@ pub async fn apply_client_sync_mutations(
                         .await?
                     {
                         Some((server_id, status)) if status == "1" => {
+                            // A completed replay: recompute each attachment's
+                            // deterministic FileReference so a client whose first
+                            // response was lost still learns the mapping.
+                            let attachments = replay_attachment_echoes(
+                                owner,
+                                server_id.as_deref().unwrap_or_default(),
+                                &attachment_adds,
+                            );
                             results.push(ClientMutationResult::Add {
                                 client_id: Some(client_id.to_string()),
                                 server_id,
                                 status: "1",
+                                attachments,
                             });
                             continue;
                         }
@@ -462,6 +509,26 @@ pub async fn apply_client_sync_mutations(
                         None => {}
                     }
                 }
+                // Validate and decode every attachment BEFORE writing the event:
+                // a malformed or oversized attachment fails the mutation without
+                // creating an event that can never carry its content.
+                let prepared = match prepare_attachments(&state, attachment_adds) {
+                    Ok(prepared) => prepared,
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            client_id = client_id.as_deref().unwrap_or_default(),
+                            "EAS calendar Add: attachment rejected"
+                        );
+                        results.push(ClientMutationResult::Add {
+                            client_id,
+                            server_id: None,
+                            status: "6",
+                            attachments: Vec::new(),
+                        });
+                        continue;
+                    }
+                };
                 let mut item = item;
                 if item.uid.is_empty() {
                     item.uid = client_id
@@ -549,12 +616,42 @@ pub async fn apply_client_sync_mutations(
                                 client_id,
                                 server_id: None,
                                 status: "6",
+                                attachments: Vec::new(),
                             });
                             continue;
                         }
                     },
                 };
                 let (server_id, resource_href, etag) = created;
+                // Persist the attachments BEFORE the item_map, the delivery
+                // ledger and the durable completion record. A failure here must
+                // NOT be acknowledged as Status 1 (the content is not durable
+                // yet); Status 5 is retryable and the write is idempotent per
+                // attachment ClientId, so a retry completes the set without
+                // creating a duplicate.
+                let persisted = match state
+                    .attachment_manager
+                    .persist_prepared_attachments(owner, &server_id, &prepared)
+                    .await
+                {
+                    Ok(persisted) => persisted,
+                    Err(e) => {
+                        tracing::error!(
+                            error = %e,
+                            client_id = client_id.as_deref().unwrap_or_default(),
+                            server_id = %server_id,
+                            "EAS calendar Add: failed to persist attachments; retryable"
+                        );
+                        results.push(ClientMutationResult::Add {
+                            client_id,
+                            server_id: None,
+                            status: "5",
+                            attachments: Vec::new(),
+                        });
+                        continue;
+                    }
+                };
+                let attachments = attachment_echoes(&prepared, &persisted);
                 state
                     .storage
                     .upsert_item_map(
@@ -573,13 +670,10 @@ pub async fn apply_client_sync_mutations(
                     .storage
                     .upsert_calendar_delivery(owner, collection_id, &server_id, &etag)
                     .await?;
-                // The durable completion record is written BEFORE the
-                // attachment writes: a retry after any later failure then
-                // replays Status 1 instead of resuming the writes again (which
-                // would create a SECOND copy of every attachment). Attachments
-                // stay best-effort — a failure is logged rather than failing the
-                // whole Sync, matching how an attachment failure is tolerated
-                // everywhere else.
+                // Only now is the whole logical mutation durable. Writing the
+                // completion record last means a crash before this point is
+                // resumed (and the idempotent attachment writes complete the
+                // set) instead of being acknowledged with attachments missing.
                 if let Some(client_id) = client_id.as_deref()
                     && let Err(e) = state
                         .storage
@@ -600,42 +694,11 @@ pub async fn apply_client_sync_mutations(
                     );
                     return Err(e.into());
                 }
-                for att in &attachment_adds {
-                    let name = if att.display_name.is_empty() {
-                        "attachment.dat"
-                    } else {
-                        &att.display_name
-                    };
-                    let content_type = if att.content_type.is_empty() {
-                        crate::attachment::mime_type_for_filename(name).to_string()
-                    } else {
-                        att.content_type.clone()
-                    };
-                    if let Ok(created) = state
-                        .attachment_manager
-                        .create_file_attachment(&crate::attachment::CreateAttachmentParams {
-                            owner,
-                            parent_item_server_id: &server_id,
-                            name,
-                            content_type: &content_type,
-                            content_base64: &att.content_base64,
-                            is_inline: att.is_inline,
-                            content_id: att.content_id.as_deref(),
-                            content_location: att.content_location.as_deref(),
-                        })
-                        .await
-                    {
-                        tracing::debug!(
-                            attachment_id = %created.id,
-                            parent = %server_id,
-                            "Created attachment from EAS sync Add"
-                        );
-                    }
-                }
                 results.push(ClientMutationResult::Add {
                     client_id,
                     server_id: Some(server_id),
                     status: "1",
+                    attachments,
                 });
             }
             EasSyncMutation::Change {
@@ -645,6 +708,25 @@ pub async fn apply_client_sync_mutations(
                 attachment_deletes,
                 ..
             } => {
+                // Validate and decode every attachment BEFORE touching the
+                // event, so a malformed or oversized attachment fails the whole
+                // Change instead of being dropped after the event was written.
+                let prepared = match prepare_attachments(&state, attachment_adds) {
+                    Ok(prepared) => prepared,
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            server_id = %server_id,
+                            "EAS calendar Change: attachment rejected"
+                        );
+                        results.push(ClientMutationResult::Change {
+                            server_id,
+                            status: "6",
+                            attachments: Vec::new(),
+                        });
+                        continue;
+                    }
+                };
                 let Some(existing) = state
                     .storage
                     .get_ews_item_by_server_id(owner, &server_id)
@@ -653,6 +735,7 @@ pub async fn apply_client_sync_mutations(
                     results.push(ClientMutationResult::Change {
                         server_id,
                         status: "6",
+                        attachments: Vec::new(),
                     });
                     continue;
                 };
@@ -761,6 +844,48 @@ pub async fn apply_client_sync_mutations(
                     .await
                 {
                     Ok((resource_href, etag)) => {
+                        // Apply attachment changes BEFORE the item_map and the
+                        // delivery ledger: a failure must not be acknowledged as
+                        // Status 1. Both operations are idempotent (a missing
+                        // delete id is `Ok(None)` and an add is upserted by its
+                        // ClientId), so a retry completes the set without
+                        // duplicating.
+                        if let Err(e) =
+                            apply_attachment_deletes(&state, owner, &attachment_deletes).await
+                        {
+                            tracing::error!(
+                                error = %e,
+                                server_id = %server_id,
+                                "EAS calendar Change: failed to delete attachments; retryable"
+                            );
+                            results.push(ClientMutationResult::Change {
+                                server_id,
+                                status: "5",
+                                attachments: Vec::new(),
+                            });
+                            continue;
+                        }
+                        let persisted = match state
+                            .attachment_manager
+                            .persist_prepared_attachments(owner, &server_id, &prepared)
+                            .await
+                        {
+                            Ok(persisted) => persisted,
+                            Err(e) => {
+                                tracing::error!(
+                                    error = %e,
+                                    server_id = %server_id,
+                                    "EAS calendar Change: failed to persist attachments; retryable"
+                                );
+                                results.push(ClientMutationResult::Change {
+                                    server_id,
+                                    status: "5",
+                                    attachments: Vec::new(),
+                                });
+                                continue;
+                            }
+                        };
+                        let attachments = attachment_echoes(&prepared, &persisted);
                         state
                             .storage
                             .upsert_item_map(
@@ -779,61 +904,16 @@ pub async fn apply_client_sync_mutations(
                             .storage
                             .upsert_calendar_delivery(owner, collection_id, &server_id, &etag)
                             .await?;
-                        for att_id in &attachment_deletes {
-                            if let Err(e) = state
-                                .attachment_manager
-                                .delete_attachment(owner, att_id)
-                                .await
-                            {
-                                tracing::warn!(
-                                    attachment_id = %att_id,
-                                    error = %e,
-                                    "Failed to delete attachment during EAS sync Change"
-                                );
-                            }
-                        }
-                        for att in &attachment_adds {
-                            let name = if att.display_name.is_empty() {
-                                "attachment.dat"
-                            } else {
-                                &att.display_name
-                            };
-                            let content_type = if att.content_type.is_empty() {
-                                crate::attachment::mime_type_for_filename(name).to_string()
-                            } else {
-                                att.content_type.clone()
-                            };
-                            if let Ok(created) = state
-                                .attachment_manager
-                                .create_file_attachment(
-                                    &crate::attachment::CreateAttachmentParams {
-                                        owner,
-                                        parent_item_server_id: &server_id,
-                                        name,
-                                        content_type: &content_type,
-                                        content_base64: &att.content_base64,
-                                        is_inline: att.is_inline,
-                                        content_id: att.content_id.as_deref(),
-                                        content_location: att.content_location.as_deref(),
-                                    },
-                                )
-                                .await
-                            {
-                                tracing::debug!(
-                                    attachment_id = %created.id,
-                                    parent = %server_id,
-                                    "Created attachment from EAS sync Change"
-                                );
-                            }
-                        }
                         results.push(ClientMutationResult::Change {
                             server_id,
                             status: "1",
+                            attachments,
                         });
                     }
                     Err(_) => results.push(ClientMutationResult::Change {
                         server_id,
                         status: "6",
+                        attachments: Vec::new(),
                     }),
                 }
             }
@@ -855,30 +935,25 @@ pub async fn apply_client_sync_mutations(
                     .await
                 {
                     Ok(()) => {
-                        state
-                            .storage
-                            .add_delete_tombstone(owner, &server_id)
-                            .await?;
-                        state
-                            .storage
-                            .delete_item_by_server_id(owner, &server_id)
-                            .await?;
-                        // The client applied this delete locally; drop this
-                        // scope's ledger row so a later re-add is an `<Add>`.
-                        state
-                            .storage
-                            .delete_calendar_delivery(owner, collection_id, &server_id)
-                            .await?;
+                        // Commit the tombstone, journal delete, item_map,
+                        // delivery-ledger and attachment removals in ONE
+                        // transaction: a partial failure must not acknowledge
+                        // the delete while leaving the item's content behind.
                         if let Err(e) = state
-                            .attachment_manager
-                            .delete_attachments_for_item(owner, &server_id)
+                            .storage
+                            .delete_calendar_item_cascade(owner, collection_id, &server_id)
                             .await
                         {
-                            tracing::warn!(
-                                server_id = %server_id,
+                            tracing::error!(
                                 error = %e,
-                                "Failed to clean up attachments during EAS sync Delete"
+                                server_id = %server_id,
+                                "EAS calendar Delete: failed to commit the local delete; retryable"
                             );
+                            results.push(ClientMutationResult::Delete {
+                                server_id,
+                                status: "5",
+                            });
+                            continue;
                         }
                         results.push(ClientMutationResult::Delete {
                             server_id,
@@ -908,6 +983,7 @@ pub fn render_client_mutation_responses(results: &[ClientMutationResult]) -> Str
                 client_id,
                 server_id,
                 status,
+                attachments,
             } => {
                 xml.push_str("<Add>");
                 if let Some(client_id) = client_id {
@@ -916,15 +992,21 @@ pub fn render_client_mutation_responses(results: &[ClientMutationResult]) -> Str
                 if let Some(server_id) = server_id {
                     let _ = write!(xml, "<ServerId>{}</ServerId>", xml_escape(server_id));
                 }
+                render_attachment_echoes(&mut xml, attachments);
                 let _ = write!(xml, "<Status>{}</Status></Add>", status);
             }
-            ClientMutationResult::Change { server_id, status } => {
+            ClientMutationResult::Change {
+                server_id,
+                status,
+                attachments,
+            } => {
                 let _ = write!(
                     xml,
-                    "<Change><ServerId>{}</ServerId><Status>{}</Status></Change>",
-                    xml_escape(server_id),
-                    status
+                    "<Change><ServerId>{}</ServerId>",
+                    xml_escape(server_id)
                 );
+                render_attachment_echoes(&mut xml, attachments);
+                let _ = write!(xml, "<Status>{}</Status></Change>", status);
             }
             ClientMutationResult::Delete { server_id, status } => {
                 let _ = write!(
@@ -938,6 +1020,72 @@ pub fn render_client_mutation_responses(results: &[ClientMutationResult]) -> Str
     }
     xml.push_str("</Responses>");
     xml
+}
+
+/// Render the `ClientId` + `FileReference` echo for added attachments
+/// ([MS-ASAIRS] §2.2.2.7: the only two children of a response-side
+/// `Attachment`). The `AirSyncBase` prefix is declared on every Sync response
+/// root that carries this string.
+fn render_attachment_echoes(xml: &mut String, attachments: &[AttachmentEcho]) {
+    if attachments.is_empty() {
+        return;
+    }
+    xml.push_str("<ApplicationData><AirSyncBase:Attachments>");
+    for attachment in attachments {
+        let _ = write!(
+            xml,
+            "<AirSyncBase:Attachment><AirSyncBase:ClientId>{}</AirSyncBase:ClientId>\
+<AirSyncBase:FileReference>{}</AirSyncBase:FileReference></AirSyncBase:Attachment>",
+            xml_escape(&attachment.client_id),
+            xml_escape(&attachment.file_reference)
+        );
+    }
+    xml.push_str("</AirSyncBase:Attachments></ApplicationData>");
+}
+
+/// Pair each persisted attachment with its client id, in the order they were
+/// persisted.
+fn attachment_echoes(
+    prepared: &[PreparedAttachment],
+    persisted: &[FileAttachment],
+) -> Vec<AttachmentEcho> {
+    prepared
+        .iter()
+        .zip(persisted.iter())
+        .filter_map(|(prepared, persisted)| {
+            prepared
+                .client_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .map(|id| AttachmentEcho {
+                    client_id: id.to_string(),
+                    file_reference: persisted.id.clone(),
+                })
+        })
+        .collect()
+}
+
+/// Recompute the deterministic `FileReference` for each attachment of a
+/// completed (replayed) Add, so a client whose first response was lost still
+/// learns the mapping.
+fn replay_attachment_echoes(
+    owner: &str,
+    server_id: &str,
+    adds: &[ParsedEasAttachmentAdd],
+) -> Vec<AttachmentEcho> {
+    adds.iter()
+        .filter_map(|add| {
+            add.client_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .map(|id| AttachmentEcho {
+                    client_id: id.to_string(),
+                    file_reference: crate::attachment::attachment_file_reference(
+                        owner, server_id, id,
+                    ),
+                })
+        })
+        .collect()
 }
 
 fn class_placeholder_app_data(content_class: &str, owner: &str) -> String {

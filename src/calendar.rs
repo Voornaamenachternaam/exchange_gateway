@@ -188,6 +188,7 @@ struct EasBuilder {
     current_exception: Option<CalendarException>,
     in_attachments: bool,
     in_attachment: bool,
+    in_att_delete: bool,
     in_att_display_name: bool,
     in_att_method: bool,
     in_att_estimated_data_size: bool,
@@ -196,6 +197,7 @@ struct EasBuilder {
     in_att_content_location: bool,
     in_att_is_inline: bool,
     in_att_data: bool,
+    in_att_client_id: bool,
     in_att_file_reference: bool,
     current_att: Option<ParsedEasAttachmentAdd>,
     attachment_adds: Vec<ParsedEasAttachmentAdd>,
@@ -1934,7 +1936,28 @@ pub fn parse_eas_sync_mutations(xml: &str) -> Result<Vec<EasSyncMutation>> {
                 let local = e.name().local_name();
                 let name: &[u8] = local.as_ref().as_bytes();
                 let tag: SmallVec<[u8; 16]> = SmallVec::from_slice(name);
-                if matches!(name, b"Add" | b"Change" | b"Delete") {
+                if name == b"Attachments" {
+                    current.in_attachments = true;
+                } else if current.in_attachments && (name == b"Add" || name == b"Attachment") {
+                    // [MS-ASAIRS] §2.2.2.2 / §2.2.2.7: an attachment `Add`
+                    // (request) or `Attachment` (response) inside `Attachments`
+                    // is NOT the Sync mutation `Add`.
+                    current.in_attachment = true;
+                    current.current_att = Some(ParsedEasAttachmentAdd {
+                        display_name: String::new(),
+                        method: 1,
+                        estimated_data_size: 0,
+                        content_type: String::new(),
+                        content_id: None,
+                        content_location: None,
+                        client_id: None,
+                        is_inline: false,
+                        content_base64: String::new(),
+                    });
+                } else if current.in_attachments && name == b"Delete" {
+                    // Attachment delete ([MS-ASAIRS] §2.2.2.21), not a mutation.
+                    current.in_att_delete = true;
+                } else if matches!(name, b"Add" | b"Change" | b"Delete") {
                     current_kind = Some(match name {
                         b"Add" => EasOpKind::Add,
                         b"Change" => EasOpKind::Change,
@@ -1945,20 +1968,6 @@ pub fn parse_eas_sync_mutations(xml: &str) -> Result<Vec<EasSyncMutation>> {
                     current.current_exception = Some(CalendarException::default());
                 } else if name == b"Recurrence" {
                     current.recurrence.is_empty = false;
-                } else if name == b"Attachments" {
-                    current.in_attachments = true;
-                } else if name == b"Attachment" && current.in_attachments {
-                    current.in_attachment = true;
-                    current.current_att = Some(ParsedEasAttachmentAdd {
-                        display_name: String::new(),
-                        method: 1,
-                        estimated_data_size: 0,
-                        content_type: String::new(),
-                        content_id: None,
-                        content_location: None,
-                        is_inline: false,
-                        content_base64: String::new(),
-                    });
                 } else if current.in_attachment {
                     match name {
                         b"DisplayName" => current.in_att_display_name = true,
@@ -1968,10 +1977,15 @@ pub fn parse_eas_sync_mutations(xml: &str) -> Result<Vec<EasSyncMutation>> {
                         b"ContentId" => current.in_att_content_id = true,
                         b"ContentLocation" => current.in_att_content_location = true,
                         b"IsInline" => current.in_att_is_inline = true,
-                        b"Data" => current.in_att_data = true,
+                        // `Content` is the request form ([MS-ASAIRS] §2.2.2.15);
+                        // `Data` is the legacy form previously parsed.
+                        b"Data" | b"Content" => current.in_att_data = true,
+                        b"ClientId" => current.in_att_client_id = true,
                         b"FileReference" => current.in_att_file_reference = true,
                         _ => {}
                     }
+                } else if current.in_att_delete && name == b"FileReference" {
+                    current.in_att_file_reference = true;
                 }
                 stack.push(tag);
                 leaf_text.clear();
@@ -2015,9 +2029,11 @@ pub fn parse_eas_sync_mutations(xml: &str) -> Result<Vec<EasSyncMutation>> {
                 {
                     current.exceptions.push(exception);
                 }
+                let mut attachment_end = false;
                 if name == b"Attachments" {
                     current.in_attachments = false;
-                } else if name == b"Attachment" && current.in_attachment {
+                } else if (name == b"Attachment" || name == b"Add") && current.in_attachment {
+                    attachment_end = true;
                     current.in_attachment = false;
                     if let Some(att) = current.current_att.take()
                         && (!att.content_base64.is_empty() || !att.display_name.is_empty())
@@ -2032,9 +2048,18 @@ pub fn parse_eas_sync_mutations(xml: &str) -> Result<Vec<EasSyncMutation>> {
                     current.in_att_content_location = false;
                     current.in_att_is_inline = false;
                     current.in_att_data = false;
+                    current.in_att_client_id = false;
+                    current.in_att_file_reference = false;
+                } else if name == b"Delete" && current.in_att_delete {
+                    // An attachment delete inside `<Attachments>` is NOT the
+                    // Sync mutation `Delete`: mark it so the mutation is not
+                    // finalized here (which would drop any ApplicationData
+                    // property that follows the attachments block).
+                    attachment_end = true;
+                    current.in_att_delete = false;
                     current.in_att_file_reference = false;
                 }
-                if matches!(name, b"Add" | b"Change" | b"Delete") {
+                if matches!(name, b"Add" | b"Change" | b"Delete") && !attachment_end {
                     match current_kind.take() {
                         Some(EasOpKind::Add) => {
                             let client_id = current.client_id.clone();
@@ -2100,6 +2125,11 @@ fn assign_eas_field(
 ) -> Result<()> {
     let last_tag = stack.last().map(|v| v.as_slice());
     match last_tag {
+        Some(b"ClientId") if current.in_att_client_id && current.current_att.is_some() => {
+            if let Some(att) = current.current_att.as_mut() {
+                att.client_id = Some(value);
+            }
+        }
         Some(b"ClientId") => current.client_id = Some(value),
         Some(b"ServerId") if !stack.iter().any(|v| v.as_slice() == b"Exception") => {
             current.server_id = Some(value);
@@ -2327,6 +2357,11 @@ fn assign_eas_field(
             }
         }
         Some(b"Data") if current.in_att_data && current.current_att.is_some() => {
+            if let Some(att) = current.current_att.as_mut() {
+                att.content_base64 = value;
+            }
+        }
+        Some(b"Content") if current.in_att_data && current.current_att.is_some() => {
             if let Some(att) = current.current_att.as_mut() {
                 att.content_base64 = value;
             }
@@ -3079,5 +3114,7 @@ pub fn parse_ews_calendar_item(xml: &str) -> Result<CalendarItem> {
     })
 }
 
+#[cfg(test)]
+mod parser_tests;
 #[cfg(test)]
 mod scheduling_tests;

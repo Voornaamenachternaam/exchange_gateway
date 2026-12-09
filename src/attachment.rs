@@ -11,6 +11,7 @@ use quick_xml::Reader;
 use quick_xml::XmlVersion;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -469,6 +470,24 @@ pub struct CreateAttachmentParams<'a> {
     pub content_location: Option<&'a str>,
 }
 
+/// An EAS attachment whose payload has been validated and decoded ONCE, ready
+/// to be persisted. Preparation happens before the parent event is written, so
+/// a malformed or oversized attachment fails the whole mutation instead of
+/// leaving an event that can never carry its content.
+pub struct PreparedAttachment {
+    pub name: String,
+    pub content_type: String,
+    pub content_base64: String,
+    pub content_size: i64,
+    pub is_inline: bool,
+    pub content_id: Option<String>,
+    pub content_location: Option<String>,
+    /// The client-generated attachment id ([MS-ASAIRS] §2.2.2.14). When
+    /// present it makes the persist idempotent: a retried Sync upserts the same
+    /// row instead of creating a duplicate attachment.
+    pub client_id: Option<String>,
+}
+
 pub struct AttachmentManager {
     storage: Arc<Storage>,
     max_attachment_bytes: usize,
@@ -482,21 +501,26 @@ impl AttachmentManager {
         }
     }
 
-    pub async fn create_file_attachment(
+    /// Validate the attachment name/content type and decode the payload to
+    /// enforce the size ceiling. Returns the sanitised name, normalised content
+    /// type and the decoded size. The decoded bytes are dropped — the caller
+    /// only needs them for validation.
+    fn validate_payload(
         &self,
-        params: &CreateAttachmentParams<'_>,
-    ) -> Result<FileAttachment> {
-        let name = validate_attachment_name(params.name)?;
+        name: &str,
+        content_type: &str,
+        content_base64: &str,
+    ) -> Result<(String, String, i64)> {
+        let name = validate_attachment_name(name)?;
+        let content_type = normalize_content_type(content_type, &name)?;
 
-        let content_type = normalize_content_type(params.content_type, &name)?;
-
-        let decoded_len_estimate = base64::decoded_len_estimate(params.content_base64.len());
+        let decoded_len_estimate = base64::decoded_len_estimate(content_base64.len());
         if decoded_len_estimate > self.max_attachment_bytes {
             return Err(anyhow!("Attachment size exceeds maximum allowed size"));
         }
 
         let decoded = STANDARD
-            .decode(params.content_base64)
+            .decode(content_base64)
             .map_err(|_| anyhow!("invalid base64 content in attachment"))?;
 
         if decoded.is_empty() {
@@ -511,9 +535,89 @@ impl AttachmentManager {
             ));
         }
 
+        let content_size = i64::try_from(decoded.len()).unwrap_or(i64::MAX);
+        Ok((name, content_type, content_size))
+    }
+
+    /// Validate and decode an EAS attachment add WITHOUT persisting it. Consumes
+    /// the parsed attachment so its base64 buffer is reused rather than cloned.
+    pub fn prepare_eas_attachment(
+        &self,
+        att: ParsedEasAttachmentAdd,
+    ) -> Result<PreparedAttachment> {
+        let (name, content_type, content_size) =
+            self.validate_payload(&att.display_name, &att.content_type, &att.content_base64)?;
+        Ok(PreparedAttachment {
+            name,
+            content_type,
+            content_base64: att.content_base64,
+            content_size,
+            is_inline: att.is_inline,
+            content_id: att.content_id,
+            content_location: att.content_location,
+            client_id: att.client_id,
+        })
+    }
+
+    /// Persist a prepared attachment. The row id is derived from the client's
+    /// attachment `ClientId`, so replaying the same Sync request UPSERTS the
+    /// same row instead of adding a second copy.
+    pub async fn persist_prepared_attachment(
+        &self,
+        owner: &str,
+        parent_item_server_id: &str,
+        prepared: &PreparedAttachment,
+    ) -> Result<FileAttachment> {
+        let id = attachment_row_id(owner, parent_item_server_id, prepared);
+        let now = Utc::now().to_rfc3339();
+        let record = AttachmentRecord {
+            id,
+            parent_item_server_id: parent_item_server_id.to_string(),
+            owner: owner.to_string(),
+            name: prepared.name.clone(),
+            content_type: prepared.content_type.clone(),
+            content_size: prepared.content_size,
+            content_base64: prepared.content_base64.clone(),
+            is_inline: prepared.is_inline,
+            content_id: prepared.content_id.clone(),
+            content_location: prepared.content_location.clone(),
+            attachment_type: AttachmentType::File,
+            last_modified_time: Some(now.clone()),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        self.storage.upsert_calendar_attachment(&record).await?;
+        Ok(FileAttachment::from_record(record))
+    }
+
+    /// Persist every prepared attachment, stopping at the first failure. Rows
+    /// already written by an earlier attempt are upserted (not duplicated), so
+    /// a retry completes the set.
+    pub async fn persist_prepared_attachments(
+        &self,
+        owner: &str,
+        parent_item_server_id: &str,
+        prepared: &[PreparedAttachment],
+    ) -> Result<Vec<FileAttachment>> {
+        let mut out = Vec::with_capacity(prepared.len());
+        for item in prepared {
+            out.push(
+                self.persist_prepared_attachment(owner, parent_item_server_id, item)
+                    .await?,
+            );
+        }
+        Ok(out)
+    }
+
+    pub async fn create_file_attachment(
+        &self,
+        params: &CreateAttachmentParams<'_>,
+    ) -> Result<FileAttachment> {
+        let (name, content_type, content_size) =
+            self.validate_payload(params.name, params.content_type, params.content_base64)?;
+
         let id = uuid::Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
-        let content_size = i64::try_from(decoded.len()).unwrap_or(i64::MAX);
 
         let record = AttachmentRecord {
             id,
@@ -593,6 +697,39 @@ impl AttachmentManager {
         }
         Ok(())
     }
+}
+
+/// Stable attachment row id. A client-supplied attachment `ClientId`
+/// ([MS-ASAIRS] §2.2.2.14) identifies the file across a retried Sync, so it
+/// yields the same id and the row is upserted rather than duplicated. Without
+/// one, fall back to a random id (the client cannot replay it unambiguously).
+fn attachment_row_id(
+    owner: &str,
+    parent_item_server_id: &str,
+    prepared: &PreparedAttachment,
+) -> String {
+    match prepared.client_id.as_deref().filter(|c| !c.is_empty()) {
+        Some(client_id) => attachment_file_reference(owner, parent_item_server_id, client_id),
+        None => uuid::Uuid::new_v4().to_string(),
+    }
+}
+
+/// The `FileReference` ([MS-ASAIRS] §2.2.2.24) of a client-identified
+/// attachment. It is a pure function of the owner, the parent item and the
+/// attachment `ClientId`, so it can be recomputed on a replayed Sync to echo
+/// the same reference the first response would have carried.
+pub fn attachment_file_reference(
+    owner: &str,
+    parent_item_server_id: &str,
+    client_id: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(owner.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(parent_item_server_id.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(client_id.as_bytes());
+    format!("att-{}", hex::encode(hasher.finalize()))
 }
 
 pub fn parse_create_attachment_request(xml: &str) -> Option<ParsedCreateAttachment> {
@@ -1105,6 +1242,7 @@ pub fn parse_eas_attachment_adds(xml: &str) -> Vec<ParsedEasAttachmentAdd> {
     let mut in_content_location = false;
     let mut in_is_inline = false;
     let mut in_data = false;
+    let mut in_client_id = false;
     let mut display_name = String::new();
     let mut method_buf = String::new();
     let mut estimated_data_size_buf = String::new();
@@ -1114,13 +1252,14 @@ pub fn parse_eas_attachment_adds(xml: &str) -> Vec<ParsedEasAttachmentAdd> {
     let mut content_type = String::new();
     let mut content_id: Option<String> = None;
     let mut content_location: Option<String> = None;
+    let mut client_id: Option<String> = None;
     let mut is_inline = false;
     let mut data = String::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match e.name().local_name().as_ref() {
-                "Attachment" => {
+                "Attachment" | "Add" => {
                     if in_attachment {
                         display_name.clear();
                         content_type.clear();
@@ -1132,6 +1271,7 @@ pub fn parse_eas_attachment_adds(xml: &str) -> Vec<ParsedEasAttachmentAdd> {
                         estimated_data_size = 0;
                         content_id = None;
                         content_location = None;
+                        client_id = None;
                         is_inline = false;
                     }
                     in_attachment = true;
@@ -1148,15 +1288,21 @@ pub fn parse_eas_attachment_adds(xml: &str) -> Vec<ParsedEasAttachmentAdd> {
                 "ContentType" => in_content_type = true,
                 "ContentId" => in_content_id = true,
                 "ContentLocation" => in_content_location = true,
+                "ClientId" => {
+                    in_client_id = true;
+                    client_id.get_or_insert_with(String::new).clear();
+                }
                 "IsInline" => {
                     in_is_inline = true;
                     is_inline_buf.clear();
                 }
-                "Data" => in_data = true,
+                // `<Content>` is the request form ([MS-ASAIRS] §2.2.2.15);
+                // `<Data>` is the legacy form this gateway previously parsed.
+                "Data" | "Content" => in_data = true,
                 _ => {}
             },
             Ok(Event::End(e)) => match e.name().local_name().as_ref() {
-                "Attachment" => {
+                "Attachment" | "Add" => {
                     if in_attachment && !data.is_empty() {
                         let dn = std::mem::take(&mut display_name);
                         let ct = std::mem::take(&mut content_type);
@@ -1177,6 +1323,7 @@ pub fn parse_eas_attachment_adds(xml: &str) -> Vec<ParsedEasAttachmentAdd> {
                             content_type: ct_resolved,
                             content_id: content_id.take(),
                             content_location: content_location.take(),
+                            client_id: client_id.take(),
                             is_inline,
                             content_base64: d,
                         });
@@ -1189,6 +1336,7 @@ pub fn parse_eas_attachment_adds(xml: &str) -> Vec<ParsedEasAttachmentAdd> {
                     is_inline_buf.clear();
                     content_id = None;
                     content_location = None;
+                    client_id = None;
                     is_inline = false;
                 }
                 "DisplayName" => in_display_name = false,
@@ -1203,12 +1351,13 @@ pub fn parse_eas_attachment_adds(xml: &str) -> Vec<ParsedEasAttachmentAdd> {
                 "ContentType" => in_content_type = false,
                 "ContentId" => in_content_id = false,
                 "ContentLocation" => in_content_location = false,
+                "ClientId" => in_client_id = false,
                 "IsInline" => {
                     let v = is_inline_buf.trim();
                     is_inline = v == "1" || v.eq_ignore_ascii_case("true");
                     in_is_inline = false;
                 }
-                "Data" => in_data = false,
+                "Data" | "Content" => in_data = false,
                 _ => {}
             },
             Ok(Event::Text(t)) => {
@@ -1227,6 +1376,8 @@ pub fn parse_eas_attachment_adds(xml: &str) -> Vec<ParsedEasAttachmentAdd> {
                     content_location
                         .get_or_insert_with(String::new)
                         .push_str(text);
+                } else if in_client_id {
+                    client_id.get_or_insert_with(String::new).push_str(text);
                 } else if in_is_inline {
                     is_inline_buf.push_str(text);
                 } else if in_data {
@@ -1249,6 +1400,8 @@ pub fn parse_eas_attachment_adds(xml: &str) -> Vec<ParsedEasAttachmentAdd> {
                     content_location
                         .get_or_insert_with(String::new)
                         .push_str(&text);
+                } else if in_client_id {
+                    client_id.get_or_insert_with(String::new).push_str(&text);
                 } else if in_is_inline {
                     is_inline_buf.push_str(&text);
                 } else if in_data {
@@ -1271,6 +1424,7 @@ pub struct ParsedEasAttachmentAdd {
     pub content_type: String,
     pub content_id: Option<String>,
     pub content_location: Option<String>,
+    pub client_id: Option<String>,
     pub is_inline: bool,
     pub content_base64: String,
 }

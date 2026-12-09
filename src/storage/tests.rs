@@ -357,6 +357,33 @@ async fn commit_calendar_sync_records_deliveries_and_sync_key_atomically() {
         .upsert_calendar_delivery(owner, scope, "srv-old", "e0")
         .await
         .unwrap();
+    storage
+        .upsert_calendar_attachment(&crate::attachment::AttachmentRecord {
+            id: "att-old".to_string(),
+            parent_item_server_id: "srv-old".to_string(),
+            owner: owner.to_string(),
+            name: "a.txt".to_string(),
+            content_type: "text/plain".to_string(),
+            content_size: 1,
+            content_base64: "YQ==".to_string(),
+            is_inline: false,
+            content_id: None,
+            content_location: None,
+            attachment_type: crate::attachment::AttachmentType::File,
+            last_modified_time: None,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        storage
+            .get_calendar_attachments_for_item(owner, "srv-old")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 
     let deliveries = [CalendarDeliveryWrite {
         server_id: "srv-new",
@@ -396,6 +423,14 @@ async fn commit_calendar_sync_records_deliveries_and_sync_key_atomically() {
     assert!(
         !items.iter().any(|i| i.server_id == "srv-old"),
         "the deleted event's item_map row is removed in the same commit"
+    );
+    assert!(
+        storage
+            .get_calendar_attachments_for_item(owner, "srv-old")
+            .await
+            .unwrap()
+            .is_empty(),
+        "the deleted event's attachment rows are removed in the same commit"
     );
 
     // The delivery ALSO journals an `op='upsert'` row (the invariant
