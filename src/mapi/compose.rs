@@ -487,6 +487,22 @@ impl ComposeMessage {
         self.dirty = true;
     }
 
+    /// Replace the body from a client-written `PR_RTF_COMPRESSED` stream.
+    ///
+    /// The bytes are a genuine MS-OXRTFCP `RTFCOMPRESSED` stream; they are
+    /// decompressed and rendered to BOTH a plain-text and an HTML part so the
+    /// JMAP import persists readable content and a later read re-synthesises
+    /// an equivalent RTF (round-trip of the rich content). A malformed stream
+    /// is a typed error, never a panic.
+    pub fn set_rtf_body(&mut self, compressed: &[u8]) -> Result<()> {
+        let raw = crate::mapi::rtf::decompress(compressed)
+            .map_err(|e| anyhow!("invalid compressed RTF body: {e}"))?;
+        self.body_html = Some(crate::mapi::rtf::rtf_to_html(&raw));
+        self.body_text = Some(crate::mapi::rtf::rtf_to_plain(&raw));
+        self.dirty = true;
+        Ok(())
+    }
+
     /// True when every staged attachment already carries its bytes, so a save
     /// can serialise without further backend reads.
     pub fn attachments_loaded(&self) -> bool {

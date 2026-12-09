@@ -38,7 +38,7 @@
 use crate::auth::AuthVerifier;
 use crate::models::AppState;
 use crate::util::xml_escape;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -292,6 +292,15 @@ async fn serve_data_file(state: &AppState, headers: &HeaderMap) -> Response {
     // Build the payload once; derive its length and ETag from the SAME bytes
     // so the response's Content-Length and ETag are guaranteed consistent.
     let payload = build_oab_payload(state).await;
+    data_file_response(payload, headers)
+}
+
+/// Build the OAB data-file HTTP response from an already-built payload.
+///
+/// Pure (no `AppState`) so the full/empty/range/conditional paths can be
+/// exercised directly. Every header value is OWNED — nothing is leaked into
+/// process-lifetime storage (a `Box::leak` here grew RSS on every poll).
+fn data_file_response(payload: Vec<u8>, headers: &HeaderMap) -> Response {
     let total = payload.len() as u64;
     let etag = payload_etag(&payload);
     let last_modified = http_date(SystemTime::now() - Duration::from_secs(60));
@@ -301,14 +310,12 @@ async fn serve_data_file(state: &AppState, headers: &HeaderMap) -> Response {
         .and_then(|v| v.to_str().ok())
         && etag_matches(req_etag, &etag)
     {
-        return (
-            StatusCode::NOT_MODIFIED,
-            [
-                (header::ETAG.as_str(), etag.as_str()),
-                (header::LAST_MODIFIED.as_str(), last_modified.as_str()),
-            ],
-        )
-            .into_response();
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, etag.as_str())
+            .header(header::LAST_MODIFIED, last_modified.as_str())
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
 
     // Single contiguous byte-range honour, e.g. `Range: bytes=0-1023` or
@@ -321,22 +328,16 @@ async fn serve_data_file(state: &AppState, headers: &HeaderMap) -> Response {
         return range_response(&payload, start, end, total, &etag, &last_modified);
     }
 
-    (
-        StatusCode::OK,
-        [
-            ("Content-Type", OAB_DATA_CONTENT_TYPE),
-            (
-                header::CONTENT_LENGTH.as_str(),
-                Box::leak(total.to_string().into_boxed_str()),
-            ),
-            ("Accept-Ranges", "bytes"),
-            (header::ETAG.as_str(), etag.as_str()),
-            (header::LAST_MODIFIED.as_str(), last_modified.as_str()),
-            ("Cache-Control", "private, no-cache, must-revalidate"),
-        ],
-        Bytes::from(payload),
-    )
-        .into_response()
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, OAB_DATA_CONTENT_TYPE)
+        .header(header::CONTENT_LENGTH, total)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::ETAG, etag.as_str())
+        .header(header::LAST_MODIFIED, last_modified.as_str())
+        .header(header::CACHE_CONTROL, "private, no-cache, must-revalidate")
+        .body(Body::from(Bytes::from(payload)))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 /// Parse a single `bytes=a-b` / `bytes=a-` / `bytes=-b` Range spec. Returns
@@ -385,24 +386,26 @@ fn range_response(
     etag: &str,
     last_modified: &str,
 ) -> Response {
-    let len = (end - start + 1) as usize;
-    let body = payload[start as usize..start as usize + len].to_vec();
+    // `parse_single_range` guarantees `start <= end < total == payload.len()`,
+    // so the window is always in bounds; `get` keeps it panic-free regardless.
+    let len = usize::try_from(end - start + 1).unwrap_or(0);
+    let begin = usize::try_from(start).unwrap_or(payload.len());
+    let body = payload
+        .get(begin..begin.saturating_add(len))
+        .map(<[u8]>::to_vec)
+        .unwrap_or_default();
     let content_range = format!("bytes {}-{}/{}", start, end, total);
-    let content_length = Box::leak(len.to_string().into_boxed_str());
-    (
-        StatusCode::PARTIAL_CONTENT,
-        [
-            ("Content-Type", OAB_DATA_CONTENT_TYPE),
-            (header::CONTENT_LENGTH.as_str(), content_length),
-            ("Content-Range", Box::leak(content_range.into_boxed_str())),
-            ("Accept-Ranges", "bytes"),
-            (header::ETAG.as_str(), etag),
-            (header::LAST_MODIFIED.as_str(), last_modified),
-            ("Cache-Control", "private, no-cache, must-revalidate"),
-        ],
-        Bytes::from(body),
-    )
-        .into_response()
+    Response::builder()
+        .status(StatusCode::PARTIAL_CONTENT)
+        .header(header::CONTENT_TYPE, OAB_DATA_CONTENT_TYPE)
+        .header(header::CONTENT_LENGTH, len as u64)
+        .header(header::CONTENT_RANGE, content_range)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::ETAG, etag)
+        .header(header::LAST_MODIFIED, last_modified)
+        .header(header::CACHE_CONTROL, "private, no-cache, must-revalidate")
+        .body(Body::from(Bytes::from(body)))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 // ---------------------------------------------------------------------------
