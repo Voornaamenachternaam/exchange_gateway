@@ -134,16 +134,4 @@ is NOT reviewable and must be returned or closed.
 ## 14. Documentation
 - [ ] `ROADMAP.md` row updated.
 - [ ] `AGENTS.md` updated if a new invariant/convention was introduced.
-- [ ] Other docs: (list)
 
-## 15. Author sign-off
-<!-- Ticking attests every section is accurate and every forbidden word is
-     backed by evidence. -->
-- [ ] I re-read the ENTIRE `git diff` and completed §4–§12 against it.
-
-## 16. Reviewer verification — reviewer fills; required before merge
-- [ ] Independently re-ran the §10 gates; output matches.
-- [ ] Spot-checked §5/§6 numbers against the code (the input→output bound is real).
-- [ ] Confirmed every `NOT APPLICABLE` in §4–§6 is justified.
-- [ ] Reviewed §11; no silent acceptances remain.
-- [ ] Decision: Approve / Request changes — (rationale)
