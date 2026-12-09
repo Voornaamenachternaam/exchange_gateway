@@ -16,6 +16,7 @@ EAS specs v20250520 (16.1); older EAS compat NOT needed.
 ## Present build / test
 - `cargo test` — lib + integration suites (`main.rs` bin tests, `protocol_fixtures`, `snapshots`, `jmap_calendar_deploy`, doc). All must pass. (Run it for the current count; exact numbers are not pinned here.)
 - `cargo clippy --all-targets` — must be 0 warnings. `#[allow(clippy::too_many_arguments)]` is the accepted escape for irreducible request params (email.rs, jmap.rs, eas.rs handle_email_sync).
+- `cargo clippy --lib --bins -- -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::unreachable -D clippy::todo -D clippy::unimplemented` — the never-crash lint gate; must be 0 with no `#[allow]`.
 - `cargo build --release` — ~5min, must be warning-free.
 - Precedence for gaps: existing deps → new quality deps → Rust 1.100.1 std → custom code.
 
@@ -27,6 +28,33 @@ People trust a mail server with years of correspondence; a crash loses their wor
 - **Last-resort guard:** `Session::run` turns an escaped panic into an error and restores the mailbox/previous state/etc.; a command that returns an error leaves the mailbox as it was. It's a safety net, not a licence.
 - **Tests live in files of their own** (`tests.rs`, `<name>_tests.rs`, `tests/`; `#[cfg(test)] mod <name>_tests;`), never an inline `mod tests {}` in a source file.
 - Every crash fix lands with a regression test. One or more (fuzz) test(s) run(s) every command with junkparams; keep it green.
+
+## Untrusted input & resource bounds (apply to every changed line)
+These are cross-cutting invariants, not owned by any single roadmap item: they are checked against the whole diff, regardless of which item nominally owns the code.
+- **"The backend is trusted" is false.** Every byte the gateway receives — including all content returned by Stalwart over JMAP/CalDAV/CardDAV/SMTP, and every email/calendar/contact body, name and header — is attacker-authored (a sender writes it; the backend only stores and relays it). Apply the same bounds on the READ/serve path as on the write path. "It came from the mail server" is not a trust boundary.
+- **Bounded input ≠ bounded allocation.** For every function that transforms input into output (escaping, encoding, compression, formatting, expansion), state the worst-case output size as a function of the input size, and either cap the output during construction or prove `output ≤ f(max input)`. A length check on the input does not bound the output; a size check placed after a buffer is built does not bound that buffer. When you add a guard, state exactly what it bounds and prove the thing it is meant to protect is actually bounded. Lesson: `body_to_rtf` expands each non-ASCII scalar to a `\uN?` escape, so bounding the body at `MAX_RTF_BYTES` did not bound the built RTF (several times larger) before `compress()` rejected it.
+- **Verify a guard runs before the expensive work.** When relying on an existing check (yours or a dependency's), trace the call order and confirm it executes before the allocation/slice/loop it protects. A check that exists is not evidence that it protects anything.
+- **Audit dependencies on untrusted paths.** For any third-party crate that processes untrusted input, read the actual code path and enumerate its panics (indexing/slicing/`unwrap`/arithmetic), unbounded allocations and loops; if it cannot be proven safe within our bounds, wrap it, and cite the specific file/line/behaviour. Lesson: `compressed-rtf`'s UNCOMPRESSED branch slices `data[16..RAWSIZE+16]` unchecked — the wrapper must reject that before calling the codec.
+- **Every bound gets a boundary test.** Every `MAX_*`/cap/limit has tests at the limit and one past, asserting the observable (typed error / `None` / documented truncation). Every allocation bound has a test that drives the worst-case input and asserts the produced size stays within the bound (assert `.len()`/peak), not merely that it does not crash.
+
+## General review checklist (recurring review findings)
+Run these against every changed function before submitting; they are the classes of defect reviews keep finding:
+- **Fail closed.** A backend/storage error must become a typed error, never a partial success or an empty/`Ok(empty)` value. Do not swallow errors with `.ok()`, `unwrap_or_default()` or `if let Ok` on a path whose failure would lose or corrupt data.
+- **Idempotency & atomicity.** Multi-step writes are one transaction or explicitly ordered so a retry completes (never duplicates, never leaves a half-applied state). Replays of the same client operation must be safe.
+- **Boundaries.** Empty/`None`/zero/duplicate/oversized inputs, first and last element, exactly-at-limit and one-past.
+- **Concurrency.** Lock/ordering/reentrancy; a concurrent request must not corrupt shared state or starve a writer.
+- **Spec fidelity.** Wire shapes, status codes and field types cite the exact `[MS-*]` section; do not guess.
+- **Hygiene.** No dead code, no unused dependencies/params, no stale comments or commented-out code; new deps are the highest-quality available and documented in the PR.
+
+## Definition of Done (self-review gate)
+Do not declare a task done, commit, push, or open/update a PR until all of the following exist. Put the answers in the PR description (or a `REVIEW.md` on the branch).
+1. **Requirement → change → test** mapping for EVERY bullet of the task, not just the headline.
+2. **Risk register.** Every decision to accept a risk, or to mark something "pre-existing / out of scope / acceptable / already bounded", with its justification. No silent acceptances — if you decided it in your head, write it down.
+3. **What was NOT verified**, explicitly.
+4. **Gate evidence:** the exact commands and results (test counts, `clippy --all-targets`, the never-crash lints, release build, `rustfmt`).
+5. **No "exhaustive"/"complete"/"perfect"/"verified"** unless the covered matrix and the command/test evidence are listed right there. If a dimension is untested, say "untested".
+
+Then re-read the **entire `git diff`** and, for each changed function, answer the questions in "Untrusted input & resource bounds" and "General review checklist" above. Passing the test suite alone is not the bar: the adversarial self-review — externalising every "it's fine because …" and computing output-from-input for each transform — is the step that catches resource and correctness gaps.
 
 ## Present conventions
 - **WBXML decode namespace rule (src/wbxml.rs)**: a document's ROOT code page
