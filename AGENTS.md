@@ -1135,3 +1135,68 @@ People trust a mail server with years of correspondence; a crash loses their wor
   = 1944 green, clippy 0 (`-D warnings`, only the pre-existing unused-`headers`
   manifest warning), rustfmt clean on touched files, no
   `unwrap`/`expect`/`panic!` in new non-test code.
+
+- ROADMAP P0 item 6 (mailbox content loss) is COMPLETE and its row documents
+  the delivered behavior. Design rule: the MAPI mail contents table is a
+  LAZILY PAGED view over JMAP `Email/query`, never a bounded snapshot.
+  `fetch_email_rows` is gone. `RopGetContentsTable` fetches only the first
+  `GATEWAY_MAPI_CONTENTS_PAGE_SIZE` (default 256) page and exposes the
+  authoritative `total` (JMAP `calculateTotal`) in the ROP response;
+  `RopQueryRows` calls `ensure_table_window` for exactly the requested
+  `[cursor, cursor+RowCount)` window, capping one request at
+  `MAPI_QUERY_ROWS_MAX` (1,024) rows ([MS-OXCTABL] §2.2.5.4.1 makes
+  `RowCount` a maximum, so serving fewer is legal and the client asks
+  again). Sequential pages continue from the RFC 8620 §5.5
+  `anchor`+`anchorOffset: 1` (the last delivered id), so a concurrent
+  insert/delete above the window cannot shift a numeric offset and
+  skip/duplicate a message; an `anchorNotFound` result falls back to the
+  numeric frontier just before the deleted anchor and the window is
+  de-duplicated by row id (`HashSet<u64>`). The window is bounded at
+  `page_size*4+page_size`, so memory does not grow with the folder.
+  FAIL-CLOSED: a hierarchy `Mailbox/query` failure, a first-page
+  `Email/query` failure, or an inconsistent page (a `total: 0` with rows,
+  or ids lost between `Email/query` and `Email/get`) answers `DiskError`
+  (6-byte `RopErrorResponse`), never an empty/partial table; a page-N
+  `RopQueryRows` failure answers the 6-byte `DiskError` envelope with no
+  rows and the cursor UNCHANGED, so the retry resumes the same page. A
+  non-table handle answers `NoSupport` for `RopSetColumns`/`RopQueryRows`. Full-table ROPs
+  (`Restrict`, `SortTable`, `FindRow`, `ResetTable`, `CreateBookmark`,
+  `QueryPosition`, `SeekRowBookmark`, the four `FastTransfer` sources)
+  call `drain_table_source`; a backend failure is a typed error and a
+  folder above `GATEWAY_MAPI_MAX_CONTENTS_ROWS` (default 10,000) answers
+  `NotEnoughMemory`, never truncation. Lazy paging is NOT bounded by that
+  ceiling. `drain_table_source` recomputes `total` via `filtered_indices`
+  for the ACTIVE restriction; `RopResetTable` restores `rows.len()`;
+  `SeekRowBookmark` matches the low 32 bits `CreateBookmark` stores.
+  `RopQueryRows` borrows `column_set`/`parent_backend_id` in place (no
+  per-request clone) on the hot path. Table ROP wire fidelity: `RopSeekRow`
+  decodes `Origin`+`RowCount`+`WantRowMovedCount` and its success buffer
+  carries `HasSoughtLess`+`RowsSought` (§2.2.5.8.2); `RopSeekRowBookmark`
+  decodes the `BookmarkSize`-prefixed bookmark and `WantRowMovedCount` and
+  emits `RowNoLongerVisible`+`HasSoughtLess`+`RowsSought` (§2.2.5.9.2);
+  `RopFindRow` and `RopFreeBookmark` decode their `BookmarkSize`-prefixed
+  tail. Previously a 4-byte bare bookmark / missing trailing byte
+  desynchronised every following ROP in the Execute chain. Tests: 18 in
+  `src/mapi/handler/tests.rs` (stub JMAP with mutable pages, per-call
+  failure injection and insert/delete mutations): open failure is
+  `DiskError`, page-N failure is the 6-byte `DiskError` envelope and the
+  retry resumes, hierarchy failure is `DiskError`, inconsistent zero
+  total is `DiskError`, 10,000/10,001/100,001-row folders page
+  completely with the DEFAULT 10,000 drain ceiling (every row exactly
+  once), concurrent insert+delete during paging delivers every
+  pre-existing message exactly once, Restrict drain failure is typed,
+  Restrict over the ceiling is `NotEnoughMemory`, QueryRows `Origin` is
+  END on the final page and CURRENT before it, NoAdvance keeps the
+  cursor, a non-table handle answers `NoSupport` for both QueryRows and
+  SetColumns, a bookmark round-trips across a paged window
+  (unknown -> `RowNoLongerVisible`), and a Calendar/Contacts contents
+  table answers `DiskError` on a backend outage instead of an empty
+  folder, and the attachment table answers `DiskError` when the account
+  lookup fails (not "no attachments"); 4 in `src/mapi/rops/tests.rs` pin
+  the four table wire bodies. The MAPI wire contract test now mounts real
+  `Mailbox/query`+`Mailbox/get` mocks (it previously passed only because
+  the swallowed error left the two synthetic Calendar/Contacts rows).
+  Suite: 1832 lib + 56 + 3 + 10 + 6 + 5 + 10 + 15 + 11 + 10 + 8 + 1 + 8
+  + 1 doc = 1976 green, clippy 0 (`-D warnings`, only the pre-existing
+  unused-`headers` manifest warning), never-crash lints 0, rustfmt clean
+  on all touched files, no new crate dependency.

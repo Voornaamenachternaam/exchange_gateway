@@ -2030,33 +2030,55 @@ async fn rop_arm_rop_get_hierarchy_table(
             })
             .unwrap_or((String::new(), FolderKind::Root));
 
-        let (rows, total, kind) = if rop_id == RopId::ROP_GET_HIERARCHY_TABLE {
-            // Hierarchy table: enumerate JMAP mailboxes (and the
-            // synthetic Calendar/Contacts folders) for the principal.
-            let mailboxes = if let Some(jc) = jmap {
-                if let Some(pw) = password {
-                    jc.query_mailboxes(username, pw).await.ok()
-                } else {
-                    None
+        // Hierarchy and contents tables are FAIL-CLOSED: a backend failure
+        // must never be acknowledged as an empty or partial snapshot (ROADMAP
+        // P0 item 6). The caller sees a typed `DiskError` and retries instead
+        // of Outlook caching a truncated folder.
+        let (rows, total, kind, page_source) = if rop_id == RopId::ROP_GET_HIERARCHY_TABLE {
+            // Hierarchy table: enumerate JMAP mailboxes (and the synthetic
+            // Calendar/Contacts folders) for the principal.
+            let (Some(jc), Some(pw)) = (jmap, password) else {
+                tracing::warn!("MAPI hierarchy table requested without a JMAP backend/credentials");
+                RopErrorResponse {
+                    rop_id,
+                    output_handle_index: h4.output_handle_index,
+                    return_value: RopErrorCode::DiskError,
                 }
-            } else {
-                None
+                .encode(out);
+                return Ok(());
+            };
+            // `query_all_mailboxes` walks `Mailbox/query` in pages bounded by
+            // the server's `maxObjectsInGet`, so a hierarchy larger than one
+            // page is still served completely; a partial walk is an error.
+            let mailboxes = match jc.query_all_mailboxes(username, pw).await {
+                Ok(ml) => ml.mailboxes,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "JMAP Mailbox/query for the MAPI hierarchy table failed"
+                    );
+                    RopErrorResponse {
+                        rop_id,
+                        output_handle_index: h4.output_handle_index,
+                        return_value: RopErrorCode::DiskError,
+                    }
+                    .encode(out);
+                    return Ok(());
+                }
             };
             let mut rows = mailboxes
-                .map(|ml| ml.mailboxes)
-                .unwrap_or_default()
                 .into_iter()
                 .map(|mbx| {
                     let bid = mbx.id.clone().unwrap_or_default();
                     let row_id = store::folder_id_from_backend(&bid);
                     let cells: Vec<crate::mapi::data::PropertyValue> = Vec::new();
                     // Synthesize Calendar/Contacts rows (JMAP has no
-                    // mailbox for those ŌĆö CalDAV/CardDAV own them) so
+                    // mailbox for those — CalDAV/CardDAV own them) so
                     // the hierarchy table exposes them as folders. For
                     // mail mailboxes we stash the JmapMailbox for lazy
                     // cell materialisation.
                     let source: std::sync::Arc<dyn std::any::Any + Send + Sync> =
-                        std::sync::Arc::new(mbx.clone());
+                        std::sync::Arc::new(mbx);
                     crate::mapi::session::TableRow {
                         row_id,
                         cells,
@@ -2081,33 +2103,122 @@ async fn rop_arm_rop_get_hierarchy_table(
                 store::CONTACTS_BACKEND_ID,
             ));
             let total = rows.len() as u64;
-            (rows, total, FolderKind::Mail)
+            (rows, total, FolderKind::Mail, None)
         } else {
             // Contents table: enumerate the messages in the parent folder.
             // Calendar/Contacts are CalDAV/CardDAV-backed, not JMAP, so
             // serve them even when JMAP is unconfigured (the synthetic
             // folder ids bypass the JMAP mailbox set entirely).
-            let rows = if let Some(pw) = password {
-                match parent_kind {
-                    FolderKind::Calendar => {
-                        fetch_calendar_rows(cfg, caldav, username, pw, &parent_backend).await
-                    }
-                    FolderKind::Contacts => {
-                        fetch_contact_rows(cfg, jmap, carddav, username, pw, &parent_backend).await
-                    }
-                    _ => {
-                        if let Some(jc) = jmap {
-                            fetch_email_rows(cfg, jc, username, pw, &parent_backend).await
-                        } else {
-                            Vec::new()
+            match parent_kind {
+                FolderKind::Calendar => {
+                    let Some(pw) = password else {
+                        RopErrorResponse {
+                            rop_id,
+                            output_handle_index: h4.output_handle_index,
+                            return_value: RopErrorCode::DiskError,
+                        }
+                        .encode(out);
+                        return Ok(());
+                    };
+                    // A CalDAV outage must not look like an empty calendar
+                    // (ROADMAP P0 item 6): fail closed so Outlook retries.
+                    match try_fetch_calendar_rows(cfg, caldav, username, pw, &parent_backend).await
+                    {
+                        Ok(rows) => {
+                            let total = rows.len() as u64;
+                            (rows, total, FolderKind::Calendar, None)
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                "CalDAV query for the MAPI calendar contents table failed"
+                            );
+                            RopErrorResponse {
+                                rop_id,
+                                output_handle_index: h4.output_handle_index,
+                                return_value: RopErrorCode::DiskError,
+                            }
+                            .encode(out);
+                            return Ok(());
                         }
                     }
                 }
-            } else {
-                Vec::new()
-            };
-            let total = rows.len() as u64;
-            (rows, total, parent_kind)
+                FolderKind::Contacts => {
+                    let Some(pw) = password else {
+                        RopErrorResponse {
+                            rop_id,
+                            output_handle_index: h4.output_handle_index,
+                            return_value: RopErrorCode::DiskError,
+                        }
+                        .encode(out);
+                        return Ok(());
+                    };
+                    match try_fetch_contact_rows(cfg, jmap, carddav, username, pw, &parent_backend)
+                        .await
+                    {
+                        Ok(rows) => {
+                            let total = rows.len() as u64;
+                            (rows, total, FolderKind::Contacts, None)
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                "address book read for the MAPI contacts contents table failed"
+                            );
+                            RopErrorResponse {
+                                rop_id,
+                                output_handle_index: h4.output_handle_index,
+                                return_value: RopErrorCode::DiskError,
+                            }
+                            .encode(out);
+                            return Ok(());
+                        }
+                    }
+                }
+                FolderKind::Mail => {
+                    let (Some(jc), Some(pw)) = (jmap, password) else {
+                        tracing::warn!(
+                            mailbox_id = %parent_backend,
+                            "MAPI mail contents table requested without a JMAP backend/credentials"
+                        );
+                        RopErrorResponse {
+                            rop_id,
+                            output_handle_index: h4.output_handle_index,
+                            return_value: RopErrorCode::DiskError,
+                        }
+                        .encode(out);
+                        return Ok(());
+                    };
+                    if parent_backend.is_empty() {
+                        RopErrorResponse {
+                            rop_id,
+                            output_handle_index: h4.output_handle_index,
+                            return_value: RopErrorCode::NotFound,
+                        }
+                        .encode(out);
+                        return Ok(());
+                    }
+                    match open_email_contents_page(cfg, jc, username, pw, &parent_backend).await {
+                        Ok((rows, source)) => {
+                            let total = source.source_total;
+                            (rows, total, FolderKind::Mail, Some(source))
+                        }
+                        Err(code) => {
+                            RopErrorResponse {
+                                rop_id,
+                                output_handle_index: h4.output_handle_index,
+                                return_value: code,
+                            }
+                            .encode(out);
+                            return Ok(());
+                        }
+                    }
+                }
+                // The mailbox root has no messages; an empty contents table
+                // is the truthful answer (it is not a backend failure), so
+                // keep the historical success-with-zero-rows behaviour.
+                FolderKind::Root => (Vec::new(), 0, FolderKind::Root, None),
+            }
         };
         sessions.with_session_mut(session_id, |s| {
             s.set_handle(
@@ -2118,6 +2229,8 @@ async fn rop_arm_rop_get_hierarchy_table(
                     parent_backend_id: parent_backend.clone(),
                     column_set: Vec::new(),
                     rows,
+                    window_start: 0,
+                    page_source,
                     cursor: 0,
                     total,
                     restriction: crate::mapi::restrict::SRestriction::default(),
@@ -2152,28 +2265,111 @@ async fn rop_arm_rop_set_columns(
         let _logon = cur.take_u8()?;
         let input_handle_index = cur.take_u8()?;
         let req = RopSetColumnsRequest::decode(cur)?;
-        sessions.with_session_mut(session_id, |s| {
-            if let Some(Handle::Table {
-                column_set, rows, ..
-            }) = s.handle_mut(input_handle_index)
-            {
-                *column_set = req.property_tags.clone();
-                // Invalidate the per-row cached cells so the next QueryRows
-                // re-materialises against the new column set. The cached
-                // `source` is retained for exactly that reason.
-                for r in rows.iter_mut() {
-                    r.cells.clear();
+        let return_value = sessions
+            .with_session_mut(session_id, |s| {
+                if let Some(Handle::Table {
+                    column_set, rows, ..
+                }) = s.handle_mut(input_handle_index)
+                {
+                    *column_set = req.property_tags;
+                    // Invalidate the per-row cached cells so the next QueryRows
+                    // re-materialises against the new column set. The cached
+                    // `source` is retained for exactly that reason.
+                    for r in rows.iter_mut() {
+                        r.cells.clear();
+                    }
+                    RopErrorCode::Success
+                } else {
+                    // [MS-OXCTABL] §3.2.5.1: RopSetColumns is valid only on a
+                    // Table object.
+                    RopErrorCode::NoSupport
                 }
+            })
+            .unwrap_or(RopErrorCode::NotFound);
+        if return_value == RopErrorCode::Success {
+            crate::mapi::rops::RopSetColumnsSuccess {
+                input_handle_index,
+                return_value,
+                table_status: 0,
             }
-        });
-        crate::mapi::rops::RopSetColumnsSuccess {
-            input_handle_index,
-            return_value: RopErrorCode::Success,
-            table_status: 0,
+            .encode(out);
+        } else {
+            RopErrorResponse {
+                rop_id: RopId::ROP_SET_COLUMNS,
+                output_handle_index: input_handle_index,
+                return_value,
+            }
+            .encode(out);
         }
-        .encode(out);
     }
     Ok(())
+}
+
+/// Materialise a table row's cells for `column_set` from its retained backend
+/// source. The source is RETAINED (not consumed): `RopSetColumns` clears
+/// `cells`, and a table whose source had been dropped would then serve a row
+/// with no property values for the new column set. The `Arc` is shared with
+/// the table handle, so retention costs no copy.
+fn materialise_table_row(
+    r: &mut crate::mapi::session::TableRow,
+    cs: &[crate::mapi::data::PropertyTag],
+    pk: FolderKind,
+    mailbox_id: &str,
+) {
+    if !r.cells.is_empty() || cs.is_empty() {
+        return;
+    }
+    let Some(src) = r.source.as_ref() else {
+        return;
+    };
+    if let Some(e) = src.downcast_ref::<crate::jmap::JmapEmail>() {
+        r.cells = store::email_to_cells(e, cs, pk, mailbox_id);
+    } else if let Some(m) = src.downcast_ref::<crate::jmap::JmapMailbox>() {
+        r.cells = store::mailbox_to_cells(m, cs);
+    } else if let Some(a) = src.downcast_ref::<crate::jmap::JmapAttachment>() {
+        // Attachment-table row: row_id is the PR_ATTACH_NUM (a u32
+        // reinterpreted as u64).
+        let num = u32::try_from(r.row_id).unwrap_or(0);
+        r.cells = store::attachment_to_cells(a, num, cs);
+    } else if let Some(cp) = src.downcast_ref::<crate::mapi::session::ContactPhotoAttachment>() {
+        let num = u32::try_from(r.row_id).unwrap_or(0);
+        r.cells = store::contact_photo_to_cells(cp, num, cs);
+    } else if let Some(c) = src.downcast_ref::<crate::calendar::CalendarItem>() {
+        r.cells = crate::mapi::converters::calendar_to_cells(c, cs, mailbox_id);
+    } else if let Some(rr) = src.downcast_ref::<RuleRowSource>() {
+        r.cells = crate::mapi::rules::rule_to_cells(&rr.rule, cs);
+    } else if let Some(pm) = src.downcast_ref::<PermissionRowSource>() {
+        r.cells = permission_row_cells(pm, cs);
+    } else if let Some(v) = src.downcast_ref::<crate::mapi::converters::ContactSource>() {
+        r.cells = crate::mapi::converters::contact_to_cells(v, cs, mailbox_id, r.row_id);
+    }
+}
+
+/// Serialise one `PropertyRow`: a flag byte followed by the per-column value
+/// bytes (no tag prefix — the column order echoes the SetColumns request).
+/// A row carrying a property ERROR (e.g. the stream-only
+/// `PR_ATTACH_DATA_BIN` of a contact photo) uses the `FlaggedPropertyRow`
+/// variant ([MS-OXCDATA] §2.8.1.2) so the client sees the error instead of a
+/// zero-length value.
+fn encode_table_row(
+    buf: &mut Vec<u8>,
+    r: &crate::mapi::session::TableRow,
+    cs: &[crate::mapi::data::PropertyTag],
+) {
+    let flagged = row_needs_flagged(&r.cells, cs);
+    buf.push(u8::from(flagged));
+    for (tag, cell) in cs.iter().zip(r.cells.iter()) {
+        if flagged {
+            encode_flagged_cell(buf, tag, cell, r);
+        } else {
+            encode_cell_for_row(buf, tag, cell, r);
+        }
+    }
+}
+
+/// True when the table has no restriction (the empty AND matches every row).
+fn table_unrestricted(restriction: &SRestriction) -> bool {
+    matches!(restriction, SRestriction::And(v) if v.is_empty())
 }
 
 async fn rop_arm_rop_query_rows(
@@ -2188,125 +2384,207 @@ async fn rop_arm_rop_query_rows(
         ..
     } = *ctx;
     {
-        // ┬¦2.2.5.4.1: LogonId + InputHandleIndex + QueryRowsFlags(1)
+        // §2.2.5.4.1: LogonId + InputHandleIndex + QueryRowsFlags(1)
         // + ForwardRead(1) + RowCount(2 LE)
         let _logon = cur.take_u8()?;
         let input_handle_index = cur.take_u8()?;
         let req = RopQueryRowsRequest::decode(cur)?;
-        // Re-materialise cells for the current column set if the table
-        // rows are still empty (Stalwarts mailboxes were fetched as bare
-        // row ids; the property cells come from Email/get on demand).
-        let (row_data, served, origin) = sessions
+
+        // Decide whether the requested window has to be fetched from JMAP
+        // before taking the write lock. `RowCount` is a MAXIMUM, so the
+        // response may legally serve fewer rows than requested.
+        let shape = sessions
+            .with_handle(session_id, input_handle_index, |h| match h {
+                Handle::Table {
+                    cursor,
+                    restriction,
+                    sort_orders,
+                    page_source,
+                    ..
+                } => Some((
+                    *cursor as u64,
+                    table_unrestricted(restriction),
+                    sort_orders.is_empty(),
+                    page_source.is_some(),
+                )),
+                _ => None,
+            })
+            .flatten();
+        let Some((cursor, unrestricted, unsorted, paged)) = shape else {
+            // [MS-OXCTABL] §3.2.5.5: RopQueryRows is valid only on a table.
+            // A non-table handle is `ecNotSupported`, and the failure response
+            // is the 6-byte envelope — a zero-row success would tell the client
+            // an unrelated object has an empty table.
+            RopErrorResponse {
+                rop_id: RopId::ROP_QUERY_ROWS,
+                output_handle_index: input_handle_index,
+                return_value: RopErrorCode::NoSupport,
+            }
+            .encode(out);
+            return Ok(());
+        };
+
+        let fetch_result = if !unrestricted || !unsorted {
+            // A restriction or sort order is evaluated over the WHOLE row
+            // set; materialise it first (bounded by the configured drain
+            // ceiling, and a typed error if that is exceeded).
+            if paged {
+                drain_table_source(ctx, input_handle_index).await
+            } else {
+                Ok(())
+            }
+        } else if paged {
+            let want = u64::from(req.row_count).min(MAPI_QUERY_ROWS_MAX as u64);
+            if want == 0 {
+                Ok(())
+            } else {
+                ensure_table_window(ctx, input_handle_index, cursor, cursor.saturating_add(want))
+                    .await
+            }
+        } else {
+            Ok(())
+        };
+        if let Err(code) = fetch_result {
+            // [MS-OXCROPS] §2.2.5.4.3: a failed QueryRows is the 6-byte
+            // `RopId · InputHandleIndex · ReturnValue` envelope, NOT a success
+            // body carrying a non-zero ReturnValue (that would leave the
+            // Origin/RowCount bytes to be parsed as the next ROP).
+            RopErrorResponse {
+                rop_id: RopId::ROP_QUERY_ROWS,
+                output_handle_index: input_handle_index,
+                return_value: code,
+            }
+            .encode(out);
+            return Ok(());
+        }
+
+        let advance = req.query_rows_flags & 0x01 == 0;
+        let outcome = sessions
             .with_session_mut(session_id, |s| {
                 let Some(Handle::Table {
                     rows,
+                    window_start,
                     cursor,
                     column_set,
                     kind,
                     parent_backend_id,
                     restriction,
+                    total,
                     ..
                 }) = s.handle_mut(input_handle_index)
                 else {
-                    return (Vec::new(), 0u16, 0u8);
+                    return QueryRowsOutcome::NotATable;
                 };
-                let cs = column_set.clone();
+                // Borrow the column set / mailbox id in place: this runs on
+                // every QueryRows and cloning them per request is pure
+                // allocation on the hot path.
+                let cs: &[crate::mapi::data::PropertyTag] = column_set;
                 let pk = *kind;
-                let mailbox_id = parent_backend_id.clone();
-                let rst = restriction.clone();
-                // Build the filtered view: the indices of rows the active
-                // restriction admits, using the SAME builder RopRestrict
-                // uses to derive `total`, so the count QueryPosition
-                // reports equals the rows QueryRows would serve. The
-                // builder also materialises cells over the UNION of the
-                // column set and the restriction's referenced tags, so a
-                // Restrict issued before SetColumns still resolves.
-                let filtered = filtered_indices(rows, &cs, &rst, pk, &mailbox_id);
-                let want = usize::from(req.row_count)
-                    .min(filtered.len().saturating_sub((*cursor).min(filtered.len())));
+                let mailbox_id: &str = parent_backend_id;
                 let mut buf = Vec::new();
-                let served = u16::try_from(want).unwrap_or(0);
-                for &ix in filtered.iter().skip(*cursor).take(want) {
-                    let r = &mut rows[ix];
-                    // Lazily materialise cells for the current column
-                    // set from the backend object carried on the row. The
-                    // source is RETAINED (not consumed): `RopSetColumns`
-                    // clears `cells`, and a table whose source had been
-                    // dropped would then serve a row with no property
-                    // values for the new column set. The Arc is shared
-                    // with the table handle, so retention costs no copy.
-                    if r.cells.is_empty()
-                        && !cs.is_empty()
-                        && let Some(src) = r.source.as_ref()
-                    {
-                        if let Some(e) = src.downcast_ref::<crate::jmap::JmapEmail>() {
-                            r.cells = store::email_to_cells(e, &cs, pk, mailbox_id.as_str());
-                        } else if let Some(m) = src.downcast_ref::<crate::jmap::JmapMailbox>() {
-                            r.cells = store::mailbox_to_cells(m, &cs);
-                        } else if let Some(a) = src.downcast_ref::<crate::jmap::JmapAttachment>() {
-                            // Attachment-table row: row_id is the
-                            // PR_ATTACH_NUM (a u32 reinterpreted as u64).
-                            let num = u32::try_from(r.row_id).unwrap_or(0);
-                            r.cells = store::attachment_to_cells(a, num, &cs);
-                        } else if let Some(cp) =
-                            src.downcast_ref::<crate::mapi::session::ContactPhotoAttachment>()
-                        {
-                            let num = u32::try_from(r.row_id).unwrap_or(0);
-                            r.cells = store::contact_photo_to_cells(cp, num, &cs);
-                        } else if let Some(c) = src.downcast_ref::<crate::calendar::CalendarItem>()
-                        {
-                            r.cells = crate::mapi::converters::calendar_to_cells(
-                                c,
-                                &cs,
-                                mailbox_id.as_str(),
-                            );
-                        } else if let Some(rr) = src.downcast_ref::<RuleRowSource>() {
-                            r.cells = crate::mapi::rules::rule_to_cells(&rr.rule, &cs);
-                        } else if let Some(pm) = src.downcast_ref::<PermissionRowSource>() {
-                            r.cells = permission_row_cells(pm, &cs);
-                        } else if let Some(v) =
-                            src.downcast_ref::<crate::mapi::converters::ContactSource>()
-                        {
-                            r.cells = crate::mapi::converters::contact_to_cells(
-                                v,
-                                &cs,
-                                mailbox_id.as_str(),
-                                r.row_id,
-                            );
-                        }
+                let want_limit = usize::from(req.row_count).min(MAPI_QUERY_ROWS_MAX);
+                let (served, at_end) = if table_unrestricted(restriction) {
+                    // The cursor is an absolute index into the table's view;
+                    // map it onto the in-memory window. `ensure_table_window`
+                    // guarantees coverage, but a concurrent request could have
+                    // replaced the window between the fetch and this lock —
+                    // serving rows from the wrong offset would duplicate or
+                    // skip messages, so answer a retryable error instead.
+                    if (*cursor as u64) < *window_start {
+                        return QueryRowsOutcome::Retry;
                     }
-                    // Emit a PropertyRow: one flag byte + the per-column
-                    // value bytes (no tag prefix — the column order echoes
-                    // the SetColumns request). A row carrying a property
-                    // ERROR (e.g. the stream-only PR_ATTACH_DATA_BIN of a
-                    // contact photo) must use the FlaggedPropertyRow
-                    // variant ([MS-OXCDATA] §2.8.1.2) so the client sees
-                    // the error instead of a zero-length value.
-                    let flagged = row_needs_flagged(&r.cells, &cs);
-                    buf.push(u8::from(flagged));
-                    for (tag, cell) in cs.iter().zip(r.cells.iter()) {
-                        if flagged {
-                            encode_flagged_cell(&mut buf, tag, cell, r);
-                        } else {
-                            encode_cell_for_row(&mut buf, tag, cell, r);
-                        }
+                    let rel =
+                        usize::try_from((*cursor as u64) - *window_start).unwrap_or(usize::MAX);
+                    // `total` is authoritative: never serve rows a concurrent
+                    // delete invalidated even if the window still holds them.
+                    let remaining = (*total).saturating_sub(*cursor as u64);
+                    let want = want_limit
+                        .min(usize::try_from(remaining).unwrap_or(usize::MAX))
+                        .min(rows.len().saturating_sub(rel));
+                    for r in rows.iter_mut().skip(rel).take(want) {
+                        materialise_table_row(r, cs, pk, mailbox_id);
+                        encode_table_row(&mut buf, r, cs);
                     }
-                }
-                *cursor += want;
-                let origin = if req.forward_read != 0 { 0u8 } else { 1 };
-                (buf, served, origin)
+                    let next = cursor.saturating_add(want);
+                    if advance {
+                        *cursor = next;
+                    }
+                    let at_end = next as u64 >= *total;
+                    (u16::try_from(want).unwrap_or(0), at_end)
+                } else {
+                    // A restriction was applied after a full drain, so the
+                    // window starts at 0 and the filtered indices are
+                    // absolute.
+                    let filtered = filtered_indices(rows, cs, restriction, pk, mailbox_id);
+                    let want = want_limit
+                        .min(filtered.len().saturating_sub((*cursor).min(filtered.len())));
+                    for &ix in filtered.iter().skip(*cursor).take(want) {
+                        let r = &mut rows[ix];
+                        materialise_table_row(r, cs, pk, mailbox_id);
+                        encode_table_row(&mut buf, r, cs);
+                    }
+                    let next = cursor.saturating_add(want);
+                    if advance {
+                        *cursor = next;
+                    }
+                    (u16::try_from(want).unwrap_or(0), next >= filtered.len())
+                };
+                QueryRowsOutcome::Rows(buf, served, query_rows_origin(req.forward_read, at_end))
             })
-            .unwrap_or_default();
-        crate::mapi::rops::RopQueryRowsSuccess {
-            input_handle_index,
-            return_value: RopErrorCode::Success,
-            origin,
-            row_count: served,
-            row_data,
+            .unwrap_or(QueryRowsOutcome::NotATable);
+        match outcome {
+            QueryRowsOutcome::Rows(row_data, row_count, origin) => {
+                crate::mapi::rops::RopQueryRowsSuccess {
+                    input_handle_index,
+                    return_value: RopErrorCode::Success,
+                    origin,
+                    row_count,
+                    row_data,
+                }
+                .encode(out);
+            }
+            QueryRowsOutcome::Retry => {
+                RopErrorResponse {
+                    rop_id: RopId::ROP_QUERY_ROWS,
+                    output_handle_index: input_handle_index,
+                    return_value: RopErrorCode::NetworkError,
+                }
+                .encode(out);
+            }
+            QueryRowsOutcome::NotATable => {
+                RopErrorResponse {
+                    rop_id: RopId::ROP_QUERY_ROWS,
+                    output_handle_index: input_handle_index,
+                    return_value: RopErrorCode::NoSupport,
+                }
+                .encode(out);
+            }
         }
-        .encode(out);
     }
     Ok(())
+}
+
+/// The three outcomes of serving a `RopQueryRows` from the table lock.
+enum QueryRowsOutcome {
+    /// Encoded rows plus the response `RowCount` and `Origin`.
+    Rows(Vec<u8>, u16, u8),
+    /// The window changed under the request; the client must retry.
+    Retry,
+    /// The handle is not a table (`ecNotSupported`).
+    NotATable,
+}
+
+/// [MS-OXCTABL] §2.2.2.5.2: `Origin` is `BOOKMARK_END` once no rows remain in
+/// a forward read, `BOOKMARK_BEGINNING` for a backward read at that point, and
+/// `BOOKMARK_CURRENT` otherwise.
+fn query_rows_origin(forward_read: u8, at_end: bool) -> u8 {
+    if !at_end {
+        0x01
+    } else if forward_read != 0 {
+        0x02
+    } else {
+        0x00
+    }
 }
 
 async fn rop_arm_rop_get_status(
@@ -2551,6 +2829,8 @@ async fn rop_arm_rop_get_attachment_table(
                         parent_backend_id: email_id.clone(),
                         column_set: Vec::new(),
                         rows,
+                        window_start: 0,
+                        page_source: None,
                         cursor: 0,
                         total,
                         restriction: crate::mapi::restrict::SRestriction::default(),
@@ -2603,6 +2883,8 @@ async fn rop_arm_rop_get_attachment_table(
                         parent_backend_id: email_id.clone(),
                         column_set: Vec::new(),
                         rows,
+                        window_start: 0,
+                        page_source: None,
                         cursor: 0,
                         total,
                         restriction: crate::mapi::restrict::SRestriction::default(),
@@ -2643,48 +2925,50 @@ async fn rop_arm_rop_get_attachment_table(
             Failed,
         }
         let fetched = if let (Some(jc), Some(pw)) = (jmap, password) {
-            let account_id = jc
-                .get_account_id(username, pw)
-                .await
-                .ok()
-                .unwrap_or_default();
-            if account_id.is_empty() {
-                AttachFetch::Empty
-            } else {
-                match jc
-                    .get_email(&account_id, &email_id, username, pw, false)
-                    .await
-                {
-                    Ok(Some(e)) => AttachFetch::Rows(
-                        store::email_attach_nums(&e)
-                            .into_iter()
-                            .map(|num| {
-                                let att = store::email_attachment_by_num(&e, num).cloned();
-                                let row_id = u64::from(num);
-                                // Stash the JmapAttachment as the row source so
-                                // QueryRows lazily materialises
-                                // attachment_to_cells once SetColumns fixes the
-                                // column set.
-                                let source = att.map(|a| {
-                                    std::sync::Arc::new(a)
-                                        as std::sync::Arc<dyn std::any::Any + Send + Sync>
-                                });
-                                crate::mapi::session::TableRow {
-                                    row_id,
-                                    cells: Vec::new(),
-                                    source,
-                                }
-                            })
-                            .collect::<Vec<_>>(),
-                    ),
-                    Ok(None) => AttachFetch::Empty,
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            "JMAP get_email (GetAttachmentTable) failed"
-                        );
-                        AttachFetch::Failed
+            // A failed account lookup is a backend failure, NOT "this message
+            // has no attachments" (ROADMAP P0 item 6).
+            match jc.get_account_id(username, pw).await {
+                Ok(account_id) if !account_id.is_empty() => {
+                    match jc
+                        .get_email(&account_id, &email_id, username, pw, false)
+                        .await
+                    {
+                        Ok(Some(e)) => AttachFetch::Rows(
+                            store::email_attach_nums(&e)
+                                .into_iter()
+                                .map(|num| {
+                                    let att = store::email_attachment_by_num(&e, num).cloned();
+                                    let row_id = u64::from(num);
+                                    // Stash the JmapAttachment as the row
+                                    // source so QueryRows lazily materialises
+                                    // attachment_to_cells once SetColumns fixes
+                                    // the column set.
+                                    let source = att.map(|a| {
+                                        std::sync::Arc::new(a)
+                                            as std::sync::Arc<dyn std::any::Any + Send + Sync>
+                                    });
+                                    crate::mapi::session::TableRow {
+                                        row_id,
+                                        cells: Vec::new(),
+                                        source,
+                                    }
+                                })
+                                .collect::<Vec<_>>(),
+                        ),
+                        Ok(None) => AttachFetch::Empty,
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                "JMAP get_email (GetAttachmentTable) failed"
+                            );
+                            AttachFetch::Failed
+                        }
                     }
+                }
+                Ok(_) => AttachFetch::Failed,
+                Err(e) => {
+                    tracing::warn!(error = %e, "JMAP account lookup (GetAttachmentTable) failed");
+                    AttachFetch::Failed
                 }
             }
         } else {
@@ -2713,6 +2997,8 @@ async fn rop_arm_rop_get_attachment_table(
                     parent_backend_id: email_id.clone(),
                     column_set: Vec::new(),
                     rows,
+                    window_start: 0,
+                    page_source: None,
                     cursor: 0,
                     total,
                     restriction: crate::mapi::restrict::SRestriction::default(),
@@ -6417,6 +6703,9 @@ async fn rop_arm_rop_reset_table(
         let _logon = cur.take_u8()?;
         let input_handle_index = cur.take_u8()?;
         let _req = RopResetTableRequest::decode(cur)?;
+        // Invalidate any in-flight page fetch: the view it was computed
+        // against is about to change.
+        bump_table_generation(ctx, input_handle_index);
         let return_value = sessions
             .with_session_mut(session_id, |s| {
                 if let Some(Handle::Table {
@@ -6424,6 +6713,9 @@ async fn rop_arm_rop_reset_table(
                     restriction,
                     sort_orders,
                     next_bookmark,
+                    rows,
+                    total,
+                    page_source,
                     ..
                 }) = s.handle_mut(input_handle_index)
                 {
@@ -6431,6 +6723,12 @@ async fn rop_arm_rop_reset_table(
                     *restriction = SRestriction::default();
                     sort_orders.clear();
                     *next_bookmark = 0;
+                    // Dropping the restriction restores the FULL row set as
+                    // the table's view; a fully materialised table's `total`
+                    // was the filtered count.
+                    if page_source.is_none() {
+                        *total = rows.len() as u64;
+                    }
                     RopErrorCode::Success
                 } else {
                     RopErrorCode::NotFound
@@ -6466,6 +6764,22 @@ async fn rop_arm_rop_restrict(
         let _logon = cur.take_u8()?;
         let input_handle_index = cur.take_u8()?;
         let req = RopRestrictRequest::decode(cur)?;
+        // A restriction is evaluated over the WHOLE row set, so a lazily
+        // paged table must be fully materialised first; a backend failure or
+        // an over-ceiling folder is a typed error, never a partial table.
+        bump_table_generation(ctx, input_handle_index);
+        if let Err(code) = drain_table_source(ctx, input_handle_index).await {
+            // [MS-OXCROPS] §2.2.5.3.3: the failure buffer is the 6-byte
+            // envelope; the success buffer's TableStatus byte belongs only to
+            // a successful response.
+            RopErrorResponse {
+                rop_id: RopId::ROP_RESTRICT,
+                output_handle_index: input_handle_index,
+                return_value: code,
+            }
+            .encode(out);
+            return Ok(());
+        }
         let return_value = sessions
             .with_session_mut(session_id, |s| {
                 if let Some(Handle::Table {
@@ -6505,12 +6819,21 @@ async fn rop_arm_rop_restrict(
             })
             .unwrap_or(RopErrorCode::NotFound);
         let _ = req.restrict_flags;
-        RopRestrictResponse {
-            input_handle_index,
-            return_value,
-            table_status: 0,
+        if return_value == RopErrorCode::Success {
+            RopRestrictResponse {
+                input_handle_index,
+                return_value,
+                table_status: 0,
+            }
+            .encode(out);
+        } else {
+            RopErrorResponse {
+                rop_id: RopId::ROP_RESTRICT,
+                output_handle_index: input_handle_index,
+                return_value,
+            }
+            .encode(out);
         }
-        .encode(out);
     }
     Ok(())
 }
@@ -6534,6 +6857,19 @@ async fn rop_arm_rop_sort_table(
         let _logon = cur.take_u8()?;
         let input_handle_index = cur.take_u8()?;
         let req = RopSortTableRequest::decode(cur)?;
+        // Sorting orders the WHOLE row set; materialise a lazily paged table
+        // first. A failure is a typed error, never a partially sorted view.
+        bump_table_generation(ctx, input_handle_index);
+        if let Err(code) = drain_table_source(ctx, input_handle_index).await {
+            // [MS-OXCROPS] §2.2.5.2.3: the failure buffer has no TableStatus.
+            RopErrorResponse {
+                rop_id: RopId::ROP_SORT_TABLE,
+                output_handle_index: input_handle_index,
+                return_value: code,
+            }
+            .encode(out);
+            return Ok(());
+        }
         let return_value = sessions
             .with_session_mut(session_id, |s| {
                 if let Some(Handle::Table {
@@ -6556,12 +6892,21 @@ async fn rop_arm_rop_sort_table(
                 }
             })
             .unwrap_or(RopErrorCode::NotFound);
-        RopSortTableResponse {
-            input_handle_index,
-            return_value,
-            table_status: 0,
+        if return_value == RopErrorCode::Success {
+            RopSortTableResponse {
+                input_handle_index,
+                return_value,
+                table_status: 0,
+            }
+            .encode(out);
+        } else {
+            RopErrorResponse {
+                rop_id: RopId::ROP_SORT_TABLE,
+                output_handle_index: input_handle_index,
+                return_value,
+            }
+            .encode(out);
         }
-        .encode(out);
     }
     Ok(())
 }
@@ -6618,51 +6963,65 @@ async fn rop_arm_rop_seek_row(
         ..
     } = *ctx;
     {
-        // ┬¦2.2.7.2.1: LogonId + InputHandleIndex + SeekFlags(1)
-        // + RowCount(4 LE signed). Move the cursor by RowCount rows from
-        // the current position (default) or from the beginning when
-        // SeekFlags bit 0x01 is set. Clamp at the table bounds.
+        // ┬¦2.2.5.8.1: LogonId + InputHandleIndex + Origin(1)
+        // + RowCount(4 LE signed) + WantRowMovedCount(1). Move the cursor by
+        // RowCount rows from the requested origin: BEGINNING (0), CURRENT (1)
+        // or END (2). Clamp at the table bounds.
         let _logon = cur.take_u8()?;
         let input_handle_index = cur.take_u8()?;
         let req = RopSeekRowRequest::decode(cur)?;
-        let (rv, has_sought_less) = sessions
+        let (rv, has_sought_less, rows_sought) = sessions
             .with_session_mut(session_id, |s| {
                 if let Some(Handle::Table { cursor, total, .. }) = s.handle_mut(input_handle_index)
                 {
-                    let len = *total as usize;
-                    let from_begin = req.seek_flags & 0x01 != 0;
-                    if from_begin {
-                        *cursor = 0;
-                    }
-                    let target = if req.row_count < 0 {
-                        let back = (req.row_count.unsigned_abs() as usize).min(*cursor);
-                        *cursor -= back;
-                        req.row_count.unsigned_abs() as i32 - back as i32
-                    } else {
-                        let fwd = (req.row_count as usize).min(len.saturating_sub(*cursor));
-                        *cursor += fwd;
-                        req.row_count - fwd as i32
+                    let len = *total;
+                    let origin = match req.seek_flags {
+                        0x00 => 0,
+                        0x02 => len,
+                        _ => *cursor as u64,
                     };
-                    // `target` is the unsatisfied remainder; clamping
-                    // happened iff that remainder is non-zero. This also
-                    // repairs the backward-seek case: a fully-satisfied
-                    // negative seek yields target=0 (no clamping) where the
-                    // previous `(target != req.row_count)` test always
-                    // compared a non-negative remainder against a
-                    // negative request and spuriously reported clamping.
-                    let sought_less = (target != 0) as u8;
-                    (RopErrorCode::Success, sought_less)
+                    let (new_cursor, moved, target) = if req.row_count < 0 {
+                        let back = u64::from(req.row_count.unsigned_abs()).min(origin);
+                        (
+                            origin - back,
+                            -(back as i64),
+                            i64::from(req.row_count.unsigned_abs()) - back as i64,
+                        )
+                    } else {
+                        let fwd = u64::try_from(req.row_count)
+                            .unwrap_or(0)
+                            .min(len.saturating_sub(origin));
+                        (
+                            origin + fwd,
+                            fwd as i64,
+                            i64::from(req.row_count) - fwd as i64,
+                        )
+                    };
+                    *cursor = usize::try_from(new_cursor).unwrap_or(usize::MAX);
+                    let rows_sought =
+                        i32::try_from(moved).unwrap_or(if moved < 0 { i32::MIN } else { i32::MAX });
+                    (RopErrorCode::Success, (target != 0) as u8, rows_sought)
                 } else {
-                    (RopErrorCode::NotFound, 0u8)
+                    (RopErrorCode::NotFound, 0u8, 0i32)
                 }
             })
-            .unwrap_or((RopErrorCode::NotFound, 0u8));
-        RopSeekRowResponse {
-            input_handle_index,
-            return_value: rv,
-            has_sought_less,
+            .unwrap_or((RopErrorCode::NotFound, 0u8, 0i32));
+        if rv == RopErrorCode::Success {
+            RopSeekRowResponse {
+                input_handle_index,
+                return_value: rv,
+                has_sought_less,
+                rows_sought,
+            }
+            .encode(out);
+        } else {
+            RopErrorResponse {
+                rop_id: RopId::ROP_SEEK_ROW,
+                output_handle_index: input_handle_index,
+                return_value: rv,
+            }
+            .encode(out);
         }
-        .encode(out);
     }
     Ok(())
 }
@@ -6679,65 +7038,83 @@ async fn rop_arm_rop_seek_row_bookmark(
         ..
     } = *ctx;
     {
-        // ┬¦2.2.7.3.1: LogonId + InputHandleIndex + SeekFlags(1)
-        // + Bookmark(4 LE) + RowCount(4 LE signed). CreateBookmark pins
-        // the bookmark to the row's stable `row_id` (a 4-byte ULONG per
-        // MS-OXCTABL), so the bookmark survives a RopSortTable reorder:
-        // resolve it by scanning the rows for the matching row_id, then
-        // move the cursor by RowCount from that origin, clamped to bounds.
+        // ┬¦2.2.5.9.1: LogonId + InputHandleIndex + BookmarkSize(2)
+        // + Bookmark(BookmarkSize) + RowCount(4 LE signed)
+        // + WantRowMovedCount(1). CreateBookmark pins the bookmark to the
+        // row's stable `row_id` (a 4-byte ULONG per MS-OXCTABL), so the
+        // bookmark survives a RopSortTable reorder: resolve it by scanning the
+        // rows for the matching row_id, then move the cursor by RowCount from
+        // that origin, clamped to bounds.
         let _logon = cur.take_u8()?;
         let input_handle_index = cur.take_u8()?;
         let req = RopSeekRowBookmarkRequest::decode(cur)?;
-        let (rv, rows_sought, has_sought_less) = sessions
+        let (rv, row_no_longer_visible, rows_sought, has_sought_less) = sessions
             .with_session_mut(session_id, |s| {
                 if let Some(Handle::Table {
                     cursor,
                     total,
                     rows,
+                    window_start,
                     ..
                 }) = s.handle_mut(input_handle_index)
                 {
-                    let len = *total as usize;
-                    // Resolve the bookmark to a row index by matching the
-                    // stored row_id; fall back to clamping the raw bookmark
-                    // value into bounds (defensive ŌĆö the spec pins it to a
-                    // real bookmark but a stale/garbage value must not
-                    // panic).
-                    let origin = rows
+                    let len = *total;
+                    // Resolve the bookmark to an ABSOLUTE row index by
+                    // matching the low 32 bits `CreateBookmark` carries, then
+                    // offset by the window start. A bookmark whose row is not
+                    // in the loaded window is reported as no longer visible —
+                    // clamping a hash value into bounds would silently seek to
+                    // an unrelated message.
+                    let Some(origin) = rows
                         .iter()
-                        .position(|r| u64::from(req.bookmark) == r.row_id)
-                        .unwrap_or_else(|| (req.bookmark as usize).min(len));
-                    let moved;
-                    let target = if req.row_count < 0 {
-                        let back = (req.row_count.unsigned_abs() as usize).min(origin);
-                        *cursor = origin - back;
-                        moved = -(back as i32);
-                        req.row_count.unsigned_abs() as i32 - back as i32
-                    } else {
-                        let fwd = (req.row_count as usize).min(len.saturating_sub(origin));
-                        *cursor = origin + fwd;
-                        moved = fwd as i32;
-                        req.row_count - fwd as i32
+                        .position(|r| u64::from(req.bookmark) == (r.row_id & 0xFFFF_FFFF))
+                        .map(|i| window_start.saturating_add(i as u64))
+                    else {
+                        return (RopErrorCode::Success, 1u8, 0i32, 0u8);
                     };
-                    // rows_sought is the signed number of rows ACTUALLY
-                    // moved (not the unsatisfied remainder, which the
-                    // previous code returned ŌĆö that reported 0 for a
-                    // successful seek and the full request for a clamped
-                    // one, inverting the field's documented semantics).
-                    // has_sought_less is set from the non-zero remainder.
-                    (RopErrorCode::Success, moved, (target != 0) as u8)
+                    let (new_cursor, moved, target) = if req.row_count < 0 {
+                        let back = u64::from(req.row_count.unsigned_abs()).min(origin);
+                        (
+                            origin - back,
+                            -(back as i64),
+                            i64::from(req.row_count.unsigned_abs()) - back as i64,
+                        )
+                    } else {
+                        let fwd = u64::try_from(req.row_count)
+                            .unwrap_or(0)
+                            .min(len.saturating_sub(origin));
+                        (
+                            origin + fwd,
+                            fwd as i64,
+                            i64::from(req.row_count) - fwd as i64,
+                        )
+                    };
+                    *cursor = usize::try_from(new_cursor).unwrap_or(usize::MAX);
+                    let rows_sought =
+                        i32::try_from(moved).unwrap_or(if moved < 0 { i32::MIN } else { i32::MAX });
+                    (RopErrorCode::Success, 0u8, rows_sought, (target != 0) as u8)
                 } else {
-                    (RopErrorCode::NotFound, 0i32, 0u8)
+                    (RopErrorCode::NotFound, 0u8, 0i32, 0u8)
                 }
             })
-            .unwrap_or((RopErrorCode::NotFound, 0i32, 0u8));
-        RopSeekRowBookmarkResponse {
-            input_handle_index,
-            return_value: rv,
-            rows_sought,
-            has_sought_less,
+            .unwrap_or((RopErrorCode::NotFound, 0u8, 0i32, 0u8));
+        if rv == RopErrorCode::Success {
+            RopSeekRowBookmarkResponse {
+                input_handle_index,
+                return_value: rv,
+                row_no_longer_visible,
+                rows_sought,
+                has_sought_less,
+            }
+            .encode(out);
+        } else {
+            RopErrorResponse {
+                rop_id: RopId::ROP_SEEK_ROW_BOOKMARK,
+                output_handle_index: input_handle_index,
+                return_value: rv,
+            }
+            .encode(out);
         }
-        .encode(out);
     }
     Ok(())
 }
@@ -6811,24 +7188,64 @@ async fn rop_arm_rop_create_bookmark(
         let input_handle_index = cur.take_u8()?;
         let output_handle_index = cur.take_u8()?; // OutputHandleIndex
         let _ = RopCreateBookmarkRequest::decode(cur)?;
-        let (output_handle_index, bookmark, rv) = sessions
+        // The bookmark pins the row at the cursor; make sure a lazily paged
+        // table has that row loaded.
+        let (cursor, total, paged) = sessions
+            .with_handle(session_id, input_handle_index, |h| match h {
+                Handle::Table {
+                    cursor,
+                    total,
+                    page_source,
+                    ..
+                } => (*cursor as u64, *total, page_source.is_some()),
+                _ => (0, 0, false),
+            })
+            .unwrap_or((0, 0, false));
+        if paged
+            && cursor < total
+            && let Err(code) =
+                ensure_table_window(ctx, input_handle_index, cursor, cursor.saturating_add(1)).await
+        {
+            // [MS-OXCROPS] §2.2.5.11.3: failure is the 6-byte envelope whose
+            // InputHandleIndex echoes the REQUEST's input handle (not the
+            // output handle a success response carries).
+            RopErrorResponse {
+                rop_id: RopId::ROP_CREATE_BOOKMARK,
+                output_handle_index: input_handle_index,
+                return_value: code,
+            }
+            .encode(out);
+            return Ok(());
+        }
+        let (bookmark, rv) = sessions
             .with_session_mut(session_id, |s| {
                 if let Some(Handle::Table {
                     cursor,
                     rows,
+                    window_start,
                     total,
                     ..
                 }) = s.handle_mut(input_handle_index)
                 {
-                    let pos = *cursor;
+                    // Map the absolute cursor onto the in-memory window. A
+                    // window replaced under this request no longer contains
+                    // the cursor; pinning the last row would hand the client a
+                    // bookmark to the wrong message, so fail retryably.
+                    if (*cursor as u64) < *window_start {
+                        return (0u32, RopErrorCode::NetworkError);
+                    }
+                    let pos =
+                        usize::try_from((*cursor as u64) - *window_start).unwrap_or(usize::MAX);
                     // Pin the bookmark to the current row's stable
                     // row_id (clamped into the live row set); if the
                     // cursor is at EOF cap to the last row's id, or 0
                     // for an empty table.
                     let row_id = if pos < rows.len() {
                         rows[pos].row_id
-                    } else if !rows.is_empty() {
-                        rows[rows.len() - 1].row_id
+                    } else if (*cursor as u64) < *total {
+                        return (0u32, RopErrorCode::NetworkError);
+                    } else if let Some(last) = rows.last() {
+                        last.row_id
                     } else {
                         0
                     };
@@ -6836,19 +7253,27 @@ async fn rop_arm_rop_create_bookmark(
                     // reserved; truncate to the low 32 bits the wire
                     // carries so SeekRowBookmark's u32 round-trips it.
                     let bm = u32::try_from(row_id & 0xFFFF_FFFF).unwrap_or(0);
-                    let _ = total; // total drives no bookmark state
-                    (output_handle_index, bm, RopErrorCode::Success)
+                    (bm, RopErrorCode::Success)
                 } else {
-                    (output_handle_index, 0u32, RopErrorCode::NotFound)
+                    (0u32, RopErrorCode::NotFound)
                 }
             })
-            .unwrap_or((output_handle_index, 0u32, RopErrorCode::NotFound));
-        RopCreateBookmarkResponse {
-            output_handle_index,
-            return_value: rv,
-            bookmark,
+            .unwrap_or((0u32, RopErrorCode::NotFound));
+        if rv == RopErrorCode::Success {
+            RopCreateBookmarkResponse {
+                output_handle_index,
+                return_value: rv,
+                bookmark,
+            }
+            .encode(out);
+        } else {
+            RopErrorResponse {
+                rop_id: RopId::ROP_CREATE_BOOKMARK,
+                output_handle_index: input_handle_index,
+                return_value: rv,
+            }
+            .encode(out);
         }
-        .encode(out);
     }
     Ok(())
 }
@@ -6915,6 +7340,17 @@ async fn rop_arm_rop_fast_transfer_source_copy_messages(
         let output_handle_index = cur.take_u8()?;
         let req = RopFastTransferSourceCopyMessagesRequest::decode(cur)?;
         let message_ids = req.message_ids.clone();
+        // A FastTransfer source serialises the WHOLE table; materialise a
+        // lazily paged one first. A failure is a typed error, never a
+        // truncated sync stream.
+        if let Err(code) = drain_table_source(ctx, input_handle_index).await {
+            RopFastTransferSourceOpenResponse {
+                output_handle_index,
+                return_value: code,
+            }
+            .encode(out, RopId::ROP_FAST_TRANSFER_SOURCE_COPY_MESSAGES);
+            return Ok(());
+        }
         let return_value = sessions
             .with_session_mut(session_id, |s| {
                 fasttransfer_source_from_input(s, input_handle_index, |s, rows, cs, kind, mb| {
@@ -6971,6 +7407,14 @@ async fn rop_arm_rop_fast_transfer_source_copy_folder(
         let input_handle_index = cur.take_u8()?;
         let output_handle_index = cur.take_u8()?;
         let req = RopFastTransferSourceCopyFolderRequest::decode(cur)?;
+        if let Err(code) = drain_table_source(ctx, input_handle_index).await {
+            RopFastTransferSourceOpenResponse {
+                output_handle_index,
+                return_value: code,
+            }
+            .encode(out, RopId::ROP_FAST_TRANSFER_SOURCE_COPY_FOLDER);
+            return Ok(());
+        }
         let return_value = sessions
             .with_session_mut(session_id, |s| {
                 fasttransfer_source_from_input(s, input_handle_index, |s, rows, cs, kind, mb| {
@@ -7017,6 +7461,14 @@ async fn rop_arm_rop_fast_transfer_source_copy_to(
         let output_handle_index = cur.take_u8()?;
         let req = RopFastTransferSourceCopyToRequest::decode(cur)?;
         let want: Vec<u16> = req.property_tags.iter().map(|t| t.property_id).collect();
+        if let Err(code) = drain_table_source(ctx, input_handle_index).await {
+            RopFastTransferSourceOpenResponse {
+                output_handle_index,
+                return_value: code,
+            }
+            .encode(out, RopId::ROP_FAST_TRANSFER_SOURCE_COPY_TO);
+            return Ok(());
+        }
         let return_value = sessions
             .with_session_mut(session_id, |s| {
                 fasttransfer_source_from_input(s, input_handle_index, |s, rows, cs, kind, mb| {
@@ -7067,6 +7519,14 @@ async fn rop_arm_rop_fast_transfer_source_copy_properties(
         let output_handle_index = cur.take_u8()?;
         let req = RopFastTransferSourceCopyPropertiesRequest::decode(cur)?;
         let want: Vec<u16> = req.property_tags.iter().map(|t| t.property_id).collect();
+        if let Err(code) = drain_table_source(ctx, input_handle_index).await {
+            RopFastTransferSourceOpenResponse {
+                output_handle_index,
+                return_value: code,
+            }
+            .encode(out, RopId::ROP_FAST_TRANSFER_SOURCE_COPY_PROPERTIES);
+            return Ok(());
+        }
         let return_value = sessions
             .with_session_mut(session_id, |s| {
                 fasttransfer_source_from_input(s, input_handle_index, |s, rows, cs, kind, mb| {
@@ -7992,6 +8452,19 @@ async fn rop_arm_rop_find_row(
         let req = RopFindRowRequest::decode(cur)?;
         let mut found_row_id: u32 = 0;
         let mut row_found: u8 = 0;
+        // FindRow scans the WHOLE table; materialise a lazily paged one
+        // first. A backend failure is a typed error, never "no match".
+        if let Err(code) = drain_table_source(ctx, req.input_handle_index).await {
+            // [MS-OXCROPS] §2.2.5.13.3: failure is the 6-byte envelope; the
+            // Bookmark/RowFound tail belongs only to a success response.
+            RopErrorResponse {
+                rop_id: RopId::ROP_FIND_ROW,
+                output_handle_index: req.input_handle_index,
+                return_value: code,
+            }
+            .encode(out);
+            return Ok(());
+        }
         let return_value = sessions
             .with_session_mut(session_id, |s| {
                 let Some(Handle::Table {
@@ -8027,13 +8500,22 @@ async fn rop_arm_rop_find_row(
                 RopErrorCode::Success
             })
             .unwrap_or(RopErrorCode::NotFound);
-        crate::mapi::rops::RopFindRowSuccess {
-            input_handle_index: req.input_handle_index,
-            return_value,
-            bookmark: found_row_id,
-            row_found,
+        if return_value == RopErrorCode::Success {
+            crate::mapi::rops::RopFindRowSuccess {
+                input_handle_index: req.input_handle_index,
+                return_value,
+                bookmark: found_row_id,
+                row_found,
+            }
+            .encode(out);
+        } else {
+            RopErrorResponse {
+                rop_id: RopId::ROP_FIND_ROW,
+                output_handle_index: req.input_handle_index,
+                return_value,
+            }
+            .encode(out);
         }
-        .encode(out);
     }
     Ok(())
 }
@@ -9145,6 +9627,8 @@ async fn rop_arm_rop_get_rules_table(
                     parent_backend_id: parent_backend,
                     column_set: Vec::new(),
                     rows,
+                    window_start: 0,
+                    page_source: None,
                     cursor: 0,
                     total,
                     restriction: crate::mapi::restrict::SRestriction::default(),
@@ -9235,6 +9719,8 @@ async fn rop_arm_rop_get_permissions_table(
                     parent_backend_id: parent_backend,
                     column_set: Vec::new(),
                     rows,
+                    window_start: 0,
+                    page_source: None,
                     cursor: 0,
                     total,
                     restriction: crate::mapi::restrict::SRestriction::default(),
@@ -11748,102 +12234,565 @@ fn email_recipients(e: &crate::jmap::JmapEmail) -> Vec<String> {
     out
 }
 
-/// Enumerate the messages in a JMAP mailbox as `TableRow`s carrying a cached
-/// `JmapEmail` for lazy cell materialisation by `RopQueryRows`.
+/// Upper bound on the rows one `RopQueryRows` response may serve. The wire
+/// `RowCount` is a MAXIMUM ([MS-OXCTABL] §2.2.5.4.1), so serving fewer is
+/// spec-legal and bounds the per-response work and memory a client can
+/// demand; the client asks again for the rest.
+const MAPI_QUERY_ROWS_MAX: usize = 1024;
+
+/// One JMAP `Email/query` page for a MAPI mail contents table.
+struct EmailPage {
+    rows: Vec<crate::mapi::session::TableRow>,
+    total: u64,
+    query_last_id: Option<String>,
+    /// Ids the query returned, BEFORE `Email/get` hydration. This is the
+    /// page's progress in the result set even when a concurrently deleted id
+    /// was `notFound` and produced no row.
+    returned: u64,
+    /// The effective query limit (after the server's `maxObjectsInGet`
+    /// clamp). `returned < limit` is the RFC 8620 §5.5 "last page" test.
+    limit: u64,
+    anchor_not_found: bool,
+}
+
+impl EmailPage {
+    /// True when this page is the last one.
+    ///
+    /// A short page is the ONLY sound end test: a numeric
+    /// `position + returned >= total` comparison is stale as soon as a
+    /// concurrent insert/delete shifts the result set above the window, and
+    /// with the RFC 8620 §5.5 `anchor` the rows are still correct while the
+    /// numeric position is not — that comparison would then stop the walk
+    /// early and lose the tail. A full page means "ask again"; the extra
+    /// final request returns zero ids.
+    fn exhausted(&self) -> bool {
+        self.returned < self.limit
+    }
+}
+
+/// Fetch one `Config::mapi_contents_page_size` page of a mailbox as table
+/// rows. A backend failure is a typed [`RopErrorCode::DiskError`], never an
+/// empty/partial page: the caller must not acknowledge a snapshot it could
+/// not read.
+#[allow(clippy::too_many_arguments)]
+async fn query_email_page(
+    jc: &crate::jmap::JmapClient,
+    account_id: &str,
+    mailbox_id: &str,
+    page_size: usize,
+    position: u64,
+    anchor: Option<&str>,
+    username: &str,
+    password: &secrecy::SecretString,
+) -> Result<EmailPage, RopErrorCode> {
+    let limit = u64::try_from(page_size.max(1)).unwrap_or(u64::MAX);
+    let params = crate::jmap::QueryEmailsParams {
+        account_id,
+        filter: Some(serde_json::json!({"inMailbox": mailbox_id})),
+        sort: None,
+        position,
+        limit,
+        anchor,
+        anchor_offset: i32::from(anchor.is_some()),
+        username,
+        password,
+    };
+    let list = jc.query_emails(params).await.map_err(|e| {
+        tracing::warn!(
+            error = %e,
+            mailbox_id = %mailbox_id,
+            position,
+            "JMAP Email/query for the MAPI contents table failed"
+        );
+        RopErrorCode::DiskError
+    })?;
+    let crate::jmap::EmailListResult {
+        emails,
+        total,
+        query_last_id,
+        anchor_not_found,
+        limit,
+        query_ids_len,
+        ..
+    } = list;
+    let rows: Vec<crate::mapi::session::TableRow> = emails
+        .into_iter()
+        .filter_map(|e| {
+            // A row without an id cannot be addressed by a later ROP, so it
+            // must not become a phantom table row.
+            let jid = e.id.clone()?;
+            let source: std::sync::Arc<dyn std::any::Any + Send + Sync> = std::sync::Arc::new(e);
+            Some(crate::mapi::session::TableRow {
+                row_id: store::message_id_from_jmap(&jid),
+                cells: Vec::new(),
+                source: Some(source),
+            })
+        })
+        .collect();
+    // A MAPI table's absolute index space must match the JMAP result set. An
+    // id that `Email/get` reported `notFound` (deleted between the query and
+    // the get) would leave a hole, so the window's row count would no longer
+    // line up with `total` and the client could never reach the end. Treat the
+    // page as an inconsistent snapshot and let the caller retry: the next
+    // query sees the shrunken result set and pages cleanly.
+    if query_ids_len != rows.len() as u64 {
+        tracing::warn!(
+            mailbox_id = %mailbox_id,
+            position,
+            queried = query_ids_len,
+            hydrated = rows.len(),
+            "JMAP Email/query page lost ids during Email/get; refusing an inconsistent page"
+        );
+        return Err(RopErrorCode::DiskError);
+    }
+    Ok(EmailPage {
+        rows,
+        total,
+        query_last_id,
+        returned: query_ids_len,
+        limit,
+        anchor_not_found,
+    })
+}
+
+/// Open a mail contents table with its FIRST page only, plus the page source
+/// the handler uses to fetch the rest on demand.
 ///
-/// Audit §2f.1: the contents-table builder was previously capped at a fixed
-/// 200 rows regardless of folder size, so a large mailbox was silently
-/// truncated and Outlook never saw the rest of the folder. A real Exchange
-/// mailbox exposes the full contents set and lets `RopQueryRows` page it
-/// client-side, so this now drains the folder in `Config::mapi_contents_page_size`
-/// pages (using JMAP `Email/query` `calculateTotal=true`) up to the
-/// `Config::mapi_max_contents_rows` hard ceiling that protects the gateway
-/// against a pathological mailbox. The cursor in `Handle::Table` then
-/// hands `RopQueryRows` whatever slice the client asked for, across the full
-/// materialised set.
-async fn fetch_email_rows(
+/// ROADMAP P0 item 6: the previous builder drained the whole folder up to a
+/// fixed ceiling and returned whatever it had collected when a page failed,
+/// so a backend error or a large folder silently truncated the table. This
+/// opens with the authoritative `total` and a bounded window; every later
+/// page is fetched by `ensure_table_window`, and any failure is a typed
+/// `DiskError` instead of a partial snapshot.
+async fn open_email_contents_page(
     cfg: &Config,
     jc: &crate::jmap::JmapClient,
     username: &str,
     password: &secrecy::SecretString,
     mailbox_id: &str,
-) -> Vec<crate::mapi::session::TableRow> {
-    let account_id = match jc.get_account_id(username, password).await {
-        Ok(a) => a,
-        Err(_) => return Vec::new(),
+) -> Result<
+    (
+        Vec<crate::mapi::session::TableRow>,
+        crate::mapi::session::JmapMailPageSource,
+    ),
+    RopErrorCode,
+> {
+    let account_id = jc.get_account_id(username, password).await.map_err(|e| {
+        tracing::warn!(
+            error = %e,
+            mailbox_id = %mailbox_id,
+            "JMAP account lookup for the MAPI contents table failed"
+        );
+        RopErrorCode::DiskError
+    })?;
+    if account_id.is_empty() {
+        return Err(RopErrorCode::DiskError);
+    }
+    // Validated > 0 at startup; the floor keeps a zero from spinning a walk.
+    let page_size = cfg.mapi_contents_page_size.max(1);
+    let page = query_email_page(
+        jc,
+        &account_id,
+        mailbox_id,
+        page_size,
+        0,
+        None,
+        username,
+        password,
+    )
+    .await?;
+    let exhausted = page.exhausted();
+    let EmailPage {
+        rows,
+        total,
+        query_last_id,
+        returned,
+        ..
+    } = page;
+    // `query_emails` already requires `total` when `calculateTotal` is set, so
+    // an explicit zero with a non-empty page is an inconsistent server
+    // response. Treating the page length as the total would cap the table at
+    // one page and silently hide the rest of the folder; fail closed instead.
+    if total == 0 && returned > 0 {
+        tracing::warn!(
+            mailbox_id = %mailbox_id,
+            returned,
+            "JMAP Email/query reported total 0 for a non-empty page; refusing a partial table"
+        );
+        return Err(RopErrorCode::DiskError);
+    }
+    let source = crate::mapi::session::JmapMailPageSource {
+        mailbox_id: mailbox_id.to_string(),
+        page_size,
+        source_total: total,
+        frontier: returned,
+        next_anchor: query_last_id,
+        exhausted,
+        generation: 0,
     };
-    // `mapi_contents_page_size` and `mapi_max_contents_rows` are both
-    // validated > 0 / ≥ page size at startup, so the floor here is 1.
-    let page_size = cfg.mapi_contents_page_size.max(1) as u64;
-    let max_rows = cfg.mapi_max_contents_rows.max(1);
+    Ok((rows, source))
+}
 
-    let mut rows: Vec<crate::mapi::session::TableRow> = Vec::new();
+/// A snapshot of a lazily paged table, read under the session lock.
+#[derive(Clone)]
+struct PagedTableState {
+    source: crate::mapi::session::JmapMailPageSource,
+    window_start: u64,
+    window_len: u64,
+    total: u64,
+}
+
+fn paged_table_state(ctx: &RopContext<'_>, handle_index: u8) -> Option<PagedTableState> {
+    ctx.sessions
+        .with_handle(ctx.session_id, handle_index, |h| match h {
+            crate::mapi::session::Handle::Table {
+                page_source: Some(src),
+                window_start,
+                rows,
+                total,
+                ..
+            } => Some(PagedTableState {
+                source: src.clone(),
+                window_start: *window_start,
+                window_len: rows.len() as u64,
+                total: *total,
+            }),
+            _ => None,
+        })
+        .flatten()
+}
+
+/// Invalidate any in-flight page fetch for a table whose view is about to
+/// change (Reset/Restrict/Sort).
+fn bump_table_generation(ctx: &RopContext<'_>, handle_index: u8) {
+    ctx.sessions.with_session_mut(ctx.session_id, |s| {
+        if let Some(crate::mapi::session::Handle::Table {
+            page_source: Some(src),
+            ..
+        }) = s.handle_mut(handle_index)
+        {
+            src.generation = src.generation.wrapping_add(1);
+        }
+    });
+}
+
+/// True when the loaded window already covers the requested absolute rows, or
+/// when the table has nothing left to fetch (`start` at/after the total).
+fn window_covers(state: &PagedTableState, start: u64, end: u64) -> bool {
+    if state.total == 0 || start >= state.total {
+        return true;
+    }
+    let end = end.min(state.total);
+    start >= state.window_start && end <= state.window_start.saturating_add(state.window_len)
+}
+
+/// Ensure the live table holds the absolute rows `[start, end)`.
+///
+/// Only a lazily paged JMAP mail contents table needs work; a fully
+/// materialised table returns immediately. Sequential forward reads continue
+/// from the RFC 8620 §5.5 `anchor` so a concurrent insert/delete above the
+/// window cannot shift a numeric offset and skip or duplicate a message.
+///
+/// The window is guaranteed to cover `start` on `Ok`: after the retry budget
+/// is spent the function re-checks and answers a retryable `NetworkError`
+/// rather than let the caller serve rows from a window that does not contain
+/// its cursor.
+async fn ensure_table_window(
+    ctx: &RopContext<'_>,
+    handle_index: u8,
+    start: u64,
+    end: u64,
+) -> Result<(), RopErrorCode> {
+    let Some(state) = paged_table_state(ctx, handle_index) else {
+        return Ok(());
+    };
+    if window_covers(&state, start, end) {
+        return Ok(());
+    }
+    let (Some(jc), Some(pw)) = (ctx.jmap, ctx.password) else {
+        return Err(RopErrorCode::DiskError);
+    };
+    let account_id = jc.get_account_id(ctx.username, pw).await.map_err(|e| {
+        tracing::warn!(error = %e, "JMAP account lookup for the MAPI table page failed");
+        RopErrorCode::DiskError
+    })?;
+    if account_id.is_empty() {
+        return Err(RopErrorCode::DiskError);
+    }
+    let page_size = state.source.page_size.max(1);
+    let capacity = page_size
+        .saturating_mul(4)
+        .max(MAPI_QUERY_ROWS_MAX)
+        .saturating_add(page_size);
+    for _ in 0..8 {
+        let Some(state) = paged_table_state(ctx, handle_index) else {
+            return Ok(());
+        };
+        if window_covers(&state, start, end) {
+            return Ok(());
+        }
+        let window_end = state.window_start.saturating_add(state.window_len);
+        // Extend the current window when the requested rows start inside it;
+        // otherwise fetch a fresh window at `start`.
+        let append = start >= state.window_start && start <= window_end;
+        let (fetch_position, fetch_anchor) = if append {
+            (window_end, state.source.next_anchor.as_deref())
+        } else {
+            (start, None)
+        };
+        let mut position = fetch_position;
+        let mut page = query_email_page(
+            jc,
+            &account_id,
+            &state.source.mailbox_id,
+            page_size,
+            fetch_position,
+            fetch_anchor,
+            ctx.username,
+            pw,
+        )
+        .await?;
+        if page.anchor_not_found {
+            // The anchor id vanished (deleted/moved). Re-read numerically just
+            // before the frontier so the row after it is not skipped;
+            // duplicates are filtered out when installing.
+            position = fetch_position.saturating_sub(1);
+            page = query_email_page(
+                jc,
+                &account_id,
+                &state.source.mailbox_id,
+                page_size,
+                position,
+                None,
+                ctx.username,
+                pw,
+            )
+            .await?;
+        }
+        let terminal = page.exhausted();
+        let EmailPage {
+            rows: incoming,
+            total,
+            query_last_id: anchor,
+            returned,
+            ..
+        } = page;
+        // A numeric fallback starts one row before the frontier. When that row
+        // is already inside the window it is a harmless duplicate (filtered
+        // below); when the window is empty it is BEFORE `window_start`, so the
+        // result must replace the window rather than be appended out of order.
+        let replace = !append || position < state.window_start;
+        let applied = ctx
+            .sessions
+            .with_session_mut(ctx.session_id, |s| {
+                let Some(crate::mapi::session::Handle::Table {
+                    rows,
+                    window_start,
+                    page_source: Some(src),
+                    total: table_total,
+                    ..
+                }) = s.handle_mut(handle_index)
+                else {
+                    return false;
+                };
+                if src.generation != state.source.generation
+                    || src.frontier != state.source.frontier
+                    || *window_start != state.window_start
+                {
+                    return false;
+                }
+                let mut incoming = incoming;
+                if replace {
+                    *rows = incoming;
+                    *window_start = position;
+                } else {
+                    // A numeric fallback can overlap the previous page; keep
+                    // the window duplicate-free (hash the window once).
+                    let existing: std::collections::HashSet<u64> =
+                        rows.iter().map(|r| r.row_id).collect();
+                    incoming.retain(|r| !existing.contains(&r.row_id));
+                    rows.extend(incoming);
+                }
+                src.frontier = position.saturating_add(returned);
+                src.next_anchor = anchor;
+                src.source_total = total;
+                src.exhausted = terminal;
+                // The page's total is authoritative even when it dropped to
+                // zero (the mailbox was emptied): leaving a stale larger total
+                // would keep the client asking for rows that no longer exist.
+                *table_total = total;
+                // Keep a bounded window, never evicting the rows the caller
+                // asked for (`start`).
+                let excess = rows.len().saturating_sub(capacity);
+                let evictable =
+                    usize::try_from(start.saturating_sub(*window_start)).unwrap_or(usize::MAX);
+                let evict = excess.min(evictable);
+                if evict > 0 {
+                    rows.drain(..evict);
+                    *window_start = window_start.saturating_add(evict as u64);
+                }
+                true
+            })
+            .unwrap_or(false);
+        if !applied {
+            // Another request changed the table; re-snapshot and retry.
+            continue;
+        }
+        if terminal {
+            return Ok(());
+        }
+    }
+    // The table kept changing under this request. Re-check rather than let the
+    // caller serve rows from a window that does not contain its cursor.
+    match paged_table_state(ctx, handle_index) {
+        None => Ok(()),
+        Some(s) if window_covers(&s, start, end) => Ok(()),
+        Some(_) => Err(RopErrorCode::NetworkError),
+    }
+}
+
+/// Materialise every row of a lazily paged table into memory.
+///
+/// Used only by operations that need the WHOLE set (Restrict, SortTable,
+/// FindRow, FastTransfer). A backend failure is a typed error and a folder
+/// above `Config::mapi_max_contents_rows` answers `NotEnoughMemory`; neither
+/// ever returns a silently truncated set.
+async fn drain_table_source(ctx: &RopContext<'_>, handle_index: u8) -> Result<(), RopErrorCode> {
+    let Some(state) = paged_table_state(ctx, handle_index) else {
+        return Ok(());
+    };
+    let (Some(jc), Some(pw)) = (ctx.jmap, ctx.password) else {
+        return Err(RopErrorCode::DiskError);
+    };
+    let ceiling = ctx.cfg.mapi_max_contents_rows.max(1) as u64;
+    if state.total > ceiling {
+        tracing::warn!(
+            total = state.total,
+            ceiling,
+            mailbox_id = %state.source.mailbox_id,
+            "MAPI table full drain exceeds the configured row ceiling"
+        );
+        return Err(RopErrorCode::NotEnoughMemory);
+    }
+    let account_id = jc.get_account_id(ctx.username, pw).await.map_err(|e| {
+        tracing::warn!(error = %e, "JMAP account lookup for the MAPI table drain failed");
+        RopErrorCode::DiskError
+    })?;
+    if account_id.is_empty() {
+        return Err(RopErrorCode::DiskError);
+    }
+    let page_size = state.source.page_size.max(1);
+    let max_pages = usize::try_from(ceiling.div_ceil(page_size as u64))
+        .unwrap_or(usize::MAX)
+        .saturating_add(2)
+        .min(1_000_000);
+    let mut all: Vec<crate::mapi::session::TableRow> = Vec::new();
+    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut position: u64 = 0;
-    // Defensive bound on the number of JMAP round-trips so a server that
-    // mis-reports `total` cannot pin the loop indefinitely; the ceiling is
-    // reached first for any real folder.
-    let max_pages = max_rows.div_ceil(page_size as usize).max(1);
+    let mut anchor: Option<String> = None;
+    let mut terminal = false;
     for _ in 0..max_pages {
-        if rows.len() >= max_rows {
-            break;
-        }
-        let remaining = max_rows - rows.len();
-        let limit = page_size.min(remaining as u64);
-        let params = crate::jmap::QueryEmailsParams {
-            account_id: &account_id,
-            filter: Some(serde_json::json!({"inMailbox": mailbox_id})),
-            sort: None,
+        let mut page = query_email_page(
+            jc,
+            &account_id,
+            &state.source.mailbox_id,
+            page_size,
             position,
-            limit,
-            anchor: None,
-            anchor_offset: 0,
-            username,
-            password,
-        };
-        let list = match jc.query_emails(params).await {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    mailbox_id = %mailbox_id,
-                    position,
-                    "JMAP Email/query (contents-table drain) failed; \
-                     returning {} rows collected so far",
-                    rows.len()
-                );
-                break;
+            anchor.as_deref(),
+            ctx.username,
+            pw,
+        )
+        .await?;
+        // A vanished anchor is re-read numerically just before the frontier,
+        // the same rule `ensure_table_window` uses: retrying at the unchanged
+        // numeric position would step over the row that followed the deleted
+        // anchor.
+        let mut page_start = position;
+        if page.anchor_not_found {
+            page_start = position.saturating_sub(1);
+            page = query_email_page(
+                jc,
+                &account_id,
+                &state.source.mailbox_id,
+                page_size,
+                page_start,
+                None,
+                ctx.username,
+                pw,
+            )
+            .await?;
+        }
+        if page.total > ceiling {
+            return Err(RopErrorCode::NotEnoughMemory);
+        }
+        let returned = page.returned;
+        terminal = page.exhausted();
+        anchor = page.query_last_id;
+        for r in page.rows {
+            if seen.insert(r.row_id) {
+                all.push(r);
             }
-        };
-        if list.emails.is_empty() {
-            break;
         }
-        let received = list.emails.len() as u64;
-        for e in list.emails {
-            if rows.len() >= max_rows {
-                break;
-            }
-            let jid = e.id.clone().unwrap_or_default();
-            let source: std::sync::Arc<dyn std::any::Any + Send + Sync> = std::sync::Arc::new(e);
-            rows.push(crate::mapi::session::TableRow {
-                row_id: store::message_id_from_jmap(&jid),
-                cells: Vec::new(),
-                source: Some(source),
-            });
+        if all.len() as u64 > ceiling {
+            return Err(RopErrorCode::NotEnoughMemory);
         }
-        // If the server returned fewer ids than `limit` we have drained the
-        // folder; otherwise advance the JMAP cursor and continue paging.
-        if received < limit {
-            break;
-        }
-        position += limit;
-        // JMAP `total` is an authoritative folder count when the server
-        // honours `calculateTotal`; use it to short-circuit once the
-        // remainder is exhausted so we never overrun past the last id.
-        if list.total > 0 && position >= list.total {
+        position = page_start.saturating_add(returned);
+        if terminal {
             break;
         }
     }
-    rows
+    if !terminal {
+        // A server that never reports the end must not spin forever, and a
+        // partial set is never a valid snapshot.
+        tracing::warn!(
+            mailbox_id = %state.source.mailbox_id,
+            "MAPI table drain did not terminate"
+        );
+        return Err(RopErrorCode::DiskError);
+    }
+    let applied = ctx
+        .sessions
+        .with_session_mut(ctx.session_id, |s| {
+            let Some(crate::mapi::session::Handle::Table {
+                rows,
+                window_start,
+                page_source,
+                total,
+                column_set,
+                kind,
+                parent_backend_id,
+                restriction,
+                ..
+            }) = s.handle_mut(handle_index)
+            else {
+                return false;
+            };
+            let Some(src) = page_source.as_ref() else {
+                return false;
+            };
+            if src.generation != state.source.generation {
+                return false;
+            }
+            *rows = all;
+            *window_start = 0;
+            *page_source = None;
+            // The drained set is the whole table; `total` must reflect the
+            // ACTIVE view (the filtered count when a restriction is set).
+            *total = filtered_indices(
+                rows,
+                column_set.as_slice(),
+                restriction,
+                *kind,
+                parent_backend_id.as_str(),
+            )
+            .len() as u64;
+            true
+        })
+        .unwrap_or(false);
+    if !applied {
+        return Err(RopErrorCode::NetworkError);
+    }
+    Ok(())
 }
 
 /// Enumerate CalDAV VEVENTs in the user's default calendar collection as
@@ -11860,21 +12809,37 @@ async fn fetch_calendar_rows(
     password: &secrecy::SecretString,
     mailbox_id: &str,
 ) -> Vec<crate::mapi::session::TableRow> {
+    try_fetch_calendar_rows(cfg, caldav, username, password, mailbox_id)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!("mapi calendar contents: caldav read failed: {}", e);
+            Vec::new()
+        })
+}
+
+/// Fallible [`fetch_calendar_rows`]: `Err` means the calendar could not be
+/// read at all (an outage), which callers that must not present it as an
+/// empty calendar have to know. An unconfigured CalDAV backend is `Ok(empty)`
+/// — the gateway truthfully has no calendar to show.
+async fn try_fetch_calendar_rows(
+    cfg: &Config,
+    caldav: Option<&crate::caldav::CaldavClient>,
+    username: &str,
+    password: &secrecy::SecretString,
+    mailbox_id: &str,
+) -> anyhow::Result<Vec<crate::mapi::session::TableRow>> {
     let _ = mailbox_id; // calendar uses the per-user collection href, not the
     // JMAP mailbox id (this is the synthetic Calendar folder).
     if cfg.caldav_base.is_empty() {
         tracing::debug!("mapi calendar contents: no caldav_base configured");
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Some(caldav) = caldav else {
-        tracing::warn!("mapi calendar contents: caldav client unavailable");
-        return Vec::new();
-    };
+    let caldav = caldav.ok_or_else(|| anyhow::anyhow!("CalDAV client unavailable"))?;
     let href = caldav.calendar_collection_href(username);
     let now = chrono::Utc::now();
     let start = now - chrono::Duration::days(730);
     let end = now + chrono::Duration::days(730);
-    let raw = match caldav
+    let raw = caldav
         .query_events(
             &href,
             &start.format("%Y%m%dT%H%M%SZ").to_string(),
@@ -11882,15 +12847,8 @@ async fn fetch_calendar_rows(
             username,
             password.expose_secret(),
         )
-        .await
-    {
-        Ok(x) => x,
-        Err(e) => {
-            tracing::warn!("mapi calendar contents: caldav query_events failed: {}", e);
-            return Vec::new();
-        }
-    };
-    parse_calendar_multistatus(&raw)
+        .await?;
+    Ok(parse_calendar_multistatus(&raw))
 }
 
 /// Enumerate contacts in the user's addressbook as `TableRow`s carrying the

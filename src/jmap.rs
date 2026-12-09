@@ -773,6 +773,16 @@ pub struct EmailListResult {
     /// anchor must come from query order to avoid re-delivering or skipping
     /// items across pages.
     pub query_last_id: Option<String>,
+    /// The effective `Email/query` `limit` sent (after clamping to the
+    /// server's `maxObjectsInGet`). RFC 8620 §5.5: the server returns at most
+    /// this many ids, so `query_ids_len < limit` is the ONLY reliable
+    /// "no more results" test.
+    pub limit: u64,
+    /// Number of ids the `Email/query` page returned, BEFORE `Email/get`
+    /// hydration. A concurrently deleted id is `notFound` and absent from
+    /// `emails`, but the page still advanced this many positions in the
+    /// result set.
+    pub query_ids_len: u64,
 }
 
 impl EmailListResult {
@@ -789,6 +799,8 @@ impl EmailListResult {
             anchor_not_found: false,
             query_position: 0,
             query_last_id: None,
+            limit: 0,
+            query_ids_len: 0,
         }
     }
 }
@@ -3149,6 +3161,8 @@ impl JmapClient {
             }
         }
 
+        let query_ids_len = query_ids.len() as u64;
+
         Ok(EmailListResult {
             emails,
             total,
@@ -3158,6 +3172,8 @@ impl JmapClient {
             anchor_not_found,
             query_position,
             query_last_id,
+            limit: page_limit,
+            query_ids_len,
         })
     }
 

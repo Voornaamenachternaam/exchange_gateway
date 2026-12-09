@@ -528,7 +528,7 @@ impl RopOpenEmbeddedMessageRequest {
 /// `RopFindRow` request, MS-OXCROPS §2.2.5.13.1. After the dispatcher
 /// consumed the `RopId`, the body is:
 ///   `LogonId · InputHandleIndex · FindRowFlags(1) · RestrictionSize(2 LE)
-///    · Restriction[...] · Bookmark(4 LE)`.
+///    · Restriction[...] · BookmarkSize(2 LE) · Bookmark[BookmarkSize]`.
 #[derive(Debug, Clone)]
 pub struct RopFindRowRequest {
     pub logon_id: u8,
@@ -547,7 +547,7 @@ impl RopFindRowRequest {
             return Err(DecodeError::ExcessLength);
         }
         let restriction = buf.take_bytes(restriction_size)?;
-        let bookmark = buf.take_u32_le()?;
+        let bookmark = decode_custom_bookmark(buf)?;
         Ok(Self {
             logon_id,
             input_handle_index,
@@ -1287,6 +1287,24 @@ pub enum DecodeError {
     InvalidUtf8,
     #[error("trailing bytes after a length-delimited field")]
     Trailing,
+}
+
+/// Decode a `BookmarkSize(2 LE) · Bookmark(BookmarkSize)` pair as used by
+/// `RopFindRow` (§2.2.5.13.1), `RopSeekRowBookmark` (§2.2.5.9.1) and
+/// `RopFreeBookmark` (§2.2.5.12.1). A custom bookmark minted by
+/// `RopCreateBookmark` is 4 bytes; any other size is consumed but treated as
+/// unknown (0), so the ROP chain stays aligned.
+fn decode_custom_bookmark(cur: &mut Buf<'_>) -> Result<u32, DecodeError> {
+    let size = cur.take_u16_le()? as usize;
+    if size > 64 {
+        return Err(DecodeError::ExcessLength);
+    }
+    let bytes = cur.take_bytes(size)?;
+    Ok(if size == 4 {
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    } else {
+        0
+    })
 }
 
 // ---- common header / response envelope --------------------------------------
@@ -3545,13 +3563,18 @@ impl RopSortTableResponse {
     }
 }
 
-/// `RopSeekRow` request (0x18, MS-OXCROPS §2.2.7.2.1). Body after LogonId +
-/// InputHandleIndex: `SeekFlags(1) · RowCount(4 LE signed)`.
+/// `RopSeekRow` request (0x18, §2.2.5.8.1). Body after LogonId +
+/// InputHandleIndex: `Origin(1) · RowCount(4 LE signed) ·
+/// WantRowMovedCount(1)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RopSeekRowRequest {
     pub input_handle_index: u8,
     pub seek_flags: u8,
     pub row_count: i32,
+    /// §2.2.5.8.1 `WantRowMovedCount`: when set, the client reads
+    /// `HasSoughtLess`/`RowsSought`. The byte MUST be consumed either way or
+    /// the rest of the ROP chain is misparsed.
+    pub want_row_moved_count: u8,
 }
 
 impl RopSeekRowRequest {
@@ -3559,26 +3582,27 @@ impl RopSeekRowRequest {
         let seek_flags = cur.take_u8()?;
         let raw = cur.take_bytes(4)?;
         let row_count = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let want_row_moved_count = cur.take_u8()?;
         Ok(Self {
             input_handle_index: 0,
             seek_flags,
             row_count,
+            want_row_moved_count,
         })
     }
 }
 
-/// `RopSeekRow` success response (§2.2.7.2.2):
-///   `RopId · InputHandleIndex · ReturnValue(4) · HasSoughtLess(1)` — note
-///   `RowsSought` is omitted because the gateway clamps to the table bounds
-///   and the client derives the new position from `QueryPosition`.
-///   `SeekFlags` bit 0x01 = `SEEK_ROW_FROM_BEGINNING`, 0x02 has no
-///   per-response incidence; the loader treats the table cursor as
-///   absolute already, so the member is explained when it appears.
+/// `RopSeekRow` success response (§2.2.5.8.2):
+///   `RopId · InputHandleIndex · ReturnValue(4) · HasSoughtLess(1) ·
+///   RowsSought(4, signed)`. `RowsSought` is mandatory in the success
+///   buffer; omitting it desynchronises every following response in the
+///   Execute result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RopSeekRowResponse {
     pub input_handle_index: u8,
     pub return_value: RopErrorCode,
     pub has_sought_less: u8,
+    pub rows_sought: i32,
 }
 
 impl RopSeekRowResponse {
@@ -3587,42 +3611,44 @@ impl RopSeekRowResponse {
         out.push(self.input_handle_index);
         out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
         out.push(self.has_sought_less);
+        out.extend_from_slice(&self.rows_sought.to_le_bytes());
     }
 }
 
-/// `RopSeekRowBookmark` request (0x19, §2.2.7.3.1). Body after LogonId +
-/// InputHandleIndex: `SeekFlags(1) · Bookmark(4 LE) · RowCount(4 LE signed)`.
+/// `RopSeekRowBookmark` request (0x19, §2.2.5.9.1). Body after LogonId +
+/// InputHandleIndex: `BookmarkSize(2 LE) · Bookmark(BookmarkSize bytes) ·
+/// RowCount(4 LE signed) · WantRowMovedCount(1)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RopSeekRowBookmarkRequest {
     pub input_handle_index: u8,
-    pub seek_flags: u8,
     pub bookmark: u32,
     pub row_count: i32,
+    pub want_row_moved_count: u8,
 }
 
 impl RopSeekRowBookmarkRequest {
     pub fn decode(cur: &mut Buf<'_>) -> Result<Self, DecodeError> {
-        let seek_flags = cur.take_u8()?;
-        let bookmark = cur.take_u32_le()?;
+        let bookmark = decode_custom_bookmark(cur)?;
         let raw = cur.take_bytes(4)?;
         let row_count = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let want_row_moved_count = cur.take_u8()?;
         Ok(Self {
             input_handle_index: 0,
-            seek_flags,
             bookmark,
             row_count,
+            want_row_moved_count,
         })
     }
 }
 
-/// `RopSeekRowBookmark` success response (§2.2.7.3.2):
-///   `RopId · InputHandleIndex · ReturnValue(4) · RowsSought(4 LE) ·
-///   HasSoughtLess(1)`. The true `RowsSought` count is echoed so the client
-///   can detect clamped seeks.
+/// `RopSeekRowBookmark` success response (§2.2.5.9.2):
+///   `RopId · InputHandleIndex · ReturnValue(4) · RowNoLongerVisible(1) ·
+///   HasSoughtLess(1) · RowsSought(4)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RopSeekRowBookmarkResponse {
     pub input_handle_index: u8,
     pub return_value: RopErrorCode,
+    pub row_no_longer_visible: u8,
     pub rows_sought: i32,
     pub has_sought_less: u8,
 }
@@ -3632,8 +3658,9 @@ impl RopSeekRowBookmarkResponse {
         out.push(RopId::ROP_SEEK_ROW_BOOKMARK.to_u8());
         out.push(self.input_handle_index);
         out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
-        out.extend_from_slice(&self.rows_sought.to_le_bytes());
+        out.push(self.row_no_longer_visible);
         out.push(self.has_sought_less);
+        out.extend_from_slice(&self.rows_sought.to_le_bytes());
     }
 }
 
@@ -3748,8 +3775,8 @@ impl RopCreateBookmarkResponse {
     }
 }
 
-/// `RopFreeBookmark` request (0x89, §2.2.7.6.1). Body after LogonId +
-/// InputHandleIndex: `Bookmark(4 LE)`.
+/// `RopFreeBookmark` request (0x89, §2.2.5.12.1). Body after LogonId +
+/// InputHandleIndex: `BookmarkSize(2 LE) · Bookmark[BookmarkSize]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RopFreeBookmarkRequest {
     pub input_handle_index: u8,
@@ -3758,7 +3785,7 @@ pub struct RopFreeBookmarkRequest {
 
 impl RopFreeBookmarkRequest {
     pub fn decode(cur: &mut Buf<'_>) -> Result<Self, DecodeError> {
-        let bookmark = cur.take_u32_le()?;
+        let bookmark = decode_custom_bookmark(cur)?;
         Ok(Self {
             input_handle_index: 0,
             bookmark,

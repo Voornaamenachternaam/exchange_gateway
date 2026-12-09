@@ -867,6 +867,34 @@ async fn eas_sendmail_over_http() {
 async fn mapi_connect_execute_disconnect_sequence() {
     let gateway = ContractGateway::spawn().await;
 
+    // The hierarchy table is built from JMAP `Mailbox/query`+`Mailbox/get`.
+    // A backend failure must NOT be answered as an empty table (ROADMAP P0
+    // item 6), so serve a real mailbox list here.
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains(r#""Mailbox/query","#))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "sessionId": "contract",
+            "methodResponses": [
+                ["Mailbox/query", {
+                    "accountId": "a",
+                    "ids": ["inbox-1", "sent-1"],
+                    "total": 2
+                }, "mq0"],
+                ["Mailbox/get", {
+                    "accountId": "a",
+                    "state": "mailbox-state",
+                    "list": [
+                        {"id": "inbox-1", "name": "Inbox", "role": "inbox", "parentId": null},
+                        {"id": "sent-1", "name": "Sent", "role": "sent", "parentId": null}
+                    ],
+                    "notFound": []
+                }, "mg0"]
+            ]
+        })))
+        .mount(&gateway.backend)
+        .await;
+
     Mock::given(method("POST"))
         .and(path_regex(r"^/mapi/"))
         .respond_with(ResponseTemplate::new(200).set_body_raw(vec![0u8], "application/emsmdb"))
@@ -960,7 +988,11 @@ async fn mapi_connect_execute_disconnect_sequence() {
     let return_value = u32::from_le_bytes([rop[2], rop[3], rop[4], rop[5]]);
     assert_eq!(return_value, 0, "RopGetHierarchyTable must succeed");
     let row_count = u32::from_le_bytes([rop[6], rop[7], rop[8], rop[9]]);
-    assert!(row_count > 0, "the hierarchy table must carry rows");
+    assert!(
+        row_count >= 4,
+        "the hierarchy table must carry the two JMAP mailboxes plus the \
+         synthetic Calendar/Contacts folders, got {row_count}"
+    );
 
     // Disconnect: RopLogoff
     let disconnect_body = vec![
