@@ -161,6 +161,42 @@ People trust a mail server with years of correspondence; a crash loses their wor
   conversion and retains custom preservation logic for backend-specific data.
 
 ## Session notes
+- ROADMAP P0 item 5 (calendar data loss) is COMPLETE and its row documents the
+  delivered behavior. Design rule: an EAS calendar attachment is part of ONE
+  fail-closed logical mutation. `AttachmentManager::prepare_eas_attachment`
+  validates and base64-decodes every add BEFORE the event PUT (malformed/empty/
+  oversized → Status 6, no event written), `persist_prepared_attachments`
+  writes them BEFORE the item_map/delivery ledger/ClientId completion record
+  (failure → retryable Status 5, never Status 1), and the row id is
+  `SHA-256(owner, parent ServerId, attachment ClientId)` so a replayed Sync
+  UPSERTS instead of duplicating. The Add completion record is written LAST, so
+  a replayed Status 1 implies the attachments are durable. Change applies
+  deletes then adds before item_map/delivery (both idempotent). Delete commits
+  tombstone + journal + item_map + delivery + attachments in ONE transaction
+  (`Storage::delete_calendar_item_cascade`; failure → Status 5, rolled back) and
+  CalDAV DELETE treats 404 as success (RFC 9110 §9.3.5). The Sync parser now
+  reads the spec `<Attachments><Add>`/`<Attachment>`/`<Delete>` shape
+  ([MS-ASAIRS] §2.2.2.2/§2.2.2.21) instead of mistaking an attachment
+  `Add`/`Delete` for the mutation of the same name; attachment `ClientId` and
+  `Content` are parsed; an attachments block that PRECEDES the event fields no
+  longer finalizes the mutation early (an attachment `Delete` used to hit the
+  finalize path and drop every property parsed after the block). The Sync
+  response ECHOES each added attachment
+  (`Responses/Add|Change/ApplicationData/Attachments/Attachment{ClientId,
+  FileReference}`, [MS-ASAIRS] §2.2.2.7/§2.2.2.14/§2.2.2.24.2) so the client
+  learns the reference it needs to delete the attachment later; a completed
+  replay recomputes the same `SHA-256(owner, ServerId, ClientId)` reference and
+  an attachment-less mutation carries no `ApplicationData`. A server-side
+  calendar delete delivered as `<Delete>` also drops the item's attachment rows
+  in the `commit_calendar_sync` transaction (previously orphaned). Tests: 8 in
+  `src/sync/tests.rs` (incl. failure-injection via dropping
+  `calendar_attachment`, replay-no-duplicate, and the response echo) + 4 in
+  `src/calendar/parser_tests.rs` + 1 in `src/wbxml/tests.rs` (echo WBXML
+  round-trip) + the extended
+  `src/storage/tests.rs::commit_calendar_sync_records_deliveries_and_sync_key_atomically`.
+  Gate: 1,813 lib + 56 + 3 + 10 + 6 + 5 + 10 + 15 + 11 + 10 + 8 + 1 + 8 + 1 =
+  1,957 green, clippy 0 (`-D warnings`), never-crash lints 0, rustfmt clean on
+  touched files, release warning-free.
 - ROADMAP P0 item 3 (MAPI/HTTP draft composition) hardening, delivered. Three defects fixed
   on top of the existing staged-compose pipeline, each with regression tests:
   (1) **Bcc fidelity** — Classic Outlook stages Bcc rows, but the MIME must never carry them

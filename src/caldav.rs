@@ -1211,6 +1211,13 @@ impl CaldavClient {
             req = req.header(IF_MATCH, Self::format_etag_for_if_match(etag));
         }
         let resp = req.send().await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            // RFC 9110 §9.3.5: DELETE is idempotent. A resource that is already
+            // gone is the desired end state, so a retried delete (e.g. after the
+            // backend succeeded but the local commit failed) succeeds instead of
+            // looping forever on 404.
+            return Ok(());
+        }
         if resp.status() == reqwest::StatusCode::PRECONDITION_FAILED {
             // 412 on delete: etag is stale. Retry without If-Match.
             warn!(

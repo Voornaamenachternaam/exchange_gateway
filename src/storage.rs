@@ -1638,6 +1638,16 @@ impl Storage {
             .execute(&mut *tx)
             .await
             .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+            // The item is gone, so its attachment rows are unreachable: drop
+            // them in the same transaction instead of leaking them.
+            sqlx::query(
+                "DELETE FROM calendar_attachment WHERE owner = ?1 AND parent_item_server_id = ?2",
+            )
+            .bind(owner)
+            .bind(server_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
         }
 
         // Watermark: the caller's held pre-sync head for a clipped window, or the
@@ -1746,6 +1756,69 @@ impl Storage {
             .execute(&mut *tx)
             .await
             .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| GatewayError::Storage(format!("Commit error: {}", e)))?;
+        Ok(())
+    }
+
+    /// Commit a client-driven calendar Delete in ONE transaction: the tombstone,
+    /// the journal `delete` row, the `item_map` row, this scope's
+    /// delivery-ledger row and every attachment row for the item. A partial
+    /// failure rolls back, so the delete is never acknowledged while content is
+    /// left behind; a retry re-runs the whole cascade.
+    pub async fn delete_calendar_item_cascade(
+        &self,
+        owner: &str,
+        scope_id: &str,
+        server_id: &str,
+    ) -> Result<()> {
+        let mut tx = sqlx::Acquire::begin(self.pool.as_ref())
+            .await
+            .map_err(|e| GatewayError::Storage(format!("Transaction error: {}", e)))?;
+
+        sqlx::query(
+            "INSERT OR REPLACE INTO deleted_item_tombstone (owner, server_id) VALUES (?1, ?2)",
+        )
+        .bind(owner)
+        .bind(server_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+
+        sqlx::query("INSERT INTO change_journal (owner, server_id, op) VALUES (?1, ?2, 'delete')")
+            .bind(owner)
+            .bind(server_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+
+        sqlx::query("DELETE FROM item_map WHERE owner = ?1 AND server_id = ?2")
+            .bind(owner)
+            .bind(server_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+
+        sqlx::query(
+            "DELETE FROM calendar_delivery_map WHERE owner = ?1 AND scope_id = ?2 AND server_id = ?3",
+        )
+        .bind(owner)
+        .bind(scope_id)
+        .bind(server_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+
+        sqlx::query(
+            "DELETE FROM calendar_attachment WHERE owner = ?1 AND parent_item_server_id = ?2",
+        )
+        .bind(owner)
+        .bind(server_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
 
         tx.commit()
             .await

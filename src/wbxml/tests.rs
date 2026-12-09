@@ -1257,3 +1257,36 @@ fn encode_rejects_character_data_outside_document_element() {
         "comments outside the root are metadata and must stay encodable"
     );
 }
+
+/// [MS-ASAIRS] §2.2.2.7: a Sync `Responses` echo of an added attachment is
+/// `ApplicationData/Attachments/Attachment{ClientId, FileReference}`. All four
+/// tags must resolve to their AirSyncBase (page 17) tokens so the response
+/// encodes; a missing token would 500 every calendar-attachment add.
+#[test]
+fn sync_responses_attachment_echo_roundtrips_wbxml() {
+    let xml = concat!(
+        r#"<?xml version="1.0" encoding="utf-8"?>"#,
+        r#"<Sync xmlns="AirSync:" xmlns:AirSyncBase="AirSyncBase:">"#,
+        "<Collections><Collection><Class>Calendar</Class><SyncKey>k</SyncKey>",
+        "<CollectionId>calendar</CollectionId><Status>1</Status><Responses>",
+        "<Add><ClientId>item-1</ClientId><ServerId>srv-1</ServerId>",
+        "<ApplicationData><AirSyncBase:Attachments><AirSyncBase:Attachment>",
+        "<AirSyncBase:ClientId>att-1</AirSyncBase:ClientId>",
+        "<AirSyncBase:FileReference>att-ref-1</AirSyncBase:FileReference>",
+        "</AirSyncBase:Attachment></AirSyncBase:Attachments></ApplicationData>",
+        "<Status>1</Status></Add></Responses><Commands></Commands>",
+        "</Collection></Collections></Sync>"
+    );
+    let wb = Wbxml::new().encode(xml).expect("encode must succeed");
+    let decoded = Wbxml::new().decode(&wb).expect("decode");
+    assert!(
+        decoded.contains(
+            "<AirSyncBase:Attachments><AirSyncBase:Attachment><AirSyncBase:ClientId>att-1</AirSyncBase:ClientId><AirSyncBase:FileReference>att-ref-1</AirSyncBase:FileReference></AirSyncBase:Attachment></AirSyncBase:Attachments>"
+        ),
+        "decoded echo missing: {decoded}"
+    );
+    // The echo is a RESPONSE, not a Commands item: re-encoding the decoded
+    // document must be byte-identical.
+    let reencoded = Wbxml::new().encode(&decoded).expect("re-encode");
+    assert_eq!(wb, reencoded, "echo must round-trip byte-exactly");
+}

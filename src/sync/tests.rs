@@ -1,10 +1,10 @@
 use super::{
-    AppState, Arc, CalendarIdentity, CalendarItem, ClientMutationResult, Duration, Engine, HashSet,
-    PerformSyncParams, SecretString, SyncIdentityCache, SyncOptions, Utc,
+    AppState, Arc, AttachmentEcho, CalendarIdentity, CalendarItem, ClientMutationResult, Duration,
+    Engine, HashSet, PerformSyncParams, SecretString, SyncIdentityCache, SyncOptions, Utc,
     apply_client_sync_mutations, calendar_event_deleted, fallback_absence_confirmed,
     generate_server_id, perform_sync, query_all_calendar_events,
-    render_calendar_app_data_with_options, render_calendar_body_xml, resource_identity,
-    resource_identity_owned,
+    render_calendar_app_data_with_options, render_calendar_body_xml,
+    render_client_mutation_responses, resource_identity, resource_identity_owned,
 };
 use chrono::TimeZone;
 use std::fmt::Write;
@@ -416,6 +416,9 @@ struct CalStub {
     dav_report_idx: std::sync::Arc<AtomicUsize>,
     dav_inventory: std::sync::Arc<Mutex<Vec<(u16, String)>>>,
     dav_inventory_idx: std::sync::Arc<AtomicUsize>,
+    /// Body served for a CalDAV `GET` of a resource (the stored event the
+    /// mutation Change path re-reads).
+    dav_get_body: std::sync::Arc<Mutex<Option<String>>>,
 }
 
 impl CalStub {
@@ -439,6 +442,13 @@ impl CalStub {
         *self.dav_inventory.lock().unwrap() = reports;
         self.dav_inventory_idx
             .store(0, std::sync::atomic::Ordering::SeqCst);
+        self
+    }
+
+    /// Script the body a CalDAV `GET` of a resource returns (the stored event
+    /// the mutation Change path re-reads).
+    fn with_get_body(self, body: &str) -> Self {
+        *self.dav_get_body.lock().unwrap() = Some(body.to_string());
         self
     }
 
@@ -727,6 +737,15 @@ async fn spawn_calendar_stub(
                 .body(axum::body::Body::from(body))
                 .unwrap();
         }
+        if method.as_str() == "GET" {
+            let body = s.dav_get_body.lock().unwrap().clone().unwrap_or_default();
+            return Response::builder()
+                .status(200)
+                .header("etag", "\"dav-etag\"")
+                .header("content-type", "text/calendar; charset=utf-8")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+        }
         if method.as_str() == "PUT" {
             return Response::builder()
                 .status(201)
@@ -761,6 +780,7 @@ async fn spawn_calendar_stub(
         dav_report_idx: std::sync::Arc::new(AtomicUsize::new(0)),
         dav_inventory: std::sync::Arc::new(Mutex::new(Vec::new())),
         dav_inventory_idx: std::sync::Arc::new(AtomicUsize::new(0)),
+        dav_get_body: std::sync::Arc::new(Mutex::new(None)),
     };
     let app = axum::Router::new()
         .route("/session", get(session))
@@ -3092,4 +3112,563 @@ fn unmapped_calendar_collection_fails_closed_for_user_folders() {
             "unexpected error for {user}: {err}"
         );
     }
+}
+
+// ---- P0 calendar data loss: an attachment is part of the logical mutation ----
+
+const CAL_ICS: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nBEGIN:VEVENT\r\nUID:uid-1\r\nDTSTAMP:20260105T080000Z\r\nDTSTART:20260105T090000Z\r\nDTEND:20260105T100000Z\r\nSUMMARY:Original\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+
+fn add_with_attachment_xml(client_id: &str, att_client_id: &str, content: &str) -> String {
+    format!(
+        "<Sync><Collections><Collection><Class>Calendar</Class>\
+<CollectionId>calendar</CollectionId>\
+<Add><ClientId>{client_id}</ClientId><ApplicationData>\
+<Calendar:Subject>New</Calendar:Subject>\
+<Calendar:StartTime>2026-01-05T09:00:00Z</Calendar:StartTime>\
+<Calendar:EndTime>2026-01-05T10:00:00Z</Calendar:EndTime>\
+<AirSyncBase:Attachments><AirSyncBase:Add>\
+<AirSyncBase:ClientId>{att_client_id}</AirSyncBase:ClientId>\
+<AirSyncBase:DisplayName>f.txt</AirSyncBase:DisplayName>\
+<AirSyncBase:ContentType>text/plain</AirSyncBase:ContentType>\
+<AirSyncBase:Method>1</AirSyncBase:Method>\
+<AirSyncBase:Content>{content}</AirSyncBase:Content>\
+</AirSyncBase:Add></AirSyncBase:Attachments>\
+</ApplicationData></Add></Collection></Collections></Sync>"
+    )
+}
+
+fn change_with_attachment_xml(server_id: &str, att_client_id: &str, content: &str) -> String {
+    format!(
+        "<Sync><Collections><Collection><Class>Calendar</Class>\
+<CollectionId>calendar</CollectionId>\
+<Change><ServerId>{server_id}</ServerId><ApplicationData>\
+<Calendar:Subject>Updated</Calendar:Subject>\
+<AirSyncBase:Attachments><AirSyncBase:Add>\
+<AirSyncBase:ClientId>{att_client_id}</AirSyncBase:ClientId>\
+<AirSyncBase:DisplayName>f.txt</AirSyncBase:DisplayName>\
+<AirSyncBase:ContentType>text/plain</AirSyncBase:ContentType>\
+<AirSyncBase:Method>1</AirSyncBase:Method>\
+<AirSyncBase:Content>{content}</AirSyncBase:Content>\
+</AirSyncBase:Add></AirSyncBase:Attachments>\
+</ApplicationData></Change></Collection></Collections></Sync>"
+    )
+}
+
+fn delete_xml(server_id: &str) -> String {
+    format!(
+        "<Sync><Collections><Collection><Class>Calendar</Class>\
+<CollectionId>calendar</CollectionId>\
+<Delete><ServerId>{server_id}</ServerId></Delete>\
+</Collection></Collections></Sync>"
+    )
+}
+
+async fn stub_with_default_calendar() -> CalStub {
+    spawn_calendar_stub(vec![], vec![], "query-s", "get-s", None)
+        .await
+        .with_calendars(vec![json!({
+            "id": "cal-default",
+            "name": "Calendar",
+            "href": "/dav/cal/user@example.com/Calendar/"
+        })])
+}
+
+#[tokio::test]
+async fn calendar_add_with_attachment_persists_it_and_succeeds() {
+    let stub = stub_with_default_calendar().await;
+    let state = calendar_mutation_state(&stub.base).await;
+    let owner = "user@example.com";
+    let results = apply_client_sync_mutations(
+        state.clone(),
+        owner,
+        "calendar",
+        owner,
+        "pw",
+        &add_with_attachment_xml("c1", "att-1", "aGVsbG8="),
+    )
+    .await
+    .expect("mutations apply");
+    let (server_id, echo) = match results.as_slice() {
+        [
+            ClientMutationResult::Add {
+                status: "1",
+                server_id: Some(sid),
+                attachments,
+                ..
+            },
+        ] => {
+            assert_eq!(attachments.len(), 1, "the added attachment must be echoed");
+            (sid.clone(), attachments[0].clone())
+        }
+        other => panic!("unexpected result: {other:?}"),
+    };
+    let atts = state
+        .storage
+        .get_calendar_attachments_for_item(owner, &server_id)
+        .await
+        .unwrap();
+    assert_eq!(atts.len(), 1);
+    assert_eq!(atts[0].content_base64, "aGVsbG8=");
+    // [MS-ASAIRS] §2.2.2.7/§2.2.2.14: the response echoes ClientId + the
+    // FileReference the client needs to delete the attachment later.
+    assert_eq!(echo.client_id, "att-1");
+    assert_eq!(echo.file_reference, atts[0].id);
+}
+
+#[tokio::test]
+async fn calendar_add_rejects_invalid_attachment_before_creating_the_event() {
+    let stub = stub_with_default_calendar().await;
+    let state = calendar_mutation_state(&stub.base).await;
+    let owner = "user@example.com";
+    let results = apply_client_sync_mutations(
+        state.clone(),
+        owner,
+        "calendar",
+        owner,
+        "pw",
+        &add_with_attachment_xml("c1", "att-1", "!!!not-base64!!!"),
+    )
+    .await
+    .expect("mutations apply");
+    assert!(
+        matches!(
+            results.as_slice(),
+            [ClientMutationResult::Add {
+                status: "6",
+                server_id: None,
+                ..
+            }]
+        ),
+        "a malformed attachment must fail the Add before any write: {results:?}"
+    );
+    assert!(
+        stub.dav_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(m, _)| m != "PUT"),
+        "no event may be written for a rejected attachment"
+    );
+}
+
+#[tokio::test]
+async fn calendar_add_attachment_persistence_failure_is_not_status_one_and_retry_does_not_duplicate()
+ {
+    let stub = stub_with_default_calendar().await;
+    let state = calendar_mutation_state(&stub.base).await;
+    let owner = "user@example.com";
+    // Inject a transient storage failure on the post-PUT attachment write.
+    sqlx::query("DROP TABLE calendar_attachment")
+        .execute(state.storage.pool())
+        .await
+        .unwrap();
+
+    let first = apply_client_sync_mutations(
+        state.clone(),
+        owner,
+        "calendar",
+        owner,
+        "pw",
+        &add_with_attachment_xml("c1", "att-1", "aGVsbG8="),
+    )
+    .await
+    .expect("mutations apply");
+    assert!(
+        matches!(
+            first.as_slice(),
+            [ClientMutationResult::Add { status: "5", .. }]
+        ),
+        "an incomplete attachment write must not be Status 1: {first:?}"
+    );
+    let completion = state
+        .storage
+        .get_client_sync_command(owner, "calendar", "c1")
+        .await
+        .unwrap();
+    assert!(
+        !matches!(completion, Some((_, ref s)) if s.as_str() == "1"),
+        "the durable completion record must not be written before the attachment"
+    );
+
+    // Restore the table and replay the SAME request.
+    state.storage.init_schema().await.unwrap();
+    let second = apply_client_sync_mutations(
+        state.clone(),
+        owner,
+        "calendar",
+        owner,
+        "pw",
+        &add_with_attachment_xml("c1", "att-1", "aGVsbG8="),
+    )
+    .await
+    .expect("mutations apply");
+    let server_id = match second.as_slice() {
+        [
+            ClientMutationResult::Add {
+                status: "1",
+                server_id: Some(sid),
+                ..
+            },
+        ] => sid.clone(),
+        other => panic!("unexpected retry result: {other:?}"),
+    };
+    let atts = state
+        .storage
+        .get_calendar_attachments_for_item(owner, &server_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        atts.len(),
+        1,
+        "a retried Add must not duplicate the attachment"
+    );
+
+    // A completed replay must recompute the SAME FileReference so a client
+    // whose first response was lost still learns the mapping.
+    let third = apply_client_sync_mutations(
+        state.clone(),
+        owner,
+        "calendar",
+        owner,
+        "pw",
+        &add_with_attachment_xml("c1", "att-1", "aGVsbG8="),
+    )
+    .await
+    .expect("mutations apply");
+    let echo = match third.as_slice() {
+        [
+            ClientMutationResult::Add {
+                status: "1",
+                server_id: Some(sid),
+                attachments,
+                ..
+            },
+        ] => {
+            assert_eq!(sid, &server_id, "the replay must reuse the ServerId");
+            assert_eq!(attachments.len(), 1);
+            attachments[0].clone()
+        }
+        other => panic!("unexpected replay result: {other:?}"),
+    };
+    assert_eq!(echo.client_id, "att-1");
+    assert_eq!(
+        echo.file_reference, atts[0].id,
+        "the replay echo must match the persisted FileReference"
+    );
+}
+
+#[tokio::test]
+async fn calendar_change_replayed_attachment_add_is_idempotent_by_client_id() {
+    let stub = stub_with_default_calendar().await.with_get_body(CAL_ICS);
+    let state = calendar_mutation_state(&stub.base).await;
+    let owner = "user@example.com";
+    let server_id = "srv-1";
+    let href = "/dav/cal/user@example.com/Calendar/ev.ics";
+    state
+        .storage
+        .upsert_item_map(
+            owner,
+            "/dav/cal/user@example.com/Calendar/",
+            href,
+            server_id,
+            "uid-1",
+            "\"dav-etag\"",
+        )
+        .await
+        .unwrap();
+
+    let xml = change_with_attachment_xml(server_id, "att-1", "aGVsbG8=");
+    for _ in 0..2 {
+        let results =
+            apply_client_sync_mutations(state.clone(), owner, "calendar", owner, "pw", &xml)
+                .await
+                .expect("mutations apply");
+        assert!(
+            matches!(
+                results.as_slice(),
+                [ClientMutationResult::Change { status: "1", .. }]
+            ),
+            "the replayed Change must succeed: {results:?}"
+        );
+    }
+    let atts = state
+        .storage
+        .get_calendar_attachments_for_item(owner, server_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        atts.len(),
+        1,
+        "replaying the same attachment add must upsert, not duplicate"
+    );
+}
+
+#[tokio::test]
+async fn calendar_change_attachment_persistence_failure_is_not_status_one_and_retry_does_not_duplicate()
+ {
+    let stub = stub_with_default_calendar().await.with_get_body(CAL_ICS);
+    let state = calendar_mutation_state(&stub.base).await;
+    let owner = "user@example.com";
+    let server_id = "srv-2";
+    let href = "/dav/cal/user@example.com/Calendar/ev2.ics";
+    state
+        .storage
+        .upsert_item_map(
+            owner,
+            "/dav/cal/user@example.com/Calendar/",
+            href,
+            server_id,
+            "uid-2",
+            "\"dav-etag\"",
+        )
+        .await
+        .unwrap();
+    sqlx::query("DROP TABLE calendar_attachment")
+        .execute(state.storage.pool())
+        .await
+        .unwrap();
+
+    let xml = change_with_attachment_xml(server_id, "att-1", "aGVsbG8=");
+    let first = apply_client_sync_mutations(state.clone(), owner, "calendar", owner, "pw", &xml)
+        .await
+        .expect("mutations apply");
+    assert!(
+        matches!(
+            first.as_slice(),
+            [ClientMutationResult::Change { status: "5", .. }]
+        ),
+        "an incomplete attachment write must not be Status 1: {first:?}"
+    );
+
+    state.storage.init_schema().await.unwrap();
+    let second = apply_client_sync_mutations(state.clone(), owner, "calendar", owner, "pw", &xml)
+        .await
+        .expect("mutations apply");
+    assert!(
+        matches!(
+            second.as_slice(),
+            [ClientMutationResult::Change { status: "1", .. }]
+        ),
+        "the retry must complete: {second:?}"
+    );
+    let atts = state
+        .storage
+        .get_calendar_attachments_for_item(owner, server_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        atts.len(),
+        1,
+        "a retried Change must not duplicate the attachment"
+    );
+}
+
+#[tokio::test]
+async fn calendar_delete_removes_attachments_and_commits_the_cascade() {
+    let stub = stub_with_default_calendar().await;
+    let state = calendar_mutation_state(&stub.base).await;
+    let owner = "user@example.com";
+    let server_id = "srv-del";
+    let href = "/dav/cal/user@example.com/Calendar/del.ics";
+    state
+        .storage
+        .upsert_item_map(
+            owner,
+            "/dav/cal/user@example.com/Calendar/",
+            href,
+            server_id,
+            "uid-del",
+            "\"dav-etag\"",
+        )
+        .await
+        .unwrap();
+    state
+        .attachment_manager
+        .create_file_attachment(&crate::attachment::CreateAttachmentParams {
+            owner,
+            parent_item_server_id: server_id,
+            name: "f.txt",
+            content_type: "text/plain",
+            content_base64: "aGVsbG8=",
+            is_inline: false,
+            content_id: None,
+            content_location: None,
+        })
+        .await
+        .expect("seed attachment");
+
+    let results = apply_client_sync_mutations(
+        state.clone(),
+        owner,
+        "calendar",
+        owner,
+        "pw",
+        &delete_xml(server_id),
+    )
+    .await
+    .expect("mutations apply");
+    assert!(
+        matches!(
+            results.as_slice(),
+            [ClientMutationResult::Delete { status: "1", .. }]
+        ),
+        "the Delete must succeed: {results:?}"
+    );
+    assert!(
+        state
+            .storage
+            .get_calendar_attachments_for_item(owner, server_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the item's attachments must be removed with it"
+    );
+    assert!(
+        state
+            .storage
+            .get_ews_item_by_server_id(owner, server_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the item_map row must be removed"
+    );
+}
+
+#[tokio::test]
+async fn calendar_delete_cascade_failure_is_retryable_and_leaves_state_intact() {
+    let stub = stub_with_default_calendar().await;
+    let state = calendar_mutation_state(&stub.base).await;
+    let owner = "user@example.com";
+    let server_id = "srv-del-2";
+    let href = "/dav/cal/user@example.com/Calendar/del2.ics";
+    state
+        .storage
+        .upsert_item_map(
+            owner,
+            "/dav/cal/user@example.com/Calendar/",
+            href,
+            server_id,
+            "uid-del-2",
+            "\"dav-etag\"",
+        )
+        .await
+        .unwrap();
+    state
+        .attachment_manager
+        .create_file_attachment(&crate::attachment::CreateAttachmentParams {
+            owner,
+            parent_item_server_id: server_id,
+            name: "f.txt",
+            content_type: "text/plain",
+            content_base64: "aGVsbG8=",
+            is_inline: false,
+            content_id: None,
+            content_location: None,
+        })
+        .await
+        .expect("seed attachment");
+    sqlx::query("DROP TABLE calendar_attachment")
+        .execute(state.storage.pool())
+        .await
+        .unwrap();
+
+    let first = apply_client_sync_mutations(
+        state.clone(),
+        owner,
+        "calendar",
+        owner,
+        "pw",
+        &delete_xml(server_id),
+    )
+    .await
+    .expect("mutations apply");
+    assert!(
+        matches!(
+            first.as_slice(),
+            [ClientMutationResult::Delete { status: "5", .. }]
+        ),
+        "a failed local cascade must be retryable, not Status 1: {first:?}"
+    );
+    // The transaction rolled back: the item_map row survives for the retry.
+    assert!(
+        state
+            .storage
+            .get_ews_item_by_server_id(owner, server_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    state.storage.init_schema().await.unwrap();
+    let second = apply_client_sync_mutations(
+        state.clone(),
+        owner,
+        "calendar",
+        owner,
+        "pw",
+        &delete_xml(server_id),
+    )
+    .await
+    .expect("mutations apply");
+    assert!(
+        matches!(
+            second.as_slice(),
+            [ClientMutationResult::Delete { status: "1", .. }]
+        ),
+        "the retry must complete: {second:?}"
+    );
+    assert!(
+        state
+            .storage
+            .get_ews_item_by_server_id(owner, server_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn render_client_mutation_responses_echoes_added_attachments() {
+    let results = vec![
+        ClientMutationResult::Add {
+            client_id: Some("c1".into()),
+            server_id: Some("s1".into()),
+            status: "1",
+            attachments: vec![AttachmentEcho {
+                client_id: "att-1".into(),
+                file_reference: "att-ref-1".into(),
+            }],
+        },
+        ClientMutationResult::Change {
+            server_id: "s2".into(),
+            status: "1",
+            attachments: vec![AttachmentEcho {
+                client_id: "att-2".into(),
+                file_reference: "att-ref-2".into(),
+            }],
+        },
+        ClientMutationResult::Add {
+            client_id: Some("c3".into()),
+            server_id: Some("s3".into()),
+            status: "1",
+            attachments: Vec::new(),
+        },
+    ];
+    let xml = render_client_mutation_responses(&results);
+    assert!(
+        xml.contains(
+            "<Add><ClientId>c1</ClientId><ServerId>s1</ServerId><ApplicationData><AirSyncBase:Attachments><AirSyncBase:Attachment><AirSyncBase:ClientId>att-1</AirSyncBase:ClientId><AirSyncBase:FileReference>att-ref-1</AirSyncBase:FileReference></AirSyncBase:Attachment></AirSyncBase:Attachments></ApplicationData><Status>1</Status></Add>"
+        ),
+        "Add echo missing: {xml}"
+    );
+    assert!(
+        xml.contains(
+            "<Change><ServerId>s2</ServerId><ApplicationData><AirSyncBase:Attachments><AirSyncBase:Attachment><AirSyncBase:ClientId>att-2</AirSyncBase:ClientId><AirSyncBase:FileReference>att-ref-2</AirSyncBase:FileReference></AirSyncBase:Attachment></AirSyncBase:Attachments></ApplicationData><Status>1</Status></Change>"
+        ),
+        "Change echo missing: {xml}"
+    );
+    assert!(
+        xml.contains("<Add><ClientId>c3</ClientId><ServerId>s3</ServerId><Status>1</Status></Add>"),
+        "an attachment-less Add must not carry ApplicationData: {xml}"
+    );
 }
