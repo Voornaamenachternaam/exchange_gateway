@@ -16,19 +16,28 @@ is NOT reviewable and must be returned or closed.
 5. Every requirement bullet maps to a code symbol AND a named test. A
    requirement with no test is `TEST MISSING` and must be justified in §11.
 6. Every changed data transform / hot path has a numeric row in §6.
-7. Every accepted risk is in §11 with justification and tracking. "None"
-   requires a justification.
+7. Every accepted risk is in §11 with justification, tracking and a reviewer
+   sign-off. "None" requires a justification.
 8. Do NOT open the PR until every MERGE BLOCKER box in §0 is ticked.
+9. Every review finding is triaged in §16 (fixed / refuted with evidence /
+   duplicate) and every thread is resolved with a reply.
+10. §6A/§6B are required when the diff touches a shared cache/registry/
+    background task or a client flow spanning more than one request.
 -->
 
 ## 0. MERGE BLOCKERS — all must be ticked
-- [ ] §1–§15 are filled with real content (no blanks, no unjustified N/A).
+- [ ] §1–§16 are filled with real content (no blanks, no unjustified N/A).
 - [ ] §4 has one row per requirement bullet.
 - [ ] §6 has one numeric row per changed transform / hot path.
+- [ ] §6A has one row per shared cache/registry/background task (or a justified NOT APPLICABLE).
+- [ ] §6B has one row per client flow spanning more than one request (or a justified NOT APPLICABLE).
 - [ ] §7 and §10 contain PASTED output, not assertions.
-- [ ] §11 lists every accepted risk (or "none" + justification).
+- [ ] §11 lists every accepted risk (or "none" + justification) with a reviewer sign-off.
 - [ ] §12 is explicit and non-empty.
-- [ ] §16 reviewer verification is complete before merge.
+- [ ] CI is green on the head commit; the run URL is pasted in §10.
+- [ ] Every review finding is triaged in §16 and every thread is resolved with a reply.
+- [ ] §15 reviewer verification is complete before merge.
+- [ ] §16 has no unresolved review finding.
 
 ## 1. Identity & scope
 | Field | Value |
@@ -60,9 +69,9 @@ is NOT reviewable and must be returned or closed.
 <!-- Enumerate EVERY external input this diff parses/uses (JMAP/CalDAV/
      CardDAV/SMTP/HTTP/EAS/WBXML/MAPI ROPs/headers/bodies). The backend is NOT
      trusted: message/calendar/contact content is attacker-authored. -->
-| Input | Source | Max size assumed | Bound / parse guard | Failure mode (typed error?) |
-|---|---|---|---|---|
-| | | | | |
+| Input | Source | Max size assumed | Response-body bound before decode/retain | Bound / parse guard | Failure mode (typed error?) |
+|---|---|---|---|---|---|
+| | | | | | |
 
 ## 6. Resource & performance analysis — one numeric row per changed transform / hot path
 | Path (file::fn) | Max input | Worst-case OUTPUT = f(input) | Expansion factor | Peak allocation | Time complexity | Loop/recursion bound | Pinning test |
@@ -72,6 +81,26 @@ is NOT reviewable and must be returned or closed.
      factor. A cap on INPUT is NOT a cap on OUTPUT; a size check after the
      buffer is built does NOT bound it. A non-transform row must read
      `NOT APPLICABLE: <reason>` and be confirmed by a reviewer. -->
+
+## 6A. Concurrency, ordering & lifecycle — one row per shared cache / registry / background task
+| Component | Writers/readers | Ordering rule (single-flight / generation / timestamp / lock) | Early-exit/panic cleanup | Restart path | Deterministic interleaving test |
+|---|---|---|---|---|---|
+| | | | | | |
+<!-- A stress loop is NOT a deterministic interleaving test. Use a barrier,
+     test hook or loom model. A task that exits early MUST remove or mark its
+     registry entry so a later acquire starts a fresh task. -->
+- [ ] No older external read can overwrite a newer cached result.
+- [ ] Every await in a credential-holding task is raced against its cancellation token.
+- [ ] A task that returns early removes/marks its registry entry so a later acquire restarts it.
+- [ ] A registry insert cannot land after its owner's teardown.
+- [ ] The test forces the interleaving with a barrier/hook/loom model; a stress loop alone is not accepted.
+
+## 6B. Multi-request client flows — one row per flow spanning more than one request
+| Flow (e.g. manifest→data, discovery→fetch, list→get) | Requests | Snapshot/version pin | Idempotency | Test |
+|---|---|---|---|---|
+| | | | | |
+<!-- The second request MUST serve the same immutable snapshot/version or be
+     idempotent. Re-reading mutable state for the second half is a finding. -->
 
 ## 7. Never-crash & hostile-input attestation (PASTE evidence)
 - [ ] No `unwrap()/expect()/panic!/unreachable!/todo!/unimplemented!/unsafe` in non-test code.
@@ -83,6 +112,10 @@ is NOT reviewable and must be returned or closed.
       | Crate | Version | Audited code (file:line) | Panic/alloc findings | Wrapper / mitigation |
       |---|---|---|---|---|
 - [ ] All external bytes handled with checked/saturating arithmetic, `get()` not `[i]`, char-boundary slicing, bounded loops/recursion.
+- [ ] Test validity: for each new guard/cancel/teardown test, state the mutation that must make it fail and the mechanism asserted (handler path / resolver path / live count), not just the end state.
+      | Test | Mutation that must make it fail | Asserted mechanism |
+      |---|---|---|
+- [ ] Exact-limit semantics: if a limit is also the truncation signal, test exactly at the limit with an unknown total and state whether `len == limit` is complete or truncated.
 
 ## 8. Fail-closed / atomicity / idempotency — per write path
 | Write path | Transaction / ordering | Failure mode | Retry idempotent? | Test |
@@ -92,10 +125,13 @@ is NOT reviewable and must be returned or closed.
      Ok(empty). State the exact behavior and the test that proves it. -->
 
 ## 9. Spec fidelity
-| Wire shape / status / field | Spec | Section | In-repo spec file | Test |
-|---|---|---|---|---|
-| | | | | |
+| Wire shape / status / field | Spec | Section | Spec quote / required value | Code value | In-repo spec file | Test |
+|---|---|---|---|---|---|---|
+| | | | | | | |
 <!-- Cite the exact [MS-*] section for every wire/status/type change. -->
+- [ ] Every derived field (serial, version, count, sort key, offset, checksum) has a row with the exact spec quote and the code's value.
+- [ ] The produced bytes are parsed by an independent spec-based parser/test, not the builder's inverse.
+- [ ] Every MUST clause the code deviates from is in §11 with its spec section.
 
 ## 10. Gate evidence — PASTE real output
 ```text
@@ -113,13 +149,21 @@ is NOT reviewable and must be returned or closed.
 
 # rustfmt --edition 2024 --check <touched files>
 <output>
+
+# CI on the head commit (paste run URL + status)
+<output>
+
+# new-code coverage (tool + %)
+<output>
 ```
 
 ## 11. Risk register — cannot be empty
-| Risk | Decision (fixed / accepted / deferred) | Justification | Why not fixed now | Owner | Tracking |
-|---|---|---|---|---|---|
-| | | | | | |
-<!-- If truly none: write "none" and justify with what was checked. -->
+| Risk | Decision (fixed / accepted / deferred) | Justification | Why not fixed now | Owner | Tracking | Reviewer sign-off |
+|---|---|---|---|---|---|---|
+| | | | | | | |
+<!-- If truly none: write "none" and justify with what was checked. No accepted
+     risk may be a concurrency-ordering race without (a) a serialization/
+     generation argument and (b) a named reviewer sign-off. -->
 
 ## 12. What was NOT verified
 <!-- Explicit and non-empty. "Nothing" requires justification with coverage proof. -->
@@ -134,4 +178,23 @@ is NOT reviewable and must be returned or closed.
 ## 14. Documentation
 - [ ] `ROADMAP.md` row updated.
 - [ ] `AGENTS.md` updated if a new invariant/convention was introduced.
+- [ ] Grepped the repo for old limits/names touched by this diff and updated every comment/doc.
+
+## 15. Reviewer verification
+- [ ] Reviewer confirms §4 and §6 match the diff.
+- [ ] Reviewer confirms §6A/§6B interleavings and multi-request pins are correct.
+- [ ] Reviewer confirms §7 tests can fail (the named mutation would break them).
+- [ ] Reviewer confirms §9 derived fields and MUST clauses.
+- [ ] Reviewer confirms §11 risks and sign-offs.
+
+## 16. Merge readiness & review triage
+| Root cause | Source comment(s) | Decision (fixed / refuted with evidence / duplicate) | Evidence / commit |
+|---|---|---|---|
+| | | | |
+<!-- Deduplicate by root cause: one row per root cause, listing every source
+     comment. A bot summary that only says a human reviewer is needed is not
+     itself a finding. -->
+- [ ] No unresolved review finding remains; every thread has a reply and is resolved.
+- [ ] CI is green on the head commit (run URL in §10).
+- [ ] §0 blockers confirmed by a reviewer.
 
