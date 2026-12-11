@@ -421,6 +421,13 @@ impl IcsStreamBuilder {
         }
         self.out.extend_from_slice(bytes);
     }
+    /// Append already-encoded `propValue` bytes verbatim (no tag/length
+    /// framing). Used to relay a client-supplied `propList` back inside a
+    /// `state` element ([MS-OXCFXICS] §2.2.4.1.5); the caller bounds the
+    /// length.
+    pub fn push_raw(&mut self, bytes: &[u8]) {
+        self.out.extend_from_slice(bytes);
+    }
     /// Finalise the builder with `IncrSyncEnd` and return the buffer.
     pub fn finish(mut self) -> Vec<u8> {
         self.push_marker(Marker::IncrSyncEnd);

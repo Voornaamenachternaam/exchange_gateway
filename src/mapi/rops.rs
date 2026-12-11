@@ -67,48 +67,196 @@ impl RopOpenMessageRequest {
     }
 }
 
-/// `RopOpenMessage` success response, MS-OXCROPS §2.2.4.1.2:
-///   `RopId · OutputHandleIndex · ReturnValue(4 LE) · HasNamedProperties(1)`.
+/// `RopOptionsData` request ([MS-OXCROPS] §2.2.7.9.1): after the RopId,
+/// `LogonId · InputHandleIndex · AddressType (NUL-terminated ASCII) ·
+/// WantWin32(1)`.
+pub struct RopOptionsDataRequest {
+    pub logon_id: u8,
+    pub input_handle_index: u8,
+}
+impl RopOptionsDataRequest {
+    pub fn decode(cur: &mut Buf<'_>) -> Result<Self, DecodeError> {
+        let (logon_id, input_handle_index) = decode_header3(cur)?;
+        // The address type is opaque to the gateway (no address-book provider
+        // has options data); scan to the NUL terminator without retaining it,
+        // bounded so a hostile frame cannot spin.
+        let mut seen = 0usize;
+        loop {
+            let byte = cur.take_u8()?;
+            seen += 1;
+            if byte == 0 {
+                break;
+            }
+            if seen > MAX_OPTIONS_ADDRESS_TYPE {
+                return Err(DecodeError::ExcessLength);
+            }
+        }
+        let _want_win32 = cur.take_u8()?;
+        Ok(Self {
+            logon_id,
+            input_handle_index,
+        })
+    }
+}
+
+/// Upper bound on the NUL-terminated `AddressType` of `RopOptionsData`
+/// ([MS-OXCROPS] §2.2.7.9.1). Real values are "EX"/"SMTP"/"FAX".
+pub const MAX_OPTIONS_ADDRESS_TYPE: usize = 256;
+
+/// `RopOptionsData` success response ([MS-OXCROPS] §2.2.7.9.2):
+///   `RopId(0x6F) · InputHandleIndex · ReturnValue(4 LE) · Reserved(1)=0x01 ·
+///    OptionsInfoSize(2 LE)=0 · HelpFileSize(2 LE)=0`.
+/// `OptionsInfo` and `HelpFile`/`HelpFileName` are omitted at size 0; the
+/// reserved byte and both size fields are MANDATORY even when empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RopOptionsDataSuccess {
+    pub input_handle_index: u8,
+    pub return_value: RopErrorCode,
+}
+impl RopOptionsDataSuccess {
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.push(RopId::ROP_OPTIONS_DATA.to_u8());
+        out.push(self.input_handle_index);
+        out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
+        if self.return_value != RopErrorCode::Success {
+            return;
+        }
+        out.push(0x01); // Reserved: MUST be 0x01
+        out.extend_from_slice(&0u16.to_le_bytes()); // OptionsInfoSize
+        out.extend_from_slice(&0u16.to_le_bytes()); // HelpFileSize
+    }
+}
+
+/// `RopTellVersion` request ([MS-OXCROPS] §2.2.12.9.1):
+///   `LogonId · InputHandleIndex · Version(6)`.
+pub struct RopTellVersionRequest {
+    pub logon_id: u8,
+    pub input_handle_index: u8,
+    pub version: [u16; 3],
+}
+impl RopTellVersionRequest {
+    pub fn decode(cur: &mut Buf<'_>) -> Result<Self, DecodeError> {
+        let (logon_id, input_handle_index) = decode_header3(cur)?;
+        let mut version = [0u16; 3];
+        for slot in &mut version {
+            *slot = cur.take_u16_le()?;
+        }
+        Ok(Self {
+            logon_id,
+            input_handle_index,
+            version,
+        })
+    }
+}
+
+/// `RopGetLocalReplicaIds` success response ([MS-OXCROPS] §2.2.13.13.2,
+/// [MS-OXCFXICS] §2.2.3.2.4.7.2):
+///   `RopId · InputHandleIndex · ReturnValue(4 LE) · ReplGuid(16) ·
+///    GlobalCount(6 LE)`.
+/// `ReplGuid`/`GlobalCount` are present only on success; the failure buffer
+/// is the bare 6-byte envelope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RopGetLocalReplicaIdsSuccess {
+    pub input_handle_index: u8,
+    pub return_value: RopErrorCode,
+    pub repl_guid: [u8; 16],
+    /// First GID of the allocated range (the low 48 bits of the allocator).
+    pub global_count: [u8; 6],
+}
+impl RopGetLocalReplicaIdsSuccess {
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.push(RopId::ROP_GET_LOCAL_REPLICA_IDS.to_u8());
+        out.push(self.input_handle_index);
+        out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
+        out.extend_from_slice(&self.repl_guid);
+        out.extend_from_slice(&self.global_count);
+    }
+}
+
+/// `RopSetMessageReadFlag` success response ([MS-OXCROPS] §2.2.6.11.2):
+///   `RopId · ResponseHandleIndex · ReturnValue(4 LE) · ReadStatusChanged(1)`.
+/// `ReadStatusChanged` is 0 for a private-mailbox store — the change is
+/// persisted synchronously, so no follow-up `RopNotify` carries it. The
+/// optional `LogonId` + `ClientData(24)` tail exists only when it is nonzero.
+/// The failure buffer (§2.2.6.11.3) is the bare 6-byte envelope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RopSetMessageReadFlagSuccess {
+    pub response_handle_index: u8,
+    pub return_value: RopErrorCode,
+    /// Whether a PUBLIC-folder message's read status changed. The gateway
+    /// issues only private logons, so this is always 0 and the
+    /// `LogonId`+`ClientData` tail below is never emitted.
+    pub read_status_changed: u8,
+    /// Present iff `read_status_changed != 0`; echoes the request's LogonId.
+    pub logon_id: u8,
+    /// Present iff `read_status_changed != 0`; echoes the request's
+    /// `ClientData` (exactly 24 bytes, §2.2.6.11.2).
+    pub client_data: [u8; 24],
+}
+impl RopSetMessageReadFlagSuccess {
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.push(RopId::ROP_SET_MESSAGE_READ_FLAG.to_u8());
+        out.push(self.response_handle_index);
+        out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
+        if self.return_value != RopErrorCode::Success {
+            return;
+        }
+        out.push(self.read_status_changed);
+        if self.read_status_changed != 0 {
+            out.push(self.logon_id);
+            out.extend_from_slice(&self.client_data);
+        }
+    }
+}
+
+/// `RopOpenMessage` success response ([MS-OXCROPS] §2.2.6.1.2):
+///   `RopId · OutputHandleIndex · ReturnValue(4 LE) · HasNamedProperties(1) ·
+///    SubjectPrefix(TypedString) · NormalizedSubject(TypedString) ·
+///    RecipientCount(2 LE) · ColumnCount(2 LE) · RecipientColumns[] ·
+///    RowCount(1) · RecipientRows[]`.
+///
+/// The gateway has no Exchange-style subject prefix, and it does not embed
+/// recipient rows in the open response: both TypedStrings are `0x00` ("no
+/// string is present", [MS-OXCDATA] §2.11.7) and all three counts are zero.
+/// The client reads the recipient set from `RopGetRecipientTable` /
+/// `RopReadRecipients`, which the gateway serves. The tail is MANDATORY —
+/// omitting it makes the client read the next ROP from the wrong offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RopOpenMessageSuccess {
     pub output_handle_index: u8,
     pub return_value: RopErrorCode,
-    /// Indicates whether the message object contains named properties
-    /// (MS-OXCROPS §2.2.4.1.2 `HasNamedProperties`). The gateway derives it
-    /// from the JMAP-backed message; messages on Stalwart do not expose
-    /// Outlook-style named properties, so this is always `0`.
+    /// Indicates whether the message object contains named properties.
+    /// Stalwart exposes no Outlook-style named properties, so this is `0`.
     pub has_named_properties: u8,
 }
 impl RopOpenMessageSuccess {
     pub fn encode(&self, out: &mut Vec<u8>) {
+        out.push(RopId::ROP_OPEN_MESSAGE.to_u8());
         out.push(self.output_handle_index);
         out.extend(&self.return_value.to_u32().to_le_bytes());
-        out.push(self.has_named_properties);
+        encode_message_object_information(out, self.has_named_properties);
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct RopSetMessageReadFlagSuccess {
-    pub input_handle_index: u8,
-    pub return_value: RopErrorCode,
-}
-impl RopSetMessageReadFlagSuccess {
-    pub fn encode(&self, out: &mut Vec<u8>) {
-        out.push(self.input_handle_index);
-        out.extend(&self.return_value.to_u32().to_le_bytes());
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct RopFastTransferSourceCopyMessagesResponse {
-    pub output_handle_index: u8,
-    pub return_value: RopErrorCode,
-}
-impl RopFastTransferSourceCopyMessagesResponse {
-    pub fn encode(&self, out: &mut Vec<u8>) {
-        out.push(self.output_handle_index);
-        out.extend(&self.return_value.to_u32().to_le_bytes());
-    }
+/// The `MessageObjectInformation` block shared by `RopOpenMessage`
+/// (§2.2.6.1.2) and `RopReloadCachedInformation` (§2.2.6.7.2):
+///   `HasNamedProperties(1) · SubjectPrefix(TypedString) ·
+///    NormalizedSubject(TypedString) · RecipientCount(2 LE) ·
+///    ColumnCount(2 LE) · RecipientColumns[] · RowCount(1) · RecipientRows[]`.
+///
+/// The gateway has no Exchange-style subject prefix and embeds no recipient
+/// rows: both TypedStrings are `0x00` ("no string is present",
+/// [MS-OXCDATA] §2.11.7) and all three counts are zero. The client enumerates
+/// recipients with `RopReadRecipients` (RowId is a row index, §2.2.6.6.1).
+/// The block is MANDATORY — stopping early makes the client read the next ROP
+/// of the response buffer from the wrong offset.
+pub(crate) fn encode_message_object_information(out: &mut Vec<u8>, has_named_properties: u8) {
+    out.push(has_named_properties);
+    out.push(0x00); // SubjectPrefix: TypedString, no string
+    out.push(0x00); // NormalizedSubject: TypedString, no string
+    out.extend_from_slice(&0u16.to_le_bytes()); // RecipientCount
+    out.extend_from_slice(&0u16.to_le_bytes()); // ColumnCount
+    out.push(0); // RowCount
 }
 
 // ---------- ReadRecipients (0x0F) -------------------------------------------
@@ -195,18 +343,21 @@ impl RopReloadCachedInformationRequest {
     }
 }
 
-/// `RopReloadCachedInformation` success response (MS-OXCROPS §2.2.6.19.2):
-///   `RopId(0x10) · InputHandleIndex · ReturnValue(4 LE)`.
+/// `RopReloadCachedInformation` success response ([MS-OXCROPS] §2.2.6.7.2):
+///   `RopId(0x10) · InputHandleIndex · ReturnValue(4 LE)` followed by the
+/// same `MessageObjectInformation` block as `RopOpenMessage`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RopReloadCachedInformationSuccess {
     pub input_handle_index: u8,
     pub return_value: RopErrorCode,
+    pub has_named_properties: u8,
 }
 impl RopReloadCachedInformationSuccess {
     pub fn encode(&self, out: &mut Vec<u8>) {
         out.push(RopId::ROP_RELOAD_CACHED_INFORMATION.to_u8());
         out.push(self.input_handle_index);
         out.extend(&self.return_value.to_u32().to_le_bytes());
+        encode_message_object_information(out, self.has_named_properties);
     }
 }
 
@@ -310,9 +461,20 @@ impl RopCreateFolderSuccess {
         out.push(self.output_handle_index);
         out.extend(&self.return_value.to_u32().to_le_bytes());
         out.extend_from_slice(&self.folder_id.to_le_bytes());
+        // §2.2.4.2.2: HasRules/IsGhosted are present ONLY when IsExistingFolder
+        // is nonzero; ServerCount/CheapServerCount/Servers only when BOTH
+        // IsExistingFolder and IsGhosted are nonzero. Emitting them for a
+        // freshly created folder appended 7 bytes the client would parse as
+        // the next ROP in the response chain.
         out.push(self.is_existing);
+        if self.is_existing == 0 {
+            return;
+        }
         out.push(self.has_rules);
         out.push(self.is_ghosted);
+        if self.is_ghosted == 0 {
+            return;
+        }
         out.extend_from_slice(&self.server_count.to_le_bytes());
         out.extend_from_slice(&self.server_count_unread.to_le_bytes());
     }
@@ -1086,6 +1248,10 @@ pub enum RopErrorCode {
     DiskError,
     /// MAPI_E_COLLISION (0x80040604) — duplicate id on CreateMessage/Save.
     Collision,
+    /// ecNullObject (0x000004B9, [MS-OXCMSG] §3.2.5.8/§3.2.5.9): the input
+    /// handle does not reference a Folder object. A plain 32-bit error code,
+    /// not an HRESULT.
+    NullObject,
     /// MAPI_E_NO_ACCESS (0x80070005) is `AccessDenied`; this is the tx-level
     /// "the change was rejected by the store" variant
     /// MAPI_E_SUBMIT_TOO_FAST (0x80040609) suppressed; clients retry.
@@ -1110,6 +1276,7 @@ impl RopErrorCode {
             0x80040116u32 => Self::DiskError,
             0x80040604u32 => Self::Collision,
             0x80040609u32 => Self::SubmitNotSupported,
+            0x000004B9u32 => Self::NullObject,
             other => Self::Unknown(other),
         }
     }
@@ -1129,6 +1296,7 @@ impl RopErrorCode {
             Self::DiskError => 0x80040116,
             Self::Collision => 0x80040604,
             Self::SubmitNotSupported => 0x80040609,
+            Self::NullObject => 0x000004B9,
             Self::Unknown(v) => v,
         }
     }
@@ -1494,22 +1662,33 @@ impl RopLogonRequest {
 }
 
 /// `RopLogon` success response buffer for a private mailbox
-/// (MS-OXCROPS §2.2.3.1.2). Phase 0 returns the minimum fields Outlook
-/// reads to bind the session: handle index, ReturnValue, LogonFlags, and
-/// the 9 FolderIds (Inbox/Outbox/Sent/Deleted/Drafts/...).
+/// ([MS-OXCROPS] §2.2.3.1.2, [MS-OXCSTOR] §2.2.1.1.3):
+///   `RopId · OutputHandleIndex · ReturnValue(4 LE) · LogonFlags(1) ·
+///    FolderIds(104 = 13 × 8 LE) · ResponseFlags(1) · MailboxGuid(16) ·
+///    ReplId(2 LE) · ReplGuid(16) · LogonTime(8) · GwartTime(8 LE) ·
+///    StoreState(4 LE)`.
+///
+/// Every field after `MailboxGuid` is MANDATORY: a client that does not find
+/// them reads the next ROP of the response buffer from the wrong offset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RopLogonSuccess {
     pub output_handle_index: u8,
     pub return_value: RopErrorCode,
     pub logon_flags: LogonFlags,
-    /// Fixed-size set of 9 folder ids (52 bytes each), the canonical mailbox
-    /// folder handles (Inbox, Outbox, Sent Items, Deleted Items, Finder,
-    /// Drafts, Junk, Calendar, Contacts). Phase 0 returns zeroed long-term
-    /// IDs as session-folder placeholders; Phase 1 fills these from JMAP/
-    /// CalDAV.
-    pub folder_ids: [[u8; 52]; 9],
+    /// The 13 well-known folder ids in the [MS-OXCSTOR] §2.2.1.1.3 slot
+    /// order (Root, Deferred Action, Spooler Queue, IPM subtree, Inbox,
+    /// Outbox, Sent Items, Deleted Items, Common Views, Schedule, Search,
+    /// Views, Shortcuts). `0` means the gateway hosts no such folder.
+    pub folder_ids: [u64; 13],
     pub response_flags: u8,
     pub mailbox_guid: [u8; 16],
+    pub repl_id: u16,
+    pub repl_guid: [u8; 16],
+    /// `LogonTime` structure (§2.2.3.1.2.1): Seconds, Minutes, Hour,
+    /// DayOfWeek (Sunday = 0), Day, Month, Year (2 LE).
+    pub logon_time: [u8; 8],
+    pub gwart_time: u64,
+    pub store_state: u32,
 }
 
 impl RopLogonSuccess {
@@ -1519,10 +1698,15 @@ impl RopLogonSuccess {
         out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
         out.push(self.logon_flags.as_u8());
         for fid in &self.folder_ids {
-            out.extend_from_slice(fid);
+            out.extend_from_slice(&fid.to_le_bytes());
         }
         out.push(self.response_flags);
         out.extend_from_slice(&self.mailbox_guid);
+        out.extend_from_slice(&self.repl_id.to_le_bytes());
+        out.extend_from_slice(&self.repl_guid);
+        out.extend_from_slice(&self.logon_time);
+        out.extend_from_slice(&self.gwart_time.to_le_bytes());
+        out.extend_from_slice(&self.store_state.to_le_bytes());
     }
 }
 
@@ -3231,7 +3415,13 @@ pub struct RopWriteStreamSuccess {
 
 impl RopWriteStreamSuccess {
     pub fn encode(&self, out: &mut Vec<u8>) {
-        out.push(RopId::ROP_WRITE_STREAM.to_u8());
+        self.encode_with_id(out, RopId::ROP_WRITE_STREAM);
+    }
+
+    /// Encode with an explicit ROP id: `RopWriteAndCommitStream` (0x90) reuses
+    /// this exact response shape ([MS-OXCROPS] §2.2.9.12.2).
+    pub fn encode_with_id(&self, out: &mut Vec<u8>, rop_id: RopId) {
+        out.push(rop_id.to_u8());
         out.push(self.input_handle_index);
         out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
         // On a non-success ReturnValue (2.2.9.3.3) the response is the 6-byte
@@ -3771,6 +3961,9 @@ impl RopCreateBookmarkResponse {
         out.push(RopId::ROP_CREATE_BOOKMARK.to_u8());
         out.push(self.output_handle_index);
         out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
+        // §2.2.5.11.2: `BookmarkSize(2) · Bookmark`. The size prefix is
+        // mandatory — a bare 4-byte bookmark is read as its own size.
+        out.extend_from_slice(&4u16.to_le_bytes());
         out.extend_from_slice(&self.bookmark.to_le_bytes());
     }
 }
@@ -4439,16 +4632,22 @@ impl RopGetSearchCriteriaRequest {
     }
 }
 
-/// `RopGetSearchCriteria` (0x31) success response (MS-OXCROPS §2.2.4.6.2):
-///   `RopId · InputHandleIndex · ReturnValue(4 LE) · RestrictionSize(2 LE)
-///    · RestrictionData[] · FolderIdCount(2 LE) · FolderIds[] · SearchFlags(4
-///    LE)`. The gateway persists no server-side search folder, so the response
-///    carries an empty restriction and empty folder set with `SearchFlags=0`.
+/// `RopGetSearchCriteria` (0x31) success response ([MS-OXCROPS] §2.2.4.5.2,
+/// [MS-OXCFOLD] §2.2.1.5): `RopId · InputHandleIndex · ReturnValue(4 LE) ·
+/// RestrictionSize(2 LE) · RestrictionData[] · LogonId(1) ·
+/// FolderIdCount(2 LE) · FolderIds[] · SearchFlags(4 LE)`. The values echo the
+/// criteria persisted on the search-folder handle by `RopSetSearchCriteria`.
+/// The restriction packet is echoed in the encoding the client supplied (the
+/// gateway's clients are Unicode); `UseUnicode` is not re-encoded.
 #[derive(Debug, Clone)]
 pub struct RopGetSearchCriteriaSuccess {
     pub input_handle_index: u8,
     pub return_value: RopErrorCode,
     pub restriction_data: Vec<u8>,
+    /// Echoes the request's `LogonId` (§2.2.4.5.2: "MUST be set to the value
+    /// of the LogonId field in the request"). Omitting it shifts every
+    /// following field by one byte on the client.
+    pub logon_id: u8,
     pub folder_ids: Vec<u64>,
     pub search_flags: u32,
 }
@@ -4460,12 +4659,261 @@ impl RopGetSearchCriteriaSuccess {
         let rsize = u16::try_from(self.restriction_data.len()).unwrap_or(u16::MAX);
         out.extend_from_slice(&rsize.to_le_bytes());
         out.extend_from_slice(&self.restriction_data);
+        out.push(self.logon_id);
         let fcount = u16::try_from(self.folder_ids.len()).unwrap_or(u16::MAX);
         out.extend_from_slice(&fcount.to_le_bytes());
         for fid in &self.folder_ids {
             out.extend_from_slice(&fid.to_le_bytes());
         }
         out.extend_from_slice(&self.search_flags.to_le_bytes());
+    }
+}
+
+/// `RopLongTermIdFromId` (0x43) success response (MS-OXCROPS §2.2.3.8.2):
+///   `RopId · InputHandleIndex · ReturnValue(4 LE) · LongTermId(24)`.
+///
+/// The 24-byte `LongTermId` is `DatabaseGuid(16) · GlobalCounter(6) · Pad(2)`
+/// ([MS-OXCDATA] §2.2.1.3.1). The gateway's short-term ids are full 64-bit
+/// hashes, so the mapping is LOSSLESS: a 14-byte store-GUID prefix, the high
+/// 16 id bits in the GUID's tail, then the low 48 bits as the counter and a
+/// zero pad. `RopIdFromLongTermId` reverses it; long-term ids are opaque to
+/// clients (no public folders are hosted), so the GUID is never compared for
+/// store identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RopLongTermIdFromIdSuccess {
+    pub input_handle_index: u8,
+    pub return_value: RopErrorCode,
+    pub long_term_id: [u8; 24],
+}
+impl RopLongTermIdFromIdSuccess {
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.push(RopId::ROP_LONG_TERM_ID_FROM_ID.to_u8());
+        out.push(self.input_handle_index);
+        out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
+        out.extend_from_slice(&self.long_term_id);
+    }
+}
+
+/// `RopIdFromLongTermId` (0x44) success response (MS-OXCROPS §2.2.3.9.2):
+///   `RopId · InputHandleIndex · ReturnValue(4 LE) · ObjectId(8)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RopIdFromLongTermIdSuccess {
+    pub input_handle_index: u8,
+    pub return_value: RopErrorCode,
+    pub object_id: u64,
+}
+impl RopIdFromLongTermIdSuccess {
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.push(RopId::ROP_ID_FROM_LONG_TERM_ID.to_u8());
+        out.push(self.input_handle_index);
+        out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
+        out.extend_from_slice(&self.object_id.to_le_bytes());
+    }
+}
+
+/// `RopGetPerUserLongTermIds` (0x60) success response (MS-OXCROPS
+/// §2.2.3.10.2): `RopId · InputHandleIndex · ReturnValue(4 LE) ·
+/// LongTermIdCount(2 LE) · LongTermIds[count]` (24 bytes each).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RopGetPerUserLongTermIdsSuccess {
+    pub input_handle_index: u8,
+    pub return_value: RopErrorCode,
+    pub long_term_ids: Vec<[u8; 24]>,
+}
+impl RopGetPerUserLongTermIdsSuccess {
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.push(RopId::ROP_GET_PER_USER_LONG_TERM_IDS.to_u8());
+        out.push(self.input_handle_index);
+        out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
+        // §2.2.3.10.2: LongTermIdCount is a 16-bit field, not 32-bit.
+        let count = u16::try_from(self.long_term_ids.len()).unwrap_or(u16::MAX);
+        out.extend_from_slice(&count.to_le_bytes());
+        for id in &self.long_term_ids {
+            out.extend_from_slice(id);
+        }
+    }
+}
+
+/// `RopGetAddressTypes` (0x49) success response (MS-OXCROPS §2.2.7.3.2):
+///   `RopId · InputHandleIndex · ReturnValue(4 LE) · AddressTypeCount(2 LE)
+///    · AddressTypeSize(2 LE) · AddressTypes` (NUL-terminated ASCII strings).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RopGetAddressTypesSuccess {
+    pub input_handle_index: u8,
+    pub return_value: RopErrorCode,
+    pub address_types: Vec<String>,
+}
+impl RopGetAddressTypesSuccess {
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.push(RopId::ROP_GET_ADDRESS_TYPES.to_u8());
+        out.push(self.input_handle_index);
+        out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
+        let count = u16::try_from(self.address_types.len()).unwrap_or(u16::MAX);
+        out.extend_from_slice(&count.to_le_bytes());
+        let size: usize = self
+            .address_types
+            .iter()
+            .map(|s| s.len().saturating_add(1))
+            .sum();
+        out.extend_from_slice(&u16::try_from(size).unwrap_or(u16::MAX).to_le_bytes());
+        for s in &self.address_types {
+            out.extend_from_slice(s.as_bytes());
+            out.push(0);
+        }
+    }
+}
+
+/// `RopGetOwningServers` (0x42) success response (MS-OXCROPS §2.2.3.6.2):
+///   `RopId · InputHandleIndex · ReturnValue(4 LE) · OwningServersCount(2 LE)
+///    · CheapServersCount(2 LE) · OwningServers` (NUL-terminated strings).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RopGetOwningServersSuccess {
+    pub input_handle_index: u8,
+    pub return_value: RopErrorCode,
+    pub servers: Vec<String>,
+    pub cheap_servers_count: u16,
+}
+impl RopGetOwningServersSuccess {
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.push(RopId::ROP_GET_OWNING_SERVERS.to_u8());
+        out.push(self.input_handle_index);
+        out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
+        let count = u16::try_from(self.servers.len()).unwrap_or(u16::MAX);
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&self.cheap_servers_count.to_le_bytes());
+        for s in &self.servers {
+            out.extend_from_slice(s.as_bytes());
+            out.push(0);
+        }
+    }
+}
+
+/// `RopGetStoreState` (0x7B) success response (MS-OXCROPS §2.2.3.5.2):
+///   `RopId · InputHandleIndex · ReturnValue(4 LE) · StoreState(4 LE)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RopGetStoreStateSuccess {
+    pub input_handle_index: u8,
+    pub return_value: RopErrorCode,
+    pub store_state: u32,
+}
+impl RopGetStoreStateSuccess {
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.push(RopId::ROP_GET_STORE_STATE.to_u8());
+        out.push(self.input_handle_index);
+        out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
+        out.extend_from_slice(&self.store_state.to_le_bytes());
+    }
+}
+
+/// `RopGetReceiveFolderTable` (0x68) success response
+/// (MS-OXCROPS §2.2.3.4.2): `RowCount(4 LE)` followed by `RowCount`
+/// `StandardPropertyRow` bodies ([MS-OXCDATA] §2.8.1.1 — `Flag` byte then the
+/// three-value `ValueArray` the fixed column set implies, no per-row count).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RopGetReceiveFolderTableSuccess {
+    pub input_handle_index: u8,
+    pub return_value: RopErrorCode,
+    pub rows: Vec<Vec<u8>>,
+}
+impl RopGetReceiveFolderTableSuccess {
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.push(RopId::ROP_GET_RECEIVE_FOLDER_TABLE.to_u8());
+        out.push(self.input_handle_index);
+        out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
+        let count = u32::try_from(self.rows.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&count.to_le_bytes());
+        for row in &self.rows {
+            out.extend_from_slice(row);
+        }
+    }
+}
+
+/// `RopGetTransportFolder` (0x6D) success response (MS-OXCROPS §2.2.7.8.2):
+///   `RopId · InputHandleIndex · ReturnValue(4 LE) · FolderId(8 LE)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RopGetTransportFolderSuccess {
+    pub input_handle_index: u8,
+    pub return_value: RopErrorCode,
+    pub folder_id: u64,
+}
+impl RopGetTransportFolderSuccess {
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.push(RopId::ROP_GET_TRANSPORT_FOLDER.to_u8());
+        out.push(self.input_handle_index);
+        out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
+        out.extend_from_slice(&self.folder_id.to_le_bytes());
+    }
+}
+
+/// Shared body of `RopGetPropertiesList` (0x09, §2.2.8.5.2) and
+/// `RopQueryColumnsAll` (0x37, §2.2.5.12.2):
+///   `RopId · InputHandleIndex · ReturnValue(4 LE) · PropertyTagCount(2 LE)
+///    · PropertyTags` (4 bytes each, [MS-OXCDATA] §2.9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RopPropertyTagListSuccess {
+    pub rop_id: RopId,
+    pub input_handle_index: u8,
+    pub return_value: RopErrorCode,
+    pub tags: Vec<PropertyTag>,
+}
+impl RopPropertyTagListSuccess {
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.push(self.rop_id.to_u8());
+        out.push(self.input_handle_index);
+        out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
+        let count = u16::try_from(self.tags.len()).unwrap_or(u16::MAX);
+        out.extend_from_slice(&count.to_le_bytes());
+        for tag in &self.tags {
+            tag.encode(out);
+        }
+    }
+}
+
+/// `RopAbort` (0x38) success response (MS-OXCROPS §2.2.5.5.2):
+///   `RopId · InputHandleIndex · ReturnValue(4 LE) · TableStatus(1)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RopAbortSuccess {
+    pub input_handle_index: u8,
+    pub return_value: RopErrorCode,
+    pub table_status: u8,
+}
+impl RopAbortSuccess {
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.push(RopId::ROP_ABORT.to_u8());
+        out.push(self.input_handle_index);
+        out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
+        out.push(self.table_status);
+    }
+}
+
+/// `RopPublicFolderIsGhosted` (0x45) success response
+/// (MS-OXCROPS §2.2.3.7.2): `RopId · InputHandleIndex · ReturnValue(4 LE) ·
+/// IsGhosted(1)`; the `ServersCount`/`CheapServersCount`/`Servers` tail is
+/// present only when `IsGhosted` is nonzero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RopPublicFolderIsGhostedSuccess {
+    pub input_handle_index: u8,
+    pub return_value: RopErrorCode,
+    pub is_ghosted: u8,
+    pub servers: Vec<String>,
+    pub cheap_servers_count: u16,
+}
+impl RopPublicFolderIsGhostedSuccess {
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.push(RopId::ROP_PUBLIC_FOLDER_IS_GHOSTED.to_u8());
+        out.push(self.input_handle_index);
+        out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
+        out.push(self.is_ghosted);
+        if self.is_ghosted == 0 {
+            return;
+        }
+        let count = u16::try_from(self.servers.len()).unwrap_or(u16::MAX);
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&self.cheap_servers_count.to_le_bytes());
+        for s in &self.servers {
+            out.extend_from_slice(s.as_bytes());
+            out.push(0);
+        }
     }
 }
 
@@ -4983,81 +5431,47 @@ impl RopUpdateDeferredActionMessagesRequest {
     }
 }
 
-/// `RopSetCollapseState` (0x6C) request body (MS-OXCROPS §2.2.5.5.1).
-/// `CollapseStateSize` + variable `CollapseState` (dropped).
+/// `RopSetCollapseState` (0x6C) request body (MS-OXCROPS §2.2.5.19.1).
+/// `CollapseStateSize` + variable `CollapseState`.
 pub struct RopSetCollapseStateRequest {
     pub logon_id: u8,
     pub input_handle_index: u8,
+    /// The opaque client-defined collapse state, persisted on the table
+    /// handle so `RopGetCollapseState` can echo it back.
+    pub collapse_state: Vec<u8>,
 }
 
 impl RopSetCollapseStateRequest {
     pub fn decode(cur: &mut Buf<'_>) -> Result<Self, DecodeError> {
         let (logon_id, input_handle_index) = decode_header3(cur)?;
         let size = usize::from(cur.take_u16_le()?);
-        let _ = cur.take_bytes(size)?;
+        let collapse_state = cur.take_bytes(size)?.to_vec();
         Ok(Self {
             logon_id,
             input_handle_index,
+            collapse_state,
         })
     }
 }
 
-/// `RopSetPropertiesNoReplicate` (0x79) request body (MS-OXCROPS §2.2.4.5.2).
-/// `PropertyValueSize` is the byte length of the `PropertyValueCount` +
-/// `PropertyValues` payload that follows.
-pub struct RopSetPropertiesNoReplicateRequest {
-    pub logon_id: u8,
-    pub input_handle_index: u8,
-}
-
-impl RopSetPropertiesNoReplicateRequest {
-    pub fn decode(cur: &mut Buf<'_>) -> Result<Self, DecodeError> {
-        let (logon_id, input_handle_index) = decode_header3(cur)?;
-        let size = usize::from(cur.take_u16_le()?);
-        let _ = cur.take_bytes(size)?;
-        Ok(Self {
-            logon_id,
-            input_handle_index,
-        })
-    }
-}
-
-/// `RopDeletePropertiesNoReplicate` (0x7A) request body (MS-OXCROPS §2.2.4.5.3).
-/// `PropertyTagCount` + fixed-width 32-bit `PropertyTags` array.
-pub struct RopDeletePropertiesNoReplicateRequest {
-    pub logon_id: u8,
-    pub input_handle_index: u8,
-}
-
-impl RopDeletePropertiesNoReplicateRequest {
-    pub fn decode(cur: &mut Buf<'_>) -> Result<Self, DecodeError> {
-        let (logon_id, input_handle_index) = decode_header3(cur)?;
-        let count = usize::from(cur.take_u16_le()?);
-        for _ in 0..count {
-            let _ = cur.take_u32_le()?;
-        }
-        Ok(Self {
-            logon_id,
-            input_handle_index,
-        })
-    }
-}
-
-/// `RopWriteAndCommitStream` (0x90) request body (MS-OXCROPS §2.2.9.4.1).
-/// `DataSize` + variable `Data` (dropped).
+/// `RopWriteAndCommitStream` (0x90) request body (MS-OXCROPS §2.2.9.12.1).
+/// `DataSize` + variable `Data`.
 pub struct RopWriteAndCommitStreamRequest {
     pub logon_id: u8,
     pub input_handle_index: u8,
+    /// The bytes to write at the stream's current cursor.
+    pub data: Vec<u8>,
 }
 
 impl RopWriteAndCommitStreamRequest {
     pub fn decode(cur: &mut Buf<'_>) -> Result<Self, DecodeError> {
         let (logon_id, input_handle_index) = decode_header3(cur)?;
         let size = usize::from(cur.take_u16_le()?);
-        let _ = cur.take_bytes(size)?;
+        let data = cur.take_bytes(size)?.to_vec();
         Ok(Self {
             logon_id,
             input_handle_index,
+            data,
         })
     }
 }
@@ -5082,8 +5496,9 @@ impl RopSetLocalReplicaMidsetDeletedRequest {
     }
 }
 
-/// `RopGetPerUserLongTermIds` (0x60) request body (MS-OXCSTOR §2.2.3.2.1).
-/// `DatabaseGuid` (16 bytes) + `Start` (4 bytes); `LongTermIds` are response-only.
+/// `RopGetPerUserLongTermIds` (0x60) request body ([MS-OXCROPS] §2.2.3.10.1).
+/// `DatabaseGuid` (16 bytes) only; `LongTermIdCount`/`LongTermIds` are
+/// response-only.
 pub struct RopGetPerUserLongTermIdsRequest {
     pub logon_id: u8,
     pub input_handle_index: u8,
@@ -5092,8 +5507,10 @@ pub struct RopGetPerUserLongTermIdsRequest {
 impl RopGetPerUserLongTermIdsRequest {
     pub fn decode(cur: &mut Buf<'_>) -> Result<Self, DecodeError> {
         let (logon_id, input_handle_index) = decode_header3(cur)?;
+        // §2.2.3.10.1: the body is LogonId · InputHandleIndex · DatabaseGuid
+        // (16). There is NO trailing field; consuming one would desynchronise
+        // every following ROP in the same Execute chain.
         let _database_guid: &[u8] = cur.take_bytes(16)?;
-        let _start = cur.take_u32_le()?;
         Ok(Self {
             logon_id,
             input_handle_index,
@@ -5131,7 +5548,6 @@ pub fn decode_every_rop_body(data: &[u8]) {
     decode!(RopDeleteAttachmentRequest, decode_after_ropid);
     decode!(RopDeleteFolderRequest, decode);
     decode!(RopDeleteMessagesRequest, decode);
-    decode!(RopDeletePropertiesNoReplicateRequest, decode);
     decode!(RopDeletePropertiesRequest, decode);
     decode!(
         RopFastTransferDestinationConfigureRequest,
@@ -5152,6 +5568,8 @@ pub fn decode_every_rop_body(data: &[u8]) {
     decode!(RopGetMessageStatusRequest, decode);
     decode!(RopGetNamesFromPropertyIdsRequest, decode);
     decode!(RopGetPerUserLongTermIdsRequest, decode);
+    decode!(RopOptionsDataRequest, decode);
+    decode!(RopTellVersionRequest, decode);
     decode!(RopGetPropertiesAllRequest, decode);
     decode!(RopGetPropertiesSpecificRequest, decode);
     decode!(RopGetPropertyIdsFromNamesRequest, decode);
@@ -5193,7 +5611,6 @@ pub fn decode_every_rop_body(data: &[u8]) {
     decode!(RopSetColumnsRequest, decode);
     decode!(RopSetLocalReplicaMidsetDeletedRequest, decode);
     decode!(RopSetMessageReadFlagRequest, decode);
-    decode!(RopSetPropertiesNoReplicateRequest, decode);
     decode!(RopSetPropertiesRequest, decode);
     decode!(RopSetReadFlagsRequest, decode);
     decode!(RopSetSearchCriteriaRequest, decode);

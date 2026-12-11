@@ -2195,3 +2195,104 @@ async fn malformed_rtf_body_stream_is_rejected_without_import() {
     assert!(rec.uploads.is_empty(), "nothing may be imported");
     assert!(rec.imports.is_empty(), "nothing may be imported");
 }
+
+/// [MS-OXCROPS] §2.2.6.7.1: `RopReadRecipients`'s `RowId` is the FIRST row to
+/// return, not an index into the recipient vector. A client that assigns
+/// sparse RowIds must still get the right window (the old code skipped
+/// `RowId` entries and returned nothing).
+#[tokio::test]
+async fn read_recipients_starts_at_the_requested_row_id_not_an_index() {
+    let (base, _record) = spawn_stub(Vec::new(), None, Vec::new(), false).await;
+    let (state, sid) = compose_state(&base);
+    run(&state, &sid, create_message_body()).await;
+    let rows = vec![
+        recipient_row(5, 1, "Five", "five@example.com"),
+        recipient_row(9, 1, "Nine", "nine@example.com"),
+    ];
+    run(&state, &sid, modify_recipients_body(MESSAGE_HANDLE, &rows)).await;
+
+    let mut body = vec![0x0F, 0, MESSAGE_HANDLE];
+    body.extend_from_slice(&6u32.to_le_bytes());
+    body.extend_from_slice(&0u16.to_le_bytes());
+    let payload = run(&state, &sid, body).await;
+    assert_eq!(
+        return_value(&payload, 2),
+        crate::mapi::rops::RopErrorCode::Success
+    );
+    assert_eq!(
+        u16::from_le_bytes([payload[6], payload[7]]),
+        1,
+        "only RowId 9 is at or after 6"
+    );
+    let text = decode_utf16_text(&payload[8..]);
+    assert!(text.contains("nine@example.com"), "row text: {text:?}");
+    assert!(!text.contains("five@example.com"), "row text: {text:?}");
+
+    // From RowId 0 both rows are returned, in RowId order.
+    let mut body = vec![0x0F, 0, MESSAGE_HANDLE];
+    body.extend_from_slice(&0u32.to_le_bytes());
+    body.extend_from_slice(&0u16.to_le_bytes());
+    let payload = run(&state, &sid, body).await;
+    assert_eq!(u16::from_le_bytes([payload[6], payload[7]]), 2);
+    let text = decode_utf16_text(&payload[8..]);
+    let five = text.find("five@example.com").expect("five");
+    let nine = text.find("nine@example.com").expect("nine");
+    assert!(five < nine, "rows come back in RowId order: {text:?}");
+}
+
+/// `RopSetPropertiesNoReplicate` (0x79) has the same grammar as
+/// `RopSetProperties` (§2.2.8.7.1 vs §2.2.8.6.1) and must APPLY the write, not
+/// answer `NoSupport`: the gateway is the only replica.
+#[tokio::test]
+async fn set_properties_no_replicate_stages_the_subject_like_set_properties() {
+    let (base, record) = spawn_stub(Vec::new(), None, Vec::new(), false).await;
+    let (state, sid) = compose_state(&base);
+    run(&state, &sid, create_message_body()).await;
+    let mut body = set_properties_body(
+        MESSAGE_HANDLE,
+        &[string_prop(store::PR_SUBJECT, "No replicate")],
+    );
+    body[0] = 0x79;
+    let payload = run(&state, &sid, body).await;
+    assert_eq!(
+        payload[0], 0x79,
+        "the response echoes the no-replicate RopId"
+    );
+    assert_eq!(
+        return_value(&payload, 2),
+        crate::mapi::rops::RopErrorCode::Success
+    );
+    run(&state, &sid, save_changes_message_body(MESSAGE_HANDLE)).await;
+    let rec = record.lock().await;
+    let mime = String::from_utf8_lossy(&rec.uploads[0]).into_owned();
+    assert!(mime.contains("Subject: No replicate"), "mime: {mime}");
+}
+
+/// `RopDeletePropertiesNoReplicate` (0x7A) has the same grammar as
+/// `RopDeleteProperties` (§2.2.8.8.1) and must DELEGATE to it — the gateway is
+/// the only replica, so "no replicate" is the ordinary delete. The response
+/// echoes 0x7A and returns exactly what 0x0B returns on the same handle shape.
+#[tokio::test]
+async fn delete_properties_no_replicate_delegates_to_delete_properties() {
+    let (base, _record) = spawn_stub(Vec::new(), None, Vec::new(), false).await;
+    let (state, sid) = compose_state(&base);
+    let delete_body = |rop: u8| {
+        let mut body = vec![rop, 0, MESSAGE_HANDLE];
+        body.extend_from_slice(&1u16.to_le_bytes());
+        PropertyTag::new(PropertyType::PTYP_STRING, store::PR_SUBJECT).encode(&mut body);
+        body
+    };
+
+    run(&state, &sid, create_message_body()).await;
+    let plain = run(&state, &sid, delete_body(0x0B)).await;
+    assert_eq!(plain[0], 0x0B);
+
+    run(&state, &sid, create_message_body()).await;
+    let no_replicate = run(&state, &sid, delete_body(0x7A)).await;
+    assert_eq!(no_replicate[0], 0x7A, "response echoes the request RopId");
+    assert_eq!(
+        no_replicate[2..6],
+        plain[2..6],
+        "delegation returns the same code as RopDeleteProperties"
+    );
+}

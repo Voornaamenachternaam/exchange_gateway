@@ -25,6 +25,7 @@ fn table_handle() -> Handle {
         restriction: crate::mapi::restrict::SRestriction::default(),
         sort_orders: Vec::new(),
         next_bookmark: 0,
+        collapse_state: Vec::new(),
     }
 }
 

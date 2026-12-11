@@ -1302,3 +1302,36 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   served / 10,001 refused, payload at the ceiling / one byte under, oversized
   field refused before build, pre-clone size accuracy, duplicate rows). Reused
   `parking_lot::Mutex`/`Bytes`; no new dependency.
+
+- ROADMAP P1 item 11 (MAPI feature completeness) — final ROP sweep, delivered.
+  `RopGetLocalReplicaIds` (0x7F) reserves a monotonic 6-byte GID range under the
+  user's `ReplGuid` (batch cap `MAX_GID_BATCH` → `NotEnoughMemory`) so repeated
+  calls never overlap; `RopSetLocalReplicaMidsetDeleted` (0x93) answers `Success`
+  because the "client GIDs are never reused" guarantee already holds (ids are
+  minted from JMAP; §2.2.3.2.4.8 deletes nothing server-side);
+  `RopOptionsData` (0x6F) answers the spec's EMPTY options block
+  (`Reserved=0x01`, `OptionsInfoSize=0`, `HelpFileSize=0`) and consumes a
+  NUL-terminated `AddressType` (bounded at 256 bytes) + `WantWin32`;
+  `RopTellVersion` (0x86) consumes `Version(6)` and acks with the bare
+  6-byte envelope. `RopGet/SetMessageStatus` (0x1F/0x20) enforce
+  `ecNullObject` (new `RopErrorCode::NullObject` = 0x000004B9, a plain 32-bit
+  code, NOT an HRESULT) when the input handle is not a Folder
+  ([MS-OXCMSG] §3.2.5.8/§3.2.5.9); Set echoes the PRE-request flags
+  (§2.2.3.8.2). `PidTagMessageStatus` (§2.2.1.8 in this revision) has only
+  `msRemoteDownload`/`msInConflict`/`msRemoteDelete` — remote-store signals a
+  store-owning gateway holds at 0; read/unread is PR_MESSAGE_FLAGS, never this
+  ROP (the old comment claiming mask bit 0x0001 toggles `$seen` was wrong).
+  `RopSetMessageReadFlag` success now emits the §2.2.6.11.2
+  `LogonId`+`ClientData(24)` tail when `ReadStatusChanged != 0` (the tail is
+  tied to the flag, not to the store type) and stops at `ReturnValue` on
+  failure. Two spec-table conformance tests pin the inventory:
+  `mapi::rops::tests::rop_ids_match_the_spec_table` parses the vendored
+  [MS-OXCROPS] id table at test time (constant value + derived name both ways;
+  0x9D accepted via its §2.2.12.3 section although the table says Reserved) and
+  `every_client_rop_is_dispatched_by_its_own_nibble` asserts each dispatch arm
+  lives in the dispatcher for its own high nibble and every client-to-server
+  spec ROP is dispatched — it caught `RopOptionsData` initially wired into
+  nibble 7. Suite: 1927 lib + 56 + 3 + 10 + 6 + 5 + 10 + 15 + 11 + 10 + 8 + 1
+  + 8 + 1 doc = 2071 green, clippy 0 (`-D warnings`, only the pre-existing
+  unused-`headers` manifest warning), never-crash lints 0, rustfmt clean on all
+  touched files.

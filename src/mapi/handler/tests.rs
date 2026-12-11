@@ -274,12 +274,14 @@ fn mailbox_subtree_parent_first_orders_parents_before_children() {
 
 use super::{
     AuthVerifier, Buf, Config, DEL_FOLDERS, DEL_MESSAGES, DELETE_HARD_DELETE, FolderKind, Handle,
-    MapiRequest, MapiRequestType, MapiState, ResponseCode, RopContext, RopErrorCode, RopId,
-    RpcKind, contact_photo_by_backend_id, contact_table_row, delete_folder_partial_completion,
+    MAX_SYNC_STATE_BYTES, MapiRequest, MapiRequestType, MapiState, ResponseCode, RopContext,
+    RopErrorCode, RopId, RpcKind, SEARCH_FLAG_STOP, build_transfer_state_stream,
+    contact_photo_by_backend_id, contact_table_row, delete_folder_partial_completion,
     encode_flagged_cell, encode_tagged_property_value_row, execute_one_rop, fetch_contact_rows,
-    handle, handle_execute, mailbox_subtree_parent_first, mapi_send_ledger_key, matcher_cells,
-    outcome_to_code, parse_calendar_multistatus, publish_item_modified, row_needs_flagged, store,
-    submit_saved_draft, synth_folder_row, try_fetch_contact_rows,
+    handle, handle_execute, long_term_id_to_object_id, mailbox_subtree_parent_first,
+    mapi_send_ledger_key, matcher_cells, object_id_to_long_term_id, outcome_to_code,
+    parse_calendar_multistatus, publish_item_modified, row_needs_flagged, run_search_folder, store,
+    submit_saved_draft, synth_folder_row, try_fetch_contact_rows, valid_message_class,
 };
 // The full transportŌåÆlogon plumbing is exercised in the integration
 // test target against the real AuthVerifier; the unit tests below cover
@@ -1000,6 +1002,7 @@ async fn set_columns_after_query_rows_rematerialises_from_retained_source() {
                 restriction: crate::mapi::restrict::SRestriction::default(),
                 sort_orders: Vec::new(),
                 next_bookmark: 0,
+                collapse_state: Vec::new(),
             },
         );
     });
@@ -1148,6 +1151,7 @@ async fn query_rows_materialises_email_subject_and_mid() {
                 restriction: crate::mapi::restrict::SRestriction::default(),
                 sort_orders: Vec::new(),
                 next_bookmark: 0,
+                collapse_state: Vec::new(),
             },
         );
     });
@@ -2338,11 +2342,13 @@ async fn dispatch(state: &MapiState, sid: &uuid::Uuid, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Regression for audit gap #9: recognised-but-unimplemented ROPs must
-/// return a typed `NoSupport` (MAPI_E_NO_SUPPORT) rather than the generic
-/// `NotFound` (MAPI_E_NOT_FOUND) fallthrough, so Classic Outlook tolerates the
-/// "feature unsupported" signal for rules/delegation/permission/search
-/// surfaces instead of surfacing a spurious object-not-found.
+/// Recognised ROPs that cannot apply to the handle under test must answer a
+/// typed error, never a silent success or the generic unknown-ROP path. The
+/// two "no replicate" property variants now DELEGATE to their replicating
+/// twins (§2.2.8.7.1/§2.2.8.9.1 are byte-identical grammars), so on a folder
+/// handle they answer `NotFound` like `RopSetProperties` itself; the
+/// public-folder replica midset has no meaning on a single-server store and
+/// answers `NoSupport`.
 ///
 /// Each probe is chained before a `RopRelease` sentinel in a single
 /// `Execute` buffer and driven through the real `handle_execute` chain
@@ -2378,82 +2384,29 @@ async fn undispatched_rops_return_typed_no_support_and_stay_aligned() {
     // The sentinel: RopRelease (0x01) ┬Ę LogonId(0) ┬Ę InputHandleIndex(3).
     const SENTINEL: &[u8] = &[0x01, 0x00, 0x03];
 
-    // Each `(rop_id, body_after_ropid)` pair drives one recognised-but-
-    // unimplemented ROP. `body` is the LogonId + handle(s) + payload (the
-    // RopId byte is prepended when building the full buffer below).
-    let cases: Vec<(u8, Vec<u8>)> = vec![
-        // Bare 3-byte header ROPs (no trailing body).
-        (0x09, vec![0x00, 0x01]), // RopGetPropertiesList
-        (0x37, vec![0x00, 0x01]), // RopQueryColumnsAll
-        (0x38, vec![0x00, 0x01]), // RopAbort
-        (0x49, vec![0x00, 0x01]), // RopGetAddressTypes
-        (0x7B, vec![0x00, 0x01]), // RopGetStoreState
-        (0x68, vec![0x00, 0x01]), // RopGetReceiveFolderTable
-        (0x6D, vec![0x00, 0x01]), // RopGetTransportFolder
-        // RopHeader + fixed trailing field (FolderId/ObjectId 8 bytes).
-        (0x42, vec![0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 1]), // RopGetOwningServers
-        (0x43, vec![0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 1]), // RopLongTermIdFromId
-        // RopHeader4 (Logon+Input+Output) + TableFlags.
-        // (RopGetRulesTable 0x3F / RopGetPermissionsTable 0x3E are now
-        // dispatched against the Sieve/JMAP-sharing backends and return a
-        // real table, so they are no longer NoSupport probes.)
-        // RopHeader + fixed trailing field (24-byte LongTermId).
-        (0x44, {
-            let mut b = vec![0x00, 0x01];
-            b.extend_from_slice(&[0u8; 24]); // RopIdFromLongTermId
-            b
-        }),
-        // RopHeader + ModifyRulesFlags(1) + RulesCount(2) + (empty) RulesData.
-        // (RopModifyRules 0x41 / RopModifyPermissions 0x40 are now
-        // dispatched and write via SieveScript/set / Mailbox/set, so they
-        // no longer belong in the NoSupport probe list. Their byte-shape
-        // contract is covered by dedicated tests in src/mapi/rules.rs.)
-        // RopHeader + QueryFlags(1) + HasGuid(0) + PropertyIdCount(0).
-        // (ROP_QUERY_NAMED_PROPERTIES 0x5F is now dispatched and returns a
-        // named-property id list, so it is covered separately below.)
-        // SetReceiveFolder: FolderId(8) + NUL-terminated MessageClass.
-        (0x26, {
-            let mut b = vec![0x00, 0x01];
-            b.extend_from_slice(&[0u8; 8]);
-            b.extend_from_slice(b"IPM.Note\0");
-            b
-        }),
-        // AbortSubmit: FolderId(8) + MessageId(8).
-        (0x34, {
-            let mut b = vec![0x00, 0x01];
-            b.extend_from_slice(&[0u8; 16]);
-            b
-        }),
-        // SpoolerLockMessage: MessageId(8) + LockState(1).
-        (0x48, {
-            let mut b = vec![0x00, 0x01];
-            b.extend_from_slice(&[0u8; 8]);
-            b.push(0x00);
-            b
-        }),
-        // TransportNewMail: MessageId(8) + FolderId(8) + MessageClass + Flags(4).
-        (0x51, {
-            let mut b = vec![0x00, 0x01];
-            b.extend_from_slice(&[0u8; 16]);
-            b.extend_from_slice(b"IPM.Note\0");
-            b.extend_from_slice(&[0u8; 4]);
-            b
-        }),
-        // GetReceiveFolder: NUL-terminated MessageClass.
-        (0x27, {
-            let mut b = vec![0x00, 0x01];
-            b.extend_from_slice(b"IPM.Note\0");
-            b
-        }),
-        // CopyToStream (0x3A) is now dispatched: with no Stream handles it
-        // returns NotFound (not NoSupport), so it is not in this list.
-        // SynchronizationOpenCollector: RopHeader4 + IsContentsCollector(1).
-        (0x7E, vec![0x00, 0x01, 0x02, 0x00]),
-        // SynchronizationGetTransferState: RopHeader4 (no body).
-        (0x82, vec![0x00, 0x01, 0x02]),
+    // Each `(rop_id, body_after_ropid, expected)` triple drives one ROP.
+    // `body` is the LogonId + handle(s) + payload (the RopId byte is
+    // prepended when building the full buffer below).
+    let cases: Vec<(u8, Vec<u8>, RopErrorCode)> = vec![
+        // RopSetPropertiesNoReplicate (0x79): LogonId · InputHandleIndex ·
+        // PropertyValueSize(2) · PropertyValueCount(2)+values (empty here).
+        // Delegates to RopSetProperties; handle 3 is a folder, not a
+        // message, so the write cannot address an object.
+        (
+            0x79,
+            vec![0x00, 0x03, 0x02, 0x00, 0x00, 0x00],
+            RopErrorCode::NotFound,
+        ),
+        // RopDeletePropertiesNoReplicate (0x7A): LogonId · InputHandleIndex ·
+        // PropertyTagCount(2)=0 — same delegation, same folder-handle answer.
+        (0x7A, vec![0x00, 0x03, 0x00, 0x00], RopErrorCode::NotFound),
+        // RopSetLocalReplicaMidsetDeleted (0x93): LogonId · InputHandleIndex ·
+        // DataSize(2)=0. The gateway never keys identity on client GIDs, so
+        // the advisory "these ids are unusable" guarantee already holds.
+        (0x93, vec![0x00, 0x03, 0x00, 0x00], RopErrorCode::Success),
     ];
 
-    for (rop_id, body) in cases {
+    for (rop_id, body, expected) in cases {
         // Re-install the folder handle the sentinel releases at the end of
         // the previous iteration.
         state.sessions.with_session_mut(&sid, |s| {
@@ -2490,18 +2443,19 @@ async fn undispatched_rops_return_typed_no_support_and_stay_aligned() {
         let (_status, _h, _ct, body_out) = resp.render();
         let payload = &body_out[4..];
 
-        // Probe response (6 bytes): RopId + input handle + NoSupport.
+        // Probe response (6 bytes): RopId + input handle + typed error.
         assert!(
             payload.len() >= 6,
             "rop 0x{rop_id:02X}: probe response missing (got {} bytes)",
             payload.len()
         );
         assert_eq!(payload[0], rop_id, "rop 0x{rop_id:02X} echoes RopId");
+        assert_eq!(payload[1], 3, "rop 0x{rop_id:02X} echoes the handle");
         let rv = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
         assert_eq!(
             RopErrorCode::from_u32(rv),
-            RopErrorCode::NoSupport,
-            "rop 0x{rop_id:02X} must return NoSupport, not NotFound"
+            expected,
+            "rop 0x{rop_id:02X} must return {expected:?}"
         );
 
         // Sentinel response (6 bytes) immediately follows: RopRelease echoes
@@ -2523,6 +2477,295 @@ async fn undispatched_rops_return_typed_no_support_and_stay_aligned() {
             "rop 0x{rop_id:02X}: sentinel must succeed — probe over/under-read"
         );
     }
+}
+
+/// Drive a ROP body (RopId prepended) followed by a `RopRelease` sentinel in
+/// ONE `Execute` buffer. Returns `(probe_response, sentinel_response)`; the
+/// sentinel succeeding proves the probe consumed exactly its own bytes.
+async fn chained_rop_and_sentinel(
+    state: &MapiState,
+    sid: &uuid::Uuid,
+    rop_id: u8,
+    body: &[u8],
+) -> (Vec<u8>, Vec<u8>) {
+    state.sessions.with_session_mut(sid, |s| {
+        s.set_handle(
+            3,
+            crate::mapi::session::Handle::Folder {
+                backend_id: "I".into(),
+                kind: crate::mapi::session::FolderKind::Mail,
+            },
+        );
+    });
+    let mut full = Vec::with_capacity(1 + body.len() + 3);
+    full.push(rop_id);
+    full.extend_from_slice(body);
+    full.extend_from_slice(&[0x01, 0x00, 0x03]);
+    let req = MapiRequest {
+        kind: RpcKind::Mailbox(MapiRequestType::Execute),
+        request_id: "{G}:1".into(),
+        client_application: None,
+        client_info: Some(format!("{{{}}}:0", sid.as_hyphenated())),
+        username: None,
+        password: None,
+        cookies: Vec::new(),
+        body: full.into(),
+    };
+    let resp = handle(req, state).await;
+    assert_eq!(
+        resp.code,
+        ResponseCode::Success,
+        "rop 0x{rop_id:02X} framed"
+    );
+    let (_status, _h, _ct, body_out) = resp.render();
+    let payload = &body_out[4..];
+    // The sentinel response is the LAST 6 bytes; everything before is the
+    // probe response.
+    assert!(payload.len() >= 12, "rop 0x{rop_id:02X}: short chain");
+    let split = payload.len() - 6;
+    let (probe, sentinel) = payload.split_at(split);
+    assert_eq!(probe[0], rop_id, "rop 0x{rop_id:02X} echoes RopId");
+    assert_eq!(sentinel[0], 0x01, "rop 0x{rop_id:02X}: sentinel RopId");
+    assert_eq!(sentinel[1], 3, "rop 0x{rop_id:02X}: sentinel handle");
+    assert_eq!(
+        rop_rv(sentinel),
+        RopErrorCode::Success,
+        "rop 0x{rop_id:02X}: probe over/under-read and misaligned the sentinel"
+    );
+    (probe.to_vec(), sentinel.to_vec())
+}
+
+#[tokio::test]
+async fn metadata_rops_answer_truthfully_and_stay_aligned() {
+    let (state, sid) = state_with_session();
+    // Handle 1: a mail folder (object handle for property/address ROPs).
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            1,
+            Handle::Folder {
+                backend_id: "I".into(),
+                kind: FolderKind::Mail,
+            },
+        );
+        // Handle 2: a table with a two-tag column set.
+        s.set_handle(
+            2,
+            Handle::Table {
+                kind: FolderKind::Mail,
+                parent_handle: 1,
+                parent_backend_id: "I".into(),
+                column_set: vec![
+                    crate::mapi::data::PropertyTag::new(
+                        crate::mapi::data::PropertyType::PTYP_INTEGER64,
+                        crate::mapi::store::PR_FOLDER_ID,
+                    ),
+                    crate::mapi::data::PropertyTag::new(
+                        crate::mapi::data::PropertyType::PTYP_STRING,
+                        crate::mapi::store::PR_SUBJECT,
+                    ),
+                ],
+                rows: Vec::new(),
+                window_start: 0,
+                page_source: None,
+                cursor: 0,
+                total: 0,
+                restriction: Default::default(),
+                sort_orders: Vec::new(),
+                next_bookmark: 0,
+                collapse_state: Vec::new(),
+            },
+        );
+        // A registered receive folder so GetReceiveFolderTable has a row.
+        s.set_receive_folder("IPM.Note", 0x1122_3344_5566_7788);
+    });
+
+    // RopGetPropertiesList (0x09): LogonId · handle 1.
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x09, &[0x00, 0x01]).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
+    // RopQueryColumnsAll (0x37): the table's two columns are echoed.
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x37, &[0x00, 0x02]).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
+    assert_eq!(
+        u16::from_le_bytes(probe[6..8].try_into().expect("tag count")),
+        2
+    );
+    assert_eq!(probe.len(), 6 + 2 + 2 * 4);
+    // RopAbort (0x38): Success + TableStatus = TBLSTAT_COMPLETE (0).
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x38, &[0x00, 0x02]).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
+    assert_eq!(probe.len(), 7);
+    assert_eq!(probe[6], 0);
+    // RopGetAddressTypes (0x49): one type, "SMTP" (count + size prefix).
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x49, &[0x00, 0x01]).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
+    assert_eq!(
+        u16::from_le_bytes(probe[6..8].try_into().expect("count")),
+        1
+    );
+    assert_eq!(
+        u16::from_le_bytes(probe[8..10].try_into().expect("size")),
+        5
+    );
+    assert_eq!(&probe[10..], b"SMTP\0");
+    // RopGetStoreState (0x7B): Success + StoreState(4) = 0.
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x7B, &[0x00, 0x01]).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
+    assert_eq!(probe.len(), 10);
+    assert_eq!(
+        u32::from_le_bytes(probe[6..10].try_into().expect("state")),
+        0
+    );
+    // RopGetReceiveFolderTable (0x68): one row for the registered class.
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x68, &[0x00, 0x01]).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
+    assert_eq!(
+        u32::from_le_bytes(probe[6..10].try_into().expect("row count")),
+        1
+    );
+    // [MS-OXCSTOR] §2.2.1.4.2: the row's ValueArray is EXACTLY
+    // PidTagFolderId (PtypInteger64) + PidTagMessageClass (PtypString8,
+    // ASCII, NUL-terminated) — a third value would be read as the next row's
+    // flag byte, a PtypString class would be parsed as UTF-16.
+    let row = &probe[10..];
+    assert_eq!(row[0], 0x00, "StandardPropertyRow flag");
+    assert_eq!(
+        u64::from_le_bytes(row[1..9].try_into().expect("folder id")),
+        0x1122_3344_5566_7788
+    );
+    assert_eq!(&row[9..], b"IPM.Note\0");
+    assert_eq!(row.len(), 18, "no value after the message class");
+    // RopGetTransportFolder (0x6D): no backend `outbox` role -> NotFound.
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x6D, &[0x00, 0x01]).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::NotFound);
+    assert_eq!(probe.len(), 6);
+    // RopGetOwningServers (0x42): one cheap server (the gateway host).
+    let mut body = vec![0x00, 0x01];
+    body.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x42, &body).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
+    assert_eq!(
+        u16::from_le_bytes(probe[6..8].try_into().expect("servers")),
+        1
+    );
+    assert_eq!(
+        u16::from_le_bytes(probe[8..10].try_into().expect("cheap")),
+        1
+    );
+    // RopPublicFolderIsGhosted (0x45): IsGhosted = 0, no server tail.
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x45, &body).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
+    assert_eq!(probe.len(), 7);
+    assert_eq!(probe[6], 0);
+    // RopSetSpooler (0x47) and RopSpoolerLockMessage (0x48).
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x47, &[0x00, 0x01]).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
+    let mut lock = vec![0x00, 0x01];
+    lock.extend_from_slice(&7u64.to_le_bytes());
+    lock.push(0x00); // lstLock
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x48, &lock).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
+    let lock_state = state
+        .sessions
+        .with_session_mut(&sid, |s| s.message_lock(7))
+        .flatten();
+    assert_eq!(lock_state, Some(0), "the advisory spooler lock is recorded");
+    // An out-of-range LockState is refused, not silently applied.
+    let mut bad_lock = vec![0x00, 0x01];
+    bad_lock.extend_from_slice(&7u64.to_le_bytes());
+    bad_lock.push(0x03);
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x48, &bad_lock).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::InvalidParameter);
+    // RopTransportNewMail (0x51): advisory notification, Success.
+    let mut new_mail = vec![0x00, 0x01];
+    new_mail.extend_from_slice(&[0u8; 16]);
+    new_mail.extend_from_slice(b"IPM.Note\0");
+    new_mail.extend_from_slice(&[0u8; 4]);
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x51, &new_mail).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
+    // RopExpandRow (0x59) / RopCollapseRow (0x5A): flat table, zero rows.
+    let mut expand = vec![0x00, 0x02];
+    expand.extend_from_slice(&10u16.to_le_bytes());
+    expand.extend_from_slice(&0u64.to_le_bytes());
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x59, &expand).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
+    assert_eq!(probe.len(), 12);
+    assert_eq!(
+        u32::from_le_bytes(probe[6..10].try_into().expect("expanded")),
+        0
+    );
+    assert_eq!(
+        u16::from_le_bytes(probe[10..12].try_into().expect("rows")),
+        0
+    );
+    let mut collapse = vec![0x00, 0x02];
+    collapse.extend_from_slice(&0u64.to_le_bytes());
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x5A, &collapse).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
+    assert_eq!(probe.len(), 10);
+    // RopAbortSubmit (0x34): nothing is ever queued -> NotFound.
+    let mut abort = vec![0x00, 0x01];
+    abort.extend_from_slice(&[0u8; 16]);
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x34, &abort).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::NotFound);
+    // Public-folder per-user ROPs consume their full bodies (0x61/0x63/0x64).
+    let mut guid = vec![0x00, 0x01];
+    guid.extend_from_slice(&[0u8; 24]);
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x61, &guid).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::NotFound);
+    let mut read = vec![0x00, 0x01];
+    read.extend_from_slice(&[0u8; 24]);
+    read.push(0x00); // Reserved
+    read.extend_from_slice(&0u32.to_le_bytes()); // DataOffset
+    read.extend_from_slice(&1024u16.to_le_bytes()); // MaxDataSize
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x63, &read).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::NotFound);
+    let mut write = vec![0x00, 0x01];
+    write.extend_from_slice(&[0u8; 24]);
+    write.push(0x01); // HasFinished -> a ReplGuid follows
+    write.extend_from_slice(&0u32.to_le_bytes());
+    write.extend_from_slice(&3u16.to_le_bytes());
+    write.extend_from_slice(b"abc");
+    write.extend_from_slice(&[0u8; 16]); // ReplGuid
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x64, &write).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::NotFound);
+}
+
+/// §2.2.9.10.1 / §2.2.9.11.1: `RopLockRegionStream` and
+/// `RopUnlockRegionStream` end with `LockFlags(4)`. Not consuming it reads the
+/// next ROP of the Execute buffer from the wrong offset — the sentinel proves
+/// both decoders land exactly.
+#[tokio::test]
+async fn region_lock_rops_consume_lock_flags_and_keep_the_chain_aligned() {
+    let (state, sid) = state_with_session();
+    let mut lock = vec![0x00, 0x03];
+    lock.extend_from_slice(&0u64.to_le_bytes());
+    lock.extend_from_slice(&16u64.to_le_bytes());
+    lock.extend_from_slice(&1u32.to_le_bytes()); // LockFlags
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x5B, &lock).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
+    assert_eq!(probe.len(), 6);
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x5C, &lock).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
+    assert_eq!(probe.len(), 6);
+}
+
+/// `RopGetPerUserLongTermIds`'s request body is `DatabaseGuid(16)` with NO
+/// trailing field ([MS-OXCROPS] §2.2.3.10.1). A phantom 4-byte `Start` read
+/// would swallow the first 4 bytes of the next ROP in the chain; the sentinel
+/// proves the cursor lands exactly.
+#[tokio::test]
+async fn get_per_user_long_term_ids_consumes_exactly_its_body() {
+    let (state, sid) = state_with_session();
+    let mut body = vec![0x00, 0x00];
+    body.extend_from_slice(&[0xABu8; 16]);
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x60, &body).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
+    // Success body: ReturnValue(4) + LongTermIdCount(2, empty) = 8 bytes.
+    assert_eq!(probe.len(), 8);
+    assert_eq!(
+        u16::from_le_bytes(probe[6..8].try_into().expect("count")),
+        0
+    );
 }
 
 #[tokio::test]
@@ -2727,6 +2970,7 @@ async fn open_stream_on_non_message_handle_is_no_support() {
                 restriction: crate::mapi::restrict::SRestriction::default(),
                 sort_orders: Vec::new(),
                 next_bookmark: 0,
+                collapse_state: Vec::new(),
             },
         );
     });
@@ -2932,6 +3176,7 @@ fn install_mail_table_with_subject(state: &MapiState, sid: &uuid::Uuid, idx: u8)
                 restriction: crate::mapi::restrict::SRestriction::default(),
                 sort_orders: Vec::new(),
                 next_bookmark: 0,
+                collapse_state: Vec::new(),
             },
         );
     });
@@ -3019,6 +3264,7 @@ async fn restrict_and_query_position_filter_table() {
                 restriction: crate::mapi::restrict::SRestriction::default(),
                 sort_orders: Vec::new(),
                 next_bookmark: 0,
+                collapse_state: Vec::new(),
             },
         );
     });
@@ -3080,6 +3326,7 @@ async fn seek_row_advances_and_clamps_cursor() {
                 restriction: crate::mapi::restrict::SRestriction::default(),
                 sort_orders: Vec::new(),
                 next_bookmark: 0,
+                collapse_state: Vec::new(),
             },
         );
     });
@@ -3165,6 +3412,7 @@ async fn sort_table_reorders_rows_descending() {
                 restriction: crate::mapi::restrict::SRestriction::default(),
                 sort_orders: Vec::new(),
                 next_bookmark: 0,
+                collapse_state: Vec::new(),
             },
         );
     });
@@ -6745,11 +6993,18 @@ async fn bookmark_roundtrip_on_a_paged_contents_table() {
     let bookmark_out =
         dispatch_with_backend(&state, &sid, Some(&jmap), Some(&pw), &[0x1B, 0, 5, 0]).await;
     assert_eq!(rop_rv(&bookmark_out), RopErrorCode::Success);
+    // §2.2.5.11.2: the success buffer is
+    // ReturnValue · BookmarkSize(2) · Bookmark.
+    assert_eq!(
+        u16::from_le_bytes([bookmark_out[6], bookmark_out[7]]),
+        4,
+        "BookmarkSize"
+    );
     let bookmark = u32::from_le_bytes([
-        bookmark_out[6],
-        bookmark_out[7],
         bookmark_out[8],
         bookmark_out[9],
+        bookmark_out[10],
+        bookmark_out[11],
     ]);
     assert_eq!(
         bookmark,
@@ -6920,4 +7175,688 @@ async fn disconnect_releases_push_monitor_and_credentials() {
         0,
         "Disconnect must release the session's push monitor"
     );
+}
+
+// ---- P1 MAPI feature completeness: formerly NoSupport/false-success ROPs ----
+
+/// `ObjectId ⇄ LongTermID` must be lossless across the whole 64-bit id space
+/// (the gateway's ids are full hashes), and a `LongTermID` carrying a foreign
+/// `DatabaseGuid` is rejected rather than mapped to a bogus id.
+#[test]
+fn long_term_id_mapping_is_lossless() {
+    for object_id in [
+        0u64,
+        1,
+        0x1234_5678_9abc_def1,
+        0x0000_ffff_ffff_ffff_ffff,
+        u64::MAX,
+    ] {
+        let ltid = object_id_to_long_term_id(object_id);
+        assert_eq!(&ltid[22..24], &[0, 0], "Pad MUST be zero (§2.2.1.3.1)");
+        assert_eq!(long_term_id_to_object_id(&ltid), Some(object_id));
+    }
+    let mut foreign = object_id_to_long_term_id(7);
+    foreign[0] ^= 0xff;
+    assert_eq!(long_term_id_to_object_id(&foreign), None);
+    assert_eq!(
+        long_term_id_to_object_id(&[0u8; 23]),
+        None,
+        "a short id is rejected, never over-read"
+    );
+}
+
+#[tokio::test]
+async fn long_term_id_rops_round_trip_on_the_wire() {
+    let (state, sid) = state_with_session();
+    let object_id = 0x0123_4567_89ab_cdefu64;
+    let mut body = vec![0x43, 0, 0]; // LongTermIdFromId
+    body.extend_from_slice(&object_id.to_le_bytes());
+    let out = dispatch(&state, &sid, &body).await;
+    assert_eq!(out[0], 0x43);
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    assert_eq!(
+        out.len(),
+        6 + 24,
+        "the 24-byte LongTermID follows the header"
+    );
+    let ltid = out[6..30].to_vec();
+
+    let mut body2 = vec![0x44, 0, 0]; // IdFromLongTermId
+    body2.extend_from_slice(&ltid);
+    let out2 = dispatch(&state, &sid, &body2).await;
+    assert_eq!(out2[0], 0x44);
+    assert_eq!(rop_rv(&out2), RopErrorCode::Success);
+    assert_eq!(
+        u64::from_le_bytes(out2[6..14].try_into().expect("object id")),
+        object_id
+    );
+
+    let mut foreign = ltid;
+    foreign[0] ^= 0xff;
+    let mut body3 = vec![0x44, 0, 0];
+    body3.extend_from_slice(&foreign);
+    let out3 = dispatch(&state, &sid, &body3).await;
+    assert_eq!(
+        rop_rv(&out3),
+        RopErrorCode::NotFound,
+        "a foreign store GUID is a typed NotFound"
+    );
+}
+
+#[tokio::test]
+async fn get_per_user_long_term_ids_is_an_empty_success() {
+    let (state, sid) = state_with_session();
+    let mut body = vec![0x60, 0, 0];
+    body.extend_from_slice(&[0u8; 16]); // DatabaseGuid (no Start field)
+    let out = dispatch(&state, &sid, &body).await;
+    assert_eq!(out[0], 0x60);
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    // §2.2.3.10.2: LongTermIdCount is 16-bit.
+    assert_eq!(out.len(), 8);
+    assert_eq!(
+        u16::from_le_bytes(out[6..8].try_into().expect("count")),
+        0,
+        "the gateway hosts no public folders"
+    );
+}
+
+fn install_empty_table(state: &MapiState, sid: &uuid::Uuid, idx: u8) {
+    state.sessions.with_session_mut(sid, |s| {
+        s.set_handle(
+            idx,
+            Handle::Table {
+                kind: FolderKind::Mail,
+                parent_handle: 3,
+                parent_backend_id: "mbx".into(),
+                column_set: Vec::new(),
+                rows: Vec::new(),
+                window_start: 0,
+                page_source: None,
+                cursor: 0,
+                total: 0,
+                restriction: Default::default(),
+                sort_orders: Vec::new(),
+                next_bookmark: 0,
+                collapse_state: Vec::new(),
+            },
+        );
+    });
+}
+
+#[tokio::test]
+async fn collapse_state_round_trips_and_rejects_oversize() {
+    let (state, sid) = state_with_session();
+    install_empty_table(&state, &sid, 5);
+    let blob = b"view-state".to_vec();
+    let mut set = vec![0x6C, 0, 5];
+    set.extend_from_slice(&u16::try_from(blob.len()).expect("len").to_le_bytes());
+    set.extend_from_slice(&blob);
+    let out = dispatch(&state, &sid, &set).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    assert_eq!(
+        usize::from(u16::from_le_bytes(
+            out[6..8].try_into().expect("bookmark size")
+        )),
+        0,
+        "an empty table has no current-row bookmark"
+    );
+
+    // GetCollapseState: RowId(8) + RowInstanceNumber(4).
+    let get = [0x6B, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let out2 = dispatch(&state, &sid, &get).await;
+    assert_eq!(rop_rv(&out2), RopErrorCode::Success);
+    let size = usize::from(u16::from_le_bytes(
+        out2[6..8].try_into().expect("state size"),
+    ));
+    assert_eq!(
+        &out2[8..8 + size],
+        &blob[..],
+        "the state is echoed verbatim"
+    );
+
+    // Exactly at the cap is accepted; one byte past is refused before storage.
+    let at_cap = vec![0x41u8; 32 * 1024];
+    let mut ok = vec![0x6C, 0, 5];
+    ok.extend_from_slice(&u16::try_from(at_cap.len()).expect("len").to_le_bytes());
+    ok.extend_from_slice(&at_cap);
+    assert_eq!(
+        rop_rv(&dispatch(&state, &sid, &ok).await),
+        RopErrorCode::Success
+    );
+
+    let over = vec![0x42u8; 32 * 1024 + 1];
+    let mut bad = vec![0x6C, 0, 5];
+    bad.extend_from_slice(&u16::try_from(over.len()).expect("len").to_le_bytes());
+    bad.extend_from_slice(&over);
+    let out3 = dispatch(&state, &sid, &bad).await;
+    assert_eq!(rop_rv(&out3), RopErrorCode::NotEnoughMemory);
+    assert_eq!(out3.len(), 6, "a failure carries only the ROP header");
+}
+
+#[tokio::test]
+async fn write_and_commit_stream_writes_bytes_into_the_stream() {
+    let (state, sid) = state_with_session();
+    install_stream(&state, &sid, 5, Vec::new(), 0, false);
+    let mut body = vec![0x90, 0, 5];
+    body.extend_from_slice(&5u16.to_le_bytes());
+    body.extend_from_slice(b"hello");
+    let out = dispatch(&state, &sid, &body).await;
+    assert_eq!(out[0], 0x90, "the response echoes the WriteAndCommit RopId");
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    assert_eq!(
+        u16::from_le_bytes(out[6..8].try_into().expect("written size")),
+        5
+    );
+    let (data, dirty) = state
+        .sessions
+        .with_session_mut(&sid, |s| match s.handle(5) {
+            Some(Handle::Stream { data, is_dirty, .. }) => Some((data.clone(), *is_dirty)),
+            _ => None,
+        })
+        .flatten()
+        .expect("stream handle");
+    assert_eq!(data.as_deref(), Some(&b"hello"[..]));
+    assert!(dirty, "the committed write marks the stream dirty for save");
+}
+
+#[tokio::test]
+async fn write_and_commit_stream_refuses_a_read_only_stream() {
+    let (state, sid) = state_with_session();
+    install_stream(&state, &sid, 5, b"abc".to_vec(), 0, true);
+    let mut body = vec![0x90, 0, 5];
+    body.extend_from_slice(&1u16.to_le_bytes());
+    body.extend_from_slice(b"x");
+    let out = dispatch(&state, &sid, &body).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::AccessDenied);
+    assert_eq!(out.len(), 6);
+}
+
+#[tokio::test]
+async fn clone_stream_installs_an_independent_handle() {
+    let (state, sid) = state_with_session();
+    install_stream(&state, &sid, 5, b"abc".to_vec(), 3, true);
+    let out = dispatch(&state, &sid, &[0x3B, 0, 5, 6]).await;
+    assert_eq!(out[0], 0x3B);
+    assert_eq!(out[1], 6, "the output handle index is echoed");
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    let (src_cursor, cloned) = state
+        .sessions
+        .with_session_mut(&sid, |s| {
+            let src = match s.handle(5) {
+                Some(Handle::Stream { cursor, .. }) => *cursor,
+                _ => 0,
+            };
+            let cloned = match s.handle(6) {
+                Some(Handle::Stream {
+                    data,
+                    cursor,
+                    read_only,
+                    ..
+                }) => Some((data.clone(), *cursor, *read_only)),
+                _ => None,
+            };
+            (src, cloned)
+        })
+        .expect("session");
+    assert_eq!(src_cursor, 3, "the source cursor is untouched");
+    let (data, cursor, read_only) = cloned.expect("the clone is installed at the output index");
+    assert_eq!(data.as_deref(), Some(&b"abc"[..]));
+    assert_eq!(cursor, 0, "the clone starts at its own cursor");
+    assert!(read_only, "a read-only source clones read-only");
+}
+
+#[tokio::test]
+async fn clone_stream_rejects_a_non_stream_handle() {
+    let (state, sid) = state_with_session();
+    let out = dispatch(&state, &sid, &[0x3B, 0, 5, 6]).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn receive_folder_registration_round_trips() {
+    let (state, sid) = state_with_session();
+    let fid = 0x1122_3344_5566_7788u64;
+    let mut set = vec![0x26, 0, 0];
+    set.extend_from_slice(&fid.to_le_bytes());
+    set.extend_from_slice(b"IPM.Note\0");
+    let out = dispatch(&state, &sid, &set).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+
+    // A subclass resolves through its parent registration (§2.2.1.2), and the
+    // echoed ExplicitMessageClass keeps the spelling the client registered.
+    let mut get = vec![0x27, 0, 0];
+    get.extend_from_slice(b"ipm.note.sub\0");
+    let out2 = dispatch(&state, &sid, &get).await;
+    assert_eq!(rop_rv(&out2), RopErrorCode::Success);
+    assert_eq!(
+        u64::from_le_bytes(out2[6..14].try_into().expect("folder id")),
+        fid
+    );
+    let class = String::from_utf8_lossy(&out2[14..out2.len() - 1]).to_string();
+    assert_eq!(
+        class, "IPM.Note",
+        "the explicit class echoes the registration"
+    );
+}
+
+#[tokio::test]
+async fn set_receive_folder_rejects_a_malformed_class() {
+    let (state, sid) = state_with_session();
+    let mut set = vec![0x26, 0, 0];
+    set.extend_from_slice(&1u64.to_le_bytes());
+    set.extend_from_slice(b".bad\0");
+    let out = dispatch(&state, &sid, &set).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::InvalidParameter);
+}
+
+#[tokio::test]
+async fn get_receive_folder_without_backend_fails_closed() {
+    let (state, sid) = state_with_session();
+    let mut get = vec![0x27, 0, 0];
+    get.extend_from_slice(b"IPM.Note\0");
+    let out = dispatch(&state, &sid, &get).await;
+    assert_eq!(
+        rop_rv(&out),
+        RopErrorCode::DiskError,
+        "an unresolvable Inbox is a typed error, never a false Success"
+    );
+}
+
+#[tokio::test]
+async fn synchronization_collector_round_trips_uploaded_state() {
+    let (state, sid) = state_with_session();
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            3,
+            Handle::Folder {
+                backend_id: "mbx".into(),
+                kind: FolderKind::Mail,
+            },
+        );
+    });
+    // OpenCollector: input folder 3 -> output 4, contents collector.
+    let out = dispatch(&state, &sid, &[0x7E, 0, 3, 4, 1]).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+
+    // UploadStateStream Begin (declared 3 bytes) + Continue ("abc") + End.
+    let mut begin = vec![0x75, 0, 4];
+    begin.extend_from_slice(&0x0100_0003u32.to_le_bytes()); // StateProperty
+    begin.extend_from_slice(&3u32.to_le_bytes()); // TransferBufferSize
+    assert_eq!(
+        rop_rv(&dispatch(&state, &sid, &begin).await),
+        RopErrorCode::Success
+    );
+    let mut cont = vec![0x76, 0, 4];
+    cont.extend_from_slice(&3u32.to_le_bytes());
+    cont.extend_from_slice(b"abc");
+    assert_eq!(
+        rop_rv(&dispatch(&state, &sid, &cont).await),
+        RopErrorCode::Success
+    );
+    assert_eq!(
+        rop_rv(&dispatch(&state, &sid, &[0x77, 0, 4]).await),
+        RopErrorCode::Success
+    );
+
+    // GetTransferState: input 4 -> output 6.
+    let out = dispatch(&state, &sid, &[0x82, 0, 4, 6]).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    assert!(
+        state
+            .sessions
+            .with_handle(&sid, 6, |h| matches!(h, Handle::TransferState { .. }))
+            .unwrap_or(false),
+        "a transfer-state download handle is installed"
+    );
+
+    // FastTransferSourceGetBuffer serves the checkpoint stream, which carries
+    // the uploaded propList verbatim.
+    let mut getbuf = vec![0x4E, 0, 6];
+    getbuf.extend_from_slice(&0x1000u16.to_le_bytes()); // BufferSize
+    getbuf.push(0); // TransferFlags
+    let out = dispatch(&state, &sid, &getbuf).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    assert!(
+        out.windows(3).any(|w| w == b"abc"),
+        "the uploaded ICS state is relayed inside the transfer stream"
+    );
+}
+
+#[tokio::test]
+async fn synchronization_get_transfer_state_rejects_a_non_sync_handle() {
+    let (state, sid) = state_with_session();
+    let out = dispatch(&state, &sid, &[0x82, 0, 5, 6]).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::InvalidParameter);
+}
+
+#[tokio::test]
+async fn run_search_folder_stop_flag_is_empty_without_touching_the_backend() {
+    let cfg = Config::test_with_mail_domain("example.com");
+    // An unroutable base: reaching it would error, so an Ok proves STOP
+    // short-circuits before any network call.
+    let jc = crate::jmap::JmapClient::new("http://127.0.0.1:1").expect("client");
+    let pw = secrecy::SecretString::from("pw".to_string());
+    let rows = run_search_folder(
+        &cfg,
+        &jc,
+        "u@example.com",
+        &pw,
+        &[1, 2, 3],
+        SEARCH_FLAG_STOP,
+    )
+    .await
+    .expect("STOP returns an empty result");
+    assert!(rows.is_empty());
+}
+
+#[tokio::test]
+async fn run_search_folder_fails_closed_when_the_backend_is_unreachable() {
+    let cfg = Config::test_with_mail_domain("example.com");
+    let jc = crate::jmap::JmapClient::new("http://127.0.0.1:1").expect("client");
+    let pw = secrecy::SecretString::from("pw".to_string());
+    let err = run_search_folder(&cfg, &jc, "u@example.com", &pw, &[1], 0)
+        .await
+        .expect_err("an unreachable backend is a typed error, not an empty search");
+    assert_eq!(err, RopErrorCode::DiskError);
+}
+
+#[tokio::test]
+async fn search_folder_criteria_persist_and_drive_the_contents_table() {
+    let (state, sid) = state_with_session();
+    // Create a search folder at handle 7 (parent = mail folder 3).
+    let mut create = vec![0x1C, 0, 3, 7, 2, 0, 0];
+    create.extend_from_slice(b"Search\0");
+    create.push(0);
+    let out = dispatch(&state, &sid, &create).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    let folder_id = u64::from_le_bytes(out[6..14].try_into().expect("folder id"));
+    assert_ne!(folder_id, 0, "a search folder gets a stable synthetic FID");
+
+    // SetSearchCriteria: an empty resAnd (matches all), one folder in scope,
+    // STOP so the contents-table open below never reaches a backend.
+    let restriction = [0x00u8, 0x00, 0x00];
+    let mut set = vec![0x30, 0, 7];
+    set.extend_from_slice(&u16::try_from(restriction.len()).expect("len").to_le_bytes());
+    set.extend_from_slice(&restriction);
+    set.extend_from_slice(&1u16.to_le_bytes());
+    set.extend_from_slice(&store::folder_id_from_backend("mbx").to_le_bytes());
+    set.extend_from_slice(&SEARCH_FLAG_STOP.to_le_bytes());
+    assert_eq!(
+        rop_rv(&dispatch(&state, &sid, &set).await),
+        RopErrorCode::Success
+    );
+
+    // GetSearchCriteria echoes the restriction and folder scope.
+    let out = dispatch(&state, &sid, &[0x31, 0, 7, 0, 1, 1]).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    let rsize = usize::from(u16::from_le_bytes(
+        out[6..8].try_into().expect("restriction size"),
+    ));
+    assert_eq!(&out[8..8 + rsize], &restriction[..]);
+    // §2.2.4.5.2: LogonId follows the restriction packet and MUST echo the
+    // request's LogonId (0 here). Omitting it shifts FolderIdCount by a byte.
+    assert_eq!(out[8 + rsize], 0, "LogonId echo");
+    let fcount_off = 8 + rsize + 1;
+    let fcount = usize::from(u16::from_le_bytes(
+        out[fcount_off..fcount_off + 2].try_into().expect("count"),
+    ));
+    assert_eq!(fcount, 1);
+    let fid = u64::from_le_bytes(
+        out[fcount_off + 2..fcount_off + 10]
+            .try_into()
+            .expect("folder id"),
+    );
+    assert_eq!(fid, store::folder_id_from_backend("mbx"));
+
+    // Open the contents table: STOP short-circuits to an empty success.
+    let jc = crate::jmap::JmapClient::new("http://127.0.0.1:1").expect("client");
+    let pw = secrecy::SecretString::from("pw".to_string());
+    let out = dispatch_with_backend(&state, &sid, Some(&jc), Some(&pw), &[0x05, 0, 7, 8, 0]).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    assert_eq!(
+        u32::from_le_bytes(out[6..10].try_into().expect("row count")),
+        0,
+        "a stopped search yields an empty contents table"
+    );
+}
+
+#[tokio::test]
+async fn search_folder_without_criteria_opens_empty() {
+    let (state, sid) = state_with_session();
+    let mut create = vec![0x1C, 0, 3, 7, 2, 0, 0];
+    create.extend_from_slice(b"Search\0");
+    create.push(0);
+    assert_eq!(
+        rop_rv(&dispatch(&state, &sid, &create).await),
+        RopErrorCode::Success
+    );
+    let out = dispatch(&state, &sid, &[0x05, 0, 7, 8, 0]).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    assert_eq!(
+        u32::from_le_bytes(out[6..10].try_into().expect("row count")),
+        0,
+        "a search folder with no criteria is empty, not an error"
+    );
+}
+
+#[tokio::test]
+async fn set_search_criteria_first_call_requires_data() {
+    let (state, sid) = state_with_session();
+    let mut create = vec![0x1C, 0, 3, 7, 2, 0, 0];
+    create.extend_from_slice(b"Search\0");
+    create.push(0);
+    assert_eq!(
+        rop_rv(&dispatch(&state, &sid, &create).await),
+        RopErrorCode::Success
+    );
+    // Both RestrictionData and FolderIds empty on the FIRST search is
+    // InvalidParameter (§2.2.1.4.1).
+    let mut set = vec![0x30, 0, 7];
+    set.extend_from_slice(&0u16.to_le_bytes()); // empty restriction
+    set.extend_from_slice(&0u16.to_le_bytes()); // empty folder ids
+    set.extend_from_slice(&0u32.to_le_bytes()); // flags
+    assert_eq!(
+        rop_rv(&dispatch(&state, &sid, &set).await),
+        RopErrorCode::InvalidParameter
+    );
+}
+
+#[test]
+fn build_transfer_state_stream_frames_the_prop_list() {
+    let stream = build_transfer_state_stream(b"prop-list");
+    assert!(
+        stream.windows(9).any(|w| w == b"prop-list"),
+        "the client's propList is relayed verbatim"
+    );
+    assert!(
+        stream.len() > 9,
+        "the propList is framed by the IncrSyncState markers"
+    );
+}
+
+#[test]
+fn valid_message_class_enforces_the_spec_shape() {
+    assert!(valid_message_class("IPM.Note"));
+    assert!(valid_message_class("IPM.Note.SMIME.MultipartSigned"));
+    assert!(!valid_message_class(""));
+    assert!(!valid_message_class(".bad"));
+    assert!(!valid_message_class("bad."));
+    assert!(!valid_message_class("a..b"));
+    assert!(!valid_message_class("bad\tclass"));
+}
+
+#[tokio::test]
+async fn synchronization_upload_state_is_bounded_at_the_cap() {
+    let (state, sid) = state_with_session();
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            3,
+            Handle::Folder {
+                backend_id: "mbx".into(),
+                kind: FolderKind::Mail,
+            },
+        );
+    });
+    assert_eq!(
+        rop_rv(&dispatch(&state, &sid, &[0x7E, 0, 3, 4, 1]).await),
+        RopErrorCode::Success
+    );
+
+    // A declared size exactly at the cap is accepted; one byte past is refused
+    // before any buffer is grown.
+    let mut at = vec![0x75, 0, 4];
+    at.extend_from_slice(&0x0100_0003u32.to_le_bytes());
+    at.extend_from_slice(&(MAX_SYNC_STATE_BYTES as u32).to_le_bytes());
+    assert_eq!(
+        rop_rv(&dispatch(&state, &sid, &at).await),
+        RopErrorCode::Success
+    );
+    let mut over = vec![0x75, 0, 4];
+    over.extend_from_slice(&0x0100_0003u32.to_le_bytes());
+    over.extend_from_slice(&((MAX_SYNC_STATE_BYTES as u32) + 1).to_le_bytes());
+    assert_eq!(
+        rop_rv(&dispatch(&state, &sid, &over).await),
+        RopErrorCode::NotEnoughMemory
+    );
+
+    // Fill the buffer exactly to the cap across a single Continue, then one
+    // more byte is refused by the accumulated-length guard.
+    assert_eq!(
+        rop_rv(&dispatch(&state, &sid, &at).await),
+        RopErrorCode::Success
+    );
+    let chunk = vec![0u8; MAX_SYNC_STATE_BYTES];
+    let mut cont = vec![0x76, 0, 4];
+    cont.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+    cont.extend_from_slice(&chunk);
+    assert_eq!(
+        rop_rv(&dispatch(&state, &sid, &cont).await),
+        RopErrorCode::Success
+    );
+    let mut extra = vec![0x76, 0, 4];
+    extra.extend_from_slice(&1u32.to_le_bytes());
+    extra.push(0);
+    assert_eq!(
+        rop_rv(&dispatch(&state, &sid, &extra).await),
+        RopErrorCode::NotEnoughMemory
+    );
+}
+
+/// `RopGetLocalReplicaIds` (§2.2.13.13) reserves a GID range under the
+/// mailbox's replica GUID instead of answering NoSupport, and consecutive
+/// calls hand out non-overlapping ranges.
+#[tokio::test]
+async fn get_local_replica_ids_reserves_monotonic_ranges() {
+    let (state, sid) = table_test_state("http://127.0.0.1:1", 0, 0);
+    // LogonId · InputHandleIndex(3) · IdCount(4 LE) = 100.
+    let body = [0x00, 0x03, 100, 0, 0, 0];
+    let (probe, _sentinel) = chained_rop_and_sentinel(&state, &sid, 0x7F, &body).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
+    assert_eq!(probe[0], 0x7F);
+    assert_eq!(probe[1], 3, "InputHandleIndex echoed");
+    assert_eq!(probe.len(), 1 + 1 + 4 + 16 + 6, "ReplGuid + GlobalCount");
+    let mut first = [0u8; 6];
+    first.copy_from_slice(&probe[22..28]);
+    assert_ne!(first, [0u8; 6], "a nonzero GID range is allocated");
+
+    let (probe2, _sentinel2) = chained_rop_and_sentinel(&state, &sid, 0x7F, &body).await;
+    assert_eq!(rop_rv(&probe2), RopErrorCode::Success);
+    let mut second = [0u8; 6];
+    second.copy_from_slice(&probe2[22..28]);
+    let first_u = u64::from_le_bytes([
+        first[0], first[1], first[2], first[3], first[4], first[5], 0, 0,
+    ]);
+    let second_u = u64::from_le_bytes([
+        second[0], second[1], second[2], second[3], second[4], second[5], 0, 0,
+    ]);
+    assert!(
+        second_u >= first_u + 100,
+        "the second batch starts after the first (no overlap)"
+    );
+    assert_eq!(
+        &probe[6..22],
+        &probe2[6..22],
+        "one replica GUID per mailbox"
+    );
+}
+
+/// A GID batch above the documented cap is refused rather than allocated.
+#[tokio::test]
+async fn get_local_replica_ids_rejects_an_oversized_batch() {
+    let (state, sid) = table_test_state("http://127.0.0.1:1", 0, 0);
+    let body = [0x00, 0x03, 0xFF, 0xFF, 0xFF, 0x7F];
+    let (probe, _sentinel) = chained_rop_and_sentinel(&state, &sid, 0x7F, &body).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::NotEnoughMemory);
+    assert_eq!(probe.len(), 6, "failure buffer is the bare envelope");
+}
+
+/// `RopOptionsData` (§2.2.7.9) answers the spec's empty options block and
+/// keeps the following ROP in the chain aligned.
+#[tokio::test]
+async fn options_data_answers_the_empty_block_and_keeps_the_chain_aligned() {
+    let (state, sid) = table_test_state("http://127.0.0.1:1", 0, 0);
+    // LogonId · InputHandleIndex(3) · "SMTP\0" · WantWin32(1).
+    let body = [0x00, 0x03, b'S', b'M', b'T', b'P', 0x00, 0x01];
+    let (probe, sentinel) = chained_rop_and_sentinel(&state, &sid, 0x6F, &body).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
+    assert_eq!(probe.len(), 11, "envelope + Reserved + two sizes");
+    assert_eq!(probe[6], 0x01, "Reserved MUST be 0x01");
+    assert_eq!(&probe[7..11], &[0, 0, 0, 0], "both sizes zero");
+    assert_eq!(sentinel[0], 0x01, "sentinel follows (chain aligned)");
+}
+
+/// `RopTellVersion` (§2.2.12.9) consumes `Version(6)` and acknowledges.
+#[tokio::test]
+async fn tell_version_consumes_its_body_and_keeps_the_chain_aligned() {
+    let (state, sid) = table_test_state("http://127.0.0.1:1", 0, 0);
+    // LogonId · InputHandleIndex(3) · Version(6) = 15.1.2501.
+    let body = [0x00, 0x03, 0x0F, 0x00, 0x01, 0x00, 0xC5, 0x09];
+    let (probe, sentinel) = chained_rop_and_sentinel(&state, &sid, 0x86, &body).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
+    assert_eq!(probe.len(), 6, "bare envelope");
+    assert_eq!(sentinel[0], 0x01, "sentinel follows (chain aligned)");
+}
+
+/// `RopGetMessageStatus`/`RopSetMessageStatus` ([MS-OXCMSG] §3.2.5.8/§3.2.5.9)
+/// require a FOLDER input handle and answer ecNullObject otherwise; with a
+/// folder handle the reply carries the gateway's held `PidTagMessageStatus`
+/// bits (none — they describe a remote store, §2.2.1.8).
+#[tokio::test]
+async fn message_status_rops_require_a_folder_handle() {
+    let (state, sid) = table_test_state("http://127.0.0.1:1", 0, 0);
+    // Get: LogonId · InputHandleIndex(3) · MessageId(8).
+    let get_body = [0x00, 0x03, 0, 0, 0, 0, 0, 0, 0, 0];
+    let (probe, _s) = chained_rop_and_sentinel(&state, &sid, 0x1F, &get_body).await;
+    assert_eq!(
+        rop_rv(&probe),
+        RopErrorCode::Success,
+        "handle 3 is a Folder in the harness"
+    );
+    assert_eq!(&probe[6..10], &0u32.to_le_bytes(), "no remote-store bits");
+
+    // Set: LogonId · InputHandleIndex(3) · MessageId(8) · Flags(4) · Mask(4).
+    let set_body = [
+        0x00, 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x10, 0, 0, 0x00, 0x10, 0, 0,
+    ];
+    let (probe, _s) = chained_rop_and_sentinel(&state, &sid, 0x20, &set_body).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
+    assert_eq!(&probe[6..10], &0u32.to_le_bytes(), "pre-request flags");
+
+    // A message handle is not a Folder: ecNullObject, not a false Success.
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            4,
+            crate::mapi::session::Handle::Message {
+                backend_id: "E1".into(),
+                mailbox_id: "M1".into(),
+                kind: crate::mapi::session::FolderKind::Mail,
+                is_new: false,
+            },
+        );
+    });
+    let mut get_msg = vec![0x00, 0x04];
+    get_msg.extend_from_slice(&0u64.to_le_bytes());
+    let (probe, _s) = chained_rop_and_sentinel(&state, &sid, 0x1F, &get_msg).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::NullObject);
+    assert_eq!(probe.len(), 6, "failure buffer is the bare envelope");
 }

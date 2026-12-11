@@ -291,6 +291,11 @@ pub enum Handle {
         /// because `RopResetTable` zeroes it alongside the cursor; it is
         /// otherwise vestigial and never read by the bookmark ROPs.
         next_bookmark: u64,
+        /// Opaque client-defined collapse state for a categorized table
+        /// ([MS-OXCTABL] §2.2.2.19/§2.2.2.20), persisted by
+        /// `RopSetCollapseState` and echoed by `RopGetCollapseState`. Bounded
+        /// by `MAX_COLLAPSE_STATE_BYTES`.
+        collapse_state: Vec<u8>,
     },
     /// A FastTransfer *source* handle created by
     /// `RopFastTransferSourceCopy{Messages,Folder,To,Properties}`. The source
@@ -345,6 +350,60 @@ pub enum Handle {
         /// Upload lifecycle (see [`FxDestinationState`]).
         state: FxDestinationState,
     },
+    /// A synchronization UPLOAD context ("collector") created by
+    /// `RopSynchronizationOpenCollector` ([MS-OXCFXICS] §2.2.3.2.4.1). It
+    /// carries the folder scope the client uploads against and the ICS state
+    /// the client fed in through the `RopSynchronizationUploadStateStream*`
+    /// ROPs. `RopSynchronizationGetTransferState` reads that state back through
+    /// a [`Handle::TransferState`].
+    ///
+    /// The gateway computes its deltas from its own durable journal, so the
+    /// uploaded bytes are never interpreted as a bookmark; they are RETAINED
+    /// (bounded by `MAX_SYNC_STATE_BYTES`) and echoed in the checkpoint stream
+    /// so the state is not silently discarded.
+    SyncUploadContext {
+        /// JMAP mailbox id / collection href of the folder the collector was
+        /// opened against (§2.2.3.2.4.1.1: the input MUST be a Folder object).
+        parent_backend_id: String,
+        kind: FolderKind,
+        /// `IsContentsCollector`: true for a contents upload, false for a
+        /// hierarchy upload.
+        is_contents: bool,
+        /// Client-uploaded ICS state bytes (`propList`), bounded.
+        state: Vec<u8>,
+        /// Total size declared by `RopSynchronizationUploadStateStreamBegin`.
+        declared_state_len: Option<u32>,
+    },
+    /// A FastTransfer download context for an ICS state, created by
+    /// `RopSynchronizationGetTransferState` ([MS-OXCFXICS] §2.2.3.2.3.1).
+    /// `RopFastTransferSourceGetBuffer` serves `buffer` in chunks exactly as
+    /// it serves a [`Handle::FastTransferSource`].
+    TransferState {
+        buffer: Vec<u8>,
+        cursor: usize,
+        done: bool,
+    },
+    /// A client-created SEARCH folder (`FolderType` 2, [MS-OXCFOLD]
+    /// §2.2.1.2.1) whose criteria are persisted by `RopSetSearchCriteria`
+    /// (§2.2.1.4). It is not backed by a JMAP mailbox: `RopGetContentsTable`
+    /// runs the search over `folder_ids` and applies `restriction`.
+    SearchFolder {
+        display_name: String,
+        /// Synthetic FID returned by `RopCreateFolder`.
+        folder_id: u64,
+        /// The raw restriction packet, echoed verbatim by
+        /// `RopGetSearchCriteria`.
+        restriction_data: Vec<u8>,
+        /// Decoded form of `restriction_data`, evaluated by the
+        /// contents-table matcher.
+        restriction: crate::mapi::restrict::SRestriction,
+        /// The folders the search covers (`FolderIds`).
+        folder_ids: Vec<u64>,
+        /// `SearchFlags` from the last `RopSetSearchCriteria`.
+        search_flags: u32,
+        /// True once a successful `RopSetSearchCriteria` has been applied.
+        criteria_set: bool,
+    },
 }
 
 /// Lifecycle of a `RopFastTransferDestinationConfigure` handle.
@@ -380,6 +439,9 @@ impl Handle {
             Self::Table { .. } => HandleKind::Table,
             Self::FastTransferSource { .. } => HandleKind::FastTransferSource,
             Self::FastTransferDestination { .. } => HandleKind::FastTransferDestination,
+            Self::SyncUploadContext { .. } => HandleKind::SyncUploadContext,
+            Self::TransferState { .. } => HandleKind::TransferState,
+            Self::SearchFolder { .. } => HandleKind::SearchFolder,
         }
     }
 
@@ -559,6 +621,9 @@ pub enum HandleKind {
     Table,
     FastTransferSource,
     FastTransferDestination,
+    SyncUploadContext,
+    TransferState,
+    SearchFolder,
 }
 
 /// An entry in a session's handle table â€” kept for source compatibility with
@@ -609,6 +674,24 @@ pub struct Session {
     /// hold the `SessionManager` `RwLock` guard.
     pub last_seen: AtomicU64,
     pub created_at: Instant,
+    /// Monotonic counter behind `alloc_search_folder_id`. A client-created
+    /// search folder is session-local (no JMAP mailbox), so its FID only has to
+    /// be unique within the session and stable across re-opens of the handle.
+    next_search_folder_id: u64,
+    /// Per-session receive-folder registrations ([MS-OXCSTOR] §2.2.1.3):
+    /// lowercased message class → (class as registered, folder FID). The
+    /// original spelling is kept so `RopGetReceiveFolder` can echo it as the
+    /// `ExplicitMessageClass`. Absent classes fall back to the Inbox
+    /// (§2.2.1.2).
+    receive_folders: HashMap<String, (String, u64)>,
+    /// `RopSpoolerLockMessage` state ([MS-OXOMSG] §2.2.5.3.1): message id →
+    /// `LockState` (0 = locked, 1 = unlocked, 2 = finished/removed). The lock
+    /// is advisory — it tells the store a spooler is handling the message so
+    /// concurrent edits should be avoided — which matches Exchange semantics.
+    message_locks: HashMap<u64, u8>,
+    /// Set by `RopSetSpooler` (§2.2.7.4): the client intends to act as a mail
+    /// spooler. Purely informational for the gateway, which submits directly.
+    is_spooler: bool,
 }
 
 impl Session {
@@ -621,6 +704,87 @@ impl Session {
         // comparisons; sub-millisecond precision loss at startup is fine.
         self.last_seen
             .store(epoch_nanos(Instant::now()), Ordering::Relaxed);
+    }
+
+    /// Allocate a FID for a client-created search folder. The value is derived
+    /// from the session id and a monotonic counter through the same domain-
+    /// separated FNV projection `store::folder_id_from_backend` uses, so it is
+    /// stable for the lifetime of the handle and never 0.
+    pub fn alloc_search_folder_id(&mut self) -> u64 {
+        self.next_search_folder_id = self.next_search_folder_id.saturating_add(1);
+        crate::mapi::store::folder_id_from_backend(&format!(
+            "__search__:{}:{}",
+            self.id, self.next_search_folder_id
+        ))
+    }
+
+    /// Record a receive-folder registration for `message_class`
+    /// ([MS-OXCSTOR] §2.2.1.3). The class is matched case-insensitively.
+    pub fn set_receive_folder(&mut self, message_class: &str, folder_id: u64) {
+        self.receive_folders.insert(
+            message_class.to_ascii_lowercase(),
+            (message_class.to_string(), folder_id),
+        );
+    }
+
+    /// Resolve the receive folder for `message_class`, walking parent classes
+    /// (`ipm.note.x` → `ipm.note` → `ipm`) per [MS-OXCSTOR] §2.2.1.2 ("that
+    /// class and all subclasses"). Returns the matched folder FID plus the
+    /// message class it was registered under (the `ExplicitMessageClass` the
+    /// response echoes). `None` when no class is registered.
+    pub fn receive_folder(&self, message_class: &str) -> Option<(u64, String)> {
+        let mut class = message_class.to_ascii_lowercase();
+        loop {
+            if let Some((original, fid)) = self.receive_folders.get(&class) {
+                return Some((*fid, original.clone()));
+            }
+            let Some((parent, _)) = class.rsplit_once('.') else {
+                break;
+            };
+            if parent.is_empty() {
+                break;
+            }
+            class.truncate(parent.len());
+        }
+        self.receive_folders
+            .get("")
+            .map(|(original, fid)| (*fid, original.clone()))
+    }
+
+    /// All receive-folder registrations as `(class as registered, folder FID)`
+    /// pairs, for `RopGetReceiveFolderTable` ([MS-OXCROPS] §2.2.3.4.2).
+    pub fn receive_folder_entries(&self) -> Vec<(String, u64)> {
+        self.receive_folders
+            .values()
+            .map(|(class, fid)| (class.clone(), *fid))
+            .collect()
+    }
+
+    /// Record the client's spooler intent ([MS-OXOMSG] §2.2.5.1).
+    pub fn set_spooler(&mut self) {
+        self.is_spooler = true;
+    }
+
+    /// Whether the client has identified itself as a mail spooler.
+    pub fn is_spooler(&self) -> bool {
+        self.is_spooler
+    }
+
+    /// Apply a `RopSpoolerLockMessage` state transition ([MS-OXOMSG]
+    /// §2.2.5.3.1). `lstFinished` (2) removes the entry; any other state is
+    /// recorded. Returns the state applied.
+    pub fn set_message_lock(&mut self, message_id: u64, lock_state: u8) -> u8 {
+        if lock_state == 2 {
+            self.message_locks.remove(&message_id);
+        } else {
+            self.message_locks.insert(message_id, lock_state);
+        }
+        lock_state
+    }
+
+    /// The current `LockState` for a message, when the spooler has set one.
+    pub fn message_lock(&self, message_id: u64) -> Option<u8> {
+        self.message_locks.get(&message_id).copied()
     }
 
     /// Pick the lowest free handle index in `[0, 255]`, install `handle`
@@ -763,6 +927,10 @@ impl SessionManager {
             compose: HashMap::new(),
             last_seen: AtomicU64::new(epoch_nanos(Instant::now())),
             created_at: Instant::now(),
+            next_search_folder_id: 0,
+            receive_folders: HashMap::new(),
+            message_locks: HashMap::new(),
+            is_spooler: false,
         };
         self.inner.write().insert(id, session);
         id

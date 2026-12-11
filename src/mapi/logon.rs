@@ -13,15 +13,17 @@
 // the gateway stateless about Stalwart's directory layout while still
 // emitting the canonical `RopLogon` success envelope Outlook expects.
 //
-// Phase 0 produces a success response with a synthetic-but-stable mailbox
-// GUID (derived from a hash of the resolved email's domain) and the fixed
-// 9 mailbox folder handles (Inbox, Outbox, Sent, Deleted, Finder, Drafts,
-// Junk, Calendar, Contacts). The folder-id values are 52-byte SLongTermID
-// structures (MS-OXCDATA §2.11.1.4) per §2.2.3.1.2.
+// The success envelope is the exact [MS-OXCROPS] §2.2.3.1.2 private-mailbox
+// shape: LogonFlags, the 13 well-known FolderIds ([MS-OXCSTOR] §2.2.1.1.3),
+// ResponseFlags, MailboxGuid, ReplId, ReplGuid, LogonTime, GwartTime and
+// StoreState. The MailboxGuid/ReplGuid are stable per-mailbox hashes; the
+// well-known FIDs are resolved from the JMAP mailbox roles when the backend
+// answers, and fall back to 0 (the hierarchy table stays authoritative).
 
 use crate::config::Config;
 use crate::mapi::rops::{RopErrorCode, RopLogonRequest, RopLogonSuccess};
 use crate::mapi::session::{SessionManager, SessionPrincipal};
+use crate::mapi::store;
 use std::collections::HashSet;
 use uuid::Uuid;
 
@@ -33,9 +35,10 @@ const RECIPIENTS_CONTAINER: &str = "/cn=Recipients/cn=";
 /// The authenticated result of a `RopLogon` attempt: either a session id and
 /// the success envelope, or an error code with a label.
 ///
-/// `RopLogonSuccess` is boxed (it carries 9×52-byte folder IDs ≈ 470 B +
-/// GUIDs); `LogonOutcome` is the only field-that-large, boxing keeps the
-/// enum payload small and `clippy::large_enum_variant` happy.
+/// `RopLogonSuccess` is boxed (it carries 13 folder ids, three GUIDs and the
+/// logon timestamp ≈ 160 B on the wire); `LogonOutcome` is the only
+/// field-that-large, boxing keeps the enum payload small and
+/// `clippy::large_enum_variant` happy.
 #[derive(Debug, Clone)]
 pub enum LogonOutcome {
     Success {
@@ -112,6 +115,7 @@ pub async fn logon_basic(
     cfg: &Config,
     auth_verifier: &crate::auth::AuthVerifier,
     sessions: &SessionManager,
+    jmap: Option<&crate::jmap::JmapClient>,
 ) -> LogonOutcome {
     let Some(local) = recipient_local_name(&req.essdn) else {
         return LogonOutcome::Failure {
@@ -152,8 +156,9 @@ pub async fn logon_basic(
         };
     }
 
-    let folder_ids = canonical_folder_ids(&email);
-    let envelope = build_success_envelope(req, &folder_ids);
+    let secret = secrecy::SecretString::from(password.unwrap_or_default().to_string());
+    let folder_ids = canonical_folder_ids(jmap, &email, Some(&secret)).await;
+    let envelope = build_success_envelope(req, &folder_ids, &email);
     let session_id = sessions.create(SessionPrincipal {
         email,
         basic_auth: true,
@@ -181,32 +186,118 @@ pub async fn logon_basic(
     }
 }
 
-/// Build the `RopLogonSuccess` envelope. The `folder_ids` are 9 52-byte
-/// fixed SLongTermID structures; the mailbox GUID is a stable deterministic
-/// value derived from the email's domain so repeated Connects resolve to the
-/// same mailbox identity.
+/// Build the `RopLogonSuccess` envelope ([MS-OXCROPS] §2.2.3.1.2). The
+/// mailbox and replica GUIDs are deterministic per-address hashes, so every
+/// Connect for the same mailbox resolves to the same store identity.
 pub fn build_success_envelope(
     req: &RopLogonRequest,
-    folder_ids: &[[u8; 52]; 9],
+    folder_ids: &[u64; 13],
+    email: &str,
 ) -> RopLogonSuccess {
-    // Mailbox GUID is opaque to the client; zero is a valid initial value.
-    // Phase 1 will populate a real per-mailbox GUID.
+    let (mailbox_guid, repl_id, repl_guid) = mailbox_identity(email);
     RopLogonSuccess {
         output_handle_index: req.output_handle_index,
         return_value: RopErrorCode::Success,
         logon_flags: req.logon_flags,
         folder_ids: *folder_ids,
-        response_flags: 0x01,
-        mailbox_guid: [0u8; 16],
+        // [MS-OXCSTOR] §2.2.1.1.3: Reserved (0x01) MUST be set; the user owns
+        // the mailbox (OwnerRight) and may send from it (SendAsRight).
+        response_flags: 0x01 | 0x02 | 0x04,
+        mailbox_guid,
+        repl_id,
+        repl_guid,
+        logon_time: logon_time_now(),
+        // Constant GWART currency: the gateway's address-type configuration
+        // never changes at runtime, so the client never needs to refresh it.
+        gwart_time: 1,
+        store_state: 0,
     }
 }
 
-/// The canonical 9 mailbox folder ids. Phase 0 returns zeroed long-term IDs
-/// (Outlook accepts these as "session-folder" placeholders until a real
-/// RopGetHierarchyTable populates them). Phase 1 fills these from JMAP/
-/// CalDAV. The ordering is the §2.2.3.1.2 slot ordering.
-pub fn canonical_folder_ids(_email: &str) -> [[u8; 52]; 9] {
-    [[0u8; 52]; 9]
+/// Stable per-mailbox identity: `(MailboxGuid, ReplId, ReplGuid)`. Derived
+/// from a SHA-256 of the normalised address so two logons of one mailbox
+/// agree, and two mailboxes never collide.
+fn mailbox_identity(email: &str) -> ([u8; 16], u16, [u8; 16]) {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(email.trim().to_ascii_lowercase().as_bytes());
+    let mut mailbox_guid = [0u8; 16];
+    mailbox_guid.copy_from_slice(&digest[..16]);
+    // RFC 4122 version 4 / variant bits so the value is a well-formed GUID.
+    mailbox_guid[6] = (mailbox_guid[6] & 0x0F) | 0x40;
+    mailbox_guid[8] = (mailbox_guid[8] & 0x3F) | 0x80;
+    let mut repl_guid = [0u8; 16];
+    repl_guid.copy_from_slice(&digest[16..32]);
+    repl_guid[6] = (repl_guid[6] & 0x0F) | 0x40;
+    repl_guid[8] = (repl_guid[8] & 0x3F) | 0x80;
+    // ReplId is the short form of the REPLGUID; 0 is reserved, so force a
+    // nonzero value.
+    let repl_id = (u16::from_le_bytes([digest[0], digest[1]]) & 0x7FFF) | 1;
+    (mailbox_guid, repl_id, repl_guid)
+}
+
+/// The per-mailbox replica GUID advertised at logon and handed out by
+/// `RopGetLocalReplicaIds` for every allocated GID range.
+pub fn replica_guid(email: &str) -> [u8; 16] {
+    mailbox_identity(email).2
+}
+
+/// The server's current UTC time in the `LogonTime` structure layout
+/// ([MS-OXCROPS] §2.2.3.1.2.1).
+fn logon_time_now() -> [u8; 8] {
+    use chrono::{Datelike, Timelike, Utc};
+    let now = Utc::now();
+    let mut time = [0u8; 8];
+    time[0] = u8::try_from(now.second()).unwrap_or(0);
+    time[1] = u8::try_from(now.minute()).unwrap_or(0);
+    time[2] = u8::try_from(now.hour()).unwrap_or(0);
+    time[3] = u8::try_from(now.weekday().num_days_from_sunday()).unwrap_or(0);
+    time[4] = u8::try_from(now.day()).unwrap_or(0);
+    time[5] = u8::try_from(now.month()).unwrap_or(0);
+    let year = u16::try_from(now.year()).unwrap_or(0);
+    time[6..8].copy_from_slice(&year.to_le_bytes());
+    time
+}
+
+/// The 13 well-known folder ids in the [MS-OXCSTOR] §2.2.1.1.3 slot order.
+///
+/// Root (slot 0) and the IPM subtree (slot 3) alias the gateway's synthetic
+/// root: the mailbox hierarchy is flat, so the root IS the IPM subtree.
+/// Inbox/Outbox/Sent Items/Deleted Items (slots 4–7) resolve to the JMAP
+/// mailbox whose `role` matches. A backend failure leaves those slots 0 —
+/// `RopGetHierarchyTable` remains authoritative and a later open re-resolves
+/// the FID — but never fails the logon itself.
+pub async fn canonical_folder_ids(
+    jmap: Option<&crate::jmap::JmapClient>,
+    username: &str,
+    password: Option<&secrecy::SecretString>,
+) -> [u64; 13] {
+    let root = store::folder_id_from_backend("ROOT");
+    let mut ids = [0u64; 13];
+    ids[0] = root; // Mailbox Root
+    ids[3] = root; // Interpersonal messages subtree
+    let (Some(client), Some(pw)) = (jmap, password) else {
+        return ids;
+    };
+    let mailboxes = match client.query_all_mailboxes(username, pw).await {
+        Ok(result) => result.mailboxes,
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "logon: mailbox listing failed; well-known folder ids left empty"
+            );
+            return ids;
+        }
+    };
+    for (slot, role) in [(4usize, "inbox"), (5, "outbox"), (6, "sent"), (7, "trash")] {
+        if let Some(id) = mailboxes
+            .iter()
+            .find(|m| m.role.as_deref() == Some(role))
+            .and_then(|m| m.id.as_deref())
+        {
+            ids[slot] = store::folder_id_from_backend(id);
+        }
+    }
+    ids
 }
 
 /// Whether the gateway is configured with an organisation prefix to enforce

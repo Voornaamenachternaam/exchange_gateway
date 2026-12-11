@@ -1,28 +1,33 @@
 use super::{
     Buf, DecodeError, LogonFlags, NotificationData, OpenFlags, PropertyTag,
-    READ_STREAM_EXTENDED_BYTECOUNT, RopCommitStreamRequest, RopCommitStreamResponse,
-    RopCopyFolderRequest, RopCopyToRequest, RopCreateAttachmentRequest, RopCreateAttachmentSuccess,
-    RopCreateBookmarkRequest, RopCreateBookmarkResponse, RopCreateMessageSuccess,
-    RopDeleteAttachmentRequest, RopDeleteAttachmentResponse, RopDeletePropertiesRequest,
-    RopErrorCode, RopErrorResponse, RopFastTransferDestinationConfigureRequest,
-    RopFastTransferDestinationPutBufferRequest, RopFastTransferDestinationPutBufferResponse,
-    RopFastTransferSourceCopyMessagesRequest, RopFastTransferSourceCopyToRequest,
-    RopFastTransferSourceGetBufferRequest, RopFastTransferSourceGetBufferSuccess,
-    RopFastTransferSourceOpenResponse, RopFindRowRequest, RopFreeBookmarkRequest,
-    RopFreeBookmarkResponse, RopGetAttachmentTableRequest, RopGetAttachmentTableSuccess,
-    RopGetStreamSizeRequest, RopGetStreamSizeSuccess, RopGetValidAttachmentsRequest,
+    READ_STREAM_EXTENDED_BYTECOUNT, RopAbortSuccess, RopCommitStreamRequest,
+    RopCommitStreamResponse, RopCopyFolderRequest, RopCopyToRequest, RopCreateAttachmentRequest,
+    RopCreateAttachmentSuccess, RopCreateBookmarkRequest, RopCreateBookmarkResponse,
+    RopCreateFolderSuccess, RopCreateMessageSuccess, RopDeleteAttachmentRequest,
+    RopDeleteAttachmentResponse, RopDeletePropertiesRequest, RopErrorCode, RopErrorResponse,
+    RopFastTransferDestinationConfigureRequest, RopFastTransferDestinationPutBufferRequest,
+    RopFastTransferDestinationPutBufferResponse, RopFastTransferSourceCopyMessagesRequest,
+    RopFastTransferSourceCopyToRequest, RopFastTransferSourceGetBufferRequest,
+    RopFastTransferSourceGetBufferSuccess, RopFastTransferSourceOpenResponse, RopFindRowRequest,
+    RopFreeBookmarkRequest, RopFreeBookmarkResponse, RopGetAddressTypesSuccess,
+    RopGetAttachmentTableRequest, RopGetAttachmentTableSuccess, RopGetLocalReplicaIdsSuccess,
+    RopGetOwningServersSuccess, RopGetPerUserLongTermIdsRequest, RopGetPerUserLongTermIdsSuccess,
+    RopGetReceiveFolderTableSuccess, RopGetStoreStateSuccess, RopGetStreamSizeRequest,
+    RopGetStreamSizeSuccess, RopGetTransportFolderSuccess, RopGetValidAttachmentsRequest,
     RopGetValidAttachmentsSuccess, RopHeader, RopId, RopLogonRequest, RopLogonSuccess,
-    RopNotifyResponse, RopOpenAttachmentRequest, RopOpenAttachmentSuccess, RopOpenStreamRequest,
-    RopOpenStreamSuccess, RopPendingResponse, RopPropertyWriteSuccess, RopQueryPositionRequest,
-    RopQueryPositionResponse, RopReadRecipientsSuccess, RopReadStreamRequest, RopReadStreamSuccess,
+    RopNotifyResponse, RopOpenAttachmentRequest, RopOpenAttachmentSuccess, RopOpenMessageSuccess,
+    RopOpenStreamRequest, RopOpenStreamSuccess, RopOptionsDataRequest, RopOptionsDataSuccess,
+    RopPendingResponse, RopPropertyTagListSuccess, RopPropertyWriteSuccess,
+    RopQueryPositionRequest, RopQueryPositionResponse, RopReadRecipientsSuccess,
+    RopReadStreamRequest, RopReadStreamSuccess, RopReloadCachedInformationSuccess,
     RopResetTableRequest, RopResetTableResponse, RopRestrictRequest,
     RopSaveChangesAttachmentRequest, RopSaveChangesAttachmentResponse,
     RopSaveChangesMessageSuccess, RopSeekRowBookmarkRequest, RopSeekRowBookmarkResponse,
     RopSeekRowFractionalRequest, RopSeekRowFractionalResponse, RopSeekRowRequest,
-    RopSeekStreamRequest, RopSeekStreamSuccess, RopSetPropertiesRequest, RopSetStreamSizeRequest,
-    RopSetStreamSizeResponse, RopSortTableRequest, RopSynchronizationAckResponse,
-    RopSynchronizationConfigureRequest, RopWriteStreamRequest, RopWriteStreamSuccess,
-    decode_every_rop_body,
+    RopSeekStreamRequest, RopSeekStreamSuccess, RopSetMessageReadFlagSuccess,
+    RopSetPropertiesRequest, RopSetStreamSizeRequest, RopSetStreamSizeResponse,
+    RopSortTableRequest, RopSynchronizationAckResponse, RopSynchronizationConfigureRequest,
+    RopTellVersionRequest, RopWriteStreamRequest, RopWriteStreamSuccess, decode_every_rop_body,
 };
 
 /// MS-OXCROPS §2.2.4.8.1: the CopyFolder request is
@@ -523,9 +528,14 @@ proptest::proptest! {
             output_handle_index: handle,
             return_value: RopErrorCode::from_u32(code),
             logon_flags: LogonFlags(flags & LogonFlags::DEFINED_MASK),
-            folder_ids: [[0u8; 52]; 9],
+            folder_ids: [0u64; 13],
             response_flags: flags & 0x03,
             mailbox_guid: [0u8; 16],
+            repl_id: 1,
+            repl_guid: [0u8; 16],
+            logon_time: [0u8; 8],
+            gwart_time: 1,
+            store_state: 0,
         };
         let mut buf = Vec::new();
         body.encode(&mut buf);
@@ -534,6 +544,10 @@ proptest::proptest! {
         proptest::prop_assert_eq!(buf[1], handle);
         let rv = u32::from_le_bytes([buf[2], buf[3], buf[4], buf[5]]);
         proptest::prop_assert_eq!(rv, RopErrorCode::from_u32(code).to_u32());
+        // §2.2.3.1.2: 6-byte envelope + LogonFlags(1) + FolderIds(104) +
+        // ResponseFlags(1) + MailboxGuid(16) + ReplId(2) + ReplGuid(16) +
+        // LogonTime(8) + GwartTime(8) + StoreState(4) = 166 bytes.
+        proptest::prop_assert_eq!(buf.len(), 166);
     }
 
     #[test]
@@ -1100,11 +1114,13 @@ fn rop_create_bookmark_roundtrip() {
     .encode(&mut out);
     assert_eq!(out[0], 0x1B);
     assert_eq!(out[1], 9);
+    // §2.2.5.11.2: BookmarkSize(2) precedes the Bookmark bytes.
+    assert_eq!(u16::from_le_bytes([out[6], out[7]]), 4);
     assert_eq!(
-        u32::from_le_bytes([out[6], out[7], out[8], out[9]]),
+        u32::from_le_bytes([out[8], out[9], out[10], out[11]]),
         0x1234_5678
     );
-    assert_eq!(out.len(), 2 + 4 + 4);
+    assert_eq!(out.len(), 2 + 4 + 2 + 4);
 }
 
 #[test]
@@ -1775,4 +1791,511 @@ fn compose_rop_failure_buffers_are_exactly_six_bytes() {
     }
     .encode(&mut out);
     assert_eq!(out.len(), 6, "ReadRecipients failure has no RowCount");
+}
+
+/// [MS-OXCROPS] §2.2.4.2.2: a newly created folder (`IsExistingFolder = 0`)
+/// has NO `HasRules`/`IsGhosted`/count fields. Emitting them appended 7 bytes
+/// the client parsed as the next ROP in the response chain.
+#[test]
+fn create_folder_success_omits_the_existing_only_tail() {
+    let fresh = RopCreateFolderSuccess {
+        output_handle_index: 4,
+        return_value: RopErrorCode::Success,
+        folder_id: 0x1122_3344_5566_7788,
+        is_existing: 0,
+        has_rules: 0,
+        is_ghosted: 0,
+        server_count: 0,
+        server_count_unread: 0,
+    };
+    let mut out = Vec::new();
+    fresh.encode(&mut out);
+    assert_eq!(
+        out.len(),
+        1 + 1 + 4 + 8 + 1,
+        "RopId · OutputHandleIndex · ReturnValue · FolderId · IsExistingFolder"
+    );
+
+    let existing = RopCreateFolderSuccess {
+        is_existing: 1,
+        has_rules: 1,
+        is_ghosted: 0,
+        ..fresh
+    };
+    let mut out = Vec::new();
+    existing.encode(&mut out);
+    assert_eq!(
+        out.len(),
+        1 + 1 + 4 + 8 + 1 + 1 + 1,
+        "an existing non-ghosted folder adds HasRules + IsGhosted only"
+    );
+
+    let ghosted = RopCreateFolderSuccess {
+        is_ghosted: 1,
+        server_count: 2,
+        server_count_unread: 1,
+        ..existing
+    };
+    let mut out = Vec::new();
+    ghosted.encode(&mut out);
+    assert_eq!(out.len(), 1 + 1 + 4 + 8 + 1 + 1 + 1 + 2 + 2);
+}
+
+/// [MS-OXCROPS] §2.2.3.10.2: `LongTermIdCount` is a 16-bit field. A 32-bit
+/// count shifted every following long-term id by two bytes.
+#[test]
+fn get_per_user_long_term_ids_success_uses_a_16_bit_count() {
+    let resp = RopGetPerUserLongTermIdsSuccess {
+        input_handle_index: 2,
+        return_value: RopErrorCode::Success,
+        long_term_ids: vec![[0x11; 24], [0x22; 24]],
+    };
+    let mut out = Vec::new();
+    resp.encode(&mut out);
+    assert_eq!(out.len(), 1 + 1 + 4 + 2 + 48);
+    assert_eq!(u16::from_le_bytes([out[6], out[7]]), 2);
+    assert_eq!(&out[8..32], &[0x11u8; 24]);
+    assert_eq!(&out[32..56], &[0x22u8; 24]);
+}
+
+/// [MS-OXCROPS] §2.2.3.10.1: the request body after `LogonId ·
+/// InputHandleIndex` is exactly 16 bytes (`DatabaseGuid`). Consuming a
+/// trailing field would eat the next ROP's first bytes.
+#[test]
+fn get_per_user_long_term_ids_request_consumes_only_the_database_guid() {
+    let mut buf = vec![0x00, 0x01];
+    buf.extend_from_slice(&[0xABu8; 16]);
+    let mut cur = Buf::new(&buf);
+    let req = RopGetPerUserLongTermIdsRequest::decode(&mut cur).expect("decode");
+    assert_eq!(req.logon_id, 0);
+    assert_eq!(req.input_handle_index, 1);
+    assert_eq!(cur.remaining(), 0, "the body is exactly 18 bytes");
+}
+
+/// [MS-OXCROPS] §2.2.7.3.2 / §2.2.3.6.2 / §2.2.3.5.2 / §2.2.7.8.2 /
+/// §2.2.3.4.2 / §2.2.5.12.2 / §2.2.5.5.2: pin the exact success layouts of
+/// the metadata responses.
+#[test]
+fn metadata_response_layouts_match_the_spec() {
+    let mut out = Vec::new();
+    RopGetAddressTypesSuccess {
+        input_handle_index: 1,
+        return_value: RopErrorCode::Success,
+        address_types: vec!["SMTP".into()],
+    }
+    .encode(&mut out);
+    assert_eq!(
+        out,
+        [0x49, 1, 0, 0, 0, 0, 1, 0, 5, 0, b'S', b'M', b'T', b'P', 0]
+    );
+
+    let mut out = Vec::new();
+    RopGetOwningServersSuccess {
+        input_handle_index: 1,
+        return_value: RopErrorCode::Success,
+        servers: vec!["gw".into()],
+        cheap_servers_count: 1,
+    }
+    .encode(&mut out);
+    assert_eq!(out, [0x42, 1, 0, 0, 0, 0, 1, 0, 1, 0, b'g', b'w', 0]);
+
+    let mut out = Vec::new();
+    RopGetStoreStateSuccess {
+        input_handle_index: 1,
+        return_value: RopErrorCode::Success,
+        store_state: 0,
+    }
+    .encode(&mut out);
+    assert_eq!(out, [0x7B, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+
+    let mut out = Vec::new();
+    RopGetTransportFolderSuccess {
+        input_handle_index: 1,
+        return_value: RopErrorCode::Success,
+        folder_id: 7,
+    }
+    .encode(&mut out);
+    assert_eq!(out.len(), 14);
+    assert_eq!(&out[..6], &[0x6D, 1, 0, 0, 0, 0]);
+    assert_eq!(&out[6..], &7u64.to_le_bytes());
+
+    let mut out = Vec::new();
+    RopGetReceiveFolderTableSuccess {
+        input_handle_index: 1,
+        return_value: RopErrorCode::Success,
+        rows: vec![vec![0x00, 0xAA]],
+    }
+    .encode(&mut out);
+    assert_eq!(&out[..10], &[0x68, 1, 0, 0, 0, 0, 1, 0, 0, 0]);
+    assert_eq!(&out[10..], &[0x00, 0xAA]);
+
+    let mut out = Vec::new();
+    RopPropertyTagListSuccess {
+        rop_id: RopId::ROP_QUERY_COLUMNS_ALL,
+        input_handle_index: 1,
+        return_value: RopErrorCode::Success,
+        tags: vec![PropertyTag::new(
+            crate::mapi::data::PropertyType::PTYP_STRING,
+            0x0037,
+        )],
+    }
+    .encode(&mut out);
+    assert_eq!(out.len(), 6 + 2 + 4);
+    assert_eq!(out[0], 0x37);
+    assert_eq!(u16::from_le_bytes([out[6], out[7]]), 1);
+
+    let mut out = Vec::new();
+    RopAbortSuccess {
+        input_handle_index: 1,
+        return_value: RopErrorCode::Success,
+        table_status: 0,
+    }
+    .encode(&mut out);
+    assert_eq!(out, [0x38, 1, 0, 0, 0, 0, 0]);
+}
+
+/// `RopOpenMessage` success ([MS-OXCROPS] §2.2.6.1.2) is
+/// `RopId · OutputHandleIndex · ReturnValue · HasNamedProperties ·
+///  SubjectPrefix · NormalizedSubject · RecipientCount · ColumnCount ·
+///  RowCount`. A response that stops after `HasNamedProperties` makes the
+/// client read the next ROP from the wrong offset.
+#[test]
+fn rop_open_message_success_carries_the_mandatory_tail() {
+    let mut out = Vec::new();
+    RopOpenMessageSuccess {
+        output_handle_index: 7,
+        return_value: RopErrorCode::Success,
+        has_named_properties: 0,
+    }
+    .encode(&mut out);
+    assert_eq!(out[0], 0x03, "RopId");
+    assert_eq!(out[1], 7, "OutputHandleIndex");
+    assert_eq!(&out[2..6], &0u32.to_le_bytes(), "ReturnValue");
+    assert_eq!(out[6], 0, "HasNamedProperties");
+    assert_eq!(out[7], 0, "SubjectPrefix: TypedString with no string");
+    assert_eq!(out[8], 0, "NormalizedSubject: TypedString with no string");
+    assert_eq!(&out[9..11], &0u16.to_le_bytes(), "RecipientCount");
+    assert_eq!(&out[11..13], &0u16.to_le_bytes(), "ColumnCount");
+    assert_eq!(out[13], 0, "RowCount");
+    assert_eq!(out.len(), 14);
+}
+
+/// §2.2.6.11.2: the SetMessageReadFlag success buffer carries
+/// `ReadStatusChanged(1)` after `ReturnValue` (private store: no LogonId /
+/// ClientData), and the failure buffer stops at `ReturnValue`.
+#[test]
+fn rop_set_message_read_flag_success_carries_the_status_byte() {
+    let mut out = Vec::new();
+    RopSetMessageReadFlagSuccess {
+        response_handle_index: 4,
+        return_value: RopErrorCode::Success,
+        read_status_changed: 0,
+        logon_id: 0,
+        client_data: [0u8; 24],
+    }
+    .encode(&mut out);
+    assert_eq!(out[0], RopId::ROP_SET_MESSAGE_READ_FLAG.to_u8());
+    assert_eq!(out[1], 4);
+    assert_eq!(&out[2..6], &0u32.to_le_bytes(), "ReturnValue");
+    assert_eq!(out[6], 0, "ReadStatusChanged (private logon)");
+    assert_eq!(out.len(), 7, "no LogonId/ClientData tail at 0");
+
+    let mut failed = Vec::new();
+    RopSetMessageReadFlagSuccess {
+        response_handle_index: 4,
+        return_value: RopErrorCode::NotFound,
+        read_status_changed: 0,
+        logon_id: 0,
+        client_data: [0u8; 24],
+    }
+    .encode(&mut failed);
+    assert_eq!(failed.len(), 6, "failure buffer ends at ReturnValue");
+}
+
+/// §2.2.13.13.2: `ReplGuid(16)` + `GlobalCount(6)` follow the envelope on
+/// success and are absent on failure.
+#[test]
+fn rop_get_local_replica_ids_success_layout() {
+    let mut out = Vec::new();
+    RopGetLocalReplicaIdsSuccess {
+        input_handle_index: 2,
+        return_value: RopErrorCode::Success,
+        repl_guid: [0xAB; 16],
+        global_count: [1, 2, 3, 4, 5, 6],
+    }
+    .encode(&mut out);
+    assert_eq!(out[0], RopId::ROP_GET_LOCAL_REPLICA_IDS.to_u8());
+    assert_eq!(out[1], 2);
+    assert_eq!(&out[2..6], &0u32.to_le_bytes());
+    assert_eq!(&out[6..22], &[0xAB; 16], "ReplGuid");
+    assert_eq!(&out[22..28], &[1, 2, 3, 4, 5, 6], "GlobalCount");
+    assert_eq!(out.len(), 28);
+}
+
+/// §2.2.6.7.2: ReloadCachedInformation carries the same mandatory
+/// MessageObjectInformation block as OpenMessage.
+#[test]
+fn rop_reload_cached_information_success_carries_the_message_block() {
+    let mut out = Vec::new();
+    RopReloadCachedInformationSuccess {
+        input_handle_index: 5,
+        return_value: RopErrorCode::Success,
+        has_named_properties: 0,
+    }
+    .encode(&mut out);
+    assert_eq!(out[0], RopId::ROP_RELOAD_CACHED_INFORMATION.to_u8());
+    assert_eq!(&out[2..6], &0u32.to_le_bytes());
+    assert_eq!(
+        &out[6..],
+        &[0, 0, 0, 0, 0, 0, 0, 0],
+        "HasNamedProperties, two empty TypedStrings, RecipientCount, ColumnCount, RowCount"
+    );
+    assert_eq!(out.len(), 14);
+}
+
+/// §2.2.7.9.2: the empty options block is `Reserved=0x01 · OptionsInfoSize=0 ·
+/// HelpFileSize=0`; the failure buffer is the bare envelope.
+#[test]
+fn rop_options_data_success_and_failure_layouts() {
+    let mut out = Vec::new();
+    RopOptionsDataSuccess {
+        input_handle_index: 6,
+        return_value: RopErrorCode::Success,
+    }
+    .encode(&mut out);
+    assert_eq!(out[0], 0x6F);
+    assert_eq!(out[1], 6);
+    assert_eq!(out[6], 0x01, "Reserved MUST be 0x01");
+    assert_eq!(&out[7..9], &0u16.to_le_bytes(), "OptionsInfoSize");
+    assert_eq!(&out[9..11], &0u16.to_le_bytes(), "HelpFileSize");
+    assert_eq!(out.len(), 11);
+
+    let mut failed = Vec::new();
+    RopOptionsDataSuccess {
+        input_handle_index: 6,
+        return_value: RopErrorCode::NotFound,
+    }
+    .encode(&mut failed);
+    assert_eq!(failed.len(), 6);
+}
+
+/// §2.2.7.9.1: the NUL-terminated AddressType is consumed and `WantWin32`
+/// follows; an unterminated address type is a typed decode error, never a
+/// read past the frame.
+#[test]
+fn rop_options_data_request_consumes_the_address_type_and_want_win32() {
+    let body = [0x00, 0x03, b'S', b'M', b'T', b'P', 0x00, 0x01, 0xAA];
+    let mut cur = Buf::new(&body);
+    let req = RopOptionsDataRequest::decode(&mut cur).expect("decode");
+    assert_eq!(req.input_handle_index, 3);
+    assert_eq!(cur.take_remaining(), [0xAA], "chain stays aligned");
+
+    let unterminated = [0x00, 0x03, b'S', b'M'];
+    let mut cur = Buf::new(&unterminated);
+    assert!(RopOptionsDataRequest::decode(&mut cur).is_err());
+}
+
+/// §2.2.12.9.1: `Version(6)` is three little-endian u16s.
+#[test]
+fn rop_tell_version_request_decodes_three_u16s() {
+    let body = [0x00, 0x02, 0x0F, 0x00, 0x01, 0x00, 0x02, 0x00, 0xBB];
+    let mut cur = Buf::new(&body);
+    let req = RopTellVersionRequest::decode(&mut cur).expect("decode");
+    assert_eq!(req.input_handle_index, 2);
+    assert_eq!(req.version, [0x000F, 0x0001, 0x0002]);
+    assert_eq!(cur.take_remaining(), [0xBB]);
+}
+
+// ---------------------------------------------------------------------------
+// Spec-table conformance for the ROP inventory ([MS-OXCROPS] §2.2 ROP list).
+// ---------------------------------------------------------------------------
+
+const MS_OXCROPS_SPEC: &str = include_str!("../../../exchange_protocols/[MS-OXCROPS].txt");
+const ROP_SOURCE: &str = include_str!("../rops.rs");
+const HANDLER_SOURCE: &str = include_str!("../handler.rs");
+
+/// ROPs the server sends TO the client (never valid in an `Execute` request
+/// buffer) plus `RopLogon`, which the Connect path handles instead of the
+/// per-nibble dispatcher.
+const SERVER_TO_CLIENT_ROPS: &[&str] = &[
+    "ROP_NOTIFY",
+    "ROP_PENDING",
+    "ROP_PROGRESS",
+    "ROP_BACKOFF",
+    "ROP_BUFFER_TOO_SMALL",
+    "ROP_LOGON",
+];
+
+fn camel_to_screaming_snake(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    for (i, ch) in name.chars().enumerate() {
+        if ch.is_ascii_uppercase() && i != 0 {
+            out.push('_');
+        }
+        out.push(ch.to_ascii_uppercase());
+    }
+    out
+}
+
+/// `(value, constant name)` for every `pub const ROP_*: Self = Self(0xNN);`.
+fn declared_rops() -> Vec<(u8, String)> {
+    let mut out = Vec::new();
+    for line in ROP_SOURCE.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("pub const ROP_") else {
+            continue;
+        };
+        let Some((name, tail)) = rest.split_once(':') else {
+            continue;
+        };
+        let Some(start) = tail.find("Self(0x") else {
+            continue;
+        };
+        let hex = &tail[start + "Self(0x".len()..];
+        let Some(end) = hex.find(')') else { continue };
+        if let Ok(value) = u8::from_str_radix(&hex[..end], 16) {
+            out.push((value, format!("ROP_{name}")));
+        }
+    }
+    out
+}
+
+/// `(value, spec name)` for every `0xNN RopName  section` table row.
+fn spec_rops() -> Vec<(u8, String)> {
+    let mut out = Vec::new();
+    for line in MS_OXCROPS_SPEC.lines() {
+        let line = line.trim();
+        if !line.starts_with("0x") || !line.contains(" Rop") {
+            continue;
+        }
+        let Some((id, rest)) = line.split_once(' ') else {
+            continue;
+        };
+        let Ok(value) = u8::from_str_radix(&id[2..], 16) else {
+            continue;
+        };
+        let name = rest.split_whitespace().next().unwrap_or_default();
+        if name.starts_with("Rop") {
+            out.push((value, name.to_string()));
+        }
+    }
+    out
+}
+
+/// Identifiers dispatched by the per-nibble dispatchers, keyed by nibble.
+fn dispatched_by_nibble() -> Vec<(u8, String)> {
+    let mut out = Vec::new();
+    for chunk in HANDLER_SOURCE.split("fn dispatch_rop_nibble_").skip(1) {
+        let digits: String = chunk.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let Ok(nibble) = digits.parse::<u8>() else {
+            continue;
+        };
+        // The chunk must stop at the next function; everything below the last
+        // dispatcher belongs to ordinary handlers that also match on RopId.
+        let end = chunk
+            .find("\nasync fn ")
+            .or_else(|| chunk.find("\nfn "))
+            .unwrap_or(chunk.len());
+        let mut rest = &chunk[..end];
+        while let Some(pos) = rest.find("RopId::ROP_") {
+            rest = &rest[pos + "RopId::".len()..];
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
+                .collect();
+            let after = rest[name.len()..].trim_start();
+            if after.starts_with("=>") {
+                out.push((nibble, name.clone()));
+            }
+            rest = &rest[name.len()..];
+        }
+    }
+    out
+}
+
+/// Every ROP the spec defines is a `RopId` constant with the spec's value and
+/// the name derived from the spec, and every constant maps back to a spec ROP.
+/// A wrong hex value or a renamed ROP silently breaks an `Execute` chain, so
+/// this is diffed against the vendored spec text instead of a hand-kept list.
+#[test]
+fn rop_ids_match_the_spec_table() {
+    let spec = spec_rops();
+    assert!(spec.len() > 100, "spec table parsed ({} rows)", spec.len());
+    let declared = declared_rops();
+    assert!(
+        declared.len() > 100,
+        "constants parsed ({})",
+        declared.len()
+    );
+
+    for (value, spec_name) in &spec {
+        let expected = format!("ROP_{}", camel_to_screaming_snake(&spec_name[3..]));
+        let found = declared.iter().find(|(v, _)| v == value);
+        let Some((_, name)) = found else {
+            panic!("spec ROP 0x{value:02X} {spec_name} has no RopId constant");
+        };
+        assert_eq!(name, &expected, "0x{value:02X} is {spec_name} in the spec");
+    }
+    for (value, name) in &declared {
+        if spec.iter().any(|(v, _)| v == value) {
+            continue;
+        }
+        // A few ROPs are documented in their own section but marked Reserved
+        // in the id table (e.g. 0x9D RopFastTransferDestinationPutBuffer
+        // Extended, §2.2.12.3). Accept those only when the spec names them.
+        let spec_name = format!(
+            "Rop{}",
+            name.trim_start_matches("ROP_")
+                .split('_')
+                .map(|part| {
+                    let mut chars = part.chars();
+                    match chars.next() {
+                        Some(first) => {
+                            first.to_ascii_uppercase().to_string()
+                                + &chars.as_str().to_ascii_lowercase()
+                        }
+                        None => String::new(),
+                    }
+                })
+                .collect::<String>()
+        );
+        assert!(
+            MS_OXCROPS_SPEC.contains(&spec_name),
+            "{name} (0x{value:02X}) is neither a spec ROP nor a documented section"
+        );
+    }
+}
+
+/// Each dispatched ROP sits in the dispatcher for its own high nibble, and
+/// every client-to-server spec ROP is dispatched somewhere.
+#[test]
+fn every_client_rop_is_dispatched_by_its_own_nibble() {
+    let declared = declared_rops();
+    let by_nibble = dispatched_by_nibble();
+    assert!(
+        by_nibble.len() > 60,
+        "dispatch arms parsed ({})",
+        by_nibble.len()
+    );
+
+    for (nibble, name) in &by_nibble {
+        let Some((value, _)) = declared.iter().find(|(_, n)| n == name) else {
+            panic!("dispatched {name} has no RopId constant");
+        };
+        assert_eq!(
+            value >> 4,
+            *nibble,
+            "{name} (0x{value:02X}) is wired into dispatch_rop_nibble_{nibble}"
+        );
+    }
+    for (value, spec_name) in spec_rops() {
+        let expected = format!("ROP_{}", camel_to_screaming_snake(&spec_name[3..]));
+        if SERVER_TO_CLIENT_ROPS.contains(&expected.as_str()) {
+            continue;
+        }
+        assert!(
+            by_nibble.iter().any(|(_, n)| n == &expected),
+            "client-to-server ROP 0x{value:02X} {spec_name} is not dispatched"
+        );
+    }
 }
