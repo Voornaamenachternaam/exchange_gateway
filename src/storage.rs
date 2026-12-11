@@ -5556,43 +5556,42 @@ impl Storage {
         folder_id: u64,
         modified: u64,
     ) -> Result<()> {
-        let mut tx = self
+        let mut conn = self
             .pool
-            .begin()
+            .acquire()
             .await
             .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
-        let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM mapi_receive_folder \
-             WHERE owner = ?1 AND message_class <> ?2",
-        )
-        .bind(owner)
-        .bind(message_class)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
-        if usize::try_from(count).unwrap_or(usize::MAX) >= MAX_RECEIVE_FOLDER_ROWS {
-            return Err(GatewayError::Storage(format!(
-                "receive-folder table for {owner} is at the {MAX_RECEIVE_FOLDER_ROWS}-row cap"
-            )));
-        }
-        sqlx::query(
+        // ONE statement: the row count and the write happen under the same
+        // write lock, so two concurrent sessions can never both read a count
+        // and then have one fail to upgrade its read snapshot
+        // (SQLITE_BUSY_SNAPSHOT). The count excludes the class being written,
+        // so updating an existing row is always allowed at the cap.
+        let affected = sqlx::query(
             "INSERT INTO mapi_receive_folder \
                 (owner, message_class, explicit_class, folder_id, modified) \
-             VALUES (?1, ?2, ?3, ?4, ?5) \
+             SELECT ?1, ?2, ?3, ?4, ?5 \
+             WHERE (SELECT COUNT(*) FROM mapi_receive_folder \
+                    WHERE owner = ?1 AND message_class <> ?2) < ?6 \
              ON CONFLICT(owner, message_class) DO UPDATE SET \
-                explicit_class = ?3, folder_id = ?4, modified = ?5",
+                explicit_class = excluded.explicit_class, \
+                folder_id = excluded.folder_id, \
+                modified = excluded.modified",
         )
         .bind(owner)
         .bind(message_class)
         .bind(explicit_class)
         .bind(folder_id as i64)
         .bind(modified as i64)
-        .execute(&mut *tx)
+        .bind(MAX_RECEIVE_FOLDER_ROWS as i64)
+        .execute(&mut *conn)
         .await
-        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
-        tx.commit()
-            .await
-            .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?
+        .rows_affected();
+        if affected == 0 {
+            return Err(GatewayError::Storage(format!(
+                "receive-folder table for {owner} is at the {MAX_RECEIVE_FOLDER_ROWS}-row cap"
+            )));
+        }
         Ok(())
     }
 
@@ -5609,32 +5608,21 @@ impl Storage {
         folder_id: u64,
         modified: u64,
     ) -> Result<(String, u64, u64)> {
-        let mut tx = self
+        let mut conn = self
             .pool
-            .begin()
+            .acquire()
             .await
             .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
         // Seeding must respect the same cap as an explicit registration: a
         // table already at the cap refuses a NEW default row (an existing one
-        // is a no-op, so it is never refused).
-        let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM mapi_receive_folder \
-             WHERE owner = ?1 AND message_class <> ?2",
-        )
-        .bind(owner)
-        .bind(message_class)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
-        if usize::try_from(count).unwrap_or(usize::MAX) >= MAX_RECEIVE_FOLDER_ROWS {
-            return Err(GatewayError::Storage(format!(
-                "receive-folder table for {owner} is at the {MAX_RECEIVE_FOLDER_ROWS}-row cap"
-            )));
-        }
+        // is a no-op, so it is never refused). The count and the insert share
+        // one statement, so concurrent seeding cannot lose a snapshot upgrade.
         sqlx::query(
             "INSERT INTO mapi_receive_folder \
                 (owner, message_class, explicit_class, folder_id, modified) \
-             VALUES (?1, ?2, ?3, ?4, ?5) \
+             SELECT ?1, ?2, ?3, ?4, ?5 \
+             WHERE (SELECT COUNT(*) FROM mapi_receive_folder \
+                    WHERE owner = ?1 AND message_class <> ?2) < ?6 \
              ON CONFLICT(owner, message_class) DO NOTHING",
         )
         .bind(owner)
@@ -5642,7 +5630,8 @@ impl Storage {
         .bind(explicit_class)
         .bind(folder_id as i64)
         .bind(modified as i64)
-        .execute(&mut *tx)
+        .bind(MAX_RECEIVE_FOLDER_ROWS as i64)
+        .execute(&mut *conn)
         .await
         .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
         let row = sqlx::query(
@@ -5651,21 +5640,34 @@ impl Storage {
         )
         .bind(owner)
         .bind(message_class)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
-        tx.commit()
-            .await
-            .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
         match row {
             Some(row) => Ok((
                 row.get::<String, _>("explicit_class"),
                 row.get::<i64, _>("folder_id") as u64,
                 row.get::<i64, _>("modified") as u64,
             )),
-            None => Err(GatewayError::Storage(
-                "receive-folder seed vanished before it could be read back".to_string(),
-            )),
+            None => {
+                // No row means the cap refused the insert (a concurrent delete
+                // would be the other cause; the cap message is the actionable
+                // one and both are retryable).
+                let count: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM mapi_receive_folder WHERE owner = ?1")
+                        .bind(owner)
+                        .fetch_one(&mut *conn)
+                        .await
+                        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+                if usize::try_from(count).unwrap_or(usize::MAX) >= MAX_RECEIVE_FOLDER_ROWS {
+                    return Err(GatewayError::Storage(format!(
+                        "receive-folder table for {owner} is at the {MAX_RECEIVE_FOLDER_ROWS}-row cap"
+                    )));
+                }
+                Err(GatewayError::Storage(
+                    "receive-folder seed vanished before it could be read back".to_string(),
+                ))
+            }
         }
     }
 

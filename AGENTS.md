@@ -1068,6 +1068,13 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   snapshots + 2 jmap_calendar_deploy + 1 doc), clippy 0, fmt clean on
   rsvp.rs/message.rs/ews.rs/storage.rs (eas.rs pre-existing exception).
 
+- MAPI receive-folder writes are ONE statement each
+  (`INSERT … SELECT … WHERE (SELECT COUNT(*) …) < cap ON CONFLICT …`), so the
+  cap check and the write share a write lock: a deferred count-then-insert
+  made concurrent seeding fail with `SQLITE_BUSY_SNAPSHOT`. The upload-state
+  context also caps the number of distinct `StateProperty` values
+  (`MAX_SYNC_STATE_PROPERTIES` 64) — a zero-length `Begin` inserts an EMPTY
+  entry, so the byte budget alone cannot bound the map.
 - MAPI LongTermID counter allocation is ONE statement
   (`INSERT … SELECT MAX(global_counter)+1 … ON CONFLICT(owner, object_id) DO
   NOTHING RETURNING`), so concurrent conversions for one mailbox never collide

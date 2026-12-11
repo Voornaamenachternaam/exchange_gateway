@@ -8538,6 +8538,50 @@ async fn synchronization_upload_state_is_bounded_at_the_cap() {
     );
 }
 
+/// A zero-length `Begin` adds an EMPTY state entry, so the byte budget alone
+/// cannot bound the per-session map: the property COUNT is capped, and a
+/// re-Begin of an existing property is always allowed.
+#[tokio::test]
+async fn synchronization_upload_state_properties_are_capped() {
+    let (state, sid) = state_with_session();
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            3,
+            Handle::Folder {
+                backend_id: "mbx".into(),
+                kind: FolderKind::Mail,
+            },
+        );
+    });
+    assert_eq!(
+        rop_rv(&dispatch(&state, &sid, &[0x7E, 0, 3, 4, 1]).await),
+        RopErrorCode::Success
+    );
+    let begin = |tag: u32| {
+        let mut body = vec![0x75, 0, 4];
+        body.extend_from_slice(&tag.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body
+    };
+    for tag in 0..64u32 {
+        assert_eq!(
+            rop_rv(&dispatch(&state, &sid, &begin(0x0100_0000 + tag)).await),
+            RopErrorCode::Success,
+            "property {tag} is within the cap"
+        );
+    }
+    assert_eq!(
+        rop_rv(&dispatch(&state, &sid, &begin(0x0100_0064)).await),
+        RopErrorCode::NotEnoughMemory,
+        "the 65th distinct property is refused"
+    );
+    assert_eq!(
+        rop_rv(&dispatch(&state, &sid, &begin(0x0100_0000)).await),
+        RopErrorCode::Success,
+        "re-Begin of an existing property adds no node"
+    );
+}
+
 /// `RopGetLocalReplicaIds` (§2.2.13.13) reserves a GID range under the
 /// mailbox's replica GUID instead of answering NoSupport, and consecutive
 /// calls hand out non-overlapping ranges.

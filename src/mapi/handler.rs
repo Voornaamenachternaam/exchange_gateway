@@ -8256,6 +8256,14 @@ async fn rop_arm_rop_synchronization_upload(
                                 {
                                     return RopErrorCode::NotEnoughMemory;
                                 }
+                                // A NEW property is refused at the property
+                                // cap: the byte budget cannot bound the map
+                                // when a zero-length Begin adds a node.
+                                if !state.contains_key(&state_property)
+                                    && state.len() >= MAX_SYNC_STATE_PROPERTIES
+                                {
+                                    return RopErrorCode::NotEnoughMemory;
+                                }
                                 state.insert(state_property, Vec::new());
                                 *active = Some(state_property);
                                 *declared_state_len = Some(transfer_buffer_size);
@@ -13052,6 +13060,13 @@ async fn rop_arm_rop_clone_stream(
 /// A real ICS state is a small `propList` (a REPLGUID plus a few IDSETs); 1 MiB
 /// is generous and bounds a hostile client's across-request accumulation.
 const MAX_SYNC_STATE_BYTES: usize = 1024 * 1024;
+
+/// Distinct `StateProperty` values one upload context may hold. The byte cap
+/// alone does not bound the map: a `Begin` with `TransferBufferSize = 0`
+/// inserts an EMPTY entry, so a client could retain one map node per request
+/// without ever spending a byte of the budget. A real ICS state names a
+/// handful of properties.
+const MAX_SYNC_STATE_PROPERTIES: usize = 64;
 
 /// Aggregate ceiling on the transfer-state streams a session may hold
 /// ([MS-OXCROPS] §2.2.13.8): every `RopSynchronizationGetTransferState` used to

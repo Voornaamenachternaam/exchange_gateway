@@ -233,6 +233,55 @@ async fn concurrent_replica_gid_reservations_never_overlap() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Concurrent default seeding must not lose a snapshot upgrade. The count and
+/// the write share one statement, so a file-backed WAL pool cannot answer
+/// `SQLITE_BUSY_SNAPSHOT` (the old deferred read-then-write did, which surfaced
+/// as a `DiskError` on an initial receive-folder request).
+#[tokio::test]
+async fn concurrent_receive_folder_seeding_never_fails() {
+    let dir = std::env::temp_dir().join(format!(
+        "gateway-storage-recv-race-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let url = format!("sqlite://{}?mode=rwc", dir.join("gateway.db").display());
+    let storage = std::sync::Arc::new(Storage::new(&url).await.expect("file storage"));
+    storage.init_schema().await.expect("schema init");
+
+    // Every task seeds a DIFFERENT class, so every one of them writes.
+    let mut tasks = Vec::new();
+    for i in 0..16u64 {
+        let storage = std::sync::Arc::clone(&storage);
+        tasks.push(tokio::spawn(async move {
+            storage
+                .insert_mapi_receive_folder_if_absent(
+                    "u@example.com",
+                    &format!("IPM.Seed{i}"),
+                    "",
+                    10 + i,
+                    100 + i,
+                )
+                .await
+        }));
+    }
+    for task in tasks {
+        let (_, folder_id, _) = task.await.expect("join").expect("seed");
+        assert!((10..26).contains(&folder_id));
+    }
+    // The same class seeded twice keeps ONE row.
+    let (a, _, _) = storage
+        .insert_mapi_receive_folder_if_absent("u@example.com", "IPM.Note", "", 7, 1)
+        .await
+        .expect("seed once");
+    let (b, _, _) = storage
+        .insert_mapi_receive_folder_if_absent("u@example.com", "IPM.Note", "", 9, 2)
+        .await
+        .expect("seed twice");
+    assert_eq!(a, b, "an existing row is served unchanged");
+    drop(storage);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The receive-folder table's cap ([MS-OXCSTOR] §2.2.1.4): exactly at the cap
 /// is accepted, one past it is a typed error — never a silent drop.
 #[tokio::test]
