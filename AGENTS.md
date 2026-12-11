@@ -1304,6 +1304,17 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   `parking_lot::Mutex`/`Bytes`; no new dependency.
 
 - ROADMAP P1 item 11 (MAPI feature completeness) — final ROP sweep, delivered.
+  Post-HEAD audit (9e7a908) hardening: stream data is a shared
+  `Arc<parking_lot::RwLock<Vec<u8>>>` so `RopCloneStream` satisfies
+  [MS-OXCPRPT] §3.2.5.24 ("changes made to the stream in one Stream object MUST
+  be immediately visible in the other") with per-handle cursors; bookmark and
+  collapse-state row resolution go through the ACTIVE view
+  (`table_cursor_row_index`: raw rows when unrestricted, filtered rows when a
+  restriction is set) so a restricted table pins the visible message;
+  `RopGetReceiveFolder` seeds the §3.2.3 Inbox defaults BEFORE the parent-class
+  walk (after an exact-class hit), so `IPM.Note` cannot resolve to a client's
+  `""` registration; `Storage::reserve_replica_gids` is a CAS; the
+  receive-folder cap is enforced on the seeding path too.
   `RopGetLocalReplicaIds` (0x7F) reserves a monotonic 6-byte GID range under the
   user's `ReplGuid` (batch cap `MAX_GID_BATCH` → `NotEnoughMemory`) so repeated
   calls never overlap; `RopSetLocalReplicaMidsetDeleted` (0x93) answers `Success`
@@ -1360,9 +1371,13 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   `ReturnValue == Success` in `RopOpenMessage`, `RopReloadCachedInformation`,
   `RopCreateFolder` and `RopGetLocalReplicaIds` (an error buffer that appends
   the tail makes the client read the next chained ROP as payload);
-  `RopGetLocalReplicaIds` seeds its GID counter from a RANDOM 48-bit epoch, not
-  the wall clock, so a restart cannot re-issue a range the client already
-  holds; the `RopReadRecipients` regression test now parses the one-byte
+  `RopGetLocalReplicaIds` allocates from a DURABLE per-mailbox counter
+  (`mapi_gid_counter`) behind a compare-and-swap, so neither a concurrent
+  reservation nor a gateway restart can re-issue a range the client already
+  holds; a storage-less deployment falls back to a process-local counter
+  seeded from a random 48-bit epoch (overlap then only PROBABILISTIC — an
+  absolute no-reuse guarantee needs the durable store, which production
+  always wires); the `RopReadRecipients` regression test now parses the one-byte
   `RowCount` and each framed `ReadRecipientRow` (the old test locked in a
   two-byte count); the no-replicate delete test asserts the JMAP patch the
   delete actually issues on a SAVED message; the compose stub implements

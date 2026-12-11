@@ -1843,11 +1843,19 @@ fn create_folder_success_omits_the_existing_only_tail() {
         is_ghosted: 1,
         server_count: 2,
         server_count_unread: 1,
+        servers: vec!["gw-a".into(), "gw-b".into()],
         ..existing
     };
     let mut out = Vec::new();
     ghosted.encode(&mut out);
-    assert_eq!(out.len(), 1 + 1 + 4 + 8 + 1 + 1 + 1 + 2 + 2);
+    // §2.2.4.2.2: `ServerCount` NUL-terminated names FOLLOW the two counts. A
+    // response that stops at the counts leaves the client reading the next
+    // ROP's bytes as the first server name.
+    assert_eq!(
+        out.len(),
+        1 + 1 + 4 + 8 + 1 + 1 + 1 + 2 + 2 + "gw-a".len() + 1 + "gw-b".len() + 1
+    );
+    assert_eq!(&out[out.len() - 10..], b"gw-a\0gw-b\0");
 }
 
 /// [MS-OXCROPS] §2.2.3.10.2: `LongTermIdCount` is a 16-bit field. A 32-bit

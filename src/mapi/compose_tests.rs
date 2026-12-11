@@ -1791,7 +1791,7 @@ async fn write_stream_cannot_exceed_the_per_attachment_cap() {
         .sessions
         .with_session_mut(&sid, |s| {
             s.handle(ATTACH_STREAM).and_then(|h| match h {
-                Handle::Stream { data, .. } => data.as_ref().map(|d| d.len()),
+                Handle::Stream { data, .. } => data.as_ref().map(|d| d.read().len()),
                 _ => None,
             })
         })
@@ -2368,6 +2368,10 @@ async fn delete_properties_no_replicate_delegates_to_delete_properties() {
         run(&state, &sid, set_properties_body(MESSAGE_HANDLE, &subject)).await;
         run(&state, &sid, save_changes_message_body(MESSAGE_HANDLE)).await;
 
+        // Clear the recorded patches so the assertion below can only be
+        // satisfied by a patch THIS delete issued: the 0x0B iteration would
+        // otherwise leave its own `updates` entry for the 0x7A iteration.
+        record.lock().await.updates.clear();
         let payload = run(&state, &sid, delete_body(rop)).await;
         assert_eq!(payload[0], rop, "response echoes the request RopId");
         assert_eq!(
@@ -2376,6 +2380,11 @@ async fn delete_properties_no_replicate_delegates_to_delete_properties() {
             "delete 0x{rop:02X} succeeds on a saved message"
         );
         let rec = record.lock().await;
+        assert_eq!(
+            rec.updates.len(),
+            1,
+            "delete 0x{rop:02X} issues exactly one Email/set patch"
+        );
         let (id, patch) = rec.updates.last().expect("the delete issued Email/set");
         assert_eq!(id, "mail-new");
         assert_eq!(

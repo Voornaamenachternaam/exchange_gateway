@@ -1004,6 +1004,50 @@ impl RopMoveFolderRequest {
 /// table): the destination object does not exist.
 pub const NULL_DESTINATION_OBJECT: u32 = 0x0000_0503;
 
+/// `RopCopyToStream` response (MS-OXCROPS §2.2.9.9.2):
+///   `RopId · SourceHandleIndex · ReturnValue(4 LE) · ReadByteCount(8 LE) ·
+///    WrittenByteCount(8 LE)`.
+///
+/// This layout carries the counts for EVERY `ReturnValue` other than
+/// [`NULL_DESTINATION_OBJECT`] — including a failure such as `NotFound` — so a
+/// generic six-byte envelope would leave the client parsing the next ROP's
+/// bytes as the counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RopCopyToStreamResponse {
+    pub source_handle_index: u8,
+    pub return_value: RopErrorCode,
+    pub read_byte_count: u64,
+    pub written_byte_count: u64,
+}
+impl RopCopyToStreamResponse {
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.push(RopId::ROP_COPY_TO_STREAM.to_u8());
+        out.push(self.source_handle_index);
+        out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
+        out.extend_from_slice(&self.read_byte_count.to_le_bytes());
+        out.extend_from_slice(&self.written_byte_count.to_le_bytes());
+    }
+}
+
+/// `RopCopyToStream` null-destination failure response (MS-OXCROPS §2.2.9.9.3):
+///   `RopId · SourceHandleIndex · ReturnValue(4 LE, 0x00000503) ·
+///    DestHandleIndex(4 LE) · ReadByteCount(8 LE, 0) · WrittenByteCount(8 LE, 0)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RopCopyToStreamNullDestination {
+    pub source_handle_index: u8,
+    pub dest_handle_index: u32,
+}
+impl RopCopyToStreamNullDestination {
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.push(RopId::ROP_COPY_TO_STREAM.to_u8());
+        out.push(self.source_handle_index);
+        out.extend_from_slice(&NULL_DESTINATION_OBJECT.to_le_bytes());
+        out.extend_from_slice(&self.dest_handle_index.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+    }
+}
+
 /// `RopMoveFolder` success response (MS-OXCROPS §2.2.4.7.2):
 ///   `RopId · SourceHandleIndex · ReturnValue(4 LE) · PartialCompletion(1)`.
 /// `ReturnValue` MUST be a value other than [`NULL_DESTINATION_OBJECT`]; that

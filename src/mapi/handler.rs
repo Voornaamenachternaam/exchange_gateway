@@ -2464,6 +2464,30 @@ fn table_unrestricted(restriction: &SRestriction) -> bool {
     matches!(restriction, SRestriction::And(v) if v.is_empty())
 }
 
+/// Map a table cursor onto the index of the raw row it names in the ACTIVE
+/// view: an unrestricted table indexes `rows` directly (offset by the loaded
+/// window), a restricted one indexes the filtered subset — the same indexing
+/// `RopQueryRows` advances. Bookmark and collapse-state resolution MUST use
+/// this, or a restricted table pins the wrong message.
+fn table_cursor_row_index(
+    rows: &[crate::mapi::session::TableRow],
+    cursor: usize,
+    window_start: u64,
+    column_set: &[crate::mapi::data::PropertyTag],
+    restriction: &SRestriction,
+    kind: FolderKind,
+    mailbox_id: &str,
+) -> Option<usize> {
+    if table_unrestricted(restriction) {
+        let rel = usize::try_from((cursor as u64).saturating_sub(window_start)).ok()?;
+        (rel < rows.len()).then_some(rel)
+    } else {
+        filtered_indices(rows, column_set, restriction, kind, mailbox_id)
+            .get(cursor)
+            .copied()
+    }
+}
+
 async fn rop_arm_rop_query_rows(
     _rop_id: RopId,
     cur: &mut Buf<'_>,
@@ -2654,6 +2678,17 @@ async fn rop_arm_rop_query_rows(
         }
     }
     Ok(())
+}
+
+/// `RopCopyToStream` result ([MS-OXCROPS] §2.2.9.9.2/§2.2.9.9.3).
+enum CopyToStreamOutcome {
+    Success {
+        read: u64,
+        written: u64,
+    },
+    /// The destination handle does not exist: the dedicated 0x00000503 buffer.
+    NullDestination,
+    Error(RopErrorCode),
 }
 
 /// The three outcomes of serving a `RopQueryRows` from the table lock.
@@ -5410,6 +5445,16 @@ fn compose_snapshot(
         .flatten()
 }
 
+/// Wrap freshly materialised bytes in a stream cell.
+fn stream_bytes(bytes: Vec<u8>) -> crate::mapi::session::StreamBytes {
+    std::sync::Arc::new(parking_lot::RwLock::new(bytes))
+}
+
+/// Buffered length of a stream cell (`0` when the bytes are not fetched yet).
+fn stream_len(data: &Option<crate::mapi::session::StreamBytes>) -> usize {
+    data.as_ref().map(|d| d.read().len()).unwrap_or(0)
+}
+
 /// Take the bytes a `RopWriteStream`/`RopSetStreamSize` staged on a dirty
 /// stream whose source handle is `source`, when `want` accepts its tag.
 fn take_dirty_stream_bytes(
@@ -5433,11 +5478,10 @@ fn take_dirty_stream_bytes(
                     && want(property_tag) =>
                 {
                     *is_dirty = false;
+                    // Empties the SHARED buffer, so a clone sees the same
+                    // post-commit state instead of stale bytes.
                     data.take()
-                        .map(|bytes| match std::sync::Arc::try_unwrap(bytes) {
-                            Ok(v) => (v, *property_tag),
-                            Err(shared) => ((*shared).clone(), *property_tag),
-                        })
+                        .map(|cell| (std::mem::take(&mut *cell.write()), *property_tag))
                 }
                 _ => None,
             })
@@ -5826,7 +5870,7 @@ async fn open_contact_photo_stream(
                     backend_id: email_id.to_string(),
                     mailbox_id: String::new(),
                     property_tag: req.property_tag,
-                    data: Some(std::sync::Arc::new(bytes)),
+                    data: Some(stream_bytes(bytes)),
                     known_len: Some(u64::from(len)),
                     cursor: 0,
                     is_dirty: false,
@@ -5985,7 +6029,7 @@ async fn open_staged_attachment_stream(
                 backend_id: String::new(),
                 mailbox_id: String::new(),
                 property_tag: req.property_tag,
-                data: Some(std::sync::Arc::new(bytes)),
+                data: Some(stream_bytes(bytes)),
                 known_len: Some(u64::from(len)),
                 cursor: 0,
                 is_dirty: false,
@@ -6087,7 +6131,7 @@ async fn open_staged_body_stream(
                 backend_id: String::new(),
                 mailbox_id: String::new(),
                 property_tag: req.property_tag,
-                data: Some(std::sync::Arc::new(bytes)),
+                data: Some(stream_bytes(bytes)),
                 known_len: Some(u64::from(len)),
                 cursor: 0,
                 is_dirty: false,
@@ -6383,7 +6427,7 @@ async fn rop_arm_rop_open_stream(
                     backend_id: packed_backend,
                     mailbox_id: src_mailbox.clone(),
                     property_tag: req.property_tag,
-                    data: data.map(std::sync::Arc::new),
+                    data: data.map(stream_bytes),
                     known_len,
                     cursor: 0,
                     is_dirty: false,
@@ -6486,16 +6530,17 @@ async fn rop_arm_rop_read_stream(
                 };
                 if data.is_none() {
                     if let Some(bytes) = downloaded.as_ref() {
-                        *data = Some(std::sync::Arc::new(bytes.clone()));
+                        *data = Some(stream_bytes(bytes.clone()));
                     } else {
                         // Body stream opened with empty data, or attachment
                         // download failed: attach an empty buffer so a
                         // subsequent ReadStream returns zero bytes rather
                         // than spinning the cursor guard again.
-                        *data = Some(std::sync::Arc::new(Vec::new()));
+                        *data = Some(stream_bytes(Vec::new()));
                     }
                 }
-                let buf = data.get_or_insert_with(|| std::sync::Arc::new(Vec::new()));
+                let cell = data.get_or_insert_with(|| stream_bytes(Vec::new()));
+                let buf = cell.read();
                 let start = usize::try_from(*cursor).unwrap_or(buf.len()).min(buf.len());
                 // The response carries a 2-byte DataSize, so a single read
                 // can deliver at most u16::MAX bytes. Clamp the request's
@@ -6535,7 +6580,7 @@ fn stage_stream_write(
             let per_stream_cap = cfg.max_attachment_bytes();
             let compose_budget = cfg.mapi_max_compose_bytes();
             let Some(existing) = s.handle(handle_index).and_then(|h| match h {
-                Handle::Stream { data, .. } => Some(data.as_ref().map(|d| d.len()).unwrap_or(0)),
+                Handle::Stream { data, .. } => Some(stream_len(data)),
                 _ => None,
             }) else {
                 return (RopErrorCode::NotFound, 0u16);
@@ -6563,9 +6608,8 @@ fn stage_stream_write(
             if end > per_stream_cap || staged_other.saturating_add(end) > compose_budget {
                 return (RopErrorCode::NotEnoughMemory, 0u16);
             }
-            let buf = std::sync::Arc::make_mut(
-                buf_opt.get_or_insert_with(|| std::sync::Arc::new(Vec::new())),
-            );
+            let cell = buf_opt.get_or_insert_with(|| stream_bytes(Vec::new()));
+            let mut buf = cell.write();
             if start > buf.len() {
                 buf.resize(start, 0);
             }
@@ -6638,10 +6682,7 @@ async fn rop_arm_rop_seek_stream(
         // Resolve the new cursor against the current stream state.
         let (current, len) = sessions
             .with_handle(session_id, req.input_handle_index, |h| match h {
-                Handle::Stream { data, cursor, .. } => {
-                    let l = data.as_ref().map(|d| d.len() as u64).unwrap_or(0);
-                    (*cursor, l)
-                }
+                Handle::Stream { data, cursor, .. } => (*cursor, stream_len(data) as u64),
                 _ => (0u64, 0u64),
             })
             .unwrap_or((0, 0));
@@ -6713,9 +6754,7 @@ async fn rop_arm_rop_set_stream_size(
         let return_value = sessions
             .with_session_mut(session_id, |s| {
                 let Some(existing) = s.handle(req.input_handle_index).and_then(|h| match h {
-                    Handle::Stream { data, .. } => {
-                        Some(data.as_ref().map(|d| d.len()).unwrap_or(0))
-                    }
+                    Handle::Stream { data, .. } => Some(stream_len(data)),
                     _ => None,
                 }) else {
                     return RopErrorCode::NotFound;
@@ -6734,9 +6773,8 @@ async fn rop_arm_rop_set_stream_size(
                 if *read_only {
                     return RopErrorCode::AccessDenied;
                 }
-                let buf = std::sync::Arc::make_mut(
-                    data.get_or_insert_with(|| std::sync::Arc::new(Vec::new())),
-                );
+                let cell = data.get_or_insert_with(|| stream_bytes(Vec::new()));
+                let mut buf = cell.write();
                 let new_len = usize::try_from(req.stream_size).unwrap_or(buf.len());
                 // Growing the stream must fit the session's compose budget as
                 // well as the per-stream ceiling checked above.
@@ -6791,10 +6829,7 @@ async fn rop_arm_rop_get_stream_size(
             .with_handle(session_id, req.input_handle_index, |h| match h {
                 Handle::Stream {
                     data, known_len, ..
-                } => {
-                    let l = data.as_ref().map(|d| d.len() as u64).unwrap_or(0);
-                    (l, known_len.unwrap_or(0), true)
-                }
+                } => (stream_len(data) as u64, known_len.unwrap_or(0), true),
                 _ => (0u64, 0u64, false),
             })
             .unwrap_or((0, 0, false));
@@ -7226,22 +7261,43 @@ async fn rop_arm_rop_seek_row_bookmark(
                     total,
                     rows,
                     window_start,
+                    column_set,
+                    restriction,
+                    kind,
+                    parent_backend_id,
                     ..
                 }) = s.handle_mut(input_handle_index)
                 {
-                    let len = *total;
-                    // Resolve the bookmark to an ABSOLUTE row index by
-                    // matching the low 32 bits `CreateBookmark` carries, then
-                    // offset by the window start. A bookmark whose row is not
-                    // in the loaded window is reported as no longer visible —
-                    // clamping a hash value into bounds would silently seek to
-                    // an unrelated message.
-                    let Some(origin) = rows
-                        .iter()
-                        .position(|r| u64::from(req.bookmark) == (r.row_id & 0xFFFF_FFFF))
-                        .map(|i| window_start.saturating_add(i as u64))
-                    else {
-                        return (RopErrorCode::Success, 1u8, 0i32, 0u8);
+                    // Resolve the bookmark to an index in the ACTIVE view by
+                    // matching the low 32 bits `CreateBookmark` carries: an
+                    // unrestricted table offsets the raw position by the loaded
+                    // window, a restricted one counts VISIBLE rows (the unit
+                    // `RowCount` moves in). A bookmark whose row is not in the
+                    // loaded view is reported as no longer visible — clamping a
+                    // hash value into bounds would silently seek to an
+                    // unrelated message.
+                    let (origin, len) = if table_unrestricted(restriction) {
+                        match rows
+                            .iter()
+                            .position(|r| u64::from(req.bookmark) == (r.row_id & 0xFFFF_FFFF))
+                        {
+                            Some(i) => (window_start.saturating_add(i as u64), *total),
+                            None => return (RopErrorCode::Success, 1u8, 0i32, 0u8),
+                        }
+                    } else {
+                        let filtered = filtered_indices(
+                            rows,
+                            column_set,
+                            restriction,
+                            *kind,
+                            parent_backend_id,
+                        );
+                        match filtered.iter().position(|&ix| {
+                            u64::from(req.bookmark) == (rows[ix].row_id & 0xFFFF_FFFF)
+                        }) {
+                            Some(p) => (p as u64, filtered.len() as u64),
+                            None => return (RopErrorCode::Success, 1u8, 0i32, 0u8),
+                        }
                     };
                     let (new_cursor, moved, target) = if req.row_count < 0 {
                         let back = u64::from(req.row_count.unsigned_abs()).min(origin);
@@ -7395,30 +7451,37 @@ async fn rop_arm_rop_create_bookmark(
                     rows,
                     window_start,
                     total,
+                    column_set,
+                    restriction,
+                    kind,
+                    parent_backend_id,
                     ..
                 }) = s.handle_mut(input_handle_index)
                 {
-                    // Map the absolute cursor onto the in-memory window. A
-                    // window replaced under this request no longer contains
-                    // the cursor; pinning the last row would hand the client a
+                    // Map the cursor onto the in-memory window. A window
+                    // replaced under this request no longer contains the
+                    // cursor; pinning the last row would hand the client a
                     // bookmark to the wrong message, so fail retryably.
                     if (*cursor as u64) < *window_start {
                         return (0u32, RopErrorCode::NetworkError);
                     }
-                    let pos =
-                        usize::try_from((*cursor as u64) - *window_start).unwrap_or(usize::MAX);
-                    // Pin the bookmark to the current row's stable
-                    // row_id (clamped into the live row set); if the
-                    // cursor is at EOF cap to the last row's id, or 0
-                    // for an empty table.
-                    let row_id = if pos < rows.len() {
-                        rows[pos].row_id
-                    } else if (*cursor as u64) < *total {
-                        return (0u32, RopErrorCode::NetworkError);
-                    } else if let Some(last) = rows.last() {
-                        last.row_id
-                    } else {
-                        0
+                    // Pin the bookmark to the row the cursor names in the
+                    // ACTIVE view (filtered when a restriction is set); at EOF
+                    // cap to the last row's id, or 0 for an empty table.
+                    let row_id = match table_cursor_row_index(
+                        rows,
+                        *cursor,
+                        *window_start,
+                        column_set,
+                        restriction,
+                        *kind,
+                        parent_backend_id,
+                    ) {
+                        Some(ix) => rows[ix].row_id,
+                        None if (*cursor as u64) < *total => {
+                            return (0u32, RopErrorCode::NetworkError);
+                        }
+                        None => rows.last().map(|r| r.row_id).unwrap_or(0),
                     };
                     // row_id is a FNV-1a 64-bit with the low bit
                     // reserved; truncate to the low 32 bits the wire
@@ -11124,10 +11187,29 @@ async fn rop_arm_rop_set_collapse_state(
             let wanted_row = decode_collapse_state_row(&req.collapse_state);
             let bookmark = sessions
                 .with_handle(session_id, req.input_handle_index, |h| match h {
-                    Handle::Table { rows, cursor, .. } => {
+                    Handle::Table {
+                        rows,
+                        cursor,
+                        window_start,
+                        column_set,
+                        restriction,
+                        kind,
+                        parent_backend_id,
+                        ..
+                    } => {
                         let row_id = match wanted_row {
                             Some(id) => rows.iter().find(|r| r.row_id == id).map(|r| r.row_id),
-                            None => rows.get(*cursor).map(|r| r.row_id),
+                            None => table_cursor_row_index(
+                                rows,
+                                *cursor,
+                                *window_start,
+                                column_set,
+                                restriction,
+                                *kind,
+                                parent_backend_id,
+                            )
+                            .and_then(|ix| rows.get(ix))
+                            .map(|r| r.row_id),
                         };
                         row_id
                             .map(|id| {
@@ -11784,19 +11866,30 @@ async fn rop_arm_rop_get_receive_folder(
                 .with_session_mut(ctx.session_id, |s| s.receive_folder(&class))
                 .flatten()
         };
+        let exact = || {
+            ctx.sessions
+                .with_session_mut(ctx.session_id, |s| s.receive_folder_exact(&class))
+                .flatten()
+        };
         let resolved = async {
             load_receive_folders(ctx).await?;
             // The IPC row targets the mailbox Root and needs no backend.
             seed_root_receive_folder(ctx).await?;
-            if let Some(pair) = lookup() {
+            // An EXACT registration (IPC, or a class the client registered) is
+            // the answer; no backend is needed.
+            if let Some(pair) = exact() {
                 return Ok(pair);
             }
-            // §3.2.3: a class with no registration of its own resolves through
-            // its parent chain, ending at "". The "" default is Inbox, seeded
-            // insert-if-absent so a client's own `SetReceiveFolder("", X)` is
-            // never overwritten. A backend that cannot resolve the Inbox is a
-            // typed error ONLY when the fallback is actually needed — an IPC or
-            // already-registered class still resolves above.
+            // §3.2.3: the mailbox table STARTS with "", "IPM", "Report.IPM" and
+            // "IPC" targeting Inbox, so those rows are seeded insert-if-absent
+            // BEFORE the parent-chain walk. Seeding only on a miss would let a
+            // client's `SetReceiveFolder("", Archive)` answer `IPM.Note` with
+            // Archive and make the result depend on whether
+            // `GetReceiveFolderTable` had run first. Insert-if-absent never
+            // overwrites a client registration. A backend that cannot resolve
+            // the Inbox is a typed error only when the fallback is actually
+            // needed — a class resolved by its own or a parent registration
+            // still answers.
             let seeded = seed_inbox_receive_folders(ctx).await;
             if let Some(pair) = lookup() {
                 return Ok(pair);
@@ -12768,7 +12861,7 @@ async fn rop_arm_rop_get_local_replica_ids(
 // stream buffer at its cursor (advancing too, marking it dirty) — the
 // stream-copy primitive Classic Outlook uses when duplicating a body.
 async fn rop_arm_rop_copy_to_stream(
-    rop_id: RopId,
+    _rop_id: RopId,
     cur: &mut Buf<'_>,
     out: &mut Vec<u8>,
     ctx: &RopContext<'_>,
@@ -12776,27 +12869,67 @@ async fn rop_arm_rop_copy_to_stream(
     let RopContext {
         session_id,
         sessions,
+        cfg,
         ..
     } = *ctx;
     {
         let (_, src_idx) = decode_header3(cur)?;
         let dest_idx = cur.take_u8()?;
         let byte_count = cur.take_u64_le()?;
-        let return_value = sessions
+        let outcome = sessions
             .with_session_mut(session_id, |s| {
-                // Take the source bytes first (owned) to satisfy the
-                // borrow checker before mutating the destination.
-                let src_bytes = {
+                let stream_state = |s: &crate::mapi::session::Session, idx: u8| {
+                    s.handle(idx).and_then(|h| match h {
+                        Handle::Stream {
+                            data,
+                            cursor,
+                            read_only,
+                            ..
+                        } => Some((stream_len(data), *cursor, *read_only)),
+                        _ => None,
+                    })
+                };
+                // §3.2.5.19: a destination that does not exist is the dedicated
+                // `NullDestinationObject` outcome (0x00000503), not a generic
+                // error.
+                let Some((dest_len, dest_cursor, dest_read_only)) = stream_state(s, dest_idx)
+                else {
+                    return CopyToStreamOutcome::NullDestination;
+                };
+                if dest_read_only {
+                    return CopyToStreamOutcome::Error(RopErrorCode::AccessDenied);
+                }
+                let Some((src_len, src_cursor, _)) = stream_state(s, src_idx) else {
+                    return CopyToStreamOutcome::Error(RopErrorCode::NotFound);
+                };
+                // Enforce the SAME per-stream ceiling and session compose
+                // budget as `RopWriteStream`/`RopSetStreamSize` BEFORE any
+                // buffer grows, and before the source cursor moves, so a
+                // refused copy leaves both streams untouched.
+                let read_n = usize::try_from(byte_count)
+                    .unwrap_or(usize::MAX)
+                    .min(src_len.saturating_sub(usize::try_from(src_cursor).unwrap_or(usize::MAX)));
+                let start = usize::try_from(dest_cursor)
+                    .unwrap_or(usize::MAX)
+                    .min(dest_len);
+                let end = start.saturating_add(read_n);
+                let staged_other = s.staged_compose_bytes().saturating_sub(dest_len);
+                if end > cfg.max_attachment_bytes()
+                    || staged_other.saturating_add(end) > cfg.mapi_max_compose_bytes()
+                {
+                    return CopyToStreamOutcome::Error(RopErrorCode::NotEnoughMemory);
+                }
+                // Read the source window (advancing only the source cursor).
+                let chunk = {
                     let Some(Handle::Stream { data, cursor, .. }) = s.handle_mut(src_idx) else {
-                        return RopErrorCode::NotFound;
+                        return CopyToStreamOutcome::Error(RopErrorCode::NotFound);
                     };
-                    let buf = std::sync::Arc::make_mut(
-                        data.get_or_insert_with(|| std::sync::Arc::new(Vec::new())),
-                    );
+                    let cell = data.get_or_insert_with(|| stream_bytes(Vec::new()));
+                    let buf = cell.read();
                     let start = usize::try_from(*cursor).unwrap_or(buf.len()).min(buf.len());
-                    let n = usize::try_from(byte_count).unwrap_or(usize::MAX);
-                    let end = start.saturating_add(n).min(buf.len());
+                    let end = start.saturating_add(read_n).min(buf.len());
                     let chunk = buf[start..end].to_vec();
+                    drop(buf);
                     *cursor = u64::try_from(end).unwrap_or(u64::MAX);
                     chunk
                 };
@@ -12804,38 +12937,59 @@ async fn rop_arm_rop_copy_to_stream(
                     data,
                     cursor,
                     is_dirty,
-                    read_only,
                     ..
                 }) = s.handle_mut(dest_idx)
                 else {
-                    return RopErrorCode::NotFound;
+                    return CopyToStreamOutcome::Error(RopErrorCode::NotFound);
                 };
-                if *read_only {
-                    return RopErrorCode::AccessDenied;
-                }
-                let buf = std::sync::Arc::make_mut(
-                    data.get_or_insert_with(|| std::sync::Arc::new(Vec::new())),
-                );
+                let cell = data.get_or_insert_with(|| stream_bytes(Vec::new()));
+                let mut buf = cell.write();
                 let start = usize::try_from(*cursor).unwrap_or(buf.len()).min(buf.len());
                 if start > buf.len() {
                     buf.resize(start, 0);
                 }
-                let n = src_bytes.len();
+                let n = chunk.len();
                 if start + n > buf.len() {
                     buf.resize(start + n, 0);
                 }
-                buf[start..start + n].copy_from_slice(&src_bytes);
+                buf[start..start + n].copy_from_slice(&chunk);
                 *cursor = u64::try_from(start + n).unwrap_or(u64::MAX);
                 *is_dirty = true;
-                RopErrorCode::Success
+                CopyToStreamOutcome::Success {
+                    read: n as u64,
+                    written: n as u64,
+                }
             })
-            .unwrap_or(RopErrorCode::NotFound);
-        RopErrorResponse {
-            rop_id,
-            output_handle_index: src_idx,
-            return_value,
+            .unwrap_or(CopyToStreamOutcome::Error(RopErrorCode::NotFound));
+        match outcome {
+            CopyToStreamOutcome::Success { read, written } => {
+                crate::mapi::rops::RopCopyToStreamResponse {
+                    source_handle_index: src_idx,
+                    return_value: RopErrorCode::Success,
+                    read_byte_count: read,
+                    written_byte_count: written,
+                }
+                .encode(out);
+            }
+            CopyToStreamOutcome::NullDestination => {
+                crate::mapi::rops::RopCopyToStreamNullDestination {
+                    source_handle_index: src_idx,
+                    dest_handle_index: u32::from(dest_idx),
+                }
+                .encode(out);
+            }
+            CopyToStreamOutcome::Error(code) => {
+                // §2.2.9.9.2: every return other than 0x00000503 carries the
+                // counts, so a failure keeps the response chain aligned.
+                crate::mapi::rops::RopCopyToStreamResponse {
+                    source_handle_index: src_idx,
+                    return_value: code,
+                    read_byte_count: 0,
+                    written_byte_count: 0,
+                }
+                .encode(out);
+            }
         }
-        .encode(out);
     }
     Ok(())
 }
@@ -12856,23 +13010,24 @@ async fn rop_arm_rop_clone_stream(
         ..
     } = *ctx;
     {
-        // §2.2.9.13: duplicate a stream into a new handle. §3.2.5.9.4 defines
-        // the clone as "a copy of the original stream, with the SAME current
-        // position" — two readers at offset 0 would re-read the whole body.
-        // The bytes live behind an `Arc`, so the clone shares the buffer
-        // (copy-on-write on the first write) instead of duplicating it; that is
-        // why the old cumulative-memory guard is no longer needed here.
+        // [MS-OXCPRPT] §3.2.5.24: the clone holds the SAME data — "changes
+        // made to the stream in one Stream object MUST be immediately visible
+        // in the other" — and starts at the source's CURRENT seek pointer,
+        // after which the cursors are independent. The bytes live in one shared
+        // cell, so the clone allocates nothing; only the per-handle cursor
+        // differs.
         let (_, input_handle_index, output_handle_index) = decode_header4(cur)?;
         let return_value = sessions
             .with_session_mut(session_id, |s| {
                 let Some(mut handle) = s.handle(input_handle_index).cloned() else {
                     return RopErrorCode::NotFound;
                 };
-                // `cursor` is inherited from the source handle (unchanged).
+                // `cursor` and `data` are inherited unchanged: the same cell,
+                // a new handle.
                 let Handle::Stream { data, is_dirty, .. } = &mut handle else {
                     return RopErrorCode::NotFound;
                 };
-                let len = data.as_ref().map(|d| d.len()).unwrap_or(0);
+                let len = stream_len(data);
                 if len > cfg.max_attachment_bytes() {
                     return RopErrorCode::NotEnoughMemory;
                 }

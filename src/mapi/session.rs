@@ -213,10 +213,12 @@ pub enum Handle {
         /// The streamed property tag (read back from the request). Used to pick
         /// the body/attachment fetch path and to validate type compatibility.
         property_tag: crate::mapi::data::PropertyTag,
-        /// Lazily-materialised stream bytes (`None` = not fetched yet). Shared
-        /// behind an `Arc` so `RopCloneStream` is O(1) and copies-on-write: a
-        /// clone must not duplicate a multi-megabyte attachment buffer.
-        data: Option<std::sync::Arc<Vec<u8>>>,
+        /// Lazily-materialised stream bytes (`None` = not fetched yet). The
+        /// buffer is SHARED between a stream and its `RopCloneStream` clone
+        /// ([MS-OXCPRPT] §3.2.5.24: "changes made to the stream in one Stream
+        /// object MUST be immediately visible in the other"), while each handle
+        /// keeps its own `cursor`.
+        data: Option<StreamBytes>,
         /// The stream's known length when it can be determined without a fetch:
         /// for an attachment stream this is the JMAP `attachments[].size`
         /// captured at OpenStream (so `OpenStream`/`GetStreamSize` report the
@@ -708,6 +710,12 @@ pub struct Session {
     is_private_logon: bool,
 }
 
+/// The bytes behind a `Handle::Stream`. An `RwLock` (not a bare `Vec`) so a
+/// clone shares the SAME buffer: writes through either handle are visible in
+/// both, as [MS-OXCPRPT] §3.2.5.24 requires, without an allocation per clone.
+/// All access happens under the session lock, so the lock is never contended.
+pub type StreamBytes = std::sync::Arc<parking_lot::RwLock<Vec<u8>>>;
+
 /// One row of the mailbox's receive-folder table ([MS-OXCSTOR] §2.2.1.4.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceiveFolderRow {
@@ -799,6 +807,15 @@ impl Session {
     pub fn has_receive_folder(&self, message_class: &str) -> bool {
         self.receive_folders
             .contains_key(&message_class.to_ascii_lowercase())
+    }
+
+    /// Exact-class registration, without the parent-chain walk. Used to answer
+    /// a class the client registered itself (or the IPC row) before the
+    /// Inbox-backed defaults are seeded.
+    pub fn receive_folder_exact(&self, message_class: &str) -> Option<(u64, String)> {
+        self.receive_folders
+            .get(&message_class.to_ascii_lowercase())
+            .map(|row| (row.folder_id, row.explicit_class.clone()))
     }
 
     /// Resolve the receive folder for `message_class`, walking parent classes
@@ -929,10 +946,10 @@ impl Session {
     /// time, and charging them to the compose budget would refuse a legitimate
     /// large download while a draft is open.
     ///
-    /// A writable stream CLONED by `RopCloneStream` shares its buffer through
-    /// an `Arc`, so this total counts the shared bytes once per handle. That
-    /// over-count is deliberate: it can only make the budget refuse earlier,
-    /// never admit more memory than a client could pin.
+    /// A writable stream CLONED by `RopCloneStream` shares its buffer, so this
+    /// total counts the shared bytes once per handle. That over-count is
+    /// deliberate: it can only make the budget refuse earlier, never admit
+    /// more memory than a client could pin.
     pub fn staged_compose_bytes(&self) -> usize {
         let streams = self
             .handles
@@ -940,7 +957,7 @@ impl Session {
             .filter_map(|h| match h {
                 Handle::Stream {
                     data, read_only, ..
-                } if !*read_only => data.as_ref().map(|d| d.len()),
+                } if !*read_only => data.as_ref().map(|d| d.read().len()),
                 _ => None,
             })
             .sum::<usize>();

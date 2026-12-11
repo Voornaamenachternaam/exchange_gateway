@@ -1809,7 +1809,9 @@ async fn execute_rop_save_changes_message_dirty_body_stream_is_staged() {
                 backend_id: "m1".into(),
                 mailbox_id: "drafts-mbox".into(),
                 property_tag: body_tag,
-                data: Some(std::sync::Arc::new(b"new body".to_vec())),
+                data: Some(std::sync::Arc::new(parking_lot::RwLock::new(
+                    b"new body".to_vec(),
+                ))),
                 known_len: None,
                 cursor: 8,
                 is_dirty: true,
@@ -2301,7 +2303,7 @@ fn install_stream(
                 backend_id: String::new(),
                 mailbox_id: String::new(),
                 property_tag,
-                data: Some(std::sync::Arc::new(bytes)),
+                data: Some(std::sync::Arc::new(parking_lot::RwLock::new(bytes))),
                 known_len: None,
                 cursor,
                 is_dirty: false,
@@ -2864,7 +2866,7 @@ async fn set_stream_size_truncates_and_clamps_cursor() {
     let snap = state.sessions.get(&sid).expect("session");
     match snap.handles.get(&5).unwrap() {
         Handle::Stream { data, cursor, .. } => {
-            assert_eq!(data.as_ref().unwrap().len(), 4);
+            assert_eq!(data.as_ref().map(|d| d.read().len()), Some(4));
             assert_eq!(*cursor, 4);
         }
         _ => panic!("expected stream handle"),
@@ -3294,6 +3296,212 @@ async fn restrict_and_query_position_filter_table() {
     let qr = dispatch(&state, &sid, &[0x15, 0, 7, 0, 0, 10, 0]).await;
     let rc = u16::from_le_bytes([qr[7], qr[8]]);
     assert_eq!(rc, 1, "only the restricted row should be served");
+}
+
+/// [MS-OXCROPS] §2.2.9.9.2: the response carries `ReadByteCount` and
+/// `WrittenByteCount` after the envelope. A six-byte failure envelope leaves the
+/// client parsing the next chained ROP as those counts.
+#[tokio::test]
+async fn copy_to_stream_carries_the_counts_and_advances_both_cursors() {
+    let (state, sid) = state_with_session();
+    install_stream(&state, &sid, 3, b"abcdef".to_vec(), 0, true);
+    install_stream(&state, &sid, 4, b"12".to_vec(), 2, false);
+    // RopCopyToStream: RopId · LogonId · SourceHandle(3) · DestHandle(4) ·
+    // ByteCount(8).
+    let mut body = vec![0x3A, 0, 3, 4];
+    body.extend_from_slice(&3u64.to_le_bytes());
+    let out = dispatch_ctx(&state, &sid, &body).await;
+    assert_eq!(out[0], 0x3A);
+    assert_eq!(out[1], 3, "SourceHandleIndex is echoed");
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    assert_eq!(out.len(), 1 + 1 + 4 + 8 + 8, "counts follow the envelope");
+    assert_eq!(u64::from_le_bytes(out[6..14].try_into().expect("read")), 3);
+    assert_eq!(
+        u64::from_le_bytes(out[14..22].try_into().expect("written")),
+        3
+    );
+
+    let cursors = state
+        .sessions
+        .with_handle(&sid, 3, |h| match h {
+            crate::mapi::session::Handle::Stream { cursor, .. } => Some(*cursor),
+            _ => None,
+        })
+        .flatten();
+    assert_eq!(cursors, Some(3), "the source seek pointer moved by 3");
+    let (dest_cursor, dest_bytes) = state
+        .sessions
+        .with_handle(&sid, 4, |h| match h {
+            crate::mapi::session::Handle::Stream { cursor, data, .. } => Some((
+                *cursor,
+                data.as_ref().map(|d| d.read().clone()).unwrap_or_default(),
+            )),
+            _ => None,
+        })
+        .flatten()
+        .expect("destination stream");
+    assert_eq!(dest_cursor, 5, "the destination seek pointer moved by 3");
+    assert_eq!(dest_bytes, b"12abc");
+}
+
+/// [MS-OXCROPS] §2.2.9.9.3: a missing destination is `NullDestinationObject`
+/// (0x00000503) with its own layout (DestHandleIndex is 4 bytes here).
+#[tokio::test]
+async fn copy_to_stream_missing_destination_is_the_null_destination_buffer() {
+    let (state, sid) = state_with_session();
+    install_stream(&state, &sid, 3, b"abc".to_vec(), 0, true);
+    let mut body = vec![0x3A, 0, 3, 9];
+    body.extend_from_slice(&3u64.to_le_bytes());
+    let out = dispatch_ctx(&state, &sid, &body).await;
+    assert_eq!(out[0], 0x3A);
+    assert_eq!(out[1], 3);
+    assert_eq!(
+        u32::from_le_bytes(out[2..6].try_into().expect("rv")),
+        0x0000_0503
+    );
+    assert_eq!(out.len(), 1 + 1 + 4 + 4 + 8 + 8);
+    assert_eq!(
+        u32::from_le_bytes(out[6..10].try_into().expect("dest")),
+        9,
+        "DestHandleIndex is echoed"
+    );
+    // The refused copy leaves the source cursor untouched.
+    let cursor = state
+        .sessions
+        .with_handle(&sid, 3, |h| match h {
+            crate::mapi::session::Handle::Stream { cursor, .. } => Some(*cursor),
+            _ => None,
+        })
+        .flatten();
+    assert_eq!(cursor, Some(0));
+}
+
+/// A copy must obey the same per-stream ceiling as `RopWriteStream`, and it
+/// must refuse BEFORE the source cursor moves.
+#[tokio::test]
+async fn copy_to_stream_enforces_the_per_stream_ceiling_before_copying() {
+    let (mut state, sid) = state_with_session();
+    state.cfg.max_attachment_bytes = 1024;
+    install_stream(&state, &sid, 3, vec![7u8; 16], 0, true);
+    install_stream(&state, &sid, 4, vec![1u8; 1024], 1024, false);
+    let mut body = vec![0x3A, 0, 3, 4];
+    body.extend_from_slice(&16u64.to_le_bytes());
+    let out = dispatch_ctx(&state, &sid, &body).await;
+    assert_eq!(out.len(), 22, "the counts layout is kept on failure");
+    assert_eq!(rop_rv(&out), RopErrorCode::NotEnoughMemory);
+    assert_eq!(u64::from_le_bytes(out[6..14].try_into().expect("read")), 0);
+    let (src_cursor, dest_len) = state
+        .sessions
+        .with_handle(&sid, 3, |h| match h {
+            crate::mapi::session::Handle::Stream { cursor, .. } => Some(*cursor),
+            _ => None,
+        })
+        .flatten()
+        .map(|c| {
+            let len = state
+                .sessions
+                .with_handle(&sid, 4, |h| match h {
+                    crate::mapi::session::Handle::Stream { data, .. } => {
+                        Some(data.as_ref().map(|d| d.read().len()).unwrap_or(0))
+                    }
+                    _ => None,
+                })
+                .flatten();
+            (c, len)
+        })
+        .expect("source stream");
+    assert_eq!(
+        src_cursor, 0,
+        "the refused copy does not consume the source"
+    );
+    assert_eq!(dest_len, Some(1024), "the destination is not grown");
+}
+
+/// Bookmark resolution must use the table's ACTIVE view: with a restriction,
+/// the cursor indexes the FILTERED rows (that is what `RopQueryRows` advances),
+/// so `RopCreateBookmark` must pin the visible row, not the raw row at the same
+/// offset. A row-set-indexed implementation returns row_id 1 here (importance
+/// 1, filtered OUT) instead of 5.
+#[tokio::test]
+async fn bookmark_on_a_restricted_table_pins_the_visible_row() {
+    let (state, sid) = state_with_session();
+    let cs = vec![crate::mapi::data::PropertyTag::new(
+        crate::mapi::data::PropertyType::PTYP_INTEGER32,
+        0x0017,
+    )];
+    let mk_row = |imp: i32| crate::mapi::session::TableRow {
+        row_id: imp as u64,
+        cells: vec![crate::mapi::data::PropertyValue::Integer32(imp)],
+        source: None,
+    };
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            7,
+            crate::mapi::session::Handle::Table {
+                kind: FolderKind::Mail,
+                parent_handle: -1,
+                parent_backend_id: "I".into(),
+                column_set: cs.clone(),
+                rows: vec![mk_row(1), mk_row(5), mk_row(2)],
+                window_start: 0,
+                page_source: None,
+                cursor: 0,
+                total: 3,
+                restriction: crate::mapi::restrict::SRestriction::default(),
+                sort_orders: Vec::new(),
+                next_bookmark: 0,
+                collapse_state: Vec::new(),
+            },
+        );
+    });
+    // Restrict to importance == 5 -> the visible view is exactly [row_id 5].
+    let mut rdata = vec![0x04u8, 2];
+    rdata.extend_from_slice(&0x0003u16.to_le_bytes());
+    rdata.extend_from_slice(&0x0017u16.to_le_bytes());
+    rdata.extend_from_slice(&5i32.to_le_bytes());
+    let mut body = vec![0x14u8, 0, 7, 0];
+    body.extend_from_slice(&u16::try_from(rdata.len()).expect("len").to_le_bytes());
+    body.extend_from_slice(&rdata);
+    assert_eq!(
+        rop_rv(&dispatch(&state, &sid, &body).await),
+        RopErrorCode::Success
+    );
+
+    // CreateBookmark: 4-byte header, no body.
+    let bm = dispatch(&state, &sid, &[0x1B, 0, 7, 0]).await;
+    assert_eq!(rop_rv(&bm), RopErrorCode::Success);
+    let size = u16::from_le_bytes([bm[6], bm[7]]);
+    assert_eq!(size, 4, "a ULONG bookmark");
+    let bookmark = u32::from_le_bytes([bm[8], bm[9], bm[10], bm[11]]);
+    assert_eq!(
+        bookmark, 5,
+        "the bookmark names the VISIBLE row, not the raw row at the cursor"
+    );
+
+    // SeekRowBookmark resolves it and leaves the cursor on that visible row.
+    let mut seek = vec![0x19, 0, 7];
+    seek.extend_from_slice(&4u16.to_le_bytes());
+    seek.extend_from_slice(&bookmark.to_le_bytes());
+    seek.extend_from_slice(&0i32.to_le_bytes());
+    seek.push(1);
+    let out = dispatch(&state, &sid, &seek).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    assert_eq!(out[6], 0, "the row is still visible");
+    let cursor = state
+        .sessions
+        .with_handle(&sid, 7, |h| match h {
+            crate::mapi::session::Handle::Table { cursor, .. } => Some(*cursor),
+            _ => None,
+        })
+        .flatten()
+        .expect("table");
+    assert_eq!(cursor, 0, "the cursor sits on the only visible row");
+
+    // QueryPosition: cursor 0 of a one-row filtered view (same convention as
+    // `restrict_and_query_position_filter_table`).
+    let qp = dispatch(&state, &sid, &[0x17, 0, 7]).await;
+    assert_eq!(u32::from_le_bytes([qp[6], qp[7], qp[8], qp[9]]), 0);
+    assert_eq!(u32::from_le_bytes([qp[10], qp[11], qp[12], qp[13]]), 1);
 }
 
 #[tokio::test]
@@ -7416,7 +7624,10 @@ async fn write_and_commit_stream_writes_bytes_into_the_stream() {
         })
         .flatten()
         .expect("stream handle");
-    assert_eq!(data.as_deref().map(Vec::as_slice), Some(&b"hello"[..]));
+    assert_eq!(
+        data.as_ref().map(|d| d.read().clone()),
+        Some(b"hello".to_vec())
+    );
     assert!(dirty, "the committed write marks the stream dirty for save");
 }
 
@@ -7461,12 +7672,59 @@ async fn clone_stream_shares_the_buffer_and_inherits_the_cursor() {
         .expect("session");
     assert_eq!(src_cursor, 3, "the source cursor is untouched");
     let (data, cursor, read_only) = cloned.expect("the clone is installed at the output index");
-    assert_eq!(data.as_deref().map(Vec::as_slice), Some(&b"abc"[..]));
+    assert_eq!(
+        data.as_ref().map(|d| d.read().clone()),
+        Some(b"abc".to_vec())
+    );
     assert_eq!(
         cursor, 3,
         "§3.2.5.9.4: the clone carries the source's current position"
     );
     assert!(read_only, "a read-only source clones read-only");
+}
+
+/// [MS-OXCPRPT] §3.2.5.24: "Changes made to the stream in one Stream object
+/// MUST be immediately visible in the other." The clone must therefore share
+/// the backing buffer — a deep copy would pass a cursor check and still fail
+/// this one — while the two cursors advance independently.
+#[tokio::test]
+async fn clone_stream_writes_are_visible_in_both_handles() {
+    let (state, sid) = state_with_session();
+    install_stream(&state, &sid, 5, b"abc".to_vec(), 0, false);
+    let out = dispatch(&state, &sid, &[0x3B, 0, 5, 6]).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    // Write "X" through the CLONE at its cursor 0 -> "Xbc".
+    let mut body: Vec<u8> = vec![0x2D, 0, 6, 1, 0];
+    body.push(b'X');
+    let w = dispatch(&state, &sid, &body).await;
+    assert_eq!(rop_rv(&w), RopErrorCode::Success);
+    let (src, cloned) = state
+        .sessions
+        .with_session_mut(&sid, |s| {
+            let snap = |idx| match s.handle(idx) {
+                Some(Handle::Stream { data, cursor, .. }) => {
+                    Some((data.as_ref().map(|d| d.read().clone()), *cursor))
+                }
+                _ => None,
+            };
+            (snap(5), snap(6))
+        })
+        .expect("session");
+    assert_eq!(
+        src.as_ref().and_then(|(d, _)| d.clone()),
+        Some(b"Xbc".to_vec()),
+        "the write through the clone is visible in the source"
+    );
+    assert_eq!(
+        cloned.as_ref().and_then(|(d, _)| d.clone()),
+        Some(b"Xbc".to_vec())
+    );
+    assert_eq!(src.expect("source").1, 0, "the source cursor is untouched");
+    assert_eq!(
+        cloned.expect("clone").1,
+        1,
+        "only the clone's cursor advanced"
+    );
 }
 
 #[tokio::test]
@@ -7691,6 +7949,53 @@ fn parse_receive_folder_rows(payload: &[u8]) -> Vec<(u64, String, u64)> {
 
 /// §3.2.3: a fresh mailbox's table holds "", "IPM", "Report.IPM" → Inbox and
 /// "IPC" → Root, each row carrying the three §2.2.1.4.2 values.
+/// §3.2.3 seeds "IPM" and "Report.IPM" to Inbox, so `IPM.Note` must resolve to
+/// Inbox through its parent class even when the client has pointed the EMPTY
+/// class at another folder — and the answer must not depend on whether
+/// `GetReceiveFolderTable` ran first. Seeding only on a miss answers Archive
+/// here.
+#[tokio::test]
+async fn get_receive_folder_resolves_ipm_to_inbox_despite_an_empty_class_registration() {
+    let (state, sid, _storage) =
+        receive_folder_state(vec![("mbx-inbox", Some("inbox")), ("mbx-archive", None)]).await;
+    let inbox = crate::mapi::store::folder_id_from_backend("mbx-inbox");
+    let archive = crate::mapi::store::folder_id_from_backend("mbx-archive");
+    // SetReceiveFolder("", Archive).
+    let mut set = vec![0x26, 0, 0];
+    set.extend_from_slice(&archive.to_le_bytes());
+    set.push(0);
+    assert_eq!(
+        rop_rv(&dispatch_ctx(&state, &sid, &set).await),
+        RopErrorCode::Success
+    );
+
+    // GetReceiveFolder("IPM.Note") -> Inbox, explicit class "IPM".
+    let mut get = vec![0x27, 0, 0];
+    get.extend_from_slice(b"IPM.Note\0");
+    let out = dispatch_ctx(&state, &sid, &get).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    assert_eq!(
+        u64::from_le_bytes(out[6..14].try_into().expect("fid")),
+        inbox,
+        "IPM.Note resolves through the IPM default, not the empty class"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out[14..out.len() - 1]),
+        "IPM",
+        "the explicit class is the seeded IPM row"
+    );
+
+    // The client's own empty-class registration is untouched.
+    let mut get_empty = vec![0x27, 0, 0];
+    get_empty.push(0);
+    let out2 = dispatch_ctx(&state, &sid, &get_empty).await;
+    assert_eq!(rop_rv(&out2), RopErrorCode::Success);
+    assert_eq!(
+        u64::from_le_bytes(out2[6..14].try_into().expect("fid")),
+        archive
+    );
+}
+
 #[tokio::test]
 async fn receive_folder_table_lists_the_spec_defaults_with_three_values() {
     let (state, sid, _storage) =
