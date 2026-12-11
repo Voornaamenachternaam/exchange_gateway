@@ -448,6 +448,6 @@ index 723917d..d959e4d 100644
 +        u64::try_from(first).map_err(|_| GatewayError::Storage("replica id overflow".into()))
 +    }
 +
-+    /// Drop the pending calendar-create intent for `(owner, href)`.
-+    ///
-+    /// Called once the intent has been reconciled (mapping persisted) so the
+     /// Drop the pending calendar-create intent for `(owner, href)`.
+     ///
+     /// Called once the intent has been reconciled (mapping persisted) so the
