@@ -1,0 +1,453 @@
+diff --git a/sqlite_schema.sql b/sqlite_schema.sql
+index c279dce..0c78d39 100644
+--- a/sqlite_schema.sql
++++ b/sqlite_schema.sql
+@@ -927,3 +927,69 @@ CREATE TABLE IF NOT EXISTS mapi_draft_bcc (
+ 
+ INSERT OR IGNORE INTO schema_version (version, description)
+ VALUES (16, 'v16: email_submission_log deduplicates EAS SendMail by ClientId so a retry cannot submit the same message twice');
++
++-- MAPI search-folder criteria (RopSetSearchCriteria, [MS-OXCFOLD] §2.2.1.4).
++--
++-- Classic Outlook establishes the criteria of a search folder with
++-- RopSetSearchCriteria and reads them back with RopGetSearchCriteria; the
++-- gateway persists the exact restriction packet the client sent (plus the
++-- scope folder ids and the search flags) so the round-trip is faithful and
++-- the folder's contents table can be evaluated from the scope folders.
++-- `restriction` is the raw [MS-OXCDATA] §2.12 packet; `folder_ids` is the
++-- wire u64 id array echoed verbatim by GetSearchCriteria;
++-- `scope_backends` is the JSON array of JMAP mailbox ids resolved at
++-- SetSearchCriteria time (stable backend identity for evaluation);
++-- `recursive` mirrors the RECURSIVE_SEARCH bit.
++CREATE TABLE IF NOT EXISTS mapi_search_criteria (
++    owner TEXT NOT NULL,
++    folder_backend_id TEXT NOT NULL,
++    restriction BLOB NOT NULL,
++    folder_ids TEXT NOT NULL,
++    scope_backends TEXT NOT NULL,
++    search_flags INTEGER NOT NULL,
++    recursive INTEGER NOT NULL DEFAULT 0,
++    updated_at INTEGER NOT NULL,
++    PRIMARY KEY (owner, folder_backend_id)
++);
++
++-- MAPI receive-folder assignments (RopSetReceiveFolder, [MS-OXCROPS]
++-- §2.2.3.3). The default mapping (Inbox) is implicit and never stored here;
++-- only explicit client assignments are rows, matching the table
++-- RopGetReceiveFolderTable enumerates.
++CREATE TABLE IF NOT EXISTS mapi_receive_folder (
++    owner TEXT NOT NULL,
++    message_class TEXT NOT NULL,
++    folder_backend_id TEXT NOT NULL,
++    updated_at INTEGER NOT NULL,
++    PRIMARY KEY (owner, message_class)
++);
++
++CREATE INDEX IF NOT EXISTS idx_mapi_receive_folder_owner ON mapi_receive_folder(owner);
++
++-- MAPI LongTermId bijection (RopLongTermIdFromId / RopIdFromLongTermId,
++-- [MS-OXCROPS] §2.2.3.8/§2.2.3.9). The gateway's 64-bit MAPI ids are FNV-1a
++-- hashes of backend ids and cannot fit the 48-bit GLOBCNT of a LongTermId,
++-- so the mapping is a durable, per-owner insert-or-get sequence: the first
++-- conversion of an object id allocates the next sequence number and every
++-- later conversion returns it, making LongTermIdFromId/IdFromLongTermId
++-- exact inverses across sessions and restarts.
++CREATE TABLE IF NOT EXISTS mapi_long_term_id (
++    owner TEXT NOT NULL,
++    object_id INTEGER NOT NULL,
++    seq INTEGER NOT NULL,
++    PRIMARY KEY (owner, object_id),
++    UNIQUE (owner, seq)
++);
++
++-- Per-owner allocator for RopGetLocalReplicaIds ([MS-OXCFXICS]
++-- §2.2.3.2.4.7). The counter is monotonic and never re-used, so a reserved
++-- id range can never collide with an earlier one and a
++-- RopSetLocalReplicaMidsetDeleted report needs no state: the ids it marks as
++-- unused/deleted can never name a server object by construction.
++CREATE TABLE IF NOT EXISTS mapi_local_replica_alloc (
++    owner TEXT PRIMARY KEY,
++    next_seq INTEGER NOT NULL
++);
++
++INSERT OR IGNORE INTO schema_version (version, description)
++VALUES (17, 'v17: MAPI P1 completeness state — search criteria, receive folders, LongTermId map, local-replica id allocator');
+diff --git a/src/mapi/session.rs b/src/mapi/session.rs
+index b27a43a..51a1858 100644
+--- a/src/mapi/session.rs
++++ b/src/mapi/session.rs
+@@ -345,6 +345,21 @@ pub enum Handle {
+         /// Upload lifecycle (see [`FxDestinationState`]).
+         state: FxDestinationState,
+     },
++    /// An incremental-synchronisation UPLOAD context created by
++    /// `RopSynchronizationOpenCollector` ([MS-OXCFXICS] §2.2.3.2.4.1). The
++    /// collector is a real, referenceable object: `RopRelease` frees it and
++    /// `RopSynchronizationGetTransferState` accepts it as an input. It is
++    /// bound to the folder it was opened against so a later
++    /// upload-configure ROP threads the right backend id.
++    SynchronizationCollector {
++        /// The JMAP mailbox id / collection href of the bound folder.
++        folder_backend_id: String,
++        /// Which backend owns the bound folder.
++        kind: FolderKind,
++        /// True when the collector collects the folder's CONTENTS (false =
++        /// the hierarchy).
++        is_contents: bool,
++    },
+ }
+ 
+ /// Lifecycle of a `RopFastTransferDestinationConfigure` handle.
+@@ -380,6 +395,7 @@ impl Handle {
+             Self::Table { .. } => HandleKind::Table,
+             Self::FastTransferSource { .. } => HandleKind::FastTransferSource,
+             Self::FastTransferDestination { .. } => HandleKind::FastTransferDestination,
++            Self::SynchronizationCollector { .. } => HandleKind::SynchronizationCollector,
+         }
+     }
+ 
+@@ -559,6 +575,7 @@ pub enum HandleKind {
+     Table,
+     FastTransferSource,
+     FastTransferDestination,
++    SynchronizationCollector,
+ }
+ 
+ /// An entry in a session's handle table â€” kept for source compatibility with
+@@ -609,6 +626,16 @@ pub struct Session {
+     /// hold the `SessionManager` `RwLock` guard.
+     pub last_seen: AtomicU64,
+     pub created_at: Instant,
++    /// True once `RopSetSpooler` marked this logon as acting as the mail
++    /// spooler ([MS-OXOMSG] §2.2.5.1). The spooler-gated ROPs
++    /// (`RopSpoolerLockMessage`, `RopTransportNewMail`) answer
++    /// `ecNotSupported` for a logon that was never marked.
++    pub spooler: bool,
++    /// Per-session spooler lock state for `RopSpoolerLockMessage`
++    /// ([MS-OXOMSG] §2.2.5.3): `true` when a message id is locked for
++    /// spooling. Locking a locked id, or unlocking an unlocked one, is
++    /// `ecNotInQueue`; the state is session-scoped and disappears with it.
++    pub spooler_locks: HashMap<u64, bool>,
+ }
+ 
+ impl Session {
+@@ -763,6 +790,8 @@ impl SessionManager {
+             compose: HashMap::new(),
+             last_seen: AtomicU64::new(epoch_nanos(Instant::now())),
+             created_at: Instant::now(),
++            spooler: false,
++            spooler_locks: HashMap::new(),
+         };
+         self.inner.write().insert(id, session);
+         id
+diff --git a/src/storage.rs b/src/storage.rs
+index 723917d..d959e4d 100644
+--- a/src/storage.rs
++++ b/src/storage.rs
+@@ -42,6 +42,34 @@ pub enum EmailSubmissionClaim {
+     InFlight,
+ }
+ 
++/// Wall-clock seconds since the Unix epoch, used as the `updated_at` stamp of
++/// MAPI P1 durable rows (search criteria / receive-folder assignments).
++fn now_epoch_secs() -> i64 {
++    std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map(|d| d.as_secs() as i64)
++        .unwrap_or(0)
++}
++
++/// The persisted criteria of a MAPI search folder
++/// ([MS-OXCFOLD] §2.2.1.4, stored by `RopSetSearchCriteria`). The restriction
++/// packet and the wire folder-id array are the EXACT bytes the client sent so
++/// `RopGetSearchCriteria` echoes them byte-for-byte; `scope_backends` is the
++/// resolved backend identity used to evaluate the folder's contents table.
++#[derive(Debug, Clone)]
++pub struct StoredSearchCriteria {
++    /// The raw [MS-OXCDATA] §2.12 restriction packet.
++    pub restriction: Vec<u8>,
++    /// The wire u64 scope folder-id array, echoed verbatim.
++    pub folder_ids: Vec<u64>,
++    /// The JMAP mailbox ids the scope ids resolved to at Set time.
++    pub scope_backends: Vec<String>,
++    /// The search flags ([MS-OXCFOLD] §2.2.1.5.2).
++    pub search_flags: u32,
++    /// True when the RECURSIVE_SEARCH flag was set.
++    pub recursive: bool,
++}
++
+ #[derive(Clone)]
+ pub struct Storage {
+     pool: Arc<SqlPool>,
+@@ -5483,6 +5511,271 @@ impl Storage {
+         Ok(())
+     }
+ 
++    // ------------------------------------------------------------------
++    // MAPI P1 durable state (ROADMAP item 11 — schema v17 tables)
++    // ------------------------------------------------------------------
++
++    /// Persist (or replace) the search criteria of a search folder
++    /// (`RopSetSearchCriteria`, [MS-OXCFOLD] §2.2.1.4). The restriction
++    /// packet and the scope folder-id array are stored in their exact wire
++    /// form so `RopGetSearchCriteria` can echo them byte-for-byte. The
++    /// `recursive` column is DERIVED from the stored flags
++    /// (`RECURSIVE_SEARCH` = 0x4, [MS-OXCFOLD] §2.2.5.4) so the flags remain
++    /// the single source of truth.
++    pub async fn set_mapi_search_criteria(
++        &self,
++        owner: &str,
++        folder_backend_id: &str,
++        restriction: &[u8],
++        folder_ids: &[u64],
++        scope_backends: &[String],
++        search_flags: u32,
++    ) -> Result<()> {
++        /// [MS-OXCFOLD] §2.2.5.4: the search recurses into the scope folders'
++        /// descendants.
++        const RECURSIVE_SEARCH: u32 = 0x0000_0004;
++        let recursive = i64::from((search_flags & RECURSIVE_SEARCH) != 0);
++        let folder_ids_json = serde_json::to_string(folder_ids)
++            .map_err(|e| GatewayError::Storage(format!("folder_ids encode error: {e}")))?;
++        let scope_json = serde_json::to_string(scope_backends)
++            .map_err(|e| GatewayError::Storage(format!("scope encode error: {e}")))?;
++        sqlx::query(
++            "INSERT INTO mapi_search_criteria
++                 (owner, folder_backend_id, restriction, folder_ids, scope_backends,
++                  search_flags, recursive, updated_at)
++             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
++             ON CONFLICT(owner, folder_backend_id) DO UPDATE SET
++                 restriction = ?3, folder_ids = ?4, scope_backends = ?5,
++                 search_flags = ?6, recursive = ?7, updated_at = ?8",
++        )
++        .bind(owner)
++        .bind(folder_backend_id)
++        .bind(restriction)
++        .bind(folder_ids_json)
++        .bind(scope_json)
++        .bind(search_flags)
++        .bind(recursive)
++        .bind(now_epoch_secs())
++        .execute(self.pool.as_ref())
++        .await
++        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
++        Ok(())
++    }
++
++    /// Read back the stored criteria of a search folder. `None` when the
++    /// folder has no criteria (a plain folder): `RopGetSearchCriteria` must
++    /// answer `ecNotSearchFolder` for it, never an invented empty criteria.
++    pub async fn get_mapi_search_criteria(
++        &self,
++        owner: &str,
++        folder_backend_id: &str,
++    ) -> Result<Option<StoredSearchCriteria>> {
++        let row = sqlx::query(
++            "SELECT restriction, folder_ids, scope_backends, search_flags, recursive
++             FROM mapi_search_criteria WHERE owner = ?1 AND folder_backend_id = ?2",
++        )
++        .bind(owner)
++        .bind(folder_backend_id)
++        .fetch_optional(self.pool.as_ref())
++        .await
++        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
++        let Some(row) = row else {
++            return Ok(None);
++        };
++        let restriction: Vec<u8> = row.get("restriction");
++        let folder_ids_json: String = row.get("folder_ids");
++        let folder_ids: Vec<u64> = serde_json::from_str(&folder_ids_json)
++            .map_err(|e| GatewayError::Storage(format!("folder_ids decode error: {e}")))?;
++        let scope_json: String = row.get("scope_backends");
++        let scope_backends: Vec<String> = serde_json::from_str(&scope_json)
++            .map_err(|e| GatewayError::Storage(format!("scope decode error: {e}")))?;
++        let search_flags: i64 = row.get("search_flags");
++        let recursive: i64 = row.get("recursive");
++        Ok(Some(StoredSearchCriteria {
++            restriction,
++            folder_ids,
++            scope_backends,
++            search_flags: search_flags as u32,
++            recursive: recursive != 0,
++        }))
++    }
++
++    /// Drop the stored criteria (the search folder was deleted or reset).
++    pub async fn delete_mapi_search_criteria(
++        &self,
++        owner: &str,
++        folder_backend_id: &str,
++    ) -> Result<()> {
++        sqlx::query("DELETE FROM mapi_search_criteria WHERE owner = ?1 AND folder_backend_id = ?2")
++            .bind(owner)
++            .bind(folder_backend_id)
++            .execute(self.pool.as_ref())
++            .await
++            .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
++        Ok(())
++    }
++
++    /// Persist (or replace) an explicit receive-folder assignment for a
++    /// message class (`RopSetReceiveFolder`, [MS-OXCSTOR] §2.2.1.3). Only
++    /// explicit assignments live here; the implicit Inbox/IPM default is
++    /// resolved live at GetReceiveFolder time and never stored.
++    pub async fn set_mapi_receive_folder(
++        &self,
++        owner: &str,
++        message_class: &str,
++        folder_backend_id: &str,
++    ) -> Result<()> {
++        sqlx::query(
++            "INSERT INTO mapi_receive_folder (owner, message_class, folder_backend_id, updated_at)
++             VALUES (?1, ?2, ?3, ?4)
++             ON CONFLICT(owner, message_class) DO UPDATE SET
++                 folder_backend_id = ?3, updated_at = ?4",
++        )
++        .bind(owner)
++        .bind(message_class)
++        .bind(folder_backend_id)
++        .bind(now_epoch_secs())
++        .execute(self.pool.as_ref())
++        .await
++        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
++        Ok(())
++    }
++
++    /// Look up the explicit assignment for exactly `message_class` (no class
++    /// hierarchy walking — the caller walks most-specific-first).
++    pub async fn get_mapi_receive_folder(
++        &self,
++        owner: &str,
++        message_class: &str,
++    ) -> Result<Option<String>> {
++        let row = sqlx::query(
++            "SELECT folder_backend_id FROM mapi_receive_folder
++             WHERE owner = ?1 AND message_class = ?2",
++        )
++        .bind(owner)
++        .bind(message_class)
++        .fetch_optional(self.pool.as_ref())
++        .await
++        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
++        Ok(row.map(|r| r.get("folder_backend_id")))
++    }
++
++    /// Every explicit receive-folder assignment of the owner, as the
++    /// `(message_class, folder_backend_id, updated_at)` tuples
++    /// `RopGetReceiveFolderTable` enumerates.
++    pub async fn list_mapi_receive_folders(&self, owner: &str) -> Result<Vec<(String, String, i64)>> {
++        let rows = sqlx::query(
++            "SELECT message_class, folder_backend_id, updated_at
++             FROM mapi_receive_folder WHERE owner = ?1 ORDER BY message_class",
++        )
++        .bind(owner)
++        .fetch_all(self.pool.as_ref())
++        .await
++        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
++        Ok(rows
++            .into_iter()
++            .map(|r| {
++                (
++                    r.get::<String, _>("message_class"),
++                    r.get::<String, _>("folder_backend_id"),
++                    r.get::<i64, _>("updated_at"),
++                )
++            })
++            .collect())
++    }
++
++    /// Insert-or-get the 48-bit sequence number of `object_id` under `owner`
++    /// (`RopLongTermIdFromId`, [MS-OXCROPS] §2.2.3.8). The first caller
++    /// allocates the next per-owner sequence; every later caller (and a later
++    /// session, after a restart) returns the SAME number, making the
++    /// LongTermId mapping a durable bijection.
++    pub async fn mapi_long_term_seq_for_object(
++        &self,
++        owner: &str,
++        object_id: u64,
++    ) -> Result<u64> {
++        // One atomic statement: allocate the next sequence unless the row
++        // exists. SQLite serialises writes, so two racing callers can never
++        // observe the same (owner, seq).
++        sqlx::query(
++            "INSERT INTO mapi_long_term_id (owner, object_id, seq)
++             VALUES (?1, ?2, (SELECT COALESCE(MAX(seq), 0) + 1 FROM mapi_long_term_id WHERE owner = ?1))
++             ON CONFLICT(owner, object_id) DO NOTHING",
++        )
++        .bind(owner)
++        .bind(object_id as i64)
++        .execute(self.pool.as_ref())
++        .await
++        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
++        let row = sqlx::query(
++            "SELECT seq FROM mapi_long_term_id WHERE owner = ?1 AND object_id = ?2",
++        )
++        .bind(owner)
++        .bind(object_id as i64)
++        .fetch_one(self.pool.as_ref())
++        .await
++        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
++        let seq: i64 = row.get("seq");
++        u64::try_from(seq).map_err(|_| GatewayError::Storage("long-term seq overflow".into()))
++    }
++
++    /// The inverse lookup for `RopIdFromLongTermId` ([MS-OXCROPS] §2.2.3.9):
++    /// the object id a 48-bit sequence maps to, or `None` for a sequence the
++    /// owner never allocated.
++    pub async fn mapi_object_for_long_term_seq(
++        &self,
++        owner: &str,
++        seq: u64,
++    ) -> Result<Option<u64>> {
++        let row = sqlx::query(
++            "SELECT object_id FROM mapi_long_term_id WHERE owner = ?1 AND seq = ?2",
++        )
++        .bind(owner)
++        .bind(seq as i64)
++        .fetch_optional(self.pool.as_ref())
++        .await
++        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
++        match row {
++            Some(r) => {
++                let object_id: i64 = r.get("object_id");
++                u64::try_from(object_id)
++                    .map(Some)
++                    .map_err(|_| GatewayError::Storage("long-term object id overflow".into()))
++            }
++            None => Ok(None),
++        }
++    }
++
++    /// Reserve the next `count` ids of the owner's monotonic local-replica
++    /// range (`RopGetLocalReplicaIds`, [MS-OXCFXICS] §2.2.3.2.4.7) and return
++    /// the FIRST reserved value. The counter never wraps or re-uses, so two
++    /// calls can never overlap.
++    pub async fn mapi_allocate_local_replica_ids(&self, owner: &str, count: u32) -> Result<u64> {
++        // Seed the row on first use, then advance by exactly `count` in one
++        // statement and read back the pre-advance value (the range start).
++        sqlx::query(
++            "INSERT INTO mapi_local_replica_alloc (owner, next_seq) VALUES (?1, 0)
++             ON CONFLICT(owner) DO NOTHING",
++        )
++        .bind(owner)
++        .execute(self.pool.as_ref())
++        .await
++        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
++        let row = sqlx::query(
++            "UPDATE mapi_local_replica_alloc
++             SET next_seq = next_seq + ?2
++             WHERE owner = ?1
++             RETURNING next_seq - ?2 AS first_seq",
++        )
++        .bind(owner)
++        .bind(i64::from(count))
++        .fetch_one(self.pool.as_ref())
++        .await
++        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
++        let first: i64 = row.get("first_seq");
++        u64::try_from(first).map_err(|_| GatewayError::Storage("replica id overflow".into()))
++    }
++
++    /// Drop the pending calendar-create intent for `(owner, href)`.
++    ///
++    /// Called once the intent has been reconciled (mapping persisted) so the
