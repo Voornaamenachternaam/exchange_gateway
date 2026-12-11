@@ -5816,7 +5816,7 @@ impl Storage {
         .bind(owner)
         .bind(first_end as i64)
         .bind(batch as i64)
-        .bind((1i64 << 48) as i64)
+        .bind(1i64 << 48)
         .fetch_optional(&mut *conn)
         .await
         .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
