@@ -14351,8 +14351,10 @@ struct SearchRowSource {
 /// Run a search folder's persisted criteria: resolve `folder_ids` to backend
 /// mailboxes, optionally expand each to its descendant subtree
 /// (`RECURSIVE_SEARCH`), and drain the message rows of every folder in scope
-/// (bounded by `mapi_max_contents_rows`). The caller installs the rows in a
-/// Table whose active restriction filters them.
+/// (bounded by `mapi_max_contents_rows`). The caller MATERIALISES the match
+/// set before installing the table (so `RopResetTable`, which clears the
+/// restriction, cannot expose a non-matching row) and keeps the restriction
+/// as well for `QueryPosition`/`FindRow` consistency.
 async fn run_search_folder(
     cfg: &Config,
     jc: &crate::jmap::JmapClient,
