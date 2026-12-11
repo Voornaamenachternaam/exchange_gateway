@@ -168,6 +168,12 @@ impl RopGetLocalReplicaIdsSuccess {
         out.push(RopId::ROP_GET_LOCAL_REPLICA_IDS.to_u8());
         out.push(self.input_handle_index);
         out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
+        // [MS-OXCFXICS] §2.2.3.2.4.7.2: ReplGuid and GlobalCount MUST be
+        // present if and only if ReturnValue == Success; the failure buffer
+        // (§2.2.13.13.3) is the bare envelope.
+        if self.return_value != RopErrorCode::Success {
+            return;
+        }
         out.extend_from_slice(&self.repl_guid);
         out.extend_from_slice(&self.global_count);
     }
@@ -233,7 +239,14 @@ impl RopOpenMessageSuccess {
     pub fn encode(&self, out: &mut Vec<u8>) {
         out.push(RopId::ROP_OPEN_MESSAGE.to_u8());
         out.push(self.output_handle_index);
-        out.extend(&self.return_value.to_u32().to_le_bytes());
+        out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
+        // §2.2.6.1.3: the failure buffer ends at ReturnValue. The
+        // MessageObjectInformation block exists only on success; appending it
+        // to an error makes the client read the next chained ROP as message
+        // metadata.
+        if self.return_value != RopErrorCode::Success {
+            return;
+        }
         encode_message_object_information(out, self.has_named_properties);
     }
 }
@@ -297,9 +310,10 @@ impl RopReadRecipientsRequest {
 pub struct RopReadRecipientsSuccess {
     pub input_handle_index: u8,
     pub return_value: RopErrorCode,
-    /// Number of `RecipientRow` structures serialised into `rows`. This is a
-    /// structure count, not `rows.len()` (which measures serialised bytes).
-    pub row_count: u16,
+    /// Number of `ReadRecipientRow` structures serialised into `rows`
+    /// ([MS-OXCROPS] §2.2.6.6.2). This is a structure count, not `rows.len()`
+    /// (which measures serialised bytes), and the wire field is ONE byte.
+    pub row_count: u8,
     pub rows: Vec<u8>,
 }
 impl RopReadRecipientsSuccess {
@@ -311,7 +325,7 @@ impl RopReadRecipientsSuccess {
         if self.return_value != RopErrorCode::Success {
             return;
         }
-        out.extend_from_slice(&self.row_count.to_le_bytes());
+        out.push(self.row_count);
         out.extend_from_slice(&self.rows);
     }
 }
@@ -356,7 +370,12 @@ impl RopReloadCachedInformationSuccess {
     pub fn encode(&self, out: &mut Vec<u8>) {
         out.push(RopId::ROP_RELOAD_CACHED_INFORMATION.to_u8());
         out.push(self.input_handle_index);
-        out.extend(&self.return_value.to_u32().to_le_bytes());
+        out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
+        // §2.2.6.7.3: the failure buffer ends at ReturnValue (same tail rule as
+        // RopOpenMessage).
+        if self.return_value != RopErrorCode::Success {
+            return;
+        }
         encode_message_object_information(out, self.has_named_properties);
     }
 }
@@ -459,7 +478,12 @@ impl RopCreateFolderSuccess {
     pub fn encode(&self, out: &mut Vec<u8>) {
         out.push(RopId::ROP_CREATE_FOLDER.to_u8());
         out.push(self.output_handle_index);
-        out.extend(&self.return_value.to_u32().to_le_bytes());
+        out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
+        // §2.2.4.2.3: the failure buffer ends at ReturnValue. FolderId and the
+        // optional tail belong to the success buffer only.
+        if self.return_value != RopErrorCode::Success {
+            return;
+        }
         out.extend_from_slice(&self.folder_id.to_le_bytes());
         // §2.2.4.2.2: HasRules/IsGhosted are present ONLY when IsExistingFolder
         // is nonzero; ServerCount/CheapServerCount/Servers only when BOTH
@@ -1248,6 +1272,13 @@ pub enum RopErrorCode {
     DiskError,
     /// MAPI_E_COLLISION (0x80040604) — duplicate id on CreateMessage/Save.
     Collision,
+    /// ecNotInQueue (0x80040601, [MS-OXOMSG] §3.3.5.6): the spooler lock is
+    /// held by another client, or the message is not in the spooler queue.
+    NotInQueue,
+    /// ecError (0x80004005) — the store rejected the request for a reason
+    /// with no more specific code ([MS-OXCSTOR] §3.2.5.3 uses it for a
+    /// zero-length message class combined with a zero FolderId).
+    GenericError,
     /// ecNullObject (0x000004B9, [MS-OXCMSG] §3.2.5.8/§3.2.5.9): the input
     /// handle does not reference a Folder object. A plain 32-bit error code,
     /// not an HRESULT.
@@ -1275,7 +1306,9 @@ impl RopErrorCode {
             0x80004001u32 => Self::NotImplemented,
             0x80040116u32 => Self::DiskError,
             0x80040604u32 => Self::Collision,
+            0x80040601u32 => Self::NotInQueue,
             0x80040609u32 => Self::SubmitNotSupported,
+            0x80004005u32 => Self::GenericError,
             0x000004B9u32 => Self::NullObject,
             other => Self::Unknown(other),
         }
@@ -1295,7 +1328,9 @@ impl RopErrorCode {
             Self::NotImplemented => 0x80004001,
             Self::DiskError => 0x80040116,
             Self::Collision => 0x80040604,
+            Self::NotInQueue => 0x80040601,
             Self::SubmitNotSupported => 0x80040609,
+            Self::GenericError => 0x80004005,
             Self::NullObject => 0x000004B9,
             Self::Unknown(v) => v,
         }
@@ -5332,8 +5367,34 @@ pub struct ModifyRecipientRow {
     pub row: Option<RecipientRow>,
 }
 
-/// Encode one recipient row for `RopReadRecipients` ([MS-OXCDATA] §2.8.3):
-/// Unicode SMTP row with an optional display name and no extra columns.
+/// Upper bound on one recipient string (address or display name) inside a
+/// `RecipientRow`, in UTF-16 code units. A `RecipientRow` is framed by a 16-bit
+/// `RecipientRowSize`, so an unbounded string cannot be represented; 4,096
+/// units (8 KiB) per field keeps the whole row far below that ceiling while
+/// staying far above any real address or display name.
+pub const MAX_RECIPIENT_STRING_UNITS: usize = 4096;
+
+/// Append `s` as UTF-16LE code units followed by a NUL terminator, taking whole
+/// chars only (never splitting a surrogate pair) and stopping once `max_units`
+/// code units are used.
+fn push_utf16_nul(out: &mut Vec<u8>, s: &str, max_units: usize) {
+    let mut units = 0usize;
+    for ch in s.chars() {
+        let width = ch.len_utf16();
+        if units + width > max_units {
+            break;
+        }
+        let mut buf = [0u16; 2];
+        for unit in ch.encode_utf16(&mut buf) {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        units += width;
+    }
+    out.extend_from_slice(&0u16.to_le_bytes());
+}
+
+/// Encode one `RecipientRow` ([MS-OXCDATA] §2.8.3): Unicode SMTP row with an
+/// optional display name and no extra columns.
 pub fn encode_recipient_row(name: &str, email: &str, out: &mut Vec<u8>) {
     // U (0x0200) | D (0x0010) when named | E (0x0008) | Type SMTP (0x0003).
     let mut flags: u16 = 0x0200 | 0x0008 | 0x0003;
@@ -5341,17 +5402,36 @@ pub fn encode_recipient_row(name: &str, email: &str, out: &mut Vec<u8>) {
         flags |= 0x0010;
     }
     out.extend_from_slice(&flags.to_le_bytes());
-    for unit in email.encode_utf16() {
-        out.extend_from_slice(&unit.to_le_bytes());
-    }
-    out.extend_from_slice(&0u16.to_le_bytes());
+    push_utf16_nul(out, email, MAX_RECIPIENT_STRING_UNITS);
     if !name.trim().is_empty() {
-        for unit in name.encode_utf16() {
-            out.extend_from_slice(&unit.to_le_bytes());
-        }
-        out.extend_from_slice(&0u16.to_le_bytes());
+        push_utf16_nul(out, name, MAX_RECIPIENT_STRING_UNITS);
     }
     out.extend_from_slice(&0u16.to_le_bytes()); // RecipientColumnCount
+}
+
+/// Encode one `ReadRecipientRow` ([MS-OXCROPS] §2.2.6.6.2.1):
+///   `RowId(4 LE) · RecipientType(1) · CodePageId(2 LE) · Reserved(2) = 0 ·
+///    RecipientRowSize(2 LE) · RecipientRow(variable)`.
+///
+/// `RowId` is the client-assigned recipient id; `RecipientType` is
+/// `PidTagRecipientType` (1 = To, 2 = Cc, 3 = Bcc, [MS-OXOMSG] §2.2.3.1.2).
+pub fn encode_read_recipient_row(
+    row_id: u32,
+    recipient_type: u8,
+    name: &str,
+    email: &str,
+    out: &mut Vec<u8>,
+) {
+    let mut row = Vec::with_capacity(16 + email.len() + name.len());
+    encode_recipient_row(name, email, &mut row);
+    out.extend_from_slice(&row_id.to_le_bytes());
+    out.push(recipient_type);
+    // CodePageId only applies to non-Unicode rows; the row above sets the U
+    // flag, so the client ignores it. 1252 matches RopCreateMessage.
+    out.extend_from_slice(&1252u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // Reserved: MUST be 0
+    out.extend_from_slice(&u16::try_from(row.len()).unwrap_or(u16::MAX).to_le_bytes());
+    out.extend_from_slice(&row);
 }
 
 /// `RopModifyRecipients` (0x0E) request body (MS-OXCROPS §2.2.6.5.1).

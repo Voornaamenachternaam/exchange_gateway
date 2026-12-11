@@ -678,20 +678,28 @@ pub struct Session {
     /// search folder is session-local (no JMAP mailbox), so its FID only has to
     /// be unique within the session and stable across re-opens of the handle.
     next_search_folder_id: u64,
-    /// Per-session receive-folder registrations ([MS-OXCSTOR] §2.2.1.3):
-    /// lowercased message class → (class as registered, folder FID). The
-    /// original spelling is kept so `RopGetReceiveFolder` can echo it as the
-    /// `ExplicitMessageClass`. Absent classes fall back to the Inbox
+    /// The mailbox's receive-folder table ([MS-OXCSTOR] §2.2.1.3/§2.2.1.4):
+    /// lowercased message class → registration. The durable copy lives in
+    /// storage (`mapi_receive_folder`); this map is the session's working set,
+    /// loaded at first use and kept in step with every mutation. Absent classes
+    /// fall back through their parent classes and finally to the Inbox
     /// (§2.2.1.2).
-    receive_folders: HashMap<String, (String, u64)>,
-    /// `RopSpoolerLockMessage` state ([MS-OXOMSG] §2.2.5.3.1): message id →
-    /// `LockState` (0 = locked, 1 = unlocked, 2 = finished/removed). The lock
-    /// is advisory — it tells the store a spooler is handling the message so
-    /// concurrent edits should be avoided — which matches Exchange semantics.
-    message_locks: HashMap<u64, u8>,
+    receive_folders: HashMap<String, ReceiveFolderRow>,
     /// Set by `RopSetSpooler` (§2.2.7.4): the client intends to act as a mail
     /// spooler. Purely informational for the gateway, which submits directly.
     is_spooler: bool,
+}
+
+/// One row of the mailbox's receive-folder table ([MS-OXCSTOR] §2.2.1.4.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiveFolderRow {
+    /// The class exactly as the client registered it — echoed back as the
+    /// `ExplicitMessageClass` of `RopGetReceiveFolder`.
+    pub explicit_class: String,
+    /// `PidTagFolderId`: the FID mail of the class is delivered to.
+    pub folder_id: u64,
+    /// `PidTagLastModificationTime` (FILETIME, 100 ns since 1601-01-01 UTC).
+    pub modified: u64,
 }
 
 impl Session {
@@ -719,12 +727,51 @@ impl Session {
     }
 
     /// Record a receive-folder registration for `message_class`
-    /// ([MS-OXCSTOR] §2.2.1.3). The class is matched case-insensitively.
-    pub fn set_receive_folder(&mut self, message_class: &str, folder_id: u64) {
+    /// ([MS-OXCSTOR] §2.2.1.3). The class is matched case-insensitively;
+    /// `modified` is the row's FILETIME (§2.2.1.4.2).
+    pub fn set_receive_folder(&mut self, message_class: &str, folder_id: u64, modified: u64) {
         self.receive_folders.insert(
             message_class.to_ascii_lowercase(),
-            (message_class.to_string(), folder_id),
+            ReceiveFolderRow {
+                explicit_class: message_class.to_string(),
+                folder_id,
+                modified,
+            },
         );
+    }
+
+    /// Delete a receive-folder registration (a `RopSetReceiveFolder` whose
+    /// FolderId is zero, [MS-OXCSTOR] §3.2.5.3). Returns whether a row existed.
+    pub fn remove_receive_folder(&mut self, message_class: &str) -> bool {
+        self.receive_folders
+            .remove(&message_class.to_ascii_lowercase())
+            .is_some()
+    }
+
+    /// Replace the working set with the rows loaded from storage.
+    pub fn replace_receive_folders(
+        &mut self,
+        rows: impl IntoIterator<Item = (String, String, u64, u64)>,
+    ) {
+        self.receive_folders = rows
+            .into_iter()
+            .map(|(key, explicit_class, folder_id, modified)| {
+                (
+                    key.to_ascii_lowercase(),
+                    ReceiveFolderRow {
+                        explicit_class,
+                        folder_id,
+                        modified,
+                    },
+                )
+            })
+            .collect();
+    }
+
+    /// Whether a class is registered (exact, case-insensitive match).
+    pub fn has_receive_folder(&self, message_class: &str) -> bool {
+        self.receive_folders
+            .contains_key(&message_class.to_ascii_lowercase())
     }
 
     /// Resolve the receive folder for `message_class`, walking parent classes
@@ -735,8 +782,8 @@ impl Session {
     pub fn receive_folder(&self, message_class: &str) -> Option<(u64, String)> {
         let mut class = message_class.to_ascii_lowercase();
         loop {
-            if let Some((original, fid)) = self.receive_folders.get(&class) {
-                return Some((*fid, original.clone()));
+            if let Some(row) = self.receive_folders.get(&class) {
+                return Some((row.folder_id, row.explicit_class.clone()));
             }
             let Some((parent, _)) = class.rsplit_once('.') else {
                 break;
@@ -748,15 +795,16 @@ impl Session {
         }
         self.receive_folders
             .get("")
-            .map(|(original, fid)| (*fid, original.clone()))
+            .map(|row| (row.folder_id, row.explicit_class.clone()))
     }
 
-    /// All receive-folder registrations as `(class as registered, folder FID)`
-    /// pairs, for `RopGetReceiveFolderTable` ([MS-OXCROPS] §2.2.3.4.2).
-    pub fn receive_folder_entries(&self) -> Vec<(String, u64)> {
+    /// All receive-folder registrations as `(class as registered, folder FID,
+    /// last-modification FILETIME)` triples, for `RopGetReceiveFolderTable`
+    /// ([MS-OXCROPS] §2.2.3.4.2).
+    pub fn receive_folder_entries(&self) -> Vec<(String, u64, u64)> {
         self.receive_folders
             .values()
-            .map(|(class, fid)| (class.clone(), *fid))
+            .map(|row| (row.explicit_class.clone(), row.folder_id, row.modified))
             .collect()
     }
 
@@ -768,23 +816,6 @@ impl Session {
     /// Whether the client has identified itself as a mail spooler.
     pub fn is_spooler(&self) -> bool {
         self.is_spooler
-    }
-
-    /// Apply a `RopSpoolerLockMessage` state transition ([MS-OXOMSG]
-    /// §2.2.5.3.1). `lstFinished` (2) removes the entry; any other state is
-    /// recorded. Returns the state applied.
-    pub fn set_message_lock(&mut self, message_id: u64, lock_state: u8) -> u8 {
-        if lock_state == 2 {
-            self.message_locks.remove(&message_id);
-        } else {
-            self.message_locks.insert(message_id, lock_state);
-        }
-        lock_state
-    }
-
-    /// The current `LockState` for a message, when the spooler has set one.
-    pub fn message_lock(&self, message_id: u64) -> Option<u8> {
-        self.message_locks.get(&message_id).copied()
     }
 
     /// Pick the lowest free handle index in `[0, 255]`, install `handle`
@@ -885,6 +916,11 @@ impl Session {
 pub struct SessionManager {
     inner: Arc<RwLock<HashMap<Uuid, Session>>>,
     idle_ttl: Duration,
+    /// Store-wide spooler locks ([MS-OXOMSG] §3.3.5.6): message id → the
+    /// session that took the lock. A lock MUST be visible to every session, so
+    /// a second client's `lstLock` fails with `ecNotInQueue` instead of both
+    /// succeeding; the lock is released with the owning session.
+    message_locks: Arc<RwLock<HashMap<u64, Uuid>>>,
     /// Per-session notification sink registry (MS-OXCNOTIF). Lives outside the
     /// handle table because `tokio::sync::broadcast::Receiver` is neither
     /// `Clone` nor a cheap snapshot; the `NotificationWait` and post-wait
@@ -902,9 +938,52 @@ impl SessionManager {
         Self {
             inner: Arc::new(RwLock::new(HashMap::new())),
             idle_ttl,
+            message_locks: Arc::new(RwLock::new(HashMap::new())),
             notifications: Arc::new(NotificationRegistry::new()),
         }
     }
+
+    /// `lstLock` ([MS-OXOMSG] §3.3.5.6): take the message's spooler lock for
+    /// `session_id`. Succeeds when the message is unlocked or already locked by
+    /// the same session; returns `false` when ANOTHER session holds it.
+    pub fn lock_message(&self, session_id: Uuid, message_id: u64) -> bool {
+        let mut locks = self.message_locks.write();
+        match locks.get(&message_id) {
+            Some(owner) => *owner == session_id,
+            None => {
+                locks.insert(message_id, session_id);
+                true
+            }
+        }
+    }
+
+    /// `lstUnlock`/`lstFinished` ([MS-OXOMSG] §3.3.5.6): release the lock when
+    /// `session_id` owns it. An already-unlocked message is a no-op success;
+    /// another session's lock is refused.
+    pub fn unlock_message(&self, session_id: Uuid, message_id: u64) -> bool {
+        let mut locks = self.message_locks.write();
+        match locks.get(&message_id) {
+            Some(owner) if *owner == session_id => {
+                locks.remove(&message_id);
+                true
+            }
+            Some(_) => false,
+            None => true,
+        }
+    }
+
+    /// The session holding `message_id`'s spooler lock, when locked.
+    pub fn message_lock_owner(&self, message_id: u64) -> Option<Uuid> {
+        self.message_locks.read().get(&message_id).copied()
+    }
+
+    /// Drop every spooler lock owned by a session that is going away.
+    fn release_message_locks(&self, session_id: &Uuid) {
+        self.message_locks
+            .write()
+            .retain(|_, owner| owner != session_id);
+    }
+
     /// The default idle-TTL in whole seconds. The background sweeper in
     /// `main.rs` uses this to set its tick cadence.
     pub fn default_idle_secs() -> u64 {
@@ -929,7 +1008,6 @@ impl SessionManager {
             created_at: Instant::now(),
             next_search_folder_id: 0,
             receive_folders: HashMap::new(),
-            message_locks: HashMap::new(),
             is_spooler: false,
         };
         self.inner.write().insert(id, session);
@@ -1005,6 +1083,8 @@ impl SessionManager {
             // Drop the session's notification sinks too, so the broadcast
             // receivers are released and don't linger past the session.
             self.notifications.clear_session(id);
+            // A spooler lock dies with its owner ([MS-OXOMSG] §3.3.5.6).
+            self.release_message_locks(id);
             true
         } else {
             false
@@ -1037,6 +1117,13 @@ impl SessionManager {
                 s.principal.zeroize();
                 self.notifications.clear_session(k);
             }
+        }
+        drop(guard);
+        if !to_remove.is_empty() {
+            // Locks die with their owning session ([MS-OXOMSG] §3.3.5.6).
+            self.message_locks
+                .write()
+                .retain(|_, owner| !to_remove.contains(owner));
         }
         n
     }

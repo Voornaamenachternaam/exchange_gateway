@@ -10034,8 +10034,9 @@ async fn rop_arm_rop_set_spooler(
 }
 
 /// `RopSpoolerLockMessage` (0x48, [MS-OXCROPS] §2.2.7.5.1): `MessageId(8) ·
-/// LockState(1)`. Records the advisory spooler lock ([MS-OXOMSG]
-/// §2.2.5.3.1: 0 = lock, 1 = unlock, 2 = finished). Any other state is
+/// LockState(1)`. Applies the store-wide spooler lock ([MS-OXOMSG]
+/// §3.3.5.6: 0 = lock, 1 = unlock, 2 = finished). `lstLock` fails with
+/// `ecNotInQueue` when another client holds the lock; any other state is
 /// `InvalidParameter`.
 async fn rop_arm_rop_spooler_lock_message(
     rop_id: RopId,
@@ -10054,12 +10055,20 @@ async fn rop_arm_rop_spooler_lock_message(
         let lock_state = cur.take_u8()?;
         let return_value = if lock_state > 2 {
             RopErrorCode::InvalidParameter
+        } else if sessions.with_session_mut(session_id, |_| ()).is_none() {
+            RopErrorCode::NotFound
         } else {
-            let applied = sessions
-                .with_session_mut(session_id, |s| s.set_message_lock(message_id, lock_state));
-            match applied {
-                Some(_) => RopErrorCode::Success,
-                None => RopErrorCode::NotFound,
+            // §3.3.5.6: `lstLock` fails when ANOTHER client holds the lock, so
+            // the lock lives in the store-wide manager, not in this session.
+            let applied = if lock_state == 0 {
+                sessions.lock_message(*session_id, message_id)
+            } else {
+                sessions.unlock_message(*session_id, message_id)
+            };
+            if applied {
+                RopErrorCode::Success
+            } else {
+                RopErrorCode::NotInQueue
             }
         };
         RopErrorResponse {
@@ -10779,119 +10788,6 @@ async fn rop_arm_rop_modify_permissions(
     Ok(())
 }
 
-/// Validate a receive-folder `MessageClass` per [MS-OXCSTOR] §2.2.1.2.1:
-/// printable ASCII, no leading/trailing/adjacent periods, non-empty and ≤254
-/// bytes (the 255-byte limit includes the NUL the wire carries).
-fn valid_message_class(class: &str) -> bool {
-    !class.is_empty()
-        && class.len() < 255
-        && class.bytes().all(|b| (32..=126).contains(&b))
-        && !class.starts_with('.')
-        && !class.ends_with('.')
-        && !class.contains("..")
-}
-
-async fn rop_arm_rop_get_receive_folder(
-    rop_id: RopId,
-    cur: &mut Buf<'_>,
-    out: &mut Vec<u8>,
-    ctx: &RopContext<'_>,
-) -> RopOutcome {
-    let RopContext {
-        session_id,
-        sessions,
-        jmap,
-        username,
-        password,
-        ..
-    } = *ctx;
-    {
-        let req = RopGetReceiveFolderRequest::decode(cur)?;
-        let class = String::from_utf8_lossy(&req.message_class);
-        let class = class.trim_end_matches('\0');
-        let registered = sessions
-            .with_session_mut(session_id, |s| s.receive_folder(class))
-            .flatten();
-        // An unregistered class falls back to the Inbox ([MS-OXCSTOR]
-        // §2.2.1.2), resolved through the JMAP `inbox` role.
-        let resolved: Option<(u64, String)> = match registered {
-            Some(pair) => Some(pair),
-            None => 'inbox: {
-                let (Some(jc), Some(pw)) = (jmap, password) else {
-                    break 'inbox None;
-                };
-                let account_id = match jc.get_account_id(username, pw).await {
-                    Ok(a) if !a.is_empty() => a,
-                    _ => break 'inbox None,
-                };
-                match jc
-                    .get_mailbox_ids_for_role(&account_id, "inbox", username, pw)
-                    .await
-                {
-                    Ok(ids) => ids
-                        .first()
-                        .map(|id| (store::folder_id_from_backend(id), String::new())),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "JMAP inbox lookup for GetReceiveFolder failed");
-                        None
-                    }
-                }
-            }
-        };
-        let Some((folder_id, explicit)) = resolved else {
-            RopErrorResponse {
-                rop_id,
-                output_handle_index: req.input_handle_index,
-                return_value: RopErrorCode::DiskError,
-            }
-            .encode(out);
-            return Ok(());
-        };
-        // §2.2.3.2.2: RopId · InputHandleIndex · ReturnValue(4) ·
-        // FolderId(8) · ExplicitMessageClass (NUL-terminated).
-        out.push(rop_id.to_u8());
-        out.push(req.input_handle_index);
-        out.extend_from_slice(&RopErrorCode::Success.to_u32().to_le_bytes());
-        out.extend_from_slice(&folder_id.to_le_bytes());
-        out.extend_from_slice(explicit.as_bytes());
-        out.push(0);
-    }
-    Ok(())
-}
-
-async fn rop_arm_rop_set_receive_folder(
-    rop_id: RopId,
-    cur: &mut Buf<'_>,
-    out: &mut Vec<u8>,
-    ctx: &RopContext<'_>,
-) -> RopOutcome {
-    let RopContext {
-        session_id,
-        sessions,
-        ..
-    } = *ctx;
-    {
-        let (_, idx) = decode_header3(cur)?;
-        let folder_id = cur.take_u64_le()?;
-        let raw = cur.take_nul_terminated(255)?;
-        let class = String::from_utf8_lossy(&raw);
-        let class = class.trim_end_matches('\0');
-        let return_value = if valid_message_class(class) {
-            sessions.with_session_mut(session_id, |s| s.set_receive_folder(class, folder_id));
-            RopErrorCode::Success
-        } else {
-            RopErrorCode::InvalidParameter
-        };
-        RopErrorResponse {
-            rop_id,
-            output_handle_index: idx,
-            return_value,
-        }
-        .encode(out);
-    }
-    Ok(())
-}
-
 /// Classify the recipient ROP target: `Ok(false)` for a mail message whose
 /// recipients can be staged, `Ok(true)` for a non-mail message (a
 /// Calendar/Contacts mirror has no recipient table), `Err` for a missing
@@ -11398,98 +11294,376 @@ async fn rop_arm_rop_get_per_user_guid(
     Ok(())
 }
 
+/// [MS-OXCSTOR] §3.2.3: the receive-folder rows a mailbox starts with.
+const RECEIVE_FOLDER_DEFAULT_CLASSES: [&str; 4] = ["", "IPM", "Report.IPM", "IPC"];
+
+/// Current UTC time as a FILETIME (100 ns ticks since 1601-01-01), for the
+/// receive-folder table's `PidTagLastModificationTime` column (§2.2.1.4.2).
+fn now_filetime() -> u64 {
+    const FILETIME_EPOCH_OFFSET: i64 = 116_444_736_000_000_000;
+    chrono::Utc::now()
+        .timestamp_millis()
+        .checked_mul(10_000)
+        .and_then(|ticks| ticks.checked_add(FILETIME_EPOCH_OFFSET))
+        .and_then(|ticks| u64::try_from(ticks).ok())
+        .unwrap_or(0)
+}
+
+/// Validate a receive-folder `MessageClass` per [MS-OXCSTOR] §2.2.1.2.1:
+/// printable ASCII, no leading/trailing/adjacent periods, non-empty and ≤254
+/// bytes (the 255-byte limit includes the NUL the wire carries).
+fn valid_message_class(class: &str) -> bool {
+    !class.is_empty()
+        && class.len() < 255
+        && class.bytes().all(|b| (32..=126).contains(&b))
+        && !class.starts_with('.')
+        && !class.ends_with('.')
+        && !class.contains("..")
+}
+
+/// `RopSetReceiveFolder` class rules (§2.2.1.3.1). Unlike a general message
+/// class the EMPTY string is valid here — it is the default row — and only the
+/// combination of an empty class with a zero FolderId is an error (§3.2.5.3).
+fn valid_receive_folder_class(class: &str) -> bool {
+    class.is_empty() || valid_message_class(class)
+}
+
+/// §3.2.3: "" / "IPM" / "Report.IPM" deliver to the Inbox, "IPC" to Root.
+fn receive_folder_is_root_default(class: &str) -> bool {
+    class.eq_ignore_ascii_case("IPC")
+}
+
 /// Build one `StandardPropertyRow` body for the receive-folder table
-/// ([MS-OXCROPS] §2.2.3.4.2): the fixed three-column `ValueArray`
-/// `PidTagFolderId` (8-byte FID) · `PidTagMessageClass` (PtypString) ·
-/// `PidTagLastModificationTime` (PtypTime). The gateway does not track a
-/// per-registration modification time, so the FILETIME is 0 (unknown), which
-/// clients use only for ordering/display.
-fn receive_folder_row(class: &str, folder_id: u64) -> Vec<u8> {
+/// ([MS-OXCROPS] §2.2.3.4.2 / [MS-OXCSTOR] §2.2.1.4.2): the fixed three-column
+/// `ValueArray` `PidTagFolderId` (PtypInteger64) · `PidTagMessageClass`
+/// (PtypString8, NUL-terminated ASCII) · `PidTagLastModificationTime`
+/// (PtypTime), in that order and no others. A missing third value makes the
+/// client read the next row's Flag byte as the FILETIME.
+fn receive_folder_row(class: &str, folder_id: u64, modified: u64) -> Vec<u8> {
     use crate::mapi::data::PropertyValue;
-    // [MS-OXCSTOR] §2.2.1.4.2: the ValueArray of a Receive folder table row
-    // MUST hold exactly two values, in this order and no others —
-    // PidTagFolderId (PtypInteger64) then PidTagMessageClass (PtypString8,
-    // ASCII, NUL-terminated). A third value would be read as the Flag byte of
-    // the next row; a PtypString message class would be misparsed as UTF-16.
-    let mut row = Vec::with_capacity(1 + 8 + class.len() + 1);
+    let mut row = Vec::with_capacity(1 + 8 + class.len() + 1 + 8);
     row.push(0x00); // StandardPropertyRow flag: all values present.
     PropertyValue::Integer64(folder_id as i64).encode(&mut row);
     PropertyValue::String8(class.to_string()).encode(&mut row);
+    PropertyValue::Time(modified).encode(&mut row);
     row
 }
 
+/// Resolve the mailbox's Inbox FID through the JMAP `inbox` role.
+async fn resolve_inbox_fid(ctx: &RopContext<'_>) -> Result<u64, RopErrorCode> {
+    let (Some(jc), Some(pw)) = (ctx.jmap, ctx.password) else {
+        return Err(RopErrorCode::DiskError);
+    };
+    let account = jc.get_account_id(ctx.username, pw).await.map_err(|e| {
+        tracing::warn!(error = %e, "receive folder: account lookup failed");
+        RopErrorCode::DiskError
+    })?;
+    if account.is_empty() {
+        return Err(RopErrorCode::DiskError);
+    }
+    let ids = jc
+        .get_mailbox_ids_for_role(&account, "inbox", ctx.username, pw)
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %e, "receive folder: inbox lookup failed");
+            RopErrorCode::DiskError
+        })?;
+    ids.first()
+        .map(|id| store::folder_id_from_backend(id))
+        .ok_or(RopErrorCode::DiskError)
+}
+
+/// Load the persisted receive-folder table into the session's working set. A
+/// read failure is a typed error: serving a table with no rows would tell the
+/// client that the mailbox has no receive folder at all.
+async fn load_receive_folders(ctx: &RopContext<'_>) -> Result<(), RopErrorCode> {
+    let Some(storage) = ctx.storage else {
+        return Ok(());
+    };
+    let rows = storage
+        .get_mapi_receive_folders(ctx.username)
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %e, "receive folder: table read failed");
+            RopErrorCode::DiskError
+        })?;
+    ctx.sessions
+        .with_session_mut(ctx.session_id, |s| s.replace_receive_folders(rows));
+    Ok(())
+}
+
+/// Persist one row to the store (when configured) and mirror it into the
+/// session's working set. The store write happens first: a failed write is a
+/// typed error and leaves the session unchanged, so a registration is never
+/// acknowledged before it is durable.
+async fn persist_receive_folder(
+    ctx: &RopContext<'_>,
+    class: &str,
+    folder_id: u64,
+    modified: u64,
+) -> Result<(), RopErrorCode> {
+    if let Some(storage) = ctx.storage {
+        storage
+            .set_mapi_receive_folder(
+                ctx.username,
+                &class.to_ascii_lowercase(),
+                class,
+                folder_id,
+                modified,
+            )
+            .await
+            .map_err(|e| {
+                tracing::warn!(error = %e, "receive folder: write failed");
+                RopErrorCode::DiskError
+            })?;
+    }
+    ctx.sessions.with_session_mut(ctx.session_id, |s| {
+        s.set_receive_folder(class, folder_id, modified)
+    });
+    Ok(())
+}
+
+/// Seed the "IPC" default (§3.2.3). It targets the mailbox Root, so it needs no
+/// backend lookup and is always resolvable.
+async fn seed_root_receive_folder(ctx: &RopContext<'_>) -> Result<(), RopErrorCode> {
+    let missing = ctx
+        .sessions
+        .with_session_mut(ctx.session_id, |s| !s.has_receive_folder("IPC"))
+        .ok_or(RopErrorCode::NotFound)?;
+    if !missing {
+        return Ok(());
+    }
+    let root = store::folder_id_from_backend("ROOT");
+    persist_receive_folder(ctx, "IPC", root, now_filetime()).await
+}
+
+/// Seed the Inbox-backed defaults (§3.2.3: "", "IPM", "Report.IPM"). Only
+/// called when a lookup actually needs them, so a mailbox whose table is
+/// already persisted never re-resolves the Inbox.
+async fn seed_inbox_receive_folders(ctx: &RopContext<'_>) -> Result<(), RopErrorCode> {
+    let Some(missing) = ctx.sessions.with_session_mut(ctx.session_id, |s| {
+        RECEIVE_FOLDER_DEFAULT_CLASSES
+            .iter()
+            .copied()
+            .filter(|class| !receive_folder_is_root_default(class) && !s.has_receive_folder(class))
+            .collect::<Vec<_>>()
+    }) else {
+        return Err(RopErrorCode::NotFound);
+    };
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let inbox = resolve_inbox_fid(ctx).await?;
+    let modified = now_filetime();
+    for class in missing {
+        persist_receive_folder(ctx, class, inbox, modified).await?;
+    }
+    Ok(())
+}
+
+/// The FIDs the user's mailbox actually contains, for the §3.2.5.3 rule that a
+/// receive folder MUST be a folder within it. Empty when no backend is
+/// configured (there is nothing to validate against); a failed lookup is a
+/// typed error, never an unvalidated accept.
+async fn mailbox_folder_ids(
+    ctx: &RopContext<'_>,
+) -> Result<std::collections::HashSet<u64>, RopErrorCode> {
+    let (Some(jc), Some(pw)) = (ctx.jmap, ctx.password) else {
+        return Ok(std::collections::HashSet::new());
+    };
+    let account = jc.get_account_id(ctx.username, pw).await.map_err(|e| {
+        tracing::warn!(error = %e, "receive folder: account lookup failed");
+        RopErrorCode::DiskError
+    })?;
+    if account.is_empty() {
+        return Err(RopErrorCode::DiskError);
+    }
+    let listing = jc
+        .query_all_mailboxes(ctx.username, pw)
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %e, "receive folder: mailbox listing failed");
+            RopErrorCode::DiskError
+        })?;
+    let mut known = std::collections::HashSet::with_capacity(listing.mailboxes.len() + 1);
+    known.insert(store::folder_id_from_backend("ROOT"));
+    for mailbox in &listing.mailboxes {
+        if let Some(id) = mailbox.id.as_deref() {
+            known.insert(store::folder_id_from_backend(id));
+        }
+    }
+    Ok(known)
+}
+
+/// `RopGetReceiveFolder` (0x27, [MS-OXCROPS] §2.2.3.2): resolve the class
+/// through its parent classes ([MS-OXCSTOR] §2.2.1.2) over the mailbox's
+/// persisted table, seeding the §3.2.3 defaults when the class is otherwise
+/// unresolved. An unresolvable class is a typed error, never a false Success.
+async fn rop_arm_rop_get_receive_folder(
+    rop_id: RopId,
+    cur: &mut Buf<'_>,
+    out: &mut Vec<u8>,
+    ctx: &RopContext<'_>,
+) -> RopOutcome {
+    {
+        let req = RopGetReceiveFolderRequest::decode(cur)?;
+        let class = String::from_utf8_lossy(&req.message_class)
+            .trim_end_matches('\0')
+            .to_string();
+        let resolved = async {
+            load_receive_folders(ctx).await?;
+            seed_root_receive_folder(ctx).await?;
+            let found = ctx
+                .sessions
+                .with_session_mut(ctx.session_id, |s| s.receive_folder(&class))
+                .flatten();
+            let found = match found {
+                Some(pair) => Some(pair),
+                None => {
+                    seed_inbox_receive_folders(ctx).await?;
+                    ctx.sessions
+                        .with_session_mut(ctx.session_id, |s| s.receive_folder(&class))
+                        .flatten()
+                }
+            };
+            found.ok_or(RopErrorCode::DiskError)
+        }
+        .await;
+        match resolved {
+            Ok((folder_id, explicit)) => {
+                // §2.2.3.2.2: RopId · InputHandleIndex · ReturnValue(4) ·
+                // FolderId(8) · ExplicitMessageClass (NUL-terminated ASCII).
+                out.push(rop_id.to_u8());
+                out.push(req.input_handle_index);
+                out.extend_from_slice(&RopErrorCode::Success.to_u32().to_le_bytes());
+                out.extend_from_slice(&folder_id.to_le_bytes());
+                out.extend_from_slice(explicit.as_bytes());
+                out.push(0);
+            }
+            Err(code) => RopErrorResponse {
+                rop_id,
+                output_handle_index: req.input_handle_index,
+                return_value: code,
+            }
+            .encode(out),
+        }
+    }
+    Ok(())
+}
+
+/// `RopSetReceiveFolder` (0x26, [MS-OXCROPS] §2.2.3.3): validate the class and
+/// the target folder, then upsert — or, for a zero FolderId, delete — the row
+/// ([MS-OXCSTOR] §3.2.5.3). The change is persisted before it is acknowledged,
+/// so a registration survives a reconnect and a gateway restart.
+async fn rop_arm_rop_set_receive_folder(
+    rop_id: RopId,
+    cur: &mut Buf<'_>,
+    out: &mut Vec<u8>,
+    ctx: &RopContext<'_>,
+) -> RopOutcome {
+    {
+        let (_, idx) = decode_header3(cur)?;
+        let folder_id = cur.take_u64_le()?;
+        let raw = cur.take_nul_terminated(255)?;
+        let class = String::from_utf8_lossy(&raw)
+            .trim_end_matches('\0')
+            .to_string();
+        let outcome = async {
+            if !valid_receive_folder_class(&class) {
+                return Err(RopErrorCode::InvalidParameter);
+            }
+            // §3.2.5.3: the IPM and Report.IPM rows are not client-configurable.
+            if class.eq_ignore_ascii_case("IPM") || class.eq_ignore_ascii_case("Report.IPM") {
+                return Err(RopErrorCode::AccessDenied);
+            }
+            if class.is_empty() && folder_id == 0 {
+                return Err(RopErrorCode::GenericError);
+            }
+            load_receive_folders(ctx).await?;
+            let key = class.to_ascii_lowercase();
+            if folder_id == 0 {
+                if let Some(storage) = ctx.storage {
+                    storage
+                        .delete_mapi_receive_folder(ctx.username, &key)
+                        .await
+                        .map_err(|e| {
+                            tracing::warn!(error = %e, "receive folder: delete failed");
+                            RopErrorCode::DiskError
+                        })?;
+                }
+                ctx.sessions
+                    .with_session_mut(ctx.session_id, |s| s.remove_receive_folder(&class));
+                return Ok(());
+            }
+            // §3.2.5.3: the receive folder MUST be a folder within the user's
+            // mailbox.
+            let known = mailbox_folder_ids(ctx).await?;
+            if !known.is_empty() && !known.contains(&folder_id) {
+                return Err(RopErrorCode::NotFound);
+            }
+            let modified = now_filetime();
+            persist_receive_folder(ctx, &class, folder_id, modified).await?;
+            Ok(())
+        }
+        .await;
+        let return_value = match outcome {
+            Ok(()) => RopErrorCode::Success,
+            Err(code) => code,
+        };
+        RopErrorResponse {
+            rop_id,
+            output_handle_index: idx,
+            return_value,
+        }
+        .encode(out);
+    }
+    Ok(())
+}
+
 /// `RopGetReceiveFolderTable` (0x68, [MS-OXCROPS] §2.2.3.4.1): `LogonId ·
-/// InputHandleIndex`. Returns every registered receive folder plus the default
-/// (empty-class) row resolved through the JMAP `inbox` role, exactly as
-/// `RopGetReceiveFolder` does. A failed Inbox lookup with no registrations
-/// answers `DiskError` rather than an empty table, which would tell the client
-/// that no receive folder exists.
+/// InputHandleIndex`. Returns the mailbox's whole receive-folder table,
+/// including the §3.2.3 default rows, each carrying the three properties
+/// §2.2.1.4.2 mandates. A read or Inbox-resolution failure is a typed error
+/// rather than an empty table, which would tell the client that no receive
+/// folder exists.
 async fn rop_arm_rop_get_receive_folder_table(
     rop_id: RopId,
     cur: &mut Buf<'_>,
     out: &mut Vec<u8>,
     ctx: &RopContext<'_>,
 ) -> RopOutcome {
-    let RopContext {
-        session_id,
-        sessions,
-        jmap,
-        username,
-        password,
-        ..
-    } = *ctx;
     {
         let (_, idx) = decode_header3(cur)?;
-        let Some(mut entries) =
-            sessions.with_session_mut(session_id, |s| s.receive_folder_entries())
-        else {
-            RopErrorResponse {
+        let entries = async {
+            load_receive_folders(ctx).await?;
+            seed_root_receive_folder(ctx).await?;
+            seed_inbox_receive_folders(ctx).await?;
+            ctx.sessions
+                .with_session_mut(ctx.session_id, |s| s.receive_folder_entries())
+                .ok_or(RopErrorCode::NotFound)
+        }
+        .await;
+        match entries {
+            Ok(mut entries) => {
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                let rows = entries
+                    .iter()
+                    .map(|(class, fid, modified)| receive_folder_row(class, *fid, *modified))
+                    .collect();
+                crate::mapi::rops::RopGetReceiveFolderTableSuccess {
+                    input_handle_index: idx,
+                    return_value: RopErrorCode::Success,
+                    rows,
+                }
+                .encode(out);
+            }
+            Err(code) => RopErrorResponse {
                 rop_id,
                 output_handle_index: idx,
-                return_value: RopErrorCode::NotFound,
+                return_value: code,
             }
-            .encode(out);
-            return Ok(());
-        };
-        // The default row (empty message class) must point at the Inbox.
-        let has_default = entries.iter().any(|(class, _)| class.is_empty());
-        if !has_default {
-            let inbox = match (jmap, password) {
-                (Some(jc), Some(pw)) => match jc.get_account_id(username, pw).await {
-                    Ok(account) if !account.is_empty() => jc
-                        .get_mailbox_ids_for_role(&account, "inbox", username, pw)
-                        .await
-                        .ok()
-                        .and_then(|ids| ids.first().cloned()),
-                    _ => None,
-                },
-                _ => None,
-            };
-            match inbox {
-                Some(id) => entries.push((String::new(), store::folder_id_from_backend(&id))),
-                None if entries.is_empty() => {
-                    RopErrorResponse {
-                        rop_id,
-                        output_handle_index: idx,
-                        return_value: RopErrorCode::DiskError,
-                    }
-                    .encode(out);
-                    return Ok(());
-                }
-                None => {}
-            }
+            .encode(out),
         }
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        let rows = entries
-            .iter()
-            .map(|(class, fid)| receive_folder_row(class, *fid))
-            .collect();
-        crate::mapi::rops::RopGetReceiveFolderTableSuccess {
-            input_handle_index: idx,
-            return_value: RopErrorCode::Success,
-            rows,
-        }
-        .encode(out);
     }
     Ok(())
 }
@@ -12013,10 +12187,9 @@ async fn rop_arm_rop_expand_row(
 }
 
 /// Cap on the number of recipient rows one `RopReadRecipients` response
-/// carries; a client pages with the starting `RowId`. Defensive only: the
-/// compose table is capped at `MAX_COMPOSE_RECIPIENTS` (512), so a staged
-/// draft can never reach this bound.
-const READ_RECIPIENTS_MAX_ROWS: usize = 1024;
+/// carries; a client pages with the starting `RowId`. `RowCount` is a single
+/// byte (§2.2.6.6.2), so 255 is the wire maximum.
+const READ_RECIPIENTS_MAX_ROWS: usize = u8::MAX as usize;
 
 async fn rop_arm_rop_read_recipients(
     rop_id: RopId,
@@ -12034,15 +12207,20 @@ async fn rop_arm_rop_read_recipients(
                     .with_session_mut(ctx.session_id, |s| {
                         let compose = s.compose_mut(idx);
                         let mut rows = Vec::new();
-                        let mut count: u16 = 0;
-                        // §2.2.6.7.1: RowId is the first recipient row to
+                        let mut count: u8 = 0;
+                        // §2.2.6.6.1: RowId is the first recipient row to
                         // return, not an index — client RowIds may be sparse.
-                        // `recipients` is kept in RowId order.
+                        // `recipients` is kept in RowId order. Each row is a
+                        // full ReadRecipientRow (§2.2.6.6.2.1) so the client
+                        // learns the RowId and the To/Cc/Bcc type of what it
+                        // reads.
                         for recipient in compose.recipients.iter().filter(|r| r.row_id >= row_id) {
-                            if rows.len() >= READ_RECIPIENTS_MAX_ROWS {
+                            if usize::from(count) >= READ_RECIPIENTS_MAX_ROWS {
                                 break;
                             }
-                            crate::mapi::rops::encode_recipient_row(
+                            crate::mapi::rops::encode_read_recipient_row(
+                                recipient.row_id,
+                                recipient.recipient_type,
                                 &recipient.name,
                                 &recipient.email,
                                 &mut rows,
@@ -12131,9 +12309,19 @@ async fn rop_arm_rop_unlock_region_stream(
 /// documented to ask for at most a "moderate" range).
 const MAX_GID_BATCH: u32 = 1_000_000;
 
-/// Monotonic GID allocator for `RopGetLocalReplicaIds`. Seeded from the wall
-/// clock so a restarted gateway never re-hands a range that a client profile
-/// still holds; the wire field is 6 bytes, so values are truncated to 48 bits.
+/// Size of the GID space: `GlobalCount` is 6 bytes ([MS-OXCROPS] §2.2.13.13.2).
+const GID_SPACE: u64 = 1 << 48;
+
+/// Monotonic GID allocator for `RopGetLocalReplicaIds`.
+///
+/// The client keeps the ids it was handed and asks for more after a gateway
+/// restart, so the base must not repeat. It is drawn at random per process
+/// rather than derived from the wall clock: a clock-derived base hands the same
+/// range out again when the clock repeats (two restarts within one second), and
+/// because a batch (up to `MAX_GID_BATCH`) is far larger than the low-bit
+/// granularity of a clock-seeded base, ranges seeded in different seconds
+/// overlap as well. A random 48-bit base makes an overlap with any previous
+/// process' ranges about 2^-48 per restart, independent of the batch size.
 static NEXT_GID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn gid_allocator_seed() -> u64 {
@@ -12142,16 +12330,23 @@ fn gid_allocator_seed() -> u64 {
     if current != 0 {
         return current;
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    // 48-bit space: seconds occupy the high bits, the batch the low ones.
-    let seed = ((now & 0xFFFF_FFFF) << 16).max(1);
+    let bytes = uuid::Uuid::new_v4().into_bytes();
+    let mut raw = [0u8; 8];
+    raw[..6].copy_from_slice(&bytes[..6]);
+    let seed = (u64::from_le_bytes(raw) % GID_SPACE).max(1);
     match NEXT_GID.compare_exchange(0, seed, Ordering::Relaxed, Ordering::Relaxed) {
         Ok(_) => seed,
         Err(existing) => existing,
     }
+}
+
+/// Whether `count` ids starting at `start` fit inside the 48-bit GID space.
+/// Past the end the allocator answers `NotEnoughMemory` rather than wrapping —
+/// a wrapped GID would silently alias an id the client already holds.
+fn gid_batch_fits(start: u64, count: u32) -> bool {
+    start
+        .checked_add(u64::from(count))
+        .is_some_and(|end| end <= GID_SPACE)
 }
 
 /// `RopGetLocalReplicaIds` (§2.2.13.13): reserve `IdCount` GIDs under the
@@ -12219,10 +12414,17 @@ async fn rop_arm_rop_get_local_replica_ids(
             return Ok(());
         }
         gid_allocator_seed();
-        let start = NEXT_GID.fetch_add(
-            u64::from(id_count.max(1)),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        let batch = id_count.max(1);
+        let start = NEXT_GID.fetch_add(u64::from(batch), std::sync::atomic::Ordering::Relaxed);
+        if !gid_batch_fits(start, batch) {
+            RopErrorResponse {
+                rop_id,
+                output_handle_index: idx,
+                return_value: RopErrorCode::NotEnoughMemory,
+            }
+            .encode(out);
+            return Ok(());
+        }
         let mut global_count = [0u8; 6];
         global_count.copy_from_slice(&start.to_le_bytes()[..6]);
         crate::mapi::rops::RopGetLocalReplicaIdsSuccess {

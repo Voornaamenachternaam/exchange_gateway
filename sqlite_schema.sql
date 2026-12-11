@@ -925,5 +925,20 @@ CREATE TABLE IF NOT EXISTS mapi_draft_bcc (
     PRIMARY KEY (owner, draft_id)
 );
 
+-- Receive-folder table ([MS-OXCSTOR] §2.2.1.4/§3.2.5.3): one row per
+-- message class registered by a MAPI client, mailbox-scoped. The table is
+-- durable store state, not per-connection state, so a registration made by
+-- Outlook survives a reconnect, a session expiry or a gateway restart.
+-- `message_class` is the case-folded lookup key; `explicit_class` keeps the
+-- spelling the client used so `RopGetReceiveFolder` can echo it.
+CREATE TABLE IF NOT EXISTS mapi_receive_folder (
+    owner TEXT NOT NULL,
+    message_class TEXT NOT NULL,
+    explicit_class TEXT NOT NULL,
+    folder_id INTEGER NOT NULL,
+    modified INTEGER NOT NULL,
+    PRIMARY KEY (owner, message_class)
+);
+
 INSERT OR IGNORE INTO schema_version (version, description)
-VALUES (16, 'v16: email_submission_log deduplicates EAS SendMail by ClientId so a retry cannot submit the same message twice');
+VALUES (17, 'v17: mapi_receive_folder persists the MAPI receive-folder table per mailbox (MS-OXCSTOR 3.2.3)');

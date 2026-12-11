@@ -12,6 +12,65 @@ async fn mem_storage() -> Storage {
     storage
 }
 
+/// The receive-folder table ([MS-OXCSTOR] §2.2.1.4) round-trips a FID whose
+/// high bit is set — `folder_id_from_backend` is a 64-bit hash, so a FID can
+/// exceed `i64::MAX` and must survive the signed SQLite column unchanged — and
+/// re-registration replaces the row instead of duplicating it.
+#[tokio::test]
+async fn mapi_receive_folders_round_trip_replace_and_scope() {
+    let storage = mem_storage().await;
+    let fid = 0xF123_4567_89AB_CDEFu64;
+    storage
+        .set_mapi_receive_folder("u@example.com", "ipm.note", "IPM.Note", fid, 42)
+        .await
+        .expect("insert");
+    assert_eq!(
+        storage
+            .get_mapi_receive_folders("u@example.com")
+            .await
+            .expect("read"),
+        vec![("ipm.note".to_string(), "IPM.Note".to_string(), fid, 42)]
+    );
+
+    storage
+        .set_mapi_receive_folder("u@example.com", "ipm.note", "IPM.Note", 7, 99)
+        .await
+        .expect("replace");
+    storage
+        .set_mapi_receive_folder("other@example.com", "ipm.note", "IPM.Note", 8, 1)
+        .await
+        .expect("other owner");
+    assert_eq!(
+        storage
+            .get_mapi_receive_folders("u@example.com")
+            .await
+            .expect("read"),
+        vec![("ipm.note".to_string(), "IPM.Note".to_string(), 7, 99)],
+        "the case-folded key replaces the row, and the owner is scoped"
+    );
+
+    storage
+        .delete_mapi_receive_folder("u@example.com", "ipm.note")
+        .await
+        .expect("delete");
+    assert!(
+        storage
+            .get_mapi_receive_folders("u@example.com")
+            .await
+            .expect("read")
+            .is_empty()
+    );
+    assert_eq!(
+        storage
+            .get_mapi_receive_folders("other@example.com")
+            .await
+            .expect("read")
+            .len(),
+        1,
+        "another mailbox's row is untouched"
+    );
+}
+
 /// P2-1: `get_item_owner` filters on `server_id` ALONE, and the
 /// `UNIQUE(owner, server_id)` index cannot serve that predicate (its
 /// leftmost column is `owner`), so before `idx_item_map_server` the query

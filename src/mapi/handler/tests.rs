@@ -2576,7 +2576,7 @@ async fn metadata_rops_answer_truthfully_and_stay_aligned() {
             },
         );
         // A registered receive folder so GetReceiveFolderTable has a row.
-        s.set_receive_folder("IPM.Note", 0x1122_3344_5566_7788);
+        s.set_receive_folder("IPM.Note", 0x1122_3344_5566_7788, 1_300_000_000_000_000_000);
     });
 
     // RopGetPropertiesList (0x09): LogonId · handle 1.
@@ -2615,25 +2615,14 @@ async fn metadata_rops_answer_truthfully_and_stay_aligned() {
         u32::from_le_bytes(probe[6..10].try_into().expect("state")),
         0
     );
-    // RopGetReceiveFolderTable (0x68): one row for the registered class.
+    // RopGetReceiveFolderTable (0x68): the table MUST carry the §3.2.3
+    // default set, whose Inbox-backed rows need the `inbox` role. With no
+    // resolvable backend the read fails closed instead of serving an
+    // incomplete table; the full three-value row shape is pinned by
+    // `receive_folder_table_lists_the_spec_defaults_with_three_values`.
     let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x68, &[0x00, 0x01]).await;
-    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
-    assert_eq!(
-        u32::from_le_bytes(probe[6..10].try_into().expect("row count")),
-        1
-    );
-    // [MS-OXCSTOR] §2.2.1.4.2: the row's ValueArray is EXACTLY
-    // PidTagFolderId (PtypInteger64) + PidTagMessageClass (PtypString8,
-    // ASCII, NUL-terminated) — a third value would be read as the next row's
-    // flag byte, a PtypString class would be parsed as UTF-16.
-    let row = &probe[10..];
-    assert_eq!(row[0], 0x00, "StandardPropertyRow flag");
-    assert_eq!(
-        u64::from_le_bytes(row[1..9].try_into().expect("folder id")),
-        0x1122_3344_5566_7788
-    );
-    assert_eq!(&row[9..], b"IPM.Note\0");
-    assert_eq!(row.len(), 18, "no value after the message class");
+    assert_eq!(rop_rv(&probe), RopErrorCode::DiskError);
+    assert_eq!(probe.len(), 6, "typed error, no partial table");
     // RopGetTransportFolder (0x6D): no backend `outbox` role -> NotFound.
     let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x6D, &[0x00, 0x01]).await;
     assert_eq!(rop_rv(&probe), RopErrorCode::NotFound);
@@ -2664,11 +2653,11 @@ async fn metadata_rops_answer_truthfully_and_stay_aligned() {
     lock.push(0x00); // lstLock
     let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x48, &lock).await;
     assert_eq!(rop_rv(&probe), RopErrorCode::Success);
-    let lock_state = state
-        .sessions
-        .with_session_mut(&sid, |s| s.message_lock(7))
-        .flatten();
-    assert_eq!(lock_state, Some(0), "the advisory spooler lock is recorded");
+    assert_eq!(
+        state.sessions.message_lock_owner(7),
+        Some(sid),
+        "the spooler lock is recorded against the owning session"
+    );
     // An out-of-range LockState is refused, not silently applied.
     let mut bad_lock = vec![0x00, 0x01];
     bad_lock.extend_from_slice(&7u64.to_le_bytes());
@@ -7459,6 +7448,410 @@ async fn get_receive_folder_without_backend_fails_closed() {
         rop_rv(&out),
         RopErrorCode::DiskError,
         "an unresolvable Inbox is a typed error, never a false Success"
+    );
+}
+
+/// [MS-OXOMSG] §3.3.5.6: `lstLock` fails when ANOTHER client holds the lock
+/// (`ecNotInQueue`), the owner's unlock releases it, and a lock dies with the
+/// session that took it.
+#[tokio::test]
+async fn spooler_lock_is_store_wide_and_dies_with_its_owner() {
+    let (state, sid) = state_with_session();
+    let sid2 = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    let lock_body = |message_id: u64, lock_state: u8| {
+        let mut body = vec![0x00, 0x01];
+        body.extend_from_slice(&message_id.to_le_bytes());
+        body.push(lock_state);
+        body
+    };
+
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x48, &lock_body(9, 0)).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
+    assert_eq!(state.sessions.message_lock_owner(9), Some(sid));
+
+    // A second client cannot take the same lock.
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid2, 0x48, &lock_body(9, 0)).await;
+    assert_eq!(
+        rop_rv(&probe),
+        RopErrorCode::NotInQueue,
+        "another client's lstLock is refused"
+    );
+    // ...and cannot release it either.
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid2, 0x48, &lock_body(9, 1)).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::NotInQueue);
+    assert_eq!(state.sessions.message_lock_owner(9), Some(sid));
+
+    // The owner's unlock releases it, after which the other client may lock.
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x48, &lock_body(9, 1)).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
+    assert_eq!(state.sessions.message_lock_owner(9), None);
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid2, 0x48, &lock_body(9, 0)).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
+
+    // A lock is released when its owning session disconnects.
+    assert!(state.sessions.remove(&sid2));
+    assert_eq!(
+        state.sessions.message_lock_owner(9),
+        None,
+        "the lock dies with its owner"
+    );
+}
+
+// ---- Receive folder table ([MS-OXCSTOR] §2.2.1.3/§2.2.1.4) ----------------
+
+/// Drive one ROP through the real dispatcher with the fixture's JMAP client,
+/// password and SQLite store wired into the context.
+async fn dispatch_ctx(state: &MapiState, sid: &uuid::Uuid, body: &[u8]) -> Vec<u8> {
+    let mut cur = Buf::new(body);
+    cur.take_u8().ok(); // consume RopId (dispatcher convention)
+    let mut out = Vec::new();
+    let snap = state.sessions.get(sid).expect("session");
+    let pw = secrecy::SecretString::from("pw");
+    execute_one_rop(
+        RopId::from_u8(body[0]),
+        &mut cur,
+        &mut out,
+        &RopContext {
+            session_id: sid,
+            sessions: &state.sessions,
+            snap: &snap,
+            jmap: state.jmap.as_deref(),
+            caldav: None,
+            carddav: None,
+            cfg: &state.cfg,
+            username: "u@example.com",
+            password: Some(&pw),
+            logon_id: 0,
+            subscription_manager: None,
+            push_registry: &state.push_registry,
+            storage: state.storage.as_ref(),
+        },
+    )
+    .await
+    .expect("dispatch ok");
+    out
+}
+
+/// A state with a stub JMAP mailbox list and a real in-memory store.
+async fn receive_folder_state(
+    mailboxes: Vec<(&'static str, Option<&'static str>)>,
+) -> (
+    MapiState,
+    uuid::Uuid,
+    std::sync::Arc<crate::storage::Storage>,
+) {
+    let (base, _calls) = spawn_delete_folder_stub(mailboxes).await;
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    cfg.jmap_base = base;
+    let storage = std::sync::Arc::new(
+        crate::storage::Storage::new("sqlite::memory:")
+            .await
+            .expect("in-memory store"),
+    );
+    storage.init_schema().await.expect("schema init");
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    )
+    .with_storage(storage.clone());
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    (state, sid, storage)
+}
+
+fn set_receive_folder_body(folder_id: u64, class: &str) -> Vec<u8> {
+    let mut body = vec![0x26, 0, 0];
+    body.extend_from_slice(&folder_id.to_le_bytes());
+    body.extend_from_slice(class.as_bytes());
+    body.push(0);
+    body
+}
+
+fn get_receive_folder_body(class: &str) -> Vec<u8> {
+    let mut body = vec![0x27, 0, 0];
+    body.extend_from_slice(class.as_bytes());
+    body.push(0);
+    body
+}
+
+/// Parse a `RopGetReceiveFolderTable` response into `(fid, class, modified)`
+/// rows, asserting the §2.2.1.4.2 three-value shape (and that the row stream is
+/// consumed exactly, so a missing or extra value cannot pass).
+fn parse_receive_folder_rows(payload: &[u8]) -> Vec<(u64, String, u64)> {
+    assert_eq!(payload[0], 0x68, "RopId");
+    let count = u32::from_le_bytes(payload[6..10].try_into().expect("row count")) as usize;
+    let mut pos = 10;
+    let mut rows = Vec::with_capacity(count);
+    for _ in 0..count {
+        assert_eq!(payload[pos], 0x00, "StandardPropertyRow flag");
+        pos += 1;
+        let fid = u64::from_le_bytes(payload[pos..pos + 8].try_into().expect("fid"));
+        pos += 8;
+        let mut end = pos;
+        while payload[end] != 0 {
+            end += 1;
+        }
+        let class = String::from_utf8_lossy(&payload[pos..end]).to_string();
+        pos = end + 1;
+        let modified = u64::from_le_bytes(payload[pos..pos + 8].try_into().expect("time"));
+        pos += 8;
+        rows.push((fid, class, modified));
+    }
+    assert_eq!(pos, payload.len(), "the row stream is consumed exactly");
+    rows
+}
+
+/// §3.2.3: a fresh mailbox's table holds "", "IPM", "Report.IPM" → Inbox and
+/// "IPC" → Root, each row carrying the three §2.2.1.4.2 values.
+#[tokio::test]
+async fn receive_folder_table_lists_the_spec_defaults_with_three_values() {
+    let (state, sid, _storage) =
+        receive_folder_state(vec![("mbx-inbox", None), ("mbx-archive", None)]).await;
+    let out = dispatch_ctx(&state, &sid, &[0x68, 0, 0]).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    let rows = parse_receive_folder_rows(&out);
+    assert_eq!(rows.len(), 4, "the four §3.2.3 default rows");
+    let inbox = crate::mapi::store::folder_id_from_backend("mbx-inbox");
+    let root = crate::mapi::store::folder_id_from_backend("ROOT");
+    for (fid, class, modified) in &rows {
+        let expected = if class == "IPC" { root } else { inbox };
+        assert_eq!(*fid, expected, "class {class:?} target");
+        assert!(*modified > 0, "class {class:?} has a real FILETIME");
+    }
+    let classes: Vec<&str> = rows.iter().map(|(_, c, _)| c.as_str()).collect();
+    assert_eq!(classes, vec!["", "IPC", "IPM", "Report.IPM"]);
+}
+
+/// A registration is mailbox state: it is persisted, so a NEW session on the
+/// same store still resolves it ([MS-OXCSTOR] §3.2.3/§3.2.5.3).
+#[tokio::test]
+async fn set_receive_folder_persists_across_sessions() {
+    let (state, sid, storage) =
+        receive_folder_state(vec![("mbx-inbox", None), ("mbx-archive", None)]).await;
+    let archive = crate::mapi::store::folder_id_from_backend("mbx-archive");
+    let out = dispatch_ctx(
+        &state,
+        &sid,
+        &set_receive_folder_body(archive, "IPM.Note.X"),
+    )
+    .await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+
+    let persisted = storage
+        .get_mapi_receive_folders("u@example.com")
+        .await
+        .expect("read");
+    assert!(
+        persisted
+            .iter()
+            .any(|(key, explicit, fid, _)| key == "ipm.note.x"
+                && explicit == "IPM.Note.X"
+                && *fid == archive),
+        "the registration is durable: {persisted:?}"
+    );
+
+    let sid2 = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    let out = dispatch_ctx(&state, &sid2, &get_receive_folder_body("ipm.note.x.sub")).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    assert_eq!(
+        u64::from_le_bytes(out[6..14].try_into().expect("fid")),
+        archive,
+        "a fresh session resolves the persisted row through the parent walk"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out[14..out.len() - 1]),
+        "IPM.Note.X",
+        "the explicit class echoes the registration"
+    );
+}
+
+/// §3.2.5.3: the IPM and Report.IPM rows are not client-configurable.
+#[tokio::test]
+async fn set_receive_folder_rejects_ipm_and_report_ipm() {
+    let (state, sid, _storage) =
+        receive_folder_state(vec![("mbx-inbox", None), ("mbx-archive", None)]).await;
+    let archive = crate::mapi::store::folder_id_from_backend("mbx-archive");
+    for class in ["IPM", "ipm", "Report.IPM", "report.ipm"] {
+        let out = dispatch_ctx(&state, &sid, &set_receive_folder_body(archive, class)).await;
+        assert_eq!(
+            rop_rv(&out),
+            RopErrorCode::AccessDenied,
+            "class {class:?} is store-managed"
+        );
+    }
+}
+
+/// §3.2.5.3: an empty class combined with a zero FolderId is ecError.
+#[tokio::test]
+async fn set_receive_folder_rejects_empty_class_with_zero_fid() {
+    let (state, sid, _storage) = receive_folder_state(vec![("mbx-inbox", None)]).await;
+    let out = dispatch_ctx(&state, &sid, &set_receive_folder_body(0, "")).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::GenericError);
+}
+
+/// §3.2.5.3: a zero FolderId DELETES the row instead of storing an invalid FID.
+#[tokio::test]
+async fn set_receive_folder_zero_fid_deletes_the_row() {
+    let (state, sid, storage) =
+        receive_folder_state(vec![("mbx-inbox", None), ("mbx-archive", None)]).await;
+    let archive = crate::mapi::store::folder_id_from_backend("mbx-archive");
+    let inbox = crate::mapi::store::folder_id_from_backend("mbx-inbox");
+    let out = dispatch_ctx(
+        &state,
+        &sid,
+        &set_receive_folder_body(archive, "IPM.Note.X"),
+    )
+    .await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+
+    let out = dispatch_ctx(&state, &sid, &set_receive_folder_body(0, "IPM.Note.X")).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    assert!(
+        !storage
+            .get_mapi_receive_folders("u@example.com")
+            .await
+            .expect("read")
+            .iter()
+            .any(|(key, _, _, _)| key == "ipm.note.x"),
+        "the row is gone from the store"
+    );
+    // The class now resolves through its parent, not to the deleted FID.
+    let out = dispatch_ctx(&state, &sid, &get_receive_folder_body("ipm.note.x")).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    assert_eq!(
+        u64::from_le_bytes(out[6..14].try_into().expect("fid")),
+        inbox,
+        "the IPM default (Inbox) applies again"
+    );
+}
+
+/// §3.2.5.3: the receive folder MUST be a folder within the user's mailbox.
+#[tokio::test]
+async fn set_receive_folder_rejects_a_foreign_fid() {
+    let (state, sid, _storage) = receive_folder_state(vec![("mbx-inbox", None)]).await;
+    let foreign = crate::mapi::store::folder_id_from_backend("someone-elses-folder");
+    let out = dispatch_ctx(
+        &state,
+        &sid,
+        &set_receive_folder_body(foreign, "IPM.Note.X"),
+    )
+    .await;
+    assert_eq!(rop_rv(&out), RopErrorCode::NotFound);
+}
+
+/// A failed mailbox listing must not silently accept an unvalidated FID.
+#[tokio::test]
+async fn set_receive_folder_fails_closed_when_the_mailbox_lookup_fails() {
+    use axum::routing::{get, post};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("addr"));
+    let session_base = base.clone();
+    let app = axum::Router::new()
+        .route(
+            "/session",
+            get(move || {
+                let b = session_base.clone();
+                async move {
+                    axum::Json(serde_json::json!({
+                        "apiUrl": b,
+                        "downloadUrl": format!("{b}/download/{{accountId}}/{{blobId}}"),
+                        "uploadUrl": format!("{b}/upload/{{accountId}}"),
+                        "eventSourceUrl": format!("{b}/eventsource"),
+                        "state": "s",
+                        "username": "u",
+                        "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+                        "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+                        "capabilities": {}
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/",
+            post(|| async {
+                (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "scripted outage",
+                )
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    cfg.jmap_base = base;
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    let fid = crate::mapi::store::folder_id_from_backend("mbx-inbox");
+    let out = dispatch_ctx(&state, &sid, &set_receive_folder_body(fid, "IPM.Note.X")).await;
+    assert_eq!(
+        rop_rv(&out),
+        RopErrorCode::DiskError,
+        "an unvalidatable registration is a typed error"
+    );
+}
+
+/// §3.2.3: the IPC row needs no JMAP lookup — it targets the mailbox Root — so
+/// it is servable even with no backend configured.
+#[tokio::test]
+async fn get_receive_folder_serves_the_ipc_root_without_a_backend() {
+    let (state, sid) = state_with_session();
+    let out = dispatch(&state, &sid, &get_receive_folder_body("IPC")).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    assert_eq!(
+        u64::from_le_bytes(out[6..14].try_into().expect("fid")),
+        crate::mapi::store::folder_id_from_backend("ROOT")
+    );
+}
+
+/// The 48-bit GID space boundary: a batch that ends exactly at the ceiling
+/// fits; one past it does not (the allocator answers `NotEnoughMemory` rather
+/// than wrapping onto ids a client already holds).
+#[test]
+fn gid_batch_fits_stays_inside_the_48_bit_space() {
+    assert!(super::gid_batch_fits(0, 1));
+    assert!(
+        super::gid_batch_fits(super::GID_SPACE - 1, 1),
+        "last id fits"
+    );
+    assert!(
+        !super::gid_batch_fits(super::GID_SPACE, 1),
+        "one past the ceiling is refused"
+    );
+    assert!(
+        !super::gid_batch_fits(super::GID_SPACE - 10, 11),
+        "a batch straddling the ceiling is refused"
+    );
+    assert!(
+        super::gid_batch_fits(super::GID_SPACE - 10, 10),
+        "a batch ending exactly at the ceiling fits"
     );
 }
 

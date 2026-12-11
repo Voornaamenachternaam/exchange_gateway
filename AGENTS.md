@@ -1335,3 +1335,40 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   + 8 + 1 doc = 2071 green, clippy 0 (`-D warnings`, only the pre-existing
   unused-`headers` manifest warning), never-crash lints 0, rustfmt clean on all
   touched files.
+
+## Session notes — MAPI receive-folder durability + store-wide spooler locks (2026-12-11)
+- The receive-folder table is now MAILBOX state, not session state:
+  `mapi_receive_folder` (owner-scoped, case-folded class key, explicit class,
+  folder id, FILETIME) is written before the ROP is acknowledged and loaded
+  on every access, so a registration survives a reconnect AND a gateway
+  restart. The §3.2.3 defaults ("" / "IPM" / "Report.IPM" → Inbox, "IPC" →
+  Root) are seeded on demand; the table MUST carry all of them, so a failed
+  read or an unresolvable Inbox is `DiskError`, never an incomplete table.
+  `RopSetReceiveFolder` validates the class grammar (§2.2.1.2.1), refuses to
+  re-point `IPM`/`Report.IPM` (`AccessDenied`), refuses ""+zero FID
+  (`GenericError`), validates the FID against the mailbox's own folders
+  (`NotFound`), and treats a zero FID as the §3.2.5.3 row DELETE. Every table
+  row carries the three §2.2.1.4.2 values in order (`PidTagFolderId`,
+  `PidTagMessageClass` PtypString8, `PidTagLastModificationTime`) — a missing
+  third value makes the client read the next row's flag byte as the FILETIME.
+- `RopSpoolerLockMessage` (§3.3.5.6) is STORE-WIDE: `SessionManager` owns
+  `message_id → owning session`; another client's `lstLock` answers
+  `ecNotInQueue` (0x80040601, new `RopErrorCode::NotInQueue`), unlock/finished
+  release only for the owner, and a lock is dropped when its session is
+  removed (`Disconnect`) or swept for idleness.
+- Review hardening (PR #2119): success-only response tails are gated on
+  `ReturnValue == Success` in `RopOpenMessage`, `RopReloadCachedInformation`,
+  `RopCreateFolder` and `RopGetLocalReplicaIds` (an error buffer that appends
+  the tail makes the client read the next chained ROP as payload);
+  `RopGetLocalReplicaIds` seeds its GID counter from a RANDOM 48-bit epoch, not
+  the wall clock, so a restart cannot re-issue a range the client already
+  holds; the `RopReadRecipients` regression test now parses the one-byte
+  `RowCount` and each framed `ReadRecipientRow` (the old test locked in a
+  two-byte count); the no-replicate delete test asserts the JMAP patch the
+  delete actually issues on a SAVED message; the compose stub implements
+  `Email/set` `update` (echoing `updated`, per RFC 8621 §5.3) so property
+  deletes are exercised for real.
+- Suite: 1943 lib + 56 + 3 + 10 + 6 + 5 + 10 + 15 + 11 + 10 + 8 + 1 + 8 + 1
+  doc = 2087 green, clippy 0 (`-D warnings`, only the pre-existing
+  unused-`headers` manifest warning), never-crash lints 0, rustfmt clean on
+  all touched files, release build warning-free.

@@ -5483,6 +5483,75 @@ impl Storage {
         Ok(())
     }
 
+    /// The mailbox's persisted receive-folder table ([MS-OXCSTOR] §2.2.1.4),
+    /// as `(case-folded class, explicit class, folder id, FILETIME)` rows.
+    ///
+    /// This is mailbox store state, not connection state: a client's
+    /// registration must survive a reconnect and a gateway restart, so it lives
+    /// here rather than in `Session`.
+    pub async fn get_mapi_receive_folders(
+        &self,
+        owner: &str,
+    ) -> Result<Vec<(String, String, u64, u64)>> {
+        let rows = sqlx::query(
+            "SELECT message_class, explicit_class, folder_id, modified \
+             FROM mapi_receive_folder WHERE owner = ?1 ORDER BY message_class",
+        )
+        .bind(owner)
+        .fetch_all(self.pool.as_ref())
+        .await
+        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let key: String = row.get("message_class");
+            let explicit: String = row.get("explicit_class");
+            let folder_id: i64 = row.get("folder_id");
+            let modified: i64 = row.get("modified");
+            out.push((key, explicit, folder_id as u64, modified as u64));
+        }
+        Ok(out)
+    }
+
+    /// Insert or replace one receive-folder registration (§3.2.5.3). The
+    /// "Last-modification Time" column is set to `modified` by the caller.
+    pub async fn set_mapi_receive_folder(
+        &self,
+        owner: &str,
+        message_class: &str,
+        explicit_class: &str,
+        folder_id: u64,
+        modified: u64,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO mapi_receive_folder \
+                (owner, message_class, explicit_class, folder_id, modified) \
+             VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT(owner, message_class) DO UPDATE SET \
+                explicit_class = ?3, folder_id = ?4, modified = ?5",
+        )
+        .bind(owner)
+        .bind(message_class)
+        .bind(explicit_class)
+        .bind(folder_id as i64)
+        .bind(modified as i64)
+        .execute(self.pool.as_ref())
+        .await
+        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        Ok(())
+    }
+
+    /// Delete one receive-folder registration (`RopSetReceiveFolder` with a
+    /// zero FolderId, [MS-OXCSTOR] §3.2.5.3).
+    pub async fn delete_mapi_receive_folder(&self, owner: &str, message_class: &str) -> Result<()> {
+        sqlx::query("DELETE FROM mapi_receive_folder WHERE owner = ?1 AND message_class = ?2")
+            .bind(owner)
+            .bind(message_class)
+            .execute(self.pool.as_ref())
+            .await
+            .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        Ok(())
+    }
+
     /// Drop the pending calendar-create intent for `(owner, href)`.
     ///
     /// Called once the intent has been reconciled (mapping persisted) so the

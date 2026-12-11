@@ -1980,6 +1980,76 @@ fn rop_open_message_success_carries_the_mandatory_tail() {
     assert_eq!(out.len(), 14);
 }
 
+/// §2.2.6.1.3: a FAILED `RopOpenMessage` stops at `ReturnValue` — the
+/// MessageObjectInformation block must not follow an error, or the client reads
+/// the next chained ROP as message metadata.
+#[test]
+fn rop_open_message_failure_is_the_bare_envelope() {
+    let mut out = Vec::new();
+    RopOpenMessageSuccess {
+        output_handle_index: 7,
+        return_value: RopErrorCode::NotFound,
+        has_named_properties: 0,
+    }
+    .encode(&mut out);
+    assert_eq!(out.len(), 6, "failure buffer ends at ReturnValue");
+    assert_eq!(out[0], 0x03, "RopId");
+    assert_eq!(out[1], 7, "OutputHandleIndex");
+    assert_eq!(
+        &out[2..6],
+        &RopErrorCode::NotFound.to_u32().to_le_bytes(),
+        "ReturnValue"
+    );
+}
+
+/// §2.2.6.7.3: a FAILED `RopReloadCachedInformation` is the bare envelope too.
+#[test]
+fn rop_reload_cached_information_failure_is_the_bare_envelope() {
+    let mut out = Vec::new();
+    RopReloadCachedInformationSuccess {
+        input_handle_index: 5,
+        return_value: RopErrorCode::NotFound,
+        has_named_properties: 0,
+    }
+    .encode(&mut out);
+    assert_eq!(out.len(), 6, "failure buffer ends at ReturnValue");
+}
+
+/// §2.2.4.2.3: a FAILED `RopCreateFolder` stops at `ReturnValue`, so a
+/// following ROP in the Execute chain is not misaligned.
+#[test]
+fn rop_create_folder_failure_is_the_bare_envelope() {
+    let mut out = Vec::new();
+    RopCreateFolderSuccess {
+        output_handle_index: 3,
+        return_value: RopErrorCode::InvalidParameter,
+        folder_id: 0x1122_3344_5566_7788,
+        is_existing: 1,
+        has_rules: 1,
+        is_ghosted: 1,
+        server_count: 1,
+        server_count_unread: 0,
+    }
+    .encode(&mut out);
+    assert_eq!(out.len(), 6, "failure buffer ends at ReturnValue");
+    assert_eq!(out[0], RopId::ROP_CREATE_FOLDER.to_u8());
+}
+
+/// §2.2.13.13.3: a FAILED `RopGetLocalReplicaIds` is the bare envelope — no
+/// ReplGuid, no GlobalCount.
+#[test]
+fn rop_get_local_replica_ids_failure_is_the_bare_envelope() {
+    let mut out = Vec::new();
+    RopGetLocalReplicaIdsSuccess {
+        input_handle_index: 2,
+        return_value: RopErrorCode::NotEnoughMemory,
+        repl_guid: [0xAB; 16],
+        global_count: [1, 2, 3, 4, 5, 6],
+    }
+    .encode(&mut out);
+    assert_eq!(out.len(), 6, "failure buffer ends at ReturnValue");
+}
+
 /// §2.2.6.11.2: the SetMessageReadFlag success buffer carries
 /// `ReadStatusChanged(1)` after `ReturnValue` (private store: no LogonId /
 /// ClientData), and the failure buffer stops at `ReturnValue`.
