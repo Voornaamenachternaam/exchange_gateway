@@ -1342,10 +1342,14 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   `every_client_rop_is_dispatched_by_its_own_nibble` asserts each dispatch arm
   lives in the dispatcher for its own high nibble and every client-to-server
   spec ROP is dispatched — it caught `RopOptionsData` initially wired into
-  nibble 7. Suite: 1927 lib + 56 + 3 + 10 + 6 + 5 + 10 + 15 + 11 + 10 + 8 + 1
-  + 8 + 1 doc = 2071 green, clippy 0 (`-D warnings`, only the pre-existing
-  unused-`headers` manifest warning), never-crash lints 0, rustfmt clean on all
-  touched files.
+  nibble 7. `RopCopyToStream` (0x3A) carries
+  `ReadByteCount`/`WrittenByteCount` on every return except the
+  null-destination (`0x00000503`) buffer, which is `DestHandleIndex(4)` + two
+  zero counts — a six-byte envelope would leave the client reading the next
+  ROP as the counts. Suite: 1955 lib + 56 + 3 + 10 + 6 + 5 + 10 + 15 + 11 + 10
+  + 8 + 1 + 8 + 1 doc = 2099 green, clippy 0 (`-D warnings`, only the
+  pre-existing unused-`headers` manifest warning), never-crash lints 0,
+  rustfmt clean on all touched files.
 
 ## Session notes — MAPI receive-folder durability + store-wide spooler locks (2026-12-11)
 - The receive-folder table is now MAILBOX state, not session state:
