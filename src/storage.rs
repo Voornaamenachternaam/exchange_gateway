@@ -28,10 +28,6 @@ pub const PENDING_CALENDAR_CREATE_TTL_SECS: i64 = 7 * 24 * 3600;
 /// far above the handful of classes Outlook registers.
 pub const MAX_RECEIVE_FOLDER_ROWS: usize = 1024;
 
-/// The largest `GlobalCounter` a `LongTermID` can carry: 6 bytes
-/// ([MS-OXCDATA] §2.2.1.3.1).
-pub const MAX_LONG_TERM_COUNTER: u64 = (1u64 << 48) - 1;
-
 /// Ids per `IN (...)` batch in [`Storage::get_email_keywords`]. SQLite's
 /// default bound-variable limit is 999 on old builds and 32766 on current
 /// ones; 500 keeps the statement comfortably under both and bounds the
@@ -70,6 +66,16 @@ pub struct Storage {
     /// so the map is bounded by the number of folders with a mutation in flight
     /// — folder churn cannot grow it without bound.
     folder_locks: Arc<dashmap::DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// The starting `GlobalCounter` for a mailbox's first GID reservation: a
+/// random value whose range `[seed, seed + batch]` always fits the 48-bit
+/// space, so the random seed can never be mistaken for exhaustion.
+fn gid_seed(bytes: &[u8; 16], batch: u64) -> u64 {
+    let mut raw = [0u8; 8];
+    raw[..6].copy_from_slice(&bytes[..6]);
+    let span = (1u64 << 48) - batch.max(1);
+    (u64::from_le_bytes(raw) % span) + 1
 }
 
 impl Storage {
@@ -5683,99 +5689,6 @@ impl Storage {
         Ok(())
     }
 
-    /// The mailbox's `GlobalCounter` for `object_id`, allocating the next one
-    /// when the object has never been converted ([MS-OXCDATA] §2.2.1.3.1,
-    /// [MS-OXCROPS] §2.2.3.8). The counter is 48 bits on the wire, so an
-    /// exhausted space is a typed error rather than a wrapped (aliasing) id.
-    pub async fn long_term_counter_for(&self, owner: &str, object_id: u64) -> Result<u64> {
-        let mut conn = self
-            .pool
-            .acquire()
-            .await
-            .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
-        // Fast path: the id was already mapped.
-        let existing: Option<i64> = sqlx::query_scalar(
-            "SELECT global_counter FROM mapi_long_term_id WHERE owner = ?1 AND object_id = ?2",
-        )
-        .bind(owner)
-        .bind(object_id as i64)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
-        if let Some(counter) = existing {
-            return Ok(counter as u64);
-        }
-        // Allocate AND insert in ONE statement: the subquery is evaluated
-        // inside the INSERT's write transaction, so two concurrent callers
-        // cannot both read the same MAX and have one lose the unique
-        // constraint (a deferred read-then-insert did exactly that and
-        // surfaced as a spurious DiskError).
-        let inserted: Option<i64> = sqlx::query_scalar(
-            "INSERT INTO mapi_long_term_id (owner, object_id, global_counter) \
-             SELECT ?1, ?2, COALESCE(MAX(global_counter), 0) + 1 \
-             FROM mapi_long_term_id WHERE owner = ?1 \
-             ON CONFLICT(owner, object_id) DO NOTHING \
-             RETURNING global_counter",
-        )
-        .bind(owner)
-        .bind(object_id as i64)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
-        let Some(counter) = inserted else {
-            // A concurrent request mapped the same object first: both callers
-            // must agree on one counter, so adopt the winner's row.
-            let existing: Option<i64> = sqlx::query_scalar(
-                "SELECT global_counter FROM mapi_long_term_id WHERE owner = ?1 AND object_id = ?2",
-            )
-            .bind(owner)
-            .bind(object_id as i64)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
-            return existing.map(|c| c as u64).ok_or_else(|| {
-                GatewayError::Storage("LongTermID row vanished after a conflict".to_string())
-            });
-        };
-        let next = u64::try_from(counter)
-            .map_err(|_| GatewayError::Storage("negative LongTermID counter".to_string()))?;
-        if next > MAX_LONG_TERM_COUNTER {
-            // Hand the exhausted slot back so the counter space is not
-            // silently consumed by a refused id.
-            sqlx::query(
-                "DELETE FROM mapi_long_term_id \
-                 WHERE owner = ?1 AND object_id = ?2 AND global_counter = ?3",
-            )
-            .bind(owner)
-            .bind(object_id as i64)
-            .bind(counter)
-            .execute(&mut *conn)
-            .await
-            .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
-            return Err(GatewayError::Storage(format!(
-                "mailbox {owner} exhausted its 48-bit LongTermID counter space"
-            )));
-        }
-        Ok(next)
-    }
-
-    /// The ObjectId a mailbox's `GlobalCounter` stands for, if it was issued.
-    pub async fn object_for_long_term_counter(
-        &self,
-        owner: &str,
-        counter: u64,
-    ) -> Result<Option<u64>> {
-        let row: Option<i64> = sqlx::query_scalar(
-            "SELECT object_id FROM mapi_long_term_id WHERE owner = ?1 AND global_counter = ?2",
-        )
-        .bind(owner)
-        .bind(counter as i64)
-        .fetch_optional(self.pool.as_ref())
-        .await
-        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
-        Ok(row.map(|v| v as u64))
-    }
-
     /// Reserve `count` GIDs from the mailbox's durable counter
     /// ([MS-OXCROPS] §2.2.13.13), returning the first one. The counter starts
     /// at a random 48-bit value on first use, so ids are not guessable, and is
@@ -5784,21 +5697,12 @@ impl Storage {
         let batch = u64::from(count.max(1));
         // A first reservation starts at a random 48-bit value so a GID from a
         // previous gateway life is never handed out again; a later one
-        // continues from the stored counter.
-        let seed = {
-            let bytes = uuid::Uuid::new_v4().into_bytes();
-            let mut raw = [0u8; 8];
-            raw[..6].copy_from_slice(&bytes[..6]);
-            (u64::from_le_bytes(raw) % (1u64 << 48)).max(1)
-        };
-        let first_end = seed
-            .checked_add(batch)
-            .ok_or_else(|| GatewayError::Storage("GID counter overflow".to_string()))?;
-        if first_end > (1u64 << 48) {
-            return Err(GatewayError::Storage(format!(
-                "mailbox {owner} exhausted its 48-bit GID space"
-            )));
-        }
+        // continues from the stored counter. The seed's own range must fit, so
+        // it can never reject a mailbox that still has room (the seed is only
+        // used when no counter row exists; the SQL `WHERE` below is the real
+        // exhaustion check).
+        let seed = gid_seed(&uuid::Uuid::new_v4().into_bytes(), batch);
+        let first_end = seed + batch;
         let mut conn = self
             .pool
             .acquire()

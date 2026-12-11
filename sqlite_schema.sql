@@ -943,20 +943,12 @@ CREATE TABLE IF NOT EXISTS mapi_receive_folder (
 INSERT OR IGNORE INTO schema_version (version, description)
 VALUES (17, 'v17: mapi_receive_folder persists the MAPI receive-folder table per mailbox (MS-OXCSTOR 3.2.3)');
 
--- Durable MAPI identity counters (ROADMAP P1 item 11).
---
 -- `RopLongTermIdFromId`/`RopIdFromLongTermId` ([MS-OXCROPS] §2.2.3.8/§2.2.3.9)
--- carry a 48-bit `GlobalCounter` inside the mailbox's replica GUID. Our
--- ObjectIds are 64-bit hashes, so the mapping is stored here rather than
--- truncated into the wire field: an LTID handed to the client survives a
--- restart and converts back to the SAME ObjectId.
-CREATE TABLE IF NOT EXISTS mapi_long_term_id (
-    owner TEXT NOT NULL,
-    object_id INTEGER NOT NULL,
-    global_counter INTEGER NOT NULL,
-    PRIMARY KEY (owner, object_id),
-    UNIQUE (owner, global_counter)
-);
+-- need no table: an ObjectId is `REPLID(16) · GlobalCounter(48)`
+-- ([MS-OXCDATA] §2.2.1.3.1), so the conversion keeps the counter and swaps the
+-- replica GUID in both directions ([MS-OXCSTOR] §3.2.5.8/§3.2.5.9). The
+-- former `mapi_long_term_id` mapping table is dropped on upgrade.
+DROP TABLE IF EXISTS mapi_long_term_id;
 
 -- Per-mailbox `RopGetLocalReplicaIds` counter ([MS-OXCROPS] §2.2.13.13). A
 -- process-local clock-seeded counter restarts at a fresh random base, which can
@@ -969,3 +961,6 @@ CREATE TABLE IF NOT EXISTS mapi_gid_counter (
 
 INSERT OR IGNORE INTO schema_version (version, description)
 VALUES (18, 'v18: mapi_long_term_id + mapi_gid_counter make MAPI identity allocation restart-safe (MS-OXCROPS 2.2.3.8/2.2.13.13)');
+
+INSERT OR IGNORE INTO schema_version (version, description)
+VALUES (19, 'v19: LongTermID conversions are pure REPLID+GlobalCounter arithmetic; mapi_long_term_id dropped (MS-OXCSTOR 3.2.5.8/3.2.5.9)');

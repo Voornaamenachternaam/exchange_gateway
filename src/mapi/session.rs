@@ -352,6 +352,11 @@ pub enum Handle {
         kind: FolderKind,
         /// Upload lifecycle (see [`FxDestinationState`]).
         state: FxDestinationState,
+        /// Whether the handle came from `RopSynchronizationConfigure` (a
+        /// synchronization download context, which can export a checkpoint
+        /// state) rather than `RopFastTransferDestinationConfigure` (which
+        /// cannot).
+        is_synchronization: bool,
     },
     /// A synchronization UPLOAD context ("collector") created by
     /// `RopSynchronizationOpenCollector` ([MS-OXCFXICS] §2.2.3.2.4.1). It
@@ -419,6 +424,11 @@ pub enum Handle {
         /// change until it is restarted). `None` for a dynamic search or
         /// before the first open.
         snapshot: Option<Vec<TableRow>>,
+        /// Bumped by every `RopSetSearchCriteria`. A contents-table open
+        /// captures it before running the search and installs its snapshot
+        /// only while it is unchanged, so a search that started under the OLD
+        /// criteria can never overwrite the snapshot a restart cleared.
+        criteria_generation: u64,
     },
 }
 
@@ -476,6 +486,7 @@ impl Handle {
             parent_backend_id,
             kind,
             state,
+            ..
         } = self
         else {
             return Err(PutBufferReject::NotADestination);
@@ -701,6 +712,10 @@ pub struct Session {
     /// fall back through their parent classes and finally to the Inbox
     /// (§2.2.1.2).
     receive_folders: HashMap<String, ReceiveFolderRow>,
+    /// Bumped by every receive-folder mutation and by every full replacement,
+    /// so a storage read that STARTED earlier can refuse to overwrite state a
+    /// later mutation already installed (the read is the slow half).
+    receive_folders_generation: u64,
     /// Set by `RopSetSpooler` (§2.2.7.4): the client intends to act as a mail
     /// spooler. Purely informational for the gateway, which submits directly.
     is_spooler: bool,
@@ -752,19 +767,11 @@ impl Session {
         ))
     }
 
-    /// Whether `folder_id` is a client-created search folder of this session.
-    /// A search folder lives inside the mailbox, so §3.2.5.3 accepts it as a
-    /// receive-folder target even though no JMAP mailbox backs it.
-    pub fn search_folder_id_exists(&self, folder_id: u64) -> bool {
-        self.handles
-            .values()
-            .any(|h| matches!(h, Handle::SearchFolder { folder_id: id, .. } if *id == folder_id))
-    }
-
     /// Record a receive-folder registration for `message_class`
     /// ([MS-OXCSTOR] §2.2.1.3). The class is matched case-insensitively;
     /// `modified` is the row's FILETIME (§2.2.1.4.2).
     pub fn set_receive_folder(&mut self, message_class: &str, folder_id: u64, modified: u64) {
+        self.receive_folders_generation = self.receive_folders_generation.wrapping_add(1);
         self.receive_folders.insert(
             message_class.to_ascii_lowercase(),
             ReceiveFolderRow {
@@ -778,16 +785,31 @@ impl Session {
     /// Delete a receive-folder registration (a `RopSetReceiveFolder` whose
     /// FolderId is zero, [MS-OXCSTOR] §3.2.5.3). Returns whether a row existed.
     pub fn remove_receive_folder(&mut self, message_class: &str) -> bool {
+        self.receive_folders_generation = self.receive_folders_generation.wrapping_add(1);
         self.receive_folders
             .remove(&message_class.to_ascii_lowercase())
             .is_some()
     }
 
-    /// Replace the working set with the rows loaded from storage.
-    pub fn replace_receive_folders(
+    /// The receive-folder map's mutation generation. A caller that reads the
+    /// durable table across an `await` captures this first and adopts its
+    /// snapshot only while it is unchanged.
+    pub fn receive_folders_generation(&self) -> u64 {
+        self.receive_folders_generation
+    }
+
+    /// Replace the working set with the rows loaded from storage. Returns
+    /// `false` (adopting nothing) when a mutation landed since `generation`
+    /// was captured: the in-memory map is then NEWER than the snapshot, and
+    /// installing the snapshot would resurrect the old folder id.
+    pub fn replace_receive_folders_if_unchanged(
         &mut self,
+        generation: u64,
         rows: impl IntoIterator<Item = (String, String, u64, u64)>,
-    ) {
+    ) -> bool {
+        if generation != self.receive_folders_generation {
+            return false;
+        }
         self.receive_folders = rows
             .into_iter()
             .map(|(key, explicit_class, folder_id, modified)| {
@@ -801,6 +823,7 @@ impl Session {
                 )
             })
             .collect();
+        true
     }
 
     /// Whether a class is registered (exact, case-insensitive match).
@@ -976,11 +999,14 @@ impl Session {
 pub struct SessionManager {
     inner: Arc<RwLock<HashMap<Uuid, Session>>>,
     idle_ttl: Duration,
-    /// Store-wide spooler locks ([MS-OXOMSG] §3.3.5.6): message id → the
-    /// session that took the lock. A lock MUST be visible to every session, so
-    /// a second client's `lstLock` fails with `ecNotInQueue` instead of both
-    /// succeeding; the lock is released with the owning session.
-    message_locks: Arc<RwLock<HashMap<u64, Uuid>>>,
+    /// Spooler locks ([MS-OXOMSG] §3.3.5.6), keyed by
+    /// `(canonical mailbox owner, message id)` → the session holding it. A lock
+    /// must be visible to every session OF THAT MAILBOX so a second client's
+    /// `lstLock` fails with `ecNotInQueue`, but two mailboxes may use the same
+    /// message id: without the owner in the key, one mailbox's lock would make
+    /// another mailbox's `lstLock` fail. The lock is released with the owning
+    /// session.
+    message_locks: Arc<RwLock<HashMap<(String, u64), Uuid>>>,
     /// Per-session notification sink registry (MS-OXCNOTIF). Lives outside the
     /// handle table because `tokio::sync::broadcast::Receiver` is neither
     /// `Clone` nor a cheap snapshot; the `NotificationWait` and post-wait
@@ -1016,14 +1042,15 @@ impl SessionManager {
         // and its lock sweep leaked forever (the session that owned it no
         // longer existed to release it).
         let sessions = self.inner.read();
-        if !sessions.contains_key(&session_id) {
+        let Some(session) = sessions.get(&session_id) else {
             return false;
-        }
+        };
+        let key = (canonicalize_owner(&session.principal.email), message_id);
         let mut locks = self.message_locks.write();
-        match locks.get(&message_id) {
+        match locks.get(&key) {
             Some(owner) => *owner == session_id,
             None => {
-                locks.insert(message_id, session_id);
+                locks.insert(key, session_id);
                 true
             }
         }
@@ -1033,10 +1060,19 @@ impl SessionManager {
     /// `session_id` owns it. An already-unlocked message is a no-op success;
     /// another session's lock is refused.
     pub fn unlock_message(&self, session_id: Uuid, message_id: u64) -> bool {
+        let owner_key = self
+            .inner
+            .read()
+            .get(&session_id)
+            .map(|s| canonicalize_owner(&s.principal.email));
+        let Some(owner_key) = owner_key else {
+            return false;
+        };
+        let key = (owner_key, message_id);
         let mut locks = self.message_locks.write();
-        match locks.get(&message_id) {
+        match locks.get(&key) {
             Some(owner) if *owner == session_id => {
-                locks.remove(&message_id);
+                locks.remove(&key);
                 true
             }
             Some(_) => false,
@@ -1044,9 +1080,13 @@ impl SessionManager {
         }
     }
 
-    /// The session holding `message_id`'s spooler lock, when locked.
-    pub fn message_lock_owner(&self, message_id: u64) -> Option<Uuid> {
-        self.message_locks.read().get(&message_id).copied()
+    /// The session holding `message_id`'s spooler lock for `owner`, when
+    /// locked.
+    pub fn message_lock_owner(&self, owner: &str, message_id: u64) -> Option<Uuid> {
+        self.message_locks
+            .read()
+            .get(&(canonicalize_owner(owner), message_id))
+            .copied()
     }
 
     /// Drop every spooler lock owned by a session that is going away.
@@ -1080,6 +1120,7 @@ impl SessionManager {
             created_at: Instant::now(),
             next_search_folder_id: 0,
             receive_folders: HashMap::new(),
+            receive_folders_generation: 0,
             is_spooler: false,
             is_private_logon: false,
         };

@@ -2317,6 +2317,91 @@ async fn read_recipients_starts_at_the_requested_row_id_not_an_index() {
     );
 }
 
+/// The response of ONE `RopReadRecipients` is byte-bounded, and the bound
+/// never splits a row: a compose with 255 recipients carrying 4,096-character
+/// names would otherwise produce a ~2 MB response that an Execute chain can
+/// repeat. The client pages with the next `RowId`.
+#[tokio::test]
+async fn read_recipients_response_is_byte_bounded_and_pageable() {
+    let (base, _record) = spawn_stub(Vec::new(), None, Vec::new(), false).await;
+    let (state, sid) = compose_state(&base);
+    run(&state, &sid, create_message_body()).await;
+    let long_name = "N".repeat(4096);
+    let rows: Vec<Vec<u8>> = (0..200u32)
+        .map(|i| recipient_row(i + 1, 1, &long_name, &format!("r{i}@example.com")))
+        .collect();
+    run(&state, &sid, modify_recipients_body(MESSAGE_HANDLE, &rows)).await;
+
+    let mut body = vec![0x0F, 0, MESSAGE_HANDLE];
+    body.extend_from_slice(&0u32.to_le_bytes());
+    body.extend_from_slice(&0u16.to_le_bytes());
+    let payload = run(&state, &sid, body).await;
+    assert_eq!(
+        return_value(&payload, 2),
+        crate::mapi::rops::RopErrorCode::Success
+    );
+    let page = parse_read_recipients(&payload);
+    assert!(!page.is_empty(), "at least one complete row fits");
+    assert!(
+        page.len() < 200,
+        "the byte bound must stop the page before every row is returned"
+    );
+    assert!(
+        payload.len() <= 256 * 1024 + 16,
+        "one response stays within the byte bound, got {}",
+        payload.len()
+    );
+
+    // Resume from the RowId after the last delivered row: the remainder is
+    // served, so nothing is unreachable.
+    let next = page.last().expect("a delivered row").0 + 1;
+    let mut body = vec![0x0F, 0, MESSAGE_HANDLE];
+    body.extend_from_slice(&next.to_le_bytes());
+    body.extend_from_slice(&0u16.to_le_bytes());
+    let payload = run(&state, &sid, body).await;
+    let rest = parse_read_recipients(&payload);
+    assert!(
+        !rest.is_empty(),
+        "the remainder is reachable from the next RowId"
+    );
+    assert_eq!(rest[0].0, next, "pagination resumes exactly at RowId");
+}
+
+/// One Execute chain must not retain an unbounded response: the aggregate
+/// budget stops the chain with a typed error once the accumulated output
+/// reaches the limit, so 1,024 large reads cannot build gigabytes.
+#[tokio::test]
+async fn execute_chain_stops_at_the_aggregate_response_budget() {
+    let (base, _record) = spawn_stub(Vec::new(), None, Vec::new(), false).await;
+    let (state, sid) = compose_state(&base);
+    run(&state, &sid, create_message_body()).await;
+    let long_name = "N".repeat(4096);
+    let rows: Vec<Vec<u8>> = (0..200u32)
+        .map(|i| recipient_row(i + 1, 1, &long_name, &format!("r{i}@example.com")))
+        .collect();
+    run(&state, &sid, modify_recipients_body(MESSAGE_HANDLE, &rows)).await;
+    // 512 ReadRecipients ROPs: each response is tens of KiB, so the chain
+    // would reach tens of MiB without the aggregate bound.
+    let mut body = Vec::new();
+    for _ in 0..512 {
+        body.extend_from_slice(&[0x0F, 0, MESSAGE_HANDLE]);
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes());
+    }
+    let payload = run(&state, &sid, body).await;
+    assert!(
+        payload.len() <= 8 * 1024 * 1024 + 256 * 1024,
+        "the chain stays within the aggregate budget, got {}",
+        payload.len()
+    );
+    // The chain ends with the typed error, not a silently dropped ROP.
+    // `ecNotEnoughMemory` = 0x8007000E ([MS-OXCDATA] §2.4).
+    assert!(
+        payload.ends_with(&[0x0F, 0, 0x0E, 0x00, 0x07, 0x80]),
+        "the overflow ROP answers NotEnoughMemory, not a silent drop"
+    );
+}
+
 /// `RopSetPropertiesNoReplicate` (0x79) has the same grammar as
 /// `RopSetProperties` (§2.2.8.7.1 vs §2.2.8.6.1) and must APPLY the write, not
 /// answer `NoSupport`: the gateway is the only replica.

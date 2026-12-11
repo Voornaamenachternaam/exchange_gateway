@@ -421,6 +421,21 @@ impl IcsStreamBuilder {
         }
         self.out.extend_from_slice(bytes);
     }
+    /// Append a `state`-element `propValue` ([MS-OXCFXICS] §2.2.4.1.5). The
+    /// checkpoint example in §2.2.1.1.2 writes `propDef(4) · length(4 LE) ·
+    /// value` even for a Binary value (`MetaTagCnsetSeen`, `0x67960102`), so
+    /// every non-fixed type is length-prefixed here — unlike a download
+    /// `propValue`, whose Binary value carries no length lexeme.
+    pub fn push_state_property(&mut self, tag: u32, bytes: &[u8]) {
+        self.out.extend_from_slice(&tag.to_le_bytes());
+        let pt = crate::mapi::data::PropertyType::from_u16((tag & 0xFFFF) as u16);
+        if pt.fixed_size().is_none() {
+            let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+            self.out.extend_from_slice(&len.to_le_bytes());
+        }
+        self.out.extend_from_slice(bytes);
+    }
+
     /// Append already-encoded `propValue` bytes verbatim (no tag/length
     /// framing). Used to relay a client-supplied `propList` back inside a
     /// `state` element ([MS-OXCFXICS] §2.2.4.1.5); the caller bounds the

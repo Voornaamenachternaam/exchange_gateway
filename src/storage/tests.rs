@@ -71,104 +71,23 @@ async fn mapi_receive_folders_round_trip_replace_and_scope() {
     );
 }
 
-/// `RopLongTermIdFromId`/`RopIdFromLongTermId` identity
-/// ([MS-OXCDATA] §2.2.1.3.1): the counter is stable for one object, distinct
-/// across objects and mailboxes, and a counter that was never issued resolves
-/// to nothing rather than to a fabricated id.
-#[tokio::test]
-async fn long_term_counters_are_stable_distinct_and_scoped() {
-    let storage = mem_storage().await;
-    let a = storage
-        .long_term_counter_for("u@example.com", 0xAAAA_BBBB_CCCC_DDDD)
-        .await
-        .expect("allocate a");
-    let again = storage
-        .long_term_counter_for("u@example.com", 0xAAAA_BBBB_CCCC_DDDD)
-        .await
-        .expect("re-read a");
-    assert_eq!(a, again, "one object keeps one counter");
-    let b = storage
-        .long_term_counter_for("u@example.com", 0x1111_2222_3333_4444)
-        .await
-        .expect("allocate b");
-    assert_ne!(a, b, "two objects never share a counter");
-    // The counter space is per mailbox: mailbox v's first counter is also 1,
-    // which is fine because the LongTermID carries v's replica GUID.
-    let other = storage
-        .long_term_counter_for("v@example.com", 0x5555_6666_7777_8888)
-        .await
-        .expect("allocate for another mailbox");
-    assert_eq!(other, 1, "each mailbox starts its own counter space");
-    assert_eq!(
-        storage
-            .object_for_long_term_counter("u@example.com", a)
-            .await
-            .expect("resolve a"),
-        Some(0xAAAA_BBBB_CCCC_DDDD)
-    );
-    assert_eq!(
-        storage
-            .object_for_long_term_counter("u@example.com", 0x0000_FFFF_FFFF_FFFF)
-            .await
-            .expect("resolve unknown"),
-        None,
-        "a never-issued counter resolves to nothing"
-    );
-    // The same numeric counter in another mailbox resolves to THAT mailbox's
-    // object, never to u's: the replica GUID in the LongTermID is what keeps
-    // the two apart.
-    assert_eq!(
-        storage
-            .object_for_long_term_counter("v@example.com", a)
-            .await
-            .expect("resolve cross-mailbox"),
-        Some(0x5555_6666_7777_8888),
-        "another mailbox's counter resolves to its own object"
-    );
-}
-
-/// Concurrent allocations for ONE mailbox must never collide: the counter is
-/// assigned inside the INSERT's write transaction, so a burst of parallel
-/// requests over a multi-connection pool yields distinct counters instead of a
-/// unique-constraint failure (the old deferred read-then-insert mapped that
-/// race to a spurious `DiskError`). A file-backed database is required: an
-/// in-memory pool is single-connection and would serialise the burst.
-#[tokio::test]
-async fn concurrent_long_term_counter_allocation_never_collides() {
-    let dir = std::env::temp_dir().join(format!(
-        "gateway-storage-ltid-race-{}",
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let url = format!("sqlite://{}?mode=rwc", dir.join("gateway.db").display());
-    let storage = std::sync::Arc::new(Storage::new(&url).await.expect("file storage"));
-    storage.init_schema().await.expect("schema init");
-
-    let mut tasks = Vec::new();
-    for i in 0..24u64 {
-        let storage = std::sync::Arc::clone(&storage);
-        tasks.push(tokio::spawn(async move {
-            storage
-                .long_term_counter_for("u@example.com", 0x1000 + i)
-                .await
-        }));
+/// The random first-reservation seed must always leave room for the batch:
+/// with `next_gid` unset, a seed near the top of the 48-bit space used to make
+/// `reserve_replica_gids` report exhaustion for a mailbox with full capacity.
+#[test]
+fn gid_seed_always_leaves_room_for_the_batch() {
+    let top = [0xFFu8; 16];
+    for batch in [1u64, 2, 3, 1_000, u64::from(u32::MAX)] {
+        let seed = super::gid_seed(&top, batch);
+        assert!(seed >= 1, "the counter must start at 1 or above");
+        assert!(
+            seed + batch <= 1u64 << 48,
+            "seed {seed} + batch {batch} must fit the 48-bit space"
+        );
     }
-    let mut counters = Vec::new();
-    for task in tasks {
-        counters.push(task.await.expect("join").expect("allocate"));
-    }
-    counters.sort_unstable();
-    counters.dedup();
-    assert_eq!(counters.len(), 24, "every object gets its own counter");
-
-    // Two racing allocations for the SAME object agree on one counter.
-    let (a, b) = tokio::join!(
-        storage.long_term_counter_for("u@example.com", 0x2000),
-        storage.long_term_counter_for("u@example.com", 0x2000),
-    );
-    assert_eq!(a.expect("a"), b.expect("b"), "one object keeps one counter");
-    drop(storage);
-    let _ = std::fs::remove_dir_all(&dir);
+    // A zero byte pattern starts at 1, not 0 (0 is a valid GID but a seed of 0
+    // would make the first reservation indistinguishable from "unset").
+    assert_eq!(super::gid_seed(&[0u8; 16], 4), 1);
 }
 
 /// `RopGetLocalReplicaIds` ([MS-OXCROPS] §2.2.13.13): each reservation hands
