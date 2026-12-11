@@ -1,0 +1,122 @@
+diff --git a/ROADMAP.md b/ROADMAP.md
+index e98f3ff..1066121 100644
+--- a/ROADMAP.md
++++ b/ROADMAP.md
+@@ -164,7 +164,7 @@ All other gaps remain independent release blockers until separately fixed.
+ | **8** | **RESOLVED — resource exhaustion** | **Original finding:** OAB data responses `Box::leak`ed their `Content-Length`/`Content-Range` strings, adding a process-lifetime allocation on every authenticated poll. **Resolution delivered:** `serve_data_file` (via the extracted pure `data_file_response`) and `range_response` now build the `Response` from OWNED `HeaderValue`s (`Content-Length` from the payload length, `Content-Range` from a formatted `String`), so no allocation survives the response; the range parser (`parse_single_range`) still rejects multi-range, malformed, suffix-zero and unsatisfiable specs, falling back to the whole file so the download always succeeds. | Owned `HeaderValue`s; no `Box::leak` (**R/E**). | `src/oab/tests.rs::data_file_response_uses_owned_headers_for_full_empty_and_ranges` drives the pure `data_file_response` builder and asserts the source contains no `Box::leak(` plus the correct status/`Content-Length`/`Content-Range`/body for full, empty, normal, suffix, open-ended, unsatisfiable (200 fallback) and conditional (304) requests. |
+ | **9** | **RESOLVED — background-task leak** | **Original finding:** abandoned MAPI sessions leaked JMAP EventSource monitors and credentials — `RopRelease` released the registry reference, but `SessionManager::remove`/`sweep_idle` and `Disconnect` only cleared sinks. **Resolution delivered:** a MAPI notification sink that requests `NewMail` now owns an RAII `jmap_push::MonitorLease`; dropping the sink releases the mailbox push-monitor reference exactly once. Because the lease lives in the sink, `RopRelease`, `Disconnect` (`SessionManager::remove`), idle expiry (`sweep_idle`) and a replaced registration all release it, so no teardown path (including panic unwinding) can bypass cleanup. `PushMonitorRegistry::live_task_count` counts spawned monitor tasks that have not yet exited, proving the task (and its `SecretString` credential) is gone after cancellation. Release decrements and removes under ONE DashMap shard lock (`remove_if`), so a concurrent acquire cannot have its monitor removed by another sink's last release (a silent NewMail stall); `run`'s initial account/state resolution is cancellation-aware, so a released task exits promptly even on a slow backend. | Delivered with the RAII lease; `NotificationRegistry::unregister_returning` and the separate `RopRelease` release were removed. | `mapi::session::tests::{rop_release_unregister_releases_push_monitor_lease, session_remove_releases_push_monitor_lease, idle_sweep_releases_push_monitor_lease, replacing_a_sink_releases_the_prior_monitor_lease}` and `mapi::handler::tests::disconnect_releases_push_monitor_and_credentials`; assert `monitor_count` and `live_task_count` return to baseline. `jmap_push::tests::concurrent_acquire_release_never_drops_a_live_monitor` stresses 4 threads x 200 acquire/release cycles and asserts a live lease always has a registry entry. |
+ | **10** | **RESOLVED — GAL corruption risk** | **Original finding:** a directory outage was converted into a valid empty OAB (`build_oab_payload` fell back to `empty_oab()` on any search error/truncation), letting Outlook replace a good cached GAL with an outage artifact; directory data was also capped at 5,000 entries. **Resolution delivered:** a process-wide `OabCache` holds the last COMPLETE snapshot; a directory outage or a truncated read serves that snapshot unchanged (same `ContentVersion`/ETag) or, when no snapshot exists yet, answers `503` with `Retry-After` and NO `WWW-Authenticate` (never an empty OAB). The version changes only when an adopted complete snapshot's recipient set changes (deterministic sort + constant header serial make an unchanged GAL byte-identical, so Outlook gets a 304). The cap is raised to the backend ceiling (10,000) and ENFORCED by the gateway itself (a directory that forgets `is_truncated` cannot bypass it); a directory above it is refused visibly (`503`) rather than truncated. Output is bounded independently of the record count: an allocation-free pre-clone size guard (`contacts_payload_size`) and a post-build check (`oab_payload_size`) enforce `MAX_OAB_BYTES` (64 MiB) with checked arithmetic BEFORE any payload allocation, so a hostile multi-megabyte field cannot drive an unbounded clone/allocation; an oversized snapshot serves last-known-good or `503`. A `None` directory serves a stable empty book (or the last known-good book if one was ever adopted). | Reused `OabCache` on `AppState`; no new dependency. | `oab::tests::{directory_outage_without_cache_is_a_retryable_error_not_an_empty_oab, unavailable_directory_without_cache_is_retryable, empty_directory_is_a_valid_empty_book_distinct_from_failure, truncated_directory_is_refused_visibly, directory_above_the_old_5000_cap_is_served_completely, outage_serves_last_known_good_with_stable_version_and_etag, version_changes_only_when_the_recipient_set_changes, no_directory_configured_serves_a_stable_empty_book, max_oab_contacts_at_limit_is_served_and_one_past_is_refused, oab_payload_ceiling_allows_exact_size_and_refuses_one_byte_less, oversized_field_is_refused_before_the_payload_is_built, oab_payload_size_uses_checked_arithmetic, contacts_payload_size_matches_the_built_payload, duplicate_contacts_are_serialised_without_panic}`. |
+-| **11** | **P1 — MAPI feature completeness** | **Core ROP families remain unimplemented or falsely acknowledged.** Examples include `ROP_SYNCHRONIZATION_OPEN_COLLECTOR` and `ROP_SYNCHRONIZATION_GET_TRANSFER_STATE` returning `NoSupport`, recipient modification returning `NoSupport`, and search criteria being acknowledged without persistence (`src/mapi/handler.rs:6646-6671`, `:7133-7140`, `:7836-7856`). Other recipient, stream, long-term-ID, and table ROPs are also rejected. | Derive the required ROP inventory from **captured classic Outlook 2408 traces**, then implement every exercised operation with exact response shapes. Reuse existing session/table/property machinery (**E**). | Golden request/response ROP-chain tests from the real client; online and cached-mode logon, sync, search, compose, reconnect, and offline resume. |
++| **11** | **RESOLVED — MAPI feature completeness** | **Original finding:** core ROP families were unimplemented or falsely acknowledged (`NoSupport` stubs for the collector/long-term-id/table/stream ROPs, and search criteria acknowledged without persistence). **Resolution delivered:** 24 ROP families move from NoSupport stubs to exact-shape implementations in `src/mapi/handler/p1_rops.rs`, wired into every dispatcher (the stubs deleted): the LongTermId durable bijection (schema-v17 `mapi_long_term_id`), the per-user family (honest empty set / `NotFound` / exact-consumption `NoSupport`), spooler/transport gates (`RopSetSpooler` mark, `ecNotInQueue` queue semantics, fail-closed transport announcements), receive folders with class-hierarchy fallback and explicit-assignment persistence (`mapi_receive_folder`), persistent search criteria (`mapi_search_criteria`: `Set` validates handle/flags/restriction/scope and persists the exact wire bytes; `Get` echoes them with the LogonId byte and `SEARCH_COMPLETE`) driving the merged/deduped/restriction-filtered contents-table hook, table ops (GetPropertiesList per-handle tag sets, QueryColumnsAll, Abort=`TBLSTAT_COMPLETE`, flat-table Expand/CollapseRow, 25-byte checksummed collapse-state round-trip), CloneStream (a real cloned handle), WriteAndCommitStream (0x90 replay of the real write path), the NoReplicate pairs (real-arm replay with the RopId rewritten), ICS collector handles with lifecycle, GetLocalReplicaIds (monotonic reserved ranges, `mapi_local_replica_alloc`), and SetLocalReplicaMidsetDeleted (range validation). | Reused the session/table/property machinery and the P1 wire types in `src/mapi/rops.rs`; durable state in schema v17; no new dependency (**E**). | `mapi::handler::p1_rops::p1_rops_tests` — 26 dispatch-chain tests through the real `execute_one_rop`, including a full Execute-chain alignment proof (GetAddressTypes followed immediately by the RopRelease sentinel); the NoSupport probe list is retargeted to the two remaining honest-NoSupport surfaces. |
+ | **12** | **P1 — EAS surface completeness** | **EAS does not exhaustively implement the protocol surface.** Examples: `ValidateCert` always returns success without validating a certificate; `Find` remains a compatibility implementation; commands outside the dispatcher return unsupported. | Build a command/element/status matrix against the EAS 16.1 specifications and actual Android traces. Implement certificate-chain validation using a maintained X.509/CMS stack (**E/N**), and implement or explicitly scope each command without fake success. | Positive/negative certificate-chain tests; every EAS command with WBXML and XML, malformed payloads, namespace errors, required fields, and exact status tables. |
+ | **13** | **P1 — EWS fidelity and false success** | **EWS still has lossy or stub behavior.** `IncludeMimeContent` is explicitly ignored (`src/ews.rs:233-249`), streaming `UploadItems`/`ExportItems` is rejected (`src/ews_folder_ops.rs:2419-2437`), and `InstallApp`/`UninstallApp` return success without changing anything (`src/ews.rs:12974-12999`). | Honor MIME shape requests where clients depend on them; implement required streaming/migration operations; return truthful unsupported errors for add-in operations instead of success. | MIME round-trip including attachments and S/MIME; Upload/Export partial failures; schema tests proving no state-free operation reports mutation success. |
+ | **14** | **P1 — synchronization scalability** | **Per-user state is not consistently reclaimed.** `ews_delta_locks` entries are intentionally left forever (`src/models.rs:80-87`; insertion at `src/ews.rs:5717-5722`). JMAP `session_cache` and `identity_cache` check TTL but retain stale `DashMap` entries indefinitely (`src/jmap.rs:1649-1689`, `:5706-5744`). | Reuse the same safe lock-guard cleanup pattern as `folder_locks`, or use bounded Moka caches with expiry/capacity (**E**). | High-cardinality user/folder churn tests; inspect entry counts after expiry; concurrent lock-identity and cancellation tests to ensure cleanup never creates a second mutex. |
+diff --git a/src/mapi/handler/tests.rs b/src/mapi/handler/tests.rs
+index 86550bc..7f6d725 100644
+--- a/src/mapi/handler/tests.rs
++++ b/src/mapi/handler/tests.rs
+@@ -2341,8 +2341,11 @@ async fn dispatch(state: &MapiState, sid: &uuid::Uuid, body: &[u8]) -> Vec<u8> {
+ /// Regression for audit gap #9: recognised-but-unimplemented ROPs must
+ /// return a typed `NoSupport` (MAPI_E_NO_SUPPORT) rather than the generic
+ /// `NotFound` (MAPI_E_NOT_FOUND) fallthrough, so Classic Outlook tolerates the
+-/// "feature unsupported" signal for rules/delegation/permission/search
+-/// surfaces instead of surfacing a spurious object-not-found.
++/// "feature unsupported" signal instead of surfacing a spurious
++/// object-not-found. After the P1 feature-completeness work every exercised
++/// ROP has a real arm (covered by `mapi::handler::p1_rops::p1_rops_tests`);
++/// the probes below are the two REMAINING honest-NoSupport surfaces, and
++/// they keep proving the typed envelope AND the chain alignment hold.
+ ///
+ /// Each probe is chained before a `RopRelease` sentinel in a single
+ /// `Execute` buffer and driven through the real `handle_execute` chain
+@@ -2382,75 +2385,31 @@ async fn undispatched_rops_return_typed_no_support_and_stay_aligned() {
+     // unimplemented ROP. `body` is the LogonId + handle(s) + payload (the
+     // RopId byte is prepended when building the full buffer below).
+     let cases: Vec<(u8, Vec<u8>)> = vec![
+-        // Bare 3-byte header ROPs (no trailing body).
+-        (0x09, vec![0x00, 0x01]), // RopGetPropertiesList
+-        (0x37, vec![0x00, 0x01]), // RopQueryColumnsAll
+-        (0x38, vec![0x00, 0x01]), // RopAbort
+-        (0x49, vec![0x00, 0x01]), // RopGetAddressTypes
+-        (0x7B, vec![0x00, 0x01]), // RopGetStoreState
+-        (0x68, vec![0x00, 0x01]), // RopGetReceiveFolderTable
+-        (0x6D, vec![0x00, 0x01]), // RopGetTransportFolder
+-        // RopHeader + fixed trailing field (FolderId/ObjectId 8 bytes).
+-        (0x42, vec![0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 1]), // RopGetOwningServers
+-        (0x43, vec![0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 1]), // RopLongTermIdFromId
+-        // RopHeader4 (Logon+Input+Output) + TableFlags.
+-        // (RopGetRulesTable 0x3F / RopGetPermissionsTable 0x3E are now
+-        // dispatched against the Sieve/JMAP-sharing backends and return a
+-        // real table, so they are no longer NoSupport probes.)
+-        // RopHeader + fixed trailing field (24-byte LongTermId).
+-        (0x44, {
+-            let mut b = vec![0x00, 0x01];
+-            b.extend_from_slice(&[0u8; 24]); // RopIdFromLongTermId
+-            b
+-        }),
+-        // RopHeader + ModifyRulesFlags(1) + RulesCount(2) + (empty) RulesData.
+-        // (RopModifyRules 0x41 / RopModifyPermissions 0x40 are now
+-        // dispatched and write via SieveScript/set / Mailbox/set, so they
+-        // no longer belong in the NoSupport probe list. Their byte-shape
+-        // contract is covered by dedicated tests in src/mapi/rules.rs.)
+-        // RopHeader + QueryFlags(1) + HasGuid(0) + PropertyIdCount(0).
+-        // (ROP_QUERY_NAMED_PROPERTIES 0x5F is now dispatched and returns a
+-        // named-property id list, so it is covered separately below.)
+-        // SetReceiveFolder: FolderId(8) + NUL-terminated MessageClass.
+-        (0x26, {
+-            let mut b = vec![0x00, 0x01];
+-            b.extend_from_slice(&[0u8; 8]);
+-            b.extend_from_slice(b"IPM.Note\0");
+-            b
+-        }),
+-        // AbortSubmit: FolderId(8) + MessageId(8).
+-        (0x34, {
+-            let mut b = vec![0x00, 0x01];
+-            b.extend_from_slice(&[0u8; 16]);
+-            b
+-        }),
+-        // SpoolerLockMessage: MessageId(8) + LockState(1).
++        // SpoolerLockMessage: MessageId(8) + LockState(1). A logon never
++        // marked by RopSetSpooler answers NoSupport before any queue state
++        // is consulted (the marked-logon semantics are covered by
++        // p1_rops_tests).
+         (0x48, {
+             let mut b = vec![0x00, 0x01];
+             b.extend_from_slice(&[0u8; 8]);
+             b.push(0x00);
+             b
+         }),
+-        // TransportNewMail: MessageId(8) + FolderId(8) + MessageClass + Flags(4).
+-        (0x51, {
++        // WritePerUserInformation: LongTermId(24) + HasFinished(1) +
++        // DataOffset(4) + DataSize(2) + Data + ReplGuid(16, present
++        // because DataOffset == 0). The full documented body is consumed
++        // exactly, then the write is refused: the gateway has no per-user
++        // replica store, and a silent ack would be a lie the client could
++        // never read back.
++        (0x64, {
+             let mut b = vec![0x00, 0x01];
++            b.extend_from_slice(&[0u8; 24]);
++            b.push(0x01);
++            b.extend_from_slice(&0u32.to_le_bytes());
++            b.extend_from_slice(&0u16.to_le_bytes());
+             b.extend_from_slice(&[0u8; 16]);
+-            b.extend_from_slice(b"IPM.Note\0");
+-            b.extend_from_slice(&[0u8; 4]);
+-            b
+-        }),
+-        // GetReceiveFolder: NUL-terminated MessageClass.
+-        (0x27, {
+-            let mut b = vec![0x00, 0x01];
+-            b.extend_from_slice(b"IPM.Note\0");
+             b
+         }),
+-        // CopyToStream (0x3A) is now dispatched: with no Stream handles it
+-        // returns NotFound (not NoSupport), so it is not in this list.
+-        // SynchronizationOpenCollector: RopHeader4 + IsContentsCollector(1).
+-        (0x7E, vec![0x00, 0x01, 0x02, 0x00]),
+-        // SynchronizationGetTransferState: RopHeader4 (no body).
+-        (0x82, vec![0x00, 0x01, 0x02]),
+     ];
+ 
+     for (rop_id, body) in cases {
