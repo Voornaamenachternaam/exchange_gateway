@@ -1384,7 +1384,9 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   `RopCreateFolder` and `RopGetLocalReplicaIds` (an error buffer that appends
   the tail makes the client read the next chained ROP as payload);
   `RopGetLocalReplicaIds` allocates from a DURABLE per-mailbox counter
-  (`mapi_gid_counter`) behind a compare-and-swap, so neither a concurrent
+  (`mapi_gid_counter`) in ONE `INSERT … ON CONFLICT(owner) DO UPDATE … RETURNING`
+  statement (no read-then-CAS: a deferred read upgraded a stale WAL snapshot
+  and surfaced `SQLITE_BUSY_SNAPSHOT` as `DiskError`), so neither a concurrent
   reservation nor a gateway restart can re-issue a range the client already
   holds; a storage-less deployment falls back to a process-local counter
   seeded from a random 48-bit epoch (overlap then only PROBABILISTIC — an

@@ -194,6 +194,45 @@ async fn replica_gid_reservations_never_overlap() {
     assert!(!(first..second + 3).contains(&other) || other == 0);
 }
 
+/// A concurrent GID burst must hand out DISJOINT ranges. The reservation is
+/// one `INSERT … ON CONFLICT DO UPDATE … RETURNING` statement, so no caller
+/// reads a counter that another caller has already advanced (the old
+/// read-then-CAS upgraded a stale snapshot and surfaced as `DiskError`).
+/// A file-backed pool is required: an in-memory pool is single-connection.
+#[tokio::test]
+async fn concurrent_replica_gid_reservations_never_overlap() {
+    let dir =
+        std::env::temp_dir().join(format!("gateway-storage-gid-race-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let url = format!("sqlite://{}?mode=rwc", dir.join("gateway.db").display());
+    let storage = std::sync::Arc::new(Storage::new(&url).await.expect("file storage"));
+    storage.init_schema().await.expect("schema init");
+
+    let mut tasks = Vec::new();
+    for _ in 0..24 {
+        let storage = std::sync::Arc::clone(&storage);
+        tasks.push(tokio::spawn(async move {
+            storage.reserve_replica_gids("u@example.com", 3).await
+        }));
+    }
+    let mut starts = Vec::new();
+    for task in tasks {
+        starts.push(task.await.expect("join").expect("reserve"));
+    }
+    starts.sort_unstable();
+    for pair in starts.windows(2) {
+        assert!(
+            pair[1] >= pair[0] + 3,
+            "ranges {}.. and {}.. overlap",
+            pair[0],
+            pair[1]
+        );
+    }
+    assert_eq!(starts.len(), 24);
+    drop(storage);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The receive-folder table's cap ([MS-OXCSTOR] §2.2.1.4): exactly at the cap
 /// is accepted, one past it is a typed error — never a silent drop.
 #[tokio::test]

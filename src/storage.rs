@@ -32,10 +32,6 @@ pub const MAX_RECEIVE_FOLDER_ROWS: usize = 1024;
 /// ([MS-OXCDATA] §2.2.1.3.1).
 pub const MAX_LONG_TERM_COUNTER: u64 = (1u64 << 48) - 1;
 
-/// Attempts a GID reservation makes when a concurrent reservation wins the
-/// compare-and-swap. Each retry re-reads the counter, so one loss is normal.
-const GID_RESERVE_ATTEMPTS: usize = 8;
-
 /// Ids per `IN (...)` batch in [`Storage::get_email_keywords`]. SQLite's
 /// default bound-variable limit is 999 on old builds and 32766 on current
 /// ones; 500 keeps the statement comfortably under both and bounds the
@@ -5784,75 +5780,50 @@ impl Storage {
     /// persisted, so a restart never re-issues a range.
     pub async fn reserve_replica_gids(&self, owner: &str, count: u32) -> Result<u64> {
         let batch = u64::from(count.max(1));
-        for _ in 0..GID_RESERVE_ATTEMPTS {
-            let mut tx = self
-                .pool
-                .begin()
-                .await
-                .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
-            let current: Option<i64> =
-                sqlx::query_scalar("SELECT next_gid FROM mapi_gid_counter WHERE owner = ?1")
-                    .bind(owner)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
-            let start = match current {
-                Some(v) => u64::try_from(v)
-                    .map_err(|_| GatewayError::Storage("negative GID counter".to_string()))?,
-                None => {
-                    let bytes = uuid::Uuid::new_v4().into_bytes();
-                    let mut raw = [0u8; 8];
-                    raw[..6].copy_from_slice(&bytes[..6]);
-                    (u64::from_le_bytes(raw) % (1u64 << 48)).max(1)
-                }
-            };
-            let end = start
-                .checked_add(batch)
-                .ok_or_else(|| GatewayError::Storage("GID counter overflow".to_string()))?;
-            if end > (1u64 << 48) {
-                return Err(GatewayError::Storage(format!(
-                    "mailbox {owner} exhausted its 48-bit GID space"
-                )));
-            }
-            // Compare-and-swap on the value just read: a concurrent reservation
-            // that won the race has already moved the counter, so this update
-            // touches zero rows and the range is NOT handed out twice.
-            let affected = match current {
-                Some(prev) => sqlx::query(
-                    "UPDATE mapi_gid_counter SET next_gid = ?2 \
-                     WHERE owner = ?1 AND next_gid = ?3",
-                )
-                .bind(owner)
-                .bind(end as i64)
-                .bind(prev)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?
-                .rows_affected(),
-                None => sqlx::query(
-                    "INSERT INTO mapi_gid_counter (owner, next_gid) VALUES (?1, ?2) \
-                     ON CONFLICT(owner) DO NOTHING",
-                )
-                .bind(owner)
-                .bind(end as i64)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?
-                .rows_affected(),
-            };
-            if affected == 1 {
-                tx.commit()
-                    .await
-                    .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
-                return Ok(start);
-            }
-            tx.rollback()
-                .await
-                .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        // A first reservation starts at a random 48-bit value so a GID from a
+        // previous gateway life is never handed out again; a later one
+        // continues from the stored counter.
+        let seed = {
+            let bytes = uuid::Uuid::new_v4().into_bytes();
+            let mut raw = [0u8; 8];
+            raw[..6].copy_from_slice(&bytes[..6]);
+            (u64::from_le_bytes(raw) % (1u64 << 48)).max(1)
+        };
+        let first_end = seed
+            .checked_add(batch)
+            .ok_or_else(|| GatewayError::Storage("GID counter overflow".to_string()))?;
+        if first_end > (1u64 << 48) {
+            return Err(GatewayError::Storage(format!(
+                "mailbox {owner} exhausted its 48-bit GID space"
+            )));
         }
-        Err(GatewayError::Storage(format!(
-            "mailbox {owner}: GID reservation lost {GID_RESERVE_ATTEMPTS} races"
-        )))
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        // Reserve AND advance in ONE statement, so two concurrent callers can
+        // never read the same counter and then have one fail to upgrade its
+        // read snapshot (SQLITE_BUSY_SNAPSHOT). The `WHERE` refuses the
+        // advance past the 48-bit space: no row is updated and `RETURNING`
+        // yields nothing, which is the exhausted-space signal.
+        let start: Option<i64> = sqlx::query_scalar(
+            "INSERT INTO mapi_gid_counter (owner, next_gid) VALUES (?1, ?2) \
+             ON CONFLICT(owner) DO UPDATE SET next_gid = next_gid + ?3 \
+             WHERE next_gid + ?3 <= ?4 \
+             RETURNING next_gid - ?3",
+        )
+        .bind(owner)
+        .bind(first_end as i64)
+        .bind(batch as i64)
+        .bind((1i64 << 48) as i64)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        let start = start.ok_or_else(|| {
+            GatewayError::Storage(format!("mailbox {owner} exhausted its 48-bit GID space"))
+        })?;
+        u64::try_from(start).map_err(|_| GatewayError::Storage("negative GID counter".to_string()))
     }
 
     /// Drop the pending calendar-create intent for `(owner, href)`.
