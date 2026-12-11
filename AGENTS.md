@@ -1068,6 +1068,14 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   snapshots + 2 jmap_calendar_deploy + 1 doc), clippy 0, fmt clean on
   rsvp.rs/message.rs/ews.rs/storage.rs (eas.rs pre-existing exception).
 
+- MAPI LongTermID counter allocation is ONE statement
+  (`INSERT … SELECT MAX(global_counter)+1 … ON CONFLICT(owner, object_id) DO
+  NOTHING RETURNING`), so concurrent conversions for one mailbox never collide
+  on `UNIQUE(owner, global_counter)`; a deferred read-then-insert mapped that
+  race to a spurious `DiskError`. `storage::tests::concurrent_long_term_counter_allocation_never_collides`
+  uses a FILE-backed pool (an in-memory pool is single-connection and would
+  serialise the burst, hiding the race) and fails against the old code.
+
 - PR #2046 (`eas-folder-management-and-mailbox-scoped-email-sync`) review
   triage COMPLETE: 4 substantive findings, all concurred with and fixed
   (no comment replies). (A/§2-l) `render_pending_email_op` is now

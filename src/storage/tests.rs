@@ -127,6 +127,50 @@ async fn long_term_counters_are_stable_distinct_and_scoped() {
     );
 }
 
+/// Concurrent allocations for ONE mailbox must never collide: the counter is
+/// assigned inside the INSERT's write transaction, so a burst of parallel
+/// requests over a multi-connection pool yields distinct counters instead of a
+/// unique-constraint failure (the old deferred read-then-insert mapped that
+/// race to a spurious `DiskError`). A file-backed database is required: an
+/// in-memory pool is single-connection and would serialise the burst.
+#[tokio::test]
+async fn concurrent_long_term_counter_allocation_never_collides() {
+    let dir = std::env::temp_dir().join(format!(
+        "gateway-storage-ltid-race-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let url = format!("sqlite://{}?mode=rwc", dir.join("gateway.db").display());
+    let storage = std::sync::Arc::new(Storage::new(&url).await.expect("file storage"));
+    storage.init_schema().await.expect("schema init");
+
+    let mut tasks = Vec::new();
+    for i in 0..24u64 {
+        let storage = std::sync::Arc::clone(&storage);
+        tasks.push(tokio::spawn(async move {
+            storage
+                .long_term_counter_for("u@example.com", 0x1000 + i)
+                .await
+        }));
+    }
+    let mut counters = Vec::new();
+    for task in tasks {
+        counters.push(task.await.expect("join").expect("allocate"));
+    }
+    counters.sort_unstable();
+    counters.dedup();
+    assert_eq!(counters.len(), 24, "every object gets its own counter");
+
+    // Two racing allocations for the SAME object agree on one counter.
+    let (a, b) = tokio::join!(
+        storage.long_term_counter_for("u@example.com", 0x2000),
+        storage.long_term_counter_for("u@example.com", 0x2000),
+    );
+    assert_eq!(a.expect("a"), b.expect("b"), "one object keeps one counter");
+    drop(storage);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `RopGetLocalReplicaIds` ([MS-OXCROPS] §2.2.13.13): each reservation hands
 /// out a distinct, non-overlapping, 48-bit range, and the counter is durable
 /// across a fresh `Storage` handle on the same database.

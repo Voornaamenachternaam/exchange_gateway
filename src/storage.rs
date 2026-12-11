@@ -5690,49 +5690,74 @@ impl Storage {
     /// [MS-OXCROPS] §2.2.3.8). The counter is 48 bits on the wire, so an
     /// exhausted space is a typed error rather than a wrapped (aliasing) id.
     pub async fn long_term_counter_for(&self, owner: &str, object_id: u64) -> Result<u64> {
-        let mut tx = self
+        let mut conn = self
             .pool
-            .begin()
+            .acquire()
             .await
             .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        // Fast path: the id was already mapped.
         let existing: Option<i64> = sqlx::query_scalar(
             "SELECT global_counter FROM mapi_long_term_id WHERE owner = ?1 AND object_id = ?2",
         )
         .bind(owner)
         .bind(object_id as i64)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
         if let Some(counter) = existing {
             return Ok(counter as u64);
         }
-        let next: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(global_counter), 0) + 1 FROM mapi_long_term_id WHERE owner = ?1",
+        // Allocate AND insert in ONE statement: the subquery is evaluated
+        // inside the INSERT's write transaction, so two concurrent callers
+        // cannot both read the same MAX and have one lose the unique
+        // constraint (a deferred read-then-insert did exactly that and
+        // surfaced as a spurious DiskError).
+        let inserted: Option<i64> = sqlx::query_scalar(
+            "INSERT INTO mapi_long_term_id (owner, object_id, global_counter) \
+             SELECT ?1, ?2, COALESCE(MAX(global_counter), 0) + 1 \
+             FROM mapi_long_term_id WHERE owner = ?1 \
+             ON CONFLICT(owner, object_id) DO NOTHING \
+             RETURNING global_counter",
         )
         .bind(owner)
-        .fetch_one(&mut *tx)
+        .bind(object_id as i64)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
-        let next = u64::try_from(next)
+        let Some(counter) = inserted else {
+            // A concurrent request mapped the same object first: both callers
+            // must agree on one counter, so adopt the winner's row.
+            let existing: Option<i64> = sqlx::query_scalar(
+                "SELECT global_counter FROM mapi_long_term_id WHERE owner = ?1 AND object_id = ?2",
+            )
+            .bind(owner)
+            .bind(object_id as i64)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+            return existing.map(|c| c as u64).ok_or_else(|| {
+                GatewayError::Storage("LongTermID row vanished after a conflict".to_string())
+            });
+        };
+        let next = u64::try_from(counter)
             .map_err(|_| GatewayError::Storage("negative LongTermID counter".to_string()))?;
         if next > MAX_LONG_TERM_COUNTER {
+            // Hand the exhausted slot back so the counter space is not
+            // silently consumed by a refused id.
+            sqlx::query(
+                "DELETE FROM mapi_long_term_id \
+                 WHERE owner = ?1 AND object_id = ?2 AND global_counter = ?3",
+            )
+            .bind(owner)
+            .bind(object_id as i64)
+            .bind(counter)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
             return Err(GatewayError::Storage(format!(
                 "mailbox {owner} exhausted its 48-bit LongTermID counter space"
             )));
         }
-        sqlx::query(
-            "INSERT INTO mapi_long_term_id (owner, object_id, global_counter) \
-             VALUES (?1, ?2, ?3)",
-        )
-        .bind(owner)
-        .bind(object_id as i64)
-        .bind(next as i64)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
-        tx.commit()
-            .await
-            .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
         Ok(next)
     }
 
