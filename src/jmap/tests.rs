@@ -3319,6 +3319,100 @@ async fn spawn_paged_mailbox_stub_with_get_cap(
     (base, queries)
 }
 
+/// A response body past the ceiling is refused BEFORE it is buffered whole
+/// (and before any decode), so a hostile backend cannot drive an unbounded
+/// allocation. Removing the ceiling makes this test fail on the decode instead.
+#[tokio::test]
+async fn api_call_refuses_a_response_body_over_the_ceiling() {
+    use axum::routing::{get, post};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let session_base = base.clone();
+    let app = axum::Router::new()
+        .route(
+            "/session",
+            get(move || {
+                let b = session_base.clone();
+                async move {
+                    let mut s = session_json(&b);
+                    s["primaryAccounts"] = json!({ "urn:ietf:params:jmap:mail": "a" });
+                    axum::Json(s)
+                }
+            }),
+        )
+        .route(
+            "/",
+            post(|| async {
+                // 64 KiB of padding in a well-formed response.
+                let pad = "x".repeat(64 * 1024);
+                axum::Json(json!({
+                    "methodResponses": [["Mailbox/query", {"accountId": "a", "ids": [], "padding": pad}, "c0"]],
+                    "sessionState": "s"
+                }))
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = JmapClient::new(&base)
+        .unwrap()
+        .with_max_response_bytes(1024);
+    let pw = SecretString::from("pw");
+    let err = client
+        .query_mailboxes("u", &pw)
+        .await
+        .expect_err("an oversized response must be refused");
+    assert!(
+        err.downcast_ref::<super::ApiResponseTooLarge>().is_some(),
+        "the typed ceiling error surfaces, got: {err}"
+    );
+}
+
+/// A server that ignores `position` (same page forever) must be refused
+/// instead of growing the walk without bound.
+#[tokio::test]
+async fn query_all_mailboxes_rejects_a_non_progressing_walk() {
+    use axum::routing::{get, post};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let session_base = base.clone();
+    let app = axum::Router::new()
+        .route(
+            "/session",
+            get(move || {
+                let b = session_base.clone();
+                async move {
+                    let mut s = session_json(&b);
+                    s["primaryAccounts"] = json!({ "urn:ietf:params:jmap:mail": "a" });
+                    axum::Json(s)
+                }
+            }),
+        )
+        .route(
+            "/",
+            post(|| async {
+                // Always the same single id, with a total that is never reached.
+                axum::Json(json!({
+                    "methodResponses": [
+                        ["Mailbox/query", {"accountId": "a", "ids": ["mb-0"], "total": 100_000, "position": 0}, "c0"],
+                        ["Mailbox/get", {"accountId": "a", "list": [{"id": "mb-0", "name": "mb-0", "parentId": null}]}, "c1"],
+                    ],
+                    "sessionState": "s"
+                }))
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = JmapClient::new(&base).unwrap();
+    let pw = SecretString::from("pw");
+    let err = client
+        .query_all_mailboxes("u", &pw)
+        .await
+        .expect_err("a non-progressing walk must be refused");
+    assert!(err.to_string().contains("same page twice"), "{err}");
+}
+
 #[tokio::test]
 async fn query_all_mailboxes_pages_until_exhausted() {
     // 1200 mailboxes with a server page cap of 500: the walk must issue

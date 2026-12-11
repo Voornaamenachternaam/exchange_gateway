@@ -94,7 +94,9 @@ fn compose_email_rejects_special_chars() {
 /// IPM subtree, which alias the synthetic root ([MS-OXCSTOR] §2.2.1.1.3).
 #[tokio::test]
 async fn canonical_folder_ids_without_backend_aliases_root() {
-    let ids = canonical_folder_ids(None, "u@example.com", None).await;
+    let ids = canonical_folder_ids(None, "u@example.com", None)
+        .await
+        .expect("no backend is not an error");
     assert_eq!(ids.len(), 13);
     let root = crate::mapi::store::folder_id_from_backend("ROOT");
     assert_eq!(ids[0], root, "slot 0 is the mailbox root");

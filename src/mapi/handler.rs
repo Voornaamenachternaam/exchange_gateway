@@ -2039,12 +2039,14 @@ async fn rop_arm_rop_get_hierarchy_table(
                     folder_ids,
                     search_flags,
                     criteria_set,
+                    snapshot,
                     ..
                 } => Some((
                     restriction.clone(),
                     folder_ids.clone(),
                     *search_flags,
                     *criteria_set,
+                    snapshot.clone(),
                 )),
                 _ => None,
             })
@@ -2125,12 +2127,24 @@ async fn rop_arm_rop_get_hierarchy_table(
             ));
             let total = rows.len() as u64;
             (rows, total, FolderKind::Mail, None)
-        } else if let Some((restriction, folder_ids, search_flags, criteria_set)) = search_spec {
+        } else if let Some((restriction, folder_ids, search_flags, criteria_set, snapshot)) =
+            search_spec
+        {
             // Search folder: execute the persisted criteria across the folders
             // in scope. A search folder with no criteria yet is simply empty
             // (not an error); a backend failure is a typed DiskError.
+            //
+            // The MATCH SET is materialised here, not left to the table's
+            // resettable `restriction`: `RopResetTable` clears that restriction
+            // and restores `total = rows.len()`, so storing every candidate in
+            // scope would expose non-matching messages after a reset.
             if !criteria_set {
                 (Vec::new(), 0, FolderKind::Mail, None)
+            } else if search_flags & SEARCH_FLAG_STATIC != 0 && snapshot.is_some() {
+                // §3.2.5.4: a static search keeps the rows it first populated.
+                let rows = snapshot.unwrap_or_default();
+                let total = rows.len() as u64;
+                (rows, total, FolderKind::Mail, None)
             } else {
                 let (Some(jc), Some(pw)) = (jmap, password) else {
                     tracing::warn!(
@@ -2146,8 +2160,22 @@ async fn rop_arm_rop_get_hierarchy_table(
                 };
                 match run_search_folder(cfg, jc, username, pw, &folder_ids, search_flags).await {
                     Ok(rows) => {
-                        let total = filtered_indices(&rows, &[], &restriction, FolderKind::Mail, "")
-                            .len() as u64;
+                        let keep = filtered_indices(&rows, &[], &restriction, FolderKind::Mail, "");
+                        let rows: Vec<crate::mapi::session::TableRow> = keep
+                            .into_iter()
+                            .filter_map(|i| rows.get(i).cloned())
+                            .collect();
+                        if search_flags & SEARCH_FLAG_STATIC != 0 {
+                            let captured = rows.clone();
+                            sessions.with_session_mut(session_id, |s| {
+                                if let Some(Handle::SearchFolder { snapshot, .. }) =
+                                    s.handle_mut(h4.input_handle_index)
+                                {
+                                    *snapshot = Some(captured);
+                                }
+                            });
+                        }
+                        let total = rows.len() as u64;
                         (rows, total, FolderKind::Mail, None)
                     }
                     Err(code) => {
@@ -2400,6 +2428,12 @@ fn materialise_table_row(
         r.cells = permission_row_cells(pm, cs);
     } else if let Some(v) = src.downcast_ref::<crate::mapi::converters::ContactSource>() {
         r.cells = crate::mapi::converters::contact_to_cells(v, cs, mailbox_id, r.row_id);
+    } else if let Some(sr) = src.downcast_ref::<SearchRowSource>() {
+        // A search row spans several folders, so its cells render against the
+        // message's OWN mailbox (PR_PARENT_FOLDER_ID/PR_ENTRYID), not the
+        // search folder. Without this arm a search row materialised no cells
+        // and `QueryRows` emitted only the row flag.
+        r.cells = store::email_to_cells(&sr.email, cs, FolderKind::Mail, &sr.mailbox_id);
     }
 }
 
@@ -2961,12 +2995,33 @@ async fn rop_arm_rop_get_attachment_table(
             return Ok(());
         }
         if email_id.is_empty() {
-            // A message that has never been saved and has no staged state
-            // has no attachments.
-            RopErrorResponse {
-                rop_id,
+            // A message that has never been saved and has no staged state has
+            // no attachments. That is an EMPTY table ([MS-OXCROPS] §2.2.4.11),
+            // not `NoSupport`: a typed error here made Outlook treat a fresh
+            // compose as a broken attachment store.
+            sessions.with_session_mut(session_id, |s| {
+                s.set_handle(
+                    req.output_handle_index,
+                    Handle::Table {
+                        kind: FolderKind::Mail,
+                        parent_handle: req.input_handle_index as i16,
+                        parent_backend_id: String::new(),
+                        column_set: Vec::new(),
+                        rows: Vec::new(),
+                        window_start: 0,
+                        page_source: None,
+                        cursor: 0,
+                        total: 0,
+                        restriction: crate::mapi::restrict::SRestriction::default(),
+                        sort_orders: Vec::new(),
+                        next_bookmark: 0,
+                        collapse_state: Vec::new(),
+                    },
+                );
+            });
+            RopGetAttachmentTableSuccess {
                 output_handle_index: req.output_handle_index,
-                return_value: RopErrorCode::NoSupport,
+                return_value: RopErrorCode::Success,
             }
             .encode(out);
             return Ok(());
@@ -5378,7 +5433,11 @@ fn take_dirty_stream_bytes(
                     && want(property_tag) =>
                 {
                     *is_dirty = false;
-                    data.take().map(|bytes| (bytes, *property_tag))
+                    data.take()
+                        .map(|bytes| match std::sync::Arc::try_unwrap(bytes) {
+                            Ok(v) => (v, *property_tag),
+                            Err(shared) => ((*shared).clone(), *property_tag),
+                        })
                 }
                 _ => None,
             })
@@ -5767,7 +5826,7 @@ async fn open_contact_photo_stream(
                     backend_id: email_id.to_string(),
                     mailbox_id: String::new(),
                     property_tag: req.property_tag,
-                    data: Some(bytes),
+                    data: Some(std::sync::Arc::new(bytes)),
                     known_len: Some(u64::from(len)),
                     cursor: 0,
                     is_dirty: false,
@@ -5926,7 +5985,7 @@ async fn open_staged_attachment_stream(
                 backend_id: String::new(),
                 mailbox_id: String::new(),
                 property_tag: req.property_tag,
-                data: Some(bytes),
+                data: Some(std::sync::Arc::new(bytes)),
                 known_len: Some(u64::from(len)),
                 cursor: 0,
                 is_dirty: false,
@@ -6028,7 +6087,7 @@ async fn open_staged_body_stream(
                 backend_id: String::new(),
                 mailbox_id: String::new(),
                 property_tag: req.property_tag,
-                data: Some(bytes),
+                data: Some(std::sync::Arc::new(bytes)),
                 known_len: Some(u64::from(len)),
                 cursor: 0,
                 is_dirty: false,
@@ -6324,7 +6383,7 @@ async fn rop_arm_rop_open_stream(
                     backend_id: packed_backend,
                     mailbox_id: src_mailbox.clone(),
                     property_tag: req.property_tag,
-                    data,
+                    data: data.map(std::sync::Arc::new),
                     known_len,
                     cursor: 0,
                     is_dirty: false,
@@ -6427,16 +6486,16 @@ async fn rop_arm_rop_read_stream(
                 };
                 if data.is_none() {
                     if let Some(bytes) = downloaded.as_ref() {
-                        *data = Some(bytes.clone());
+                        *data = Some(std::sync::Arc::new(bytes.clone()));
                     } else {
                         // Body stream opened with empty data, or attachment
                         // download failed: attach an empty buffer so a
                         // subsequent ReadStream returns zero bytes rather
                         // than spinning the cursor guard again.
-                        *data = Some(Vec::new());
+                        *data = Some(std::sync::Arc::new(Vec::new()));
                     }
                 }
-                let buf = data.get_or_insert_with(Vec::new);
+                let buf = data.get_or_insert_with(|| std::sync::Arc::new(Vec::new()));
                 let start = usize::try_from(*cursor).unwrap_or(buf.len()).min(buf.len());
                 // The response carries a 2-byte DataSize, so a single read
                 // can deliver at most u16::MAX bytes. Clamp the request's
@@ -6476,7 +6535,7 @@ fn stage_stream_write(
             let per_stream_cap = cfg.max_attachment_bytes();
             let compose_budget = cfg.mapi_max_compose_bytes();
             let Some(existing) = s.handle(handle_index).and_then(|h| match h {
-                Handle::Stream { data, .. } => Some(data.as_ref().map(Vec::len).unwrap_or(0)),
+                Handle::Stream { data, .. } => Some(data.as_ref().map(|d| d.len()).unwrap_or(0)),
                 _ => None,
             }) else {
                 return (RopErrorCode::NotFound, 0u16);
@@ -6504,7 +6563,9 @@ fn stage_stream_write(
             if end > per_stream_cap || staged_other.saturating_add(end) > compose_budget {
                 return (RopErrorCode::NotEnoughMemory, 0u16);
             }
-            let buf = buf_opt.get_or_insert_with(Vec::new);
+            let buf = std::sync::Arc::make_mut(
+                buf_opt.get_or_insert_with(|| std::sync::Arc::new(Vec::new())),
+            );
             if start > buf.len() {
                 buf.resize(start, 0);
             }
@@ -6652,7 +6713,9 @@ async fn rop_arm_rop_set_stream_size(
         let return_value = sessions
             .with_session_mut(session_id, |s| {
                 let Some(existing) = s.handle(req.input_handle_index).and_then(|h| match h {
-                    Handle::Stream { data, .. } => Some(data.as_ref().map(Vec::len).unwrap_or(0)),
+                    Handle::Stream { data, .. } => {
+                        Some(data.as_ref().map(|d| d.len()).unwrap_or(0))
+                    }
                     _ => None,
                 }) else {
                     return RopErrorCode::NotFound;
@@ -6671,7 +6734,9 @@ async fn rop_arm_rop_set_stream_size(
                 if *read_only {
                     return RopErrorCode::AccessDenied;
                 }
-                let buf = data.get_or_insert_with(Vec::new);
+                let buf = std::sync::Arc::make_mut(
+                    data.get_or_insert_with(|| std::sync::Arc::new(Vec::new())),
+                );
                 let new_len = usize::try_from(req.stream_size).unwrap_or(buf.len());
                 // Growing the stream must fit the session's compose budget as
                 // well as the per-stream ceiling checked above.
@@ -7675,32 +7740,34 @@ async fn rop_arm_rop_fast_transfer_source_get_buffer(
         ..
     } = *ctx;
     {
-        // ┬¦3.1.1.5.1: LogonId + InputHandleIndex + BufferSize(2 LE) +
-        // TransferFlags(1). Serve the next chunk from the source handle;
-        // transition to `Done` when the buffer is exhausted. The response
-        // carries the success-body ONLY when ReturnValue==Success; a
-        // non-success ROP emits the bare header (handled in the encoder).
+        // §2.2.12.4.1: LogonId + InputHandleIndex + BufferSize(2 LE), plus
+        // MaximumBufferSize only when BufferSize is the 0xBABE sentinel. Serve
+        // the next chunk from the source handle; transition to `Done` when the
+        // buffer is exhausted. The response carries the success-body ONLY when
+        // ReturnValue==Success; a non-success ROP emits the bare header
+        // (handled in the encoder).
         let _logon = cur.take_u8()?;
         let input_handle_index = cur.take_u8()?;
         let req = RopFastTransferSourceGetBufferRequest::decode(cur)?;
-        let max = usize::from(req.buffer_size).max(1);
+        let max = usize::from(req.effective_buffer_size()).max(1);
         let resp = sessions
             .with_session_mut(session_id, |s| {
                 // A `RopSynchronizationGetTransferState` handle is served by
                 // exactly the same chunking logic as a FastTransfer source.
-                if let Some(
-                    Handle::FastTransferSource {
+                let buffer = match s.handle_mut(input_handle_index) {
+                    Some(Handle::FastTransferSource {
                         buffer,
                         cursor,
                         done,
-                    }
-                    | Handle::TransferState {
+                    }) => Some((buffer.as_slice(), cursor, done)),
+                    Some(Handle::TransferState {
                         buffer,
                         cursor,
                         done,
-                    },
-                ) = s.handle_mut(input_handle_index)
-                {
+                    }) => Some((buffer.as_slice(), cursor, done)),
+                    _ => None,
+                };
+                if let Some((buffer, cursor, done)) = buffer {
                     if *done {
                         return RopFastTransferSourceGetBufferSuccess {
                             input_handle_index,
@@ -8093,8 +8160,10 @@ async fn rop_arm_rop_synchronization_upload(
         let (response_index, return_value) = match rop_id {
             RopId::ROP_SYNCHRONIZATION_UPLOAD_STATE_STREAM_BEGIN => {
                 // StateProperty(4) + TransferBufferSize(4); the bytes follow
-                // over Continue ROPs, not inline.
-                let _state_property = cur.take_u32_le()?;
+                // over Continue ROPs, not inline. The property tag names WHICH
+                // ICS state value is being uploaded, so it is retained: the
+                // propList served back must carry it as a `propValue`.
+                let state_property = cur.take_u32_le()?;
                 let transfer_buffer_size = cur.take_u32_le()?;
                 // Reject an over-cap declared size BEFORE any buffer is grown.
                 let rv = if usize::try_from(transfer_buffer_size)
@@ -8105,10 +8174,27 @@ async fn rop_arm_rop_synchronization_upload(
                         .with_session_mut(session_id, |s| match s.handle_mut(input_handle_index) {
                             Some(Handle::SyncUploadContext {
                                 state,
+                                state_property: active,
                                 declared_state_len,
                                 ..
                             }) => {
-                                state.clear();
+                                // A re-Begin of the SAME property replaces its
+                                // bytes, so that property's current length is
+                                // not part of the total the new run must fit.
+                                let replaced =
+                                    state.get(&state_property).map(Vec::len).unwrap_or(0);
+                                let total = state
+                                    .values()
+                                    .map(Vec::len)
+                                    .sum::<usize>()
+                                    .saturating_sub(replaced);
+                                if total.saturating_add(transfer_buffer_size as usize)
+                                    > MAX_SYNC_STATE_BYTES
+                                {
+                                    return RopErrorCode::NotEnoughMemory;
+                                }
+                                state.insert(state_property, Vec::new());
+                                *active = Some(state_property);
                                 *declared_state_len = Some(transfer_buffer_size);
                                 RopErrorCode::Success
                             }
@@ -8126,13 +8212,23 @@ async fn rop_arm_rop_synchronization_upload(
                 let chunk = cur.take_bytes(size)?;
                 let rv = sessions
                     .with_session_mut(session_id, |s| match s.handle_mut(input_handle_index) {
-                        Some(Handle::SyncUploadContext { state, .. }) => {
-                            if state.len().saturating_add(chunk.len()) > MAX_SYNC_STATE_BYTES {
-                                RopErrorCode::NotEnoughMemory
-                            } else {
-                                state.extend_from_slice(chunk);
-                                RopErrorCode::Success
+                        Some(Handle::SyncUploadContext {
+                            state,
+                            state_property,
+                            ..
+                        }) => {
+                            let total = state.values().map(Vec::len).sum::<usize>();
+                            if total.saturating_add(chunk.len()) > MAX_SYNC_STATE_BYTES {
+                                return RopErrorCode::NotEnoughMemory;
                             }
+                            // Bytes before any Begin have no property to land
+                            // in; refusing them is honest (the previous code
+                            // appended them to a flat buffer).
+                            let Some(tag) = *state_property else {
+                                return RopErrorCode::InvalidParameter;
+                            };
+                            state.entry(tag).or_default().extend_from_slice(chunk);
+                            RopErrorCode::Success
                         }
                         _ => RopErrorCode::InvalidParameter,
                     })
@@ -9277,6 +9373,7 @@ async fn rop_arm_rop_create_folder(
                         folder_ids: Vec::new(),
                         search_flags: 0,
                         criteria_set: false,
+                        snapshot: None,
                     },
                 );
                 folder_id
@@ -9301,6 +9398,7 @@ async fn rop_arm_rop_create_folder(
                 is_ghosted: 0,
                 server_count: 0,
                 server_count_unread: 0,
+                servers: Vec::new(),
             }
             .encode(out);
             return Ok(());
@@ -9317,6 +9415,7 @@ async fn rop_arm_rop_create_folder(
                 is_ghosted: 0,
                 server_count: 0,
                 server_count_unread: 0,
+                servers: Vec::new(),
             }
             .encode(out);
             return Ok(());
@@ -9388,6 +9487,7 @@ async fn rop_arm_rop_create_folder(
             is_ghosted: 0,
             server_count: 0,
             server_count_unread: 0,
+            servers: Vec::new(),
         }
         .encode(out);
     }
@@ -10143,6 +10243,7 @@ async fn rop_arm_rop_set_search_criteria(
                     folder_ids,
                     search_flags,
                     criteria_set,
+                    snapshot,
                     ..
                 }) => {
                     let data = if req.restriction_data.is_empty() {
@@ -10174,6 +10275,10 @@ async fn rop_arm_rop_set_search_criteria(
                     *folder_ids = ids;
                     *search_flags = req.search_flags;
                     *criteria_set = true;
+                    // §3.2.5.4: a (re)started search re-runs against current
+                    // contents; a STATIC search re-captures its snapshot on the
+                    // next contents-table open.
+                    *snapshot = None;
                     RopErrorCode::Success
                 }
                 // Only a search folder has search criteria.
@@ -10918,6 +11023,57 @@ async fn rop_arm_rop_update_deferred_action_messages(
 /// ROP from pinning arbitrary memory across the session's 256 handles.
 const MAX_COLLAPSE_STATE_BYTES: usize = 32 * 1024;
 
+/// Fixed prefix of the gateway's `CollapseState` blob:
+/// `Version(1)=1 · RowId(8 LE) · RowInstanceNumber(4 LE) · ClientLen(2 LE)`.
+/// §2.2.2.19.2 defines the blob as opaque server data whose only contract is
+/// that `RopSetCollapseState` can rebuild the table state, including the
+/// cursor row named in the request — so the row has to travel inside it.
+const COLLAPSE_STATE_HEADER_BYTES: usize = 15;
+const COLLAPSE_STATE_VERSION: u8 = 1;
+
+/// Wrap the client's opaque collapse payload with the row it preserves.
+/// `client` must already be within [`MAX_COLLAPSE_STATE_BYTES`] — the callers
+/// reject an oversized payload rather than silently truncating it (a truncated
+/// state would restore a DIFFERENT table view than the client saved).
+fn encode_collapse_state(row_id: u64, instance: u32, client: &[u8]) -> Vec<u8> {
+    let client = &client[..client.len().min(MAX_COLLAPSE_STATE_BYTES)];
+    let mut out = Vec::with_capacity(COLLAPSE_STATE_HEADER_BYTES + client.len());
+    out.push(COLLAPSE_STATE_VERSION);
+    out.extend_from_slice(&row_id.to_le_bytes());
+    out.extend_from_slice(&instance.to_le_bytes());
+    out.extend_from_slice(&u16::try_from(client.len()).unwrap_or(0).to_le_bytes());
+    out.extend_from_slice(client);
+    out
+}
+
+/// Split a `CollapseState` this gateway produced into
+/// `(RowId, RowInstanceNumber, client payload)`. `None` for a foreign or
+/// truncated blob.
+fn decode_collapse_state(state: &[u8]) -> Option<(u64, u32, &[u8])> {
+    if state.len() < COLLAPSE_STATE_HEADER_BYTES || state[0] != COLLAPSE_STATE_VERSION {
+        return None;
+    }
+    let mut id = [0u8; 8];
+    id.copy_from_slice(state.get(1..9)?);
+    let mut instance = [0u8; 4];
+    instance.copy_from_slice(state.get(9..13)?);
+    let mut len = [0u8; 2];
+    len.copy_from_slice(state.get(13..15)?);
+    let payload = state.get(COLLAPSE_STATE_HEADER_BYTES..)?;
+    let declared = usize::from(u16::from_le_bytes(len));
+    Some((
+        u64::from_le_bytes(id),
+        u32::from_le_bytes(instance),
+        payload.get(..declared.min(payload.len()))?,
+    ))
+}
+
+/// The `RowId` embedded in a `CollapseState` this gateway produced, or `None`
+/// for a foreign/short blob (the caller then falls back to the table cursor).
+fn decode_collapse_state_row(state: &[u8]) -> Option<u64> {
+    decode_collapse_state(state).map(|(row_id, _, _)| row_id)
+}
+
 async fn rop_arm_rop_set_collapse_state(
     rop_id: RopId,
     cur: &mut Buf<'_>,
@@ -10930,16 +11086,29 @@ async fn rop_arm_rop_set_collapse_state(
         ..
     } = *ctx;
     {
-        // [MS-OXCROPS] §2.2.5.19.1: persist the opaque collapse state on the
-        // table handle so `RopGetCollapseState` can echo it back.
+        // [MS-OXCROPS] §2.2.5.19.1: persist the collapse state on the table
+        // handle so `RopGetCollapseState` can echo it back, and return a
+        // bookmark for the row the state preserves (§2.2.2.20).
         let req = RopSetCollapseStateRequest::decode(cur)?;
+        // Bound the CLIENT payload: a state this gateway produced carries a
+        // 15-byte envelope, a foreign one is all payload. Either way, one past
+        // the cap is refused — never truncated.
+        let client_len = decode_collapse_state(&req.collapse_state)
+            .map(|(_, _, payload)| payload.len())
+            .unwrap_or(req.collapse_state.len());
+        if client_len > MAX_COLLAPSE_STATE_BYTES {
+            RopErrorResponse {
+                rop_id,
+                output_handle_index: req.input_handle_index,
+                return_value: RopErrorCode::NotEnoughMemory,
+            }
+            .encode(out);
+            return Ok(());
+        }
         let return_value = sessions
             .with_session_mut(session_id, |s| match s.handle_mut(req.input_handle_index) {
                 Some(Handle::Table { collapse_state, .. }) => {
-                    if req.collapse_state.len() > MAX_COLLAPSE_STATE_BYTES {
-                        return RopErrorCode::NotEnoughMemory;
-                    }
-                    *collapse_state = req.collapse_state;
+                    *collapse_state = req.collapse_state.clone();
                     RopErrorCode::Success
                 }
                 _ => RopErrorCode::NotFound,
@@ -10947,13 +11116,28 @@ async fn rop_arm_rop_set_collapse_state(
             .unwrap_or(RopErrorCode::NotFound);
         if return_value == RopErrorCode::Success {
             // §2.2.5.19.2: ReturnValue(4) · BookmarkSize(2) · Bookmark. The
-            // bookmark is the table's current cursor row, when any.
+            // bookmark references the row named by the GetCollapseState
+            // request that produced this state (falling back to the cursor row
+            // for a state this gateway did not build). The 4-byte form is what
+            // `RopSeekRowBookmark` decodes; an 8-byte bookmark decodes as 0 and
+            // reports an existing row as no longer visible.
+            let wanted_row = decode_collapse_state_row(&req.collapse_state);
             let bookmark = sessions
                 .with_handle(session_id, req.input_handle_index, |h| match h {
-                    Handle::Table { rows, cursor, .. } => rows
-                        .get(*cursor)
-                        .map(|r| r.row_id.to_le_bytes().to_vec())
-                        .unwrap_or_default(),
+                    Handle::Table { rows, cursor, .. } => {
+                        let row_id = match wanted_row {
+                            Some(id) => rows.iter().find(|r| r.row_id == id).map(|r| r.row_id),
+                            None => rows.get(*cursor).map(|r| r.row_id),
+                        };
+                        row_id
+                            .map(|id| {
+                                u32::try_from(id & 0xFFFF_FFFF)
+                                    .unwrap_or(0)
+                                    .to_le_bytes()
+                                    .to_vec()
+                            })
+                            .unwrap_or_default()
+                    }
                     _ => Vec::new(),
                 })
                 .unwrap_or_default();
@@ -11134,54 +11318,74 @@ async fn rop_arm_rop_abort_submit(
 
 // SetReceiveFolder (0x26) is implemented above (session receive-folder map).
 
-/// The 14-byte gateway store prefix of a `LongTermID`'s `DatabaseGuid`
-/// ([MS-OXCDATA] §2.2.1.3.1). The trailing 2 bytes carry the high 16 bits of
-/// the 64-bit short-term ObjectId, so the `ObjectId ⇄ LongTermID` mapping is
-/// LOSSLESS: the gateway's ids are full 64-bit hashes, and a 6-byte
-/// `GlobalCounter` alone cannot represent them. Long-term ids are opaque to
-/// clients (used for public-folder / per-user references, which this gateway
-/// does not host), so the per-object GUID is never compared for store identity.
-const STORE_GUID_PREFIX: [u8; 14] = [
-    0x8f, 0x1d, 0x5a, 0x2c, 0x6b, 0x44, 0x4f, 0x9a, 0xb7, 0x21, 0x0c, 0x3e, 0x51, 0x88,
-];
-
 /// Encode a short-term `ObjectId` as a 24-byte `LongTermID`
 /// ([MS-OXCDATA] §2.2.1.3.1): `DatabaseGuid(16) · GlobalCounter(6) · Pad(2)`.
-fn object_id_to_long_term_id(object_id: u64) -> [u8; 24] {
+///
+/// `DatabaseGuid` is the mailbox's advertised replica GUID
+/// ([MS-OXCSTOR] §2.2.1.1.2) and `Pad` is zero — the layout the spec defines.
+/// The gateway's ObjectIds are 64-bit hashes, so the 48-bit `GlobalCounter` is
+/// a DURABLE per-mailbox index (`Storage::long_term_counter_for`) rather than a
+/// truncation: every id round-trips, and an LTID minted for one mailbox cannot
+/// be decoded by another (its GUID does not match).
+fn encode_long_term_id(replica_guid: [u8; 16], counter: u64) -> [u8; 24] {
     let mut ltid = [0u8; 24];
-    ltid[..14].copy_from_slice(&STORE_GUID_PREFIX);
-    ltid[14..16].copy_from_slice(&((object_id >> 48) as u16).to_le_bytes());
-    ltid[16..22].copy_from_slice(&object_id.to_le_bytes()[..6]);
+    ltid[..16].copy_from_slice(&replica_guid);
+    ltid[16..22].copy_from_slice(&counter.to_le_bytes()[..6]);
     ltid
 }
 
-/// Inverse of [`object_id_to_long_term_id`]. Returns `None` for a GUID that is
-/// not this gateway's store.
-fn long_term_id_to_object_id(ltid: &[u8]) -> Option<u64> {
-    if ltid.len() != 24 || ltid[..14] != STORE_GUID_PREFIX {
+/// Split a `LongTermID` into `(DatabaseGuid, GlobalCounter)`. `None` for a
+/// truncated id or a GUID that is not this mailbox's replica.
+fn decode_long_term_id(ltid: &[u8], replica_guid: [u8; 16]) -> Option<u64> {
+    if ltid.len() != 24 || ltid[..16] != replica_guid {
         return None;
     }
-    let high = u16::from_le_bytes([ltid[14], ltid[15]]) as u64;
-    let mut low_bytes = [0u8; 8];
-    low_bytes[..6].copy_from_slice(&ltid[16..22]);
-    let low = u64::from_le_bytes(low_bytes);
-    Some((high << 48) | low)
+    let mut counter = [0u8; 8];
+    counter[..6].copy_from_slice(ltid.get(16..22)?);
+    Some(u64::from_le_bytes(counter))
 }
 
 // LongTermIdFromId (0x43): ObjectId (8) only.
 async fn rop_arm_rop_long_term_id_from_id(
-    _rop_id: RopId,
+    rop_id: RopId,
     cur: &mut Buf<'_>,
     out: &mut Vec<u8>,
-    _ctx: &RopContext<'_>,
+    ctx: &RopContext<'_>,
 ) -> RopOutcome {
     {
         let (_, idx) = decode_header3(cur)?;
         let object_id = cur.take_u64_le()?;
+        let replica = crate::mapi::logon::replica_guid(ctx.username);
+        let counter = match ctx.storage {
+            Some(storage) => match storage.long_term_counter_for(ctx.username, object_id).await {
+                Ok(counter) => counter,
+                Err(e) => {
+                    tracing::warn!(error = %e, "LongTermIdFromId: counter allocation failed");
+                    RopErrorResponse {
+                        rop_id,
+                        output_handle_index: idx,
+                        return_value: RopErrorCode::DiskError,
+                    }
+                    .encode(out);
+                    return Ok(());
+                }
+            },
+            // Without storage there is no durable mapping to hand out; a
+            // fabricated id would not convert back.
+            None => {
+                RopErrorResponse {
+                    rop_id,
+                    output_handle_index: idx,
+                    return_value: RopErrorCode::DiskError,
+                }
+                .encode(out);
+                return Ok(());
+            }
+        };
         RopLongTermIdFromIdSuccess {
             input_handle_index: idx,
             return_value: RopErrorCode::Success,
-            long_term_id: object_id_to_long_term_id(object_id),
+            long_term_id: encode_long_term_id(replica, counter),
         }
         .encode(out);
     }
@@ -11192,12 +11396,35 @@ async fn rop_arm_rop_id_from_long_term_id(
     rop_id: RopId,
     cur: &mut Buf<'_>,
     out: &mut Vec<u8>,
-    _ctx: &RopContext<'_>,
+    ctx: &RopContext<'_>,
 ) -> RopOutcome {
     {
         let (_, idx) = decode_header3(cur)?;
         let long_term_id = cur.take_bytes(24)?;
-        match long_term_id_to_object_id(long_term_id) {
+        let replica = crate::mapi::logon::replica_guid(ctx.username);
+        let found = match decode_long_term_id(long_term_id, replica) {
+            Some(counter) => match ctx.storage {
+                Some(storage) => match storage
+                    .object_for_long_term_counter(ctx.username, counter)
+                    .await
+                {
+                    Ok(object_id) => object_id,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "IdFromLongTermId: counter lookup failed");
+                        RopErrorResponse {
+                            rop_id,
+                            output_handle_index: idx,
+                            return_value: RopErrorCode::DiskError,
+                        }
+                        .encode(out);
+                        return Ok(());
+                    }
+                },
+                None => None,
+            },
+            None => None,
+        };
+        match found {
             Some(object_id) => RopIdFromLongTermIdSuccess {
                 input_handle_index: idx,
                 return_value: RopErrorCode::Success,
@@ -11244,22 +11471,29 @@ async fn rop_arm_rop_read_per_user_information(
 
 /// `RopWritePerUserInformation` (0x64, [MS-OXCROPS] §2.2.3.13.1): `FolderId`
 /// (24-byte LongTermID) · HasFinished(1) · DataOffset(4) · DataSize(2) · Data
-/// · ReplGuid(16, present only when HasFinished is nonzero). No public folders
-/// exist here, so `NotFound`; the exact body is consumed regardless.
+/// · ReplGuid(16, present only when `DataOffset == 0` AND the logon was
+/// created with `LogonFlags.Private`). `HasFinished` does NOT control the
+/// field: consuming it on the wrong condition ate 16 bytes of the following
+/// ROP (or left a GUID in the chain). No public folders exist here, so the
+/// answer is `NotFound`; the exact body is consumed regardless.
 async fn rop_arm_rop_write_per_user_information(
     rop_id: RopId,
     cur: &mut Buf<'_>,
     out: &mut Vec<u8>,
-    _ctx: &RopContext<'_>,
+    ctx: &RopContext<'_>,
 ) -> RopOutcome {
     {
         let (_, idx) = decode_header3(cur)?;
         let _folder_id = cur.take_bytes(24)?;
-        let has_finished = cur.take_u8()?;
-        let _data_offset = cur.take_u32_le()?;
+        let _has_finished = cur.take_u8()?;
+        let data_offset = cur.take_u32_le()?;
         let data_size = usize::from(cur.take_u16_le()?);
         let _data = cur.take_bytes(data_size)?;
-        if has_finished != 0 {
+        let private_logon = ctx
+            .sessions
+            .with_session_mut(ctx.session_id, |s| s.is_private_logon())
+            .unwrap_or(false);
+        if data_offset == 0 && private_logon {
             let _repl_guid = cur.take_bytes(16)?;
         }
         RopErrorResponse {
@@ -11423,6 +11657,40 @@ async fn persist_receive_folder(
     Ok(())
 }
 
+/// Seed one §3.2.3 default WITHOUT overwriting a registration that already
+/// exists. The defaults are applied to every mailbox on first use; an upsert
+/// would silently replace a client's own `SetReceiveFolder` (e.g. "" →
+/// Archive) with Inbox on the next session.
+async fn seed_receive_folder(
+    ctx: &RopContext<'_>,
+    class: &str,
+    folder_id: u64,
+    modified: u64,
+) -> Result<(), RopErrorCode> {
+    let key = class.to_ascii_lowercase();
+    if let Some(storage) = ctx.storage {
+        // The stored row wins: a concurrent session may have registered the
+        // class (or another default) while this one was resolving the Inbox.
+        let (explicit, stored_fid, stored_modified) = storage
+            .insert_mapi_receive_folder_if_absent(ctx.username, &key, class, folder_id, modified)
+            .await
+            .map_err(|e| {
+                tracing::warn!(error = %e, "receive folder: seed failed");
+                RopErrorCode::DiskError
+            })?;
+        ctx.sessions.with_session_mut(ctx.session_id, |s| {
+            s.set_receive_folder(&explicit, stored_fid, stored_modified)
+        });
+    } else {
+        ctx.sessions.with_session_mut(ctx.session_id, |s| {
+            if !s.has_receive_folder(class) {
+                s.set_receive_folder(class, folder_id, modified);
+            }
+        });
+    }
+    Ok(())
+}
+
 /// Seed the "IPC" default (§3.2.3). It targets the mailbox Root, so it needs no
 /// backend lookup and is always resolvable.
 async fn seed_root_receive_folder(ctx: &RopContext<'_>) -> Result<(), RopErrorCode> {
@@ -11434,7 +11702,7 @@ async fn seed_root_receive_folder(ctx: &RopContext<'_>) -> Result<(), RopErrorCo
         return Ok(());
     }
     let root = store::folder_id_from_backend("ROOT");
-    persist_receive_folder(ctx, "IPC", root, now_filetime()).await
+    seed_receive_folder(ctx, "IPC", root, now_filetime()).await
 }
 
 /// Seed the Inbox-backed defaults (§3.2.3: "", "IPM", "Report.IPM"). Only
@@ -11456,20 +11724,21 @@ async fn seed_inbox_receive_folders(ctx: &RopContext<'_>) -> Result<(), RopError
     let inbox = resolve_inbox_fid(ctx).await?;
     let modified = now_filetime();
     for class in missing {
-        persist_receive_folder(ctx, class, inbox, modified).await?;
+        seed_receive_folder(ctx, class, inbox, modified).await?;
     }
     Ok(())
 }
 
 /// The FIDs the user's mailbox actually contains, for the §3.2.5.3 rule that a
-/// receive folder MUST be a folder within it. Empty when no backend is
-/// configured (there is nothing to validate against); a failed lookup is a
-/// typed error, never an unvalidated accept.
+/// receive folder MUST be a folder within it. A missing backend or a failed
+/// lookup is a typed error, never an unvalidated accept.
 async fn mailbox_folder_ids(
     ctx: &RopContext<'_>,
 ) -> Result<std::collections::HashSet<u64>, RopErrorCode> {
+    // No backend configured means no folder can be validated: the caller must
+    // refuse the registration rather than accept an unverifiable FID.
     let (Some(jc), Some(pw)) = (ctx.jmap, ctx.password) else {
-        return Ok(std::collections::HashSet::new());
+        return Err(RopErrorCode::DiskError);
     };
     let account = jc.get_account_id(ctx.username, pw).await.map_err(|e| {
         tracing::warn!(error = %e, "receive folder: account lookup failed");
@@ -11510,23 +11779,30 @@ async fn rop_arm_rop_get_receive_folder(
         let class = String::from_utf8_lossy(&req.message_class)
             .trim_end_matches('\0')
             .to_string();
+        let lookup = || {
+            ctx.sessions
+                .with_session_mut(ctx.session_id, |s| s.receive_folder(&class))
+                .flatten()
+        };
         let resolved = async {
             load_receive_folders(ctx).await?;
+            // The IPC row targets the mailbox Root and needs no backend.
             seed_root_receive_folder(ctx).await?;
-            let found = ctx
-                .sessions
-                .with_session_mut(ctx.session_id, |s| s.receive_folder(&class))
-                .flatten();
-            let found = match found {
-                Some(pair) => Some(pair),
-                None => {
-                    seed_inbox_receive_folders(ctx).await?;
-                    ctx.sessions
-                        .with_session_mut(ctx.session_id, |s| s.receive_folder(&class))
-                        .flatten()
-                }
-            };
-            found.ok_or(RopErrorCode::DiskError)
+            if let Some(pair) = lookup() {
+                return Ok(pair);
+            }
+            // §3.2.3: a class with no registration of its own resolves through
+            // its parent chain, ending at "". The "" default is Inbox, seeded
+            // insert-if-absent so a client's own `SetReceiveFolder("", X)` is
+            // never overwritten. A backend that cannot resolve the Inbox is a
+            // typed error ONLY when the fallback is actually needed — an IPC or
+            // already-registered class still resolves above.
+            let seeded = seed_inbox_receive_folders(ctx).await;
+            if let Some(pair) = lookup() {
+                return Ok(pair);
+            }
+            seeded?;
+            Err(RopErrorCode::NotFound)
         }
         .await;
         match resolved {
@@ -11596,9 +11872,15 @@ async fn rop_arm_rop_set_receive_folder(
                 return Ok(());
             }
             // §3.2.5.3: the receive folder MUST be a folder within the user's
-            // mailbox.
+            // mailbox. FAIL CLOSED: without a backend inventory there is
+            // nothing to validate against, and an empty set used to mean
+            // "accept anything".
             let known = mailbox_folder_ids(ctx).await?;
-            if !known.is_empty() && !known.contains(&folder_id) {
+            let search_folder = ctx
+                .sessions
+                .with_session_mut(ctx.session_id, |s| s.search_folder_id_exists(folder_id))
+                .unwrap_or(false);
+            if !known.contains(&folder_id) && !search_folder {
                 return Err(RopErrorCode::NotFound);
             }
             let modified = now_filetime();
@@ -12133,17 +12415,32 @@ async fn rop_arm_rop_get_collapse_state(
         ..
     } = *ctx;
     {
-        // [MS-OXCROPS] §2.2.5.18.1: RowId (8) + RowInstanceNumber (4).
+        // [MS-OXCROPS] §2.2.5.18.1: RowId (8) + RowInstanceNumber (4). Both
+        // identify the row to preserve as the table cursor; §2.2.2.19.2 makes
+        // the returned CollapseState carry it so a later RopSetCollapseState
+        // can hand back a bookmark for THAT row.
         let (_, idx) = decode_header3(cur)?;
-        let _row_id = cur.take_u64_le()?;
-        let _row_instance_number = cur.take_u32_le()?;
-        let state = sessions
-            .with_handle(session_id, idx, |h| match h {
-                Handle::Table { collapse_state, .. } => Some(collapse_state.clone()),
+        let row_id = cur.take_u64_le()?;
+        let row_instance_number = cur.take_u32_le()?;
+        let stored = sessions
+            .with_session_mut(session_id, |s| match s.handle_mut(idx) {
+                Some(Handle::Table { collapse_state, .. }) => {
+                    // Re-wrap the CLIENT payload only, so repeated
+                    // Get/Set round-trips do not nest envelopes.
+                    let client = decode_collapse_state(collapse_state)
+                        .map(|(_, _, payload)| payload.to_vec())
+                        .unwrap_or_else(|| collapse_state.clone());
+                    if client.len() > MAX_COLLAPSE_STATE_BYTES {
+                        return None;
+                    }
+                    let envelope = encode_collapse_state(row_id, row_instance_number, &client);
+                    *collapse_state = envelope.clone();
+                    Some(envelope)
+                }
                 _ => None,
             })
             .flatten();
-        match state {
+        match stored {
             // §2.2.5.18.2: ReturnValue(4) · CollapseStateSize(2) · CollapseState.
             Some(state) => {
                 out.push(rop_id.to_u8());
@@ -12349,10 +12646,6 @@ fn gid_batch_fits(start: u64, count: u32) -> bool {
         .is_some_and(|end| end <= GID_SPACE)
 }
 
-/// `RopGetLocalReplicaIds` (§2.2.13.13): reserve `IdCount` GIDs under the
-/// mailbox's replica GUID. The gateway never keys identity on GIDs (MAPI ids
-/// are derived from JMAP ids), so handing out a private range is safe and
-/// lets the client's local-message bookkeeping proceed.
 /// `RopOptionsData` (§2.2.7.9): no address-book provider behind the gateway
 /// carries per-address-type options data, so the truthful success answer is
 /// the spec's empty options block (Reserved=0x01, both sizes zero).
@@ -12395,6 +12688,16 @@ async fn rop_arm_rop_tell_version(
     Ok(())
 }
 
+/// `RopGetLocalReplicaIds` (§2.2.13.13): reserve `IdCount` GIDs under the
+/// mailbox's replica GUID. The gateway never keys identity on GIDs (MAPI ids
+/// are derived from JMAP ids), so handing out a private range is safe and
+/// lets the client's local-message bookkeeping proceed.
+///
+/// The counter is PERSISTED per mailbox (`Storage::reserve_replica_gids`), so
+/// a range handed out before a restart is never re-issued after it. Only a
+/// deployment with no storage at all falls back to the process-local
+/// clock/random-seeded allocator below, where uniqueness across restarts is
+/// probabilistic rather than guaranteed.
 async fn rop_arm_rop_get_local_replica_ids(
     rop_id: RopId,
     cur: &mut Buf<'_>,
@@ -12413,9 +12716,30 @@ async fn rop_arm_rop_get_local_replica_ids(
             .encode(out);
             return Ok(());
         }
-        gid_allocator_seed();
         let batch = id_count.max(1);
-        let start = NEXT_GID.fetch_add(u64::from(batch), std::sync::atomic::Ordering::Relaxed);
+        let durable = match ctx.storage {
+            Some(storage) => match storage.reserve_replica_gids(ctx.username, batch).await {
+                Ok(start) => Some(start),
+                Err(e) => {
+                    tracing::warn!(error = %e, "GetLocalReplicaIds: GID allocation failed");
+                    RopErrorResponse {
+                        rop_id,
+                        output_handle_index: idx,
+                        return_value: RopErrorCode::DiskError,
+                    }
+                    .encode(out);
+                    return Ok(());
+                }
+            },
+            None => None,
+        };
+        let start = match durable {
+            Some(start) => start,
+            None => {
+                gid_allocator_seed();
+                NEXT_GID.fetch_add(u64::from(batch), std::sync::atomic::Ordering::Relaxed)
+            }
+        };
         if !gid_batch_fits(start, batch) {
             RopErrorResponse {
                 rop_id,
@@ -12466,7 +12790,9 @@ async fn rop_arm_rop_copy_to_stream(
                     let Some(Handle::Stream { data, cursor, .. }) = s.handle_mut(src_idx) else {
                         return RopErrorCode::NotFound;
                     };
-                    let buf = data.get_or_insert_with(Vec::new);
+                    let buf = std::sync::Arc::make_mut(
+                        data.get_or_insert_with(|| std::sync::Arc::new(Vec::new())),
+                    );
                     let start = usize::try_from(*cursor).unwrap_or(buf.len()).min(buf.len());
                     let n = usize::try_from(byte_count).unwrap_or(usize::MAX);
                     let end = start.saturating_add(n).min(buf.len());
@@ -12487,7 +12813,9 @@ async fn rop_arm_rop_copy_to_stream(
                 if *read_only {
                     return RopErrorCode::AccessDenied;
                 }
-                let buf = data.get_or_insert_with(Vec::new);
+                let buf = std::sync::Arc::make_mut(
+                    data.get_or_insert_with(|| std::sync::Arc::new(Vec::new())),
+                );
                 let start = usize::try_from(*cursor).unwrap_or(buf.len()).min(buf.len());
                 if start > buf.len() {
                     buf.resize(start, 0);
@@ -12528,40 +12856,27 @@ async fn rop_arm_rop_clone_stream(
         ..
     } = *ctx;
     {
-        // §2.2.9.13: duplicate a stream into a new handle with its own cursor.
-        // A read-only source yields a read-only clone. The cloned bytes are
-        // bounded so a client cannot multiply memory by cloning a large
-        // attachment stream repeatedly.
+        // §2.2.9.13: duplicate a stream into a new handle. §3.2.5.9.4 defines
+        // the clone as "a copy of the original stream, with the SAME current
+        // position" — two readers at offset 0 would re-read the whole body.
+        // The bytes live behind an `Arc`, so the clone shares the buffer
+        // (copy-on-write on the first write) instead of duplicating it; that is
+        // why the old cumulative-memory guard is no longer needed here.
         let (_, input_handle_index, output_handle_index) = decode_header4(cur)?;
         let return_value = sessions
             .with_session_mut(session_id, |s| {
                 let Some(mut handle) = s.handle(input_handle_index).cloned() else {
                     return RopErrorCode::NotFound;
                 };
-                let Handle::Stream { data, .. } = &mut handle else {
+                // `cursor` is inherited from the source handle (unchanged).
+                let Handle::Stream { data, is_dirty, .. } = &mut handle else {
                     return RopErrorCode::NotFound;
                 };
-                let len = data.as_ref().map(Vec::len).unwrap_or(0);
-                let total: usize = s
-                    .handles
-                    .values()
-                    .filter_map(|h| match h {
-                        Handle::Stream { data, .. } => data.as_ref().map(Vec::len),
-                        _ => None,
-                    })
-                    .sum();
-                if len > cfg.max_attachment_bytes()
-                    || total.saturating_add(len) > cfg.mapi_max_compose_bytes()
-                {
+                let len = data.as_ref().map(|d| d.len()).unwrap_or(0);
+                if len > cfg.max_attachment_bytes() {
                     return RopErrorCode::NotEnoughMemory;
                 }
-                if let Handle::Stream {
-                    cursor, is_dirty, ..
-                } = &mut handle
-                {
-                    *cursor = 0;
-                    *is_dirty = false;
-                }
+                *is_dirty = false;
                 s.set_handle(output_handle_index, handle);
                 RopErrorCode::Success
             })
@@ -12582,6 +12897,12 @@ async fn rop_arm_rop_clone_stream(
 /// A real ICS state is a small `propList` (a REPLGUID plus a few IDSETs); 1 MiB
 /// is generous and bounds a hostile client's across-request accumulation.
 const MAX_SYNC_STATE_BYTES: usize = 1024 * 1024;
+
+/// Aggregate ceiling on the transfer-state streams a session may hold
+/// ([MS-OXCROPS] §2.2.13.8): every `RopSynchronizationGetTransferState` used to
+/// clone the collector's whole ICS state into a fresh handle, so 256 calls
+/// pinned 256 copies.
+const MAX_SESSION_TRANSFER_STATE_BYTES: usize = 4 * 1024 * 1024;
 
 /// `FolderType` 1: a generic (mail) folder ([MS-OXCFOLD] §2.2.1.2.1).
 const FOLDER_GENERIC: u8 = 1;
@@ -12642,7 +12963,8 @@ async fn rop_arm_rop_synchronization_open_collector(
                             parent_backend_id,
                             kind,
                             is_contents: is_contents != 0,
-                            state: Vec::new(),
+                            state: std::collections::BTreeMap::new(),
+                            state_property: None,
                             declared_state_len: None,
                         },
                     );
@@ -12687,14 +13009,37 @@ async fn rop_arm_rop_synchronization_get_transfer_state(
         // client-supplied state".
         let state = sessions
             .with_handle(session_id, input_handle_index, |h| match h {
-                Handle::SyncUploadContext { state, .. } => Some(state.clone()),
-                Handle::FastTransferDestination { .. } => Some(Vec::new()),
+                Handle::SyncUploadContext { state, .. } => Some(Some(state.clone())),
+                Handle::FastTransferDestination { .. } => Some(None),
                 _ => None,
             })
             .flatten();
         let return_value = match state {
             Some(state) => {
-                let buffer = build_transfer_state_stream(&state);
+                let buffer = std::sync::Arc::new(build_transfer_state_stream(state.as_ref()));
+                // Bound the session's retained transfer-state streams: one
+                // collector can be asked for a new context repeatedly, and
+                // each used to clone the whole ICS state.
+                let live: usize = sessions
+                    .with_session_mut(session_id, |s| {
+                        s.handles
+                            .values()
+                            .filter_map(|h| match h {
+                                Handle::TransferState { buffer, .. } => Some(buffer.len()),
+                                _ => None,
+                            })
+                            .sum::<usize>()
+                    })
+                    .unwrap_or(0);
+                if live.saturating_add(buffer.len()) > MAX_SESSION_TRANSFER_STATE_BYTES {
+                    RopErrorResponse {
+                        rop_id,
+                        output_handle_index,
+                        return_value: RopErrorCode::NotEnoughMemory,
+                    }
+                    .encode(out);
+                    return Ok(());
+                }
                 sessions.with_session_mut(session_id, |s| {
                     s.set_handle(
                         output_handle_index,
@@ -12721,20 +13066,28 @@ async fn rop_arm_rop_synchronization_get_transfer_state(
 
 /// Build the FastTransfer stream a `RopSynchronizationGetTransferState`
 /// response serves: the `state` element
-/// (`IncrSyncStateBegin propList IncrSyncStateEnd`, [MS-OXCFXICS] §2.2.4.1.5)
-/// followed by the `IncrSyncEnd` stream terminator.
+/// (`IncrSyncStateBegin propList IncrSyncStateEnd`, [MS-OXCFXICS] §2.2.4.1.5).
 ///
-/// `prop_list` is the ICS state the client uploaded into the collector
-/// (§3.2.5.9.3.1: "For upload contexts, the FastTransfer stream contains the
-/// checkpoint ICS state that is reflective of the current status"). It is
-/// relayed verbatim — it is the client's own `propList` and only ever returned
-/// to that same client.
-fn build_transfer_state_stream(prop_list: &[u8]) -> Vec<u8> {
+/// `propList = *propValue` ([MS-OXCFXICS] §2.2.4.1.2) — each uploaded state
+/// value MUST be re-emitted as a tagged `propValue`, not as the raw payload
+/// bytes. The tag comes from the upload's `StateProperty`. For `PtypBinary`
+/// the propValue length lexeme is NOT used (§2.2.4.1.1); every other variable
+/// type is length-prefixed by `push_property`.
+/// The stream ENDS at `IncrSyncStateEnd`: `IncrSyncEnd` terminates a full
+/// download stream, and a state stream is not one.
+fn build_transfer_state_stream(
+    state: Option<&std::collections::BTreeMap<u32, Vec<u8>>>,
+) -> Vec<u8> {
     let mut b = IcsStreamBuilder::new();
     b.push_marker(Marker::IncrSyncStateBegin);
-    b.push_raw(prop_list);
-    b.push_marker(Marker::IncrSyncStateEnd);
-    b.finish()
+    if let Some(state) = state {
+        for (tag, value) in state {
+            // §2.2.4.1.1: for PtypBinary the propValue length lexeme is not
+            // used, which `push_property` already encodes.
+            b.push_property(*tag, value);
+        }
+    }
+    b.finish_with(Marker::IncrSyncStateEnd)
 }
 
 async fn rop_arm_unknown(
@@ -13471,23 +13824,31 @@ async fn materialize_handle_properties(
         }
     }
     let cells = match (handle_shape, jmap, password) {
+        // FAIL CLOSED: a backend outage is a typed error, never a set of
+        // typed-NULL cells. Those cells are not `PropertyValue::Null`, so a
+        // caller that filters "present" tags (RopGetPropertiesList) would
+        // report every property as present with a zero value.
         (HandleShape::Message, Some(jc), Some(pw))
             if kind == FolderKind::Mail && !backend_id.is_empty() =>
         {
-            let account_id = jc
-                .get_account_id(username, pw)
-                .await
-                .ok()
-                .unwrap_or_default();
+            let account_id = jc.get_account_id(username, pw).await.map_err(|e| {
+                tracing::warn!(error = %e, "MAPI property read: account lookup failed");
+                RopErrorCode::DiskError
+            })?;
             if account_id.is_empty() {
-                store::typed_null_cells(tags)
-            } else {
-                match jc
-                    .get_email(&account_id, &backend_id, username, pw, true)
-                    .await
-                {
-                    Ok(Some(e)) => store::email_to_cells(&e, tags, kind, &mailbox_id),
-                    _ => store::typed_null_cells(tags),
+                return Err(RopErrorCode::DiskError);
+            }
+            match jc
+                .get_email(&account_id, &backend_id, username, pw, true)
+                .await
+            {
+                // A vanished message (deleted since the table was built) has
+                // genuinely absent properties.
+                Ok(Some(e)) => store::email_to_cells(&e, tags, kind, &mailbox_id),
+                Ok(None) => store::typed_null_cells(tags),
+                Err(e) => {
+                    tracing::warn!(error = %e, "MAPI property read: Email/get failed");
+                    return Err(RopErrorCode::DiskError);
                 }
             }
         }
@@ -13501,7 +13862,10 @@ async fn materialize_handle_properties(
                     .find(|m| m.id.as_deref() == Some(backend_id.as_str()))
                     .map(|m| store::mailbox_to_cells(&m, tags))
                     .unwrap_or_else(|| store::typed_null_cells(tags)),
-                Err(_) => store::typed_null_cells(tags),
+                Err(e) => {
+                    tracing::warn!(error = %e, "MAPI property read: Mailbox/query failed");
+                    return Err(RopErrorCode::DiskError);
+                }
             }
         }
         (HandleShape::Attachment, _jmap, Some(pw))

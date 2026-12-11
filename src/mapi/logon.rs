@@ -30,6 +30,9 @@ use uuid::Uuid;
 /// The legacyExchangeDN segments the gateway recognises for builder/email
 /// routing. The trailing `cn=` under `cn=Recipients` names the local mailbox.
 const DN_PREFIX: &str = "/o=";
+
+/// `LogonFlags.Private` ([MS-OXCSTOR] §2.2.1.1.1).
+const LOGON_FLAG_PRIVATE: u8 = 0x01;
 const RECIPIENTS_CONTAINER: &str = "/cn=Recipients/cn=";
 
 /// The authenticated result of a `RopLogon` attempt: either a session id and
@@ -157,7 +160,19 @@ pub async fn logon_basic(
     }
 
     let secret = secrecy::SecretString::from(password.unwrap_or_default().to_string());
-    let folder_ids = canonical_folder_ids(jmap, &email, Some(&secret)).await;
+    // A backend outage during logon is a retryable failure, not a mailbox
+    // with no Inbox: answering Success with zeroed well-known ids made
+    // Outlook cache a broken hierarchy.
+    let folder_ids = match canonical_folder_ids(jmap, &email, Some(&secret)).await {
+        Ok(ids) => ids,
+        Err(error) => {
+            tracing::warn!(error = %error, "logon: cannot resolve well-known folder ids");
+            return LogonOutcome::Failure {
+                logon_id: req.logon_id,
+                error: RopErrorCode::DiskError,
+            };
+        }
+    };
     let envelope = build_success_envelope(req, &folder_ids, &email);
     let session_id = sessions.create(SessionPrincipal {
         email,
@@ -170,6 +185,11 @@ pub async fn logon_basic(
     // on the first `RopGetHierarchyTable` from the JMAP mailbox list, so we
     // do not need backend I/O on the Connect round-trip.
     sessions.set_logon_id(&session_id, req.logon_id);
+    // §2.2.3.13.1: `RopWritePerUserInformation` carries a trailing ReplGuid
+    // only for a PRIVATE logon; remember the flag the client logged on with.
+    sessions.with_session_mut(&session_id, |s| {
+        s.set_private_logon(req.logon_flags.as_u8() & LOGON_FLAG_PRIVATE != 0);
+    });
     sessions.with_session_mut(&session_id, |s| {
         s.set_handle(
             0,
@@ -263,33 +283,38 @@ fn logon_time_now() -> [u8; 8] {
 /// Root (slot 0) and the IPM subtree (slot 3) alias the gateway's synthetic
 /// root: the mailbox hierarchy is flat, so the root IS the IPM subtree.
 /// Inbox/Outbox/Sent Items/Deleted Items (slots 4–7) resolve to the JMAP
-/// mailbox whose `role` matches. A backend failure leaves those slots 0 —
-/// `RopGetHierarchyTable` remains authoritative and a later open re-resolves
-/// the FID — but never fails the logon itself.
+/// mailbox whose `role` matches.
+///
+/// A backend failure is a TYPED error, never a zeroed slot table: the well-known
+/// ids are what Outlook opens first, and a silent `[0; 13]` made the client
+/// believe the mailbox has no Inbox. A configuration with no JMAP backend (or
+/// no credentials) legitimately has no backend ids to resolve and returns the
+/// synthetic root only.
 pub async fn canonical_folder_ids(
     jmap: Option<&crate::jmap::JmapClient>,
     username: &str,
     password: Option<&secrecy::SecretString>,
-) -> [u64; 13] {
+) -> Result<[u64; 13], crate::error::GatewayError> {
     let root = store::folder_id_from_backend("ROOT");
     let mut ids = [0u64; 13];
     ids[0] = root; // Mailbox Root
     ids[3] = root; // Interpersonal messages subtree
     let (Some(client), Some(pw)) = (jmap, password) else {
-        return ids;
+        return Ok(ids);
     };
-    let mailboxes = match client.query_all_mailboxes(username, pw).await {
-        Ok(result) => result.mailboxes,
-        Err(error) => {
-            tracing::warn!(
-                error = %error,
-                "logon: mailbox listing failed; well-known folder ids left empty"
-            );
-            return ids;
-        }
-    };
+    let mailboxes = client
+        .query_all_mailboxes(username, pw)
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %e, "logon: mailbox listing failed");
+            crate::error::GatewayError::Protocol {
+                context: format!("logon mailbox listing failed: {e}"),
+                source: None,
+            }
+        })?;
     for (slot, role) in [(4usize, "inbox"), (5, "outbox"), (6, "sent"), (7, "trash")] {
         if let Some(id) = mailboxes
+            .mailboxes
             .iter()
             .find(|m| m.role.as_deref() == Some(role))
             .and_then(|m| m.id.as_deref())
@@ -297,7 +322,7 @@ pub async fn canonical_folder_ids(
             ids[slot] = store::folder_id_from_backend(id);
         }
     }
-    ids
+    Ok(ids)
 }
 
 /// Whether the gateway is configured with an organisation prefix to enforce

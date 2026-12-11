@@ -276,10 +276,10 @@ use super::{
     AuthVerifier, Buf, Config, DEL_FOLDERS, DEL_MESSAGES, DELETE_HARD_DELETE, FolderKind, Handle,
     MAX_SYNC_STATE_BYTES, MapiRequest, MapiRequestType, MapiState, ResponseCode, RopContext,
     RopErrorCode, RopId, RpcKind, SEARCH_FLAG_STOP, build_transfer_state_stream,
-    contact_photo_by_backend_id, contact_table_row, delete_folder_partial_completion,
-    encode_flagged_cell, encode_tagged_property_value_row, execute_one_rop, fetch_contact_rows,
-    handle, handle_execute, long_term_id_to_object_id, mailbox_subtree_parent_first,
-    mapi_send_ledger_key, matcher_cells, object_id_to_long_term_id, outcome_to_code,
+    contact_photo_by_backend_id, contact_table_row, decode_long_term_id,
+    delete_folder_partial_completion, encode_flagged_cell, encode_long_term_id,
+    encode_tagged_property_value_row, execute_one_rop, fetch_contact_rows, handle, handle_execute,
+    mailbox_subtree_parent_first, mapi_send_ledger_key, matcher_cells, outcome_to_code,
     parse_calendar_multistatus, publish_item_modified, row_needs_flagged, run_search_folder, store,
     submit_saved_draft, synth_folder_row, try_fetch_contact_rows, valid_message_class,
 };
@@ -1809,7 +1809,7 @@ async fn execute_rop_save_changes_message_dirty_body_stream_is_staged() {
                 backend_id: "m1".into(),
                 mailbox_id: "drafts-mbox".into(),
                 property_tag: body_tag,
-                data: Some(b"new body".to_vec()),
+                data: Some(std::sync::Arc::new(b"new body".to_vec())),
                 known_len: None,
                 cursor: 8,
                 is_dirty: true,
@@ -2301,7 +2301,7 @@ fn install_stream(
                 backend_id: String::new(),
                 mailbox_id: String::new(),
                 property_tag,
-                data: Some(bytes),
+                data: Some(std::sync::Arc::new(bytes)),
                 known_len: None,
                 cursor,
                 is_dirty: false,
@@ -2708,14 +2708,23 @@ async fn metadata_rops_answer_truthfully_and_stay_aligned() {
     read.extend_from_slice(&1024u16.to_le_bytes()); // MaxDataSize
     let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x63, &read).await;
     assert_eq!(rop_rv(&probe), RopErrorCode::NotFound);
+    // §2.2.3.13.1: the trailing ReplGuid is present only for a PRIVATE logon
+    // with DataOffset 0. This session is not private, so the body has none.
     let mut write = vec![0x00, 0x01];
     write.extend_from_slice(&[0u8; 24]);
-    write.push(0x01); // HasFinished -> a ReplGuid follows
+    write.push(0x01); // HasFinished
     write.extend_from_slice(&0u32.to_le_bytes());
     write.extend_from_slice(&3u16.to_le_bytes());
     write.extend_from_slice(b"abc");
-    write.extend_from_slice(&[0u8; 16]); // ReplGuid
     let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x64, &write).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::NotFound);
+    // A PRIVATE logon carries the 16-byte ReplGuid; it must be consumed too.
+    state
+        .sessions
+        .with_session_mut(&sid, |s| s.set_private_logon(true));
+    let mut private_write = write.clone();
+    private_write.extend_from_slice(&[0u8; 16]); // ReplGuid
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x64, &private_write).await;
     assert_eq!(rop_rv(&probe), RopErrorCode::NotFound);
 }
 
@@ -5253,6 +5262,7 @@ async fn mapi_send_state(
             .await
             .expect("in-memory store"),
     );
+    storage.init_schema().await.expect("schema");
     storage.init_schema().await.expect("schema init");
     let state = MapiState::new(
         cfg,
@@ -6662,6 +6672,53 @@ async fn calendar_contents_outage_is_disk_error_not_empty() {
     assert_eq!(rop_rv(&out), RopErrorCode::DiskError);
 }
 
+/// A never-saved message has no attachments, and that is an EMPTY table
+/// ([MS-OXCROPS] §2.2.4.11.2), not `NoSupport`: Outlook opens the attachment
+/// table of a fresh compose and treats a typed error as a broken store.
+#[tokio::test]
+async fn attachment_table_of_an_unsaved_message_is_empty_not_no_support() {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            4,
+            crate::mapi::session::Handle::Message {
+                backend_id: String::new(),
+                mailbox_id: String::new(),
+                kind: FolderKind::Mail,
+                is_new: true,
+            },
+        );
+    });
+    // RopGetAttachmentTable ([MS-OXCROPS] §2.2.6.17.1): LogonId(1) ·
+    // InputHandleIndex(1) · OutputHandleIndex(1) · TableFlags(1).
+    let out = dispatch(&state, &sid, &[0x21, 0, 4, 5, 0]).await;
+    assert_eq!(
+        out.len(),
+        6,
+        "success envelope is RopId + OutputHandleIndex + ReturnValue"
+    );
+    assert_eq!(out[1], 5, "the table is installed at the requested handle");
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    let installed = state.sessions.with_session_mut(&sid, |s| {
+        matches!(
+            s.handle(5),
+            Some(crate::mapi::session::Handle::Table { total: 0, .. })
+        )
+    });
+    assert_eq!(installed, Some(true), "an empty table handle is installed");
+}
+
 #[tokio::test]
 async fn attachment_table_account_lookup_failure_is_disk_error() {
     // A failing JMAP session must not be read as "this message has no
@@ -7168,27 +7225,23 @@ async fn disconnect_releases_push_monitor_and_credentials() {
 
 // ---- P1 MAPI feature completeness: formerly NoSupport/false-success ROPs ----
 
-/// `ObjectId ⇄ LongTermID` must be lossless across the whole 64-bit id space
-/// (the gateway's ids are full hashes), and a `LongTermID` carrying a foreign
-/// `DatabaseGuid` is rejected rather than mapped to a bogus id.
+/// The `LongTermID` codec ([MS-OXCDATA] §2.2.1.3.1): `DatabaseGuid` is the
+/// mailbox's replica GUID, `GlobalCounter` is 6 bytes, `Pad` is zero. A GUID
+/// from another mailbox is rejected rather than mapped to a bogus id.
 #[test]
-fn long_term_id_mapping_is_lossless() {
-    for object_id in [
-        0u64,
-        1,
-        0x1234_5678_9abc_def1,
-        0x0000_ffff_ffff_ffff_ffff,
-        u64::MAX,
-    ] {
-        let ltid = object_id_to_long_term_id(object_id);
+fn long_term_id_codec_is_spec_shaped() {
+    let replica = crate::mapi::logon::replica_guid("u@example.com");
+    for counter in [0u64, 1, 0x0000_ffff_ffff_ffff] {
+        let ltid = encode_long_term_id(replica, counter);
+        assert_eq!(&ltid[..16], &replica, "DatabaseGuid is the replica GUID");
         assert_eq!(&ltid[22..24], &[0, 0], "Pad MUST be zero (§2.2.1.3.1)");
-        assert_eq!(long_term_id_to_object_id(&ltid), Some(object_id));
+        assert_eq!(decode_long_term_id(&ltid, replica), Some(counter));
     }
-    let mut foreign = object_id_to_long_term_id(7);
+    let mut foreign = encode_long_term_id(replica, 7);
     foreign[0] ^= 0xff;
-    assert_eq!(long_term_id_to_object_id(&foreign), None);
+    assert_eq!(decode_long_term_id(&foreign, replica), None);
     assert_eq!(
-        long_term_id_to_object_id(&[0u8; 23]),
+        decode_long_term_id(&[0u8; 23], replica),
         None,
         "a short id is rejected, never over-read"
     );
@@ -7196,11 +7249,30 @@ fn long_term_id_mapping_is_lossless() {
 
 #[tokio::test]
 async fn long_term_id_rops_round_trip_on_the_wire() {
-    let (state, sid) = state_with_session();
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    let storage = std::sync::Arc::new(
+        crate::storage::Storage::new("sqlite::memory:")
+            .await
+            .expect("in-memory store"),
+    );
+    storage.init_schema().await.expect("schema");
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    )
+    .with_storage(storage);
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
     let object_id = 0x0123_4567_89ab_cdefu64;
     let mut body = vec![0x43, 0, 0]; // LongTermIdFromId
     body.extend_from_slice(&object_id.to_le_bytes());
-    let out = dispatch(&state, &sid, &body).await;
+    // `dispatch` hardcodes `storage: None`; this path needs the real store.
+    let out = dispatch_ctx(&state, &sid, &body).await;
     assert_eq!(out[0], 0x43);
     assert_eq!(rop_rv(&out), RopErrorCode::Success);
     assert_eq!(
@@ -7212,7 +7284,7 @@ async fn long_term_id_rops_round_trip_on_the_wire() {
 
     let mut body2 = vec![0x44, 0, 0]; // IdFromLongTermId
     body2.extend_from_slice(&ltid);
-    let out2 = dispatch(&state, &sid, &body2).await;
+    let out2 = dispatch_ctx(&state, &sid, &body2).await;
     assert_eq!(out2[0], 0x44);
     assert_eq!(rop_rv(&out2), RopErrorCode::Success);
     assert_eq!(
@@ -7224,7 +7296,7 @@ async fn long_term_id_rops_round_trip_on_the_wire() {
     foreign[0] ^= 0xff;
     let mut body3 = vec![0x44, 0, 0];
     body3.extend_from_slice(&foreign);
-    let out3 = dispatch(&state, &sid, &body3).await;
+    let out3 = dispatch_ctx(&state, &sid, &body3).await;
     assert_eq!(
         rop_rv(&out3),
         RopErrorCode::NotFound,
@@ -7297,11 +7369,11 @@ async fn collapse_state_round_trips_and_rejects_oversize() {
     let size = usize::from(u16::from_le_bytes(
         out2[6..8].try_into().expect("state size"),
     ));
-    assert_eq!(
-        &out2[8..8 + size],
-        &blob[..],
-        "the state is echoed verbatim"
-    );
+    let envelope = &out2[8..8 + size];
+    let (row_id, _instance, payload) =
+        super::decode_collapse_state(envelope).expect("the gateway envelope decodes");
+    assert_eq!(payload, &blob[..], "the client payload round-trips");
+    assert_eq!(row_id, 0, "an empty table preserves the zero row id");
 
     // Exactly at the cap is accepted; one byte past is refused before storage.
     let at_cap = vec![0x41u8; 32 * 1024];
@@ -7344,7 +7416,7 @@ async fn write_and_commit_stream_writes_bytes_into_the_stream() {
         })
         .flatten()
         .expect("stream handle");
-    assert_eq!(data.as_deref(), Some(&b"hello"[..]));
+    assert_eq!(data.as_deref().map(Vec::as_slice), Some(&b"hello"[..]));
     assert!(dirty, "the committed write marks the stream dirty for save");
 }
 
@@ -7361,7 +7433,7 @@ async fn write_and_commit_stream_refuses_a_read_only_stream() {
 }
 
 #[tokio::test]
-async fn clone_stream_installs_an_independent_handle() {
+async fn clone_stream_shares_the_buffer_and_inherits_the_cursor() {
     let (state, sid) = state_with_session();
     install_stream(&state, &sid, 5, b"abc".to_vec(), 3, true);
     let out = dispatch(&state, &sid, &[0x3B, 0, 5, 6]).await;
@@ -7389,8 +7461,11 @@ async fn clone_stream_installs_an_independent_handle() {
         .expect("session");
     assert_eq!(src_cursor, 3, "the source cursor is untouched");
     let (data, cursor, read_only) = cloned.expect("the clone is installed at the output index");
-    assert_eq!(data.as_deref(), Some(&b"abc"[..]));
-    assert_eq!(cursor, 0, "the clone starts at its own cursor");
+    assert_eq!(data.as_deref().map(Vec::as_slice), Some(&b"abc"[..]));
+    assert_eq!(
+        cursor, 3,
+        "§3.2.5.9.4: the clone carries the source's current position"
+    );
     assert!(read_only, "a read-only source clones read-only");
 }
 
@@ -7403,19 +7478,21 @@ async fn clone_stream_rejects_a_non_stream_handle() {
 
 #[tokio::test]
 async fn receive_folder_registration_round_trips() {
-    let (state, sid) = state_with_session();
-    let fid = 0x1122_3344_5566_7788u64;
+    // The FID must be a folder the mailbox actually contains (§3.2.5.3), so
+    // the state carries a stub JMAP mailbox and the id is derived from it.
+    let (state, sid, _storage) = receive_folder_state(vec![("mbx-inbox", Some("inbox"))]).await;
+    let fid = crate::mapi::store::folder_id_from_backend("mbx-inbox");
     let mut set = vec![0x26, 0, 0];
     set.extend_from_slice(&fid.to_le_bytes());
     set.extend_from_slice(b"IPM.Note\0");
-    let out = dispatch(&state, &sid, &set).await;
+    let out = dispatch_ctx(&state, &sid, &set).await;
     assert_eq!(rop_rv(&out), RopErrorCode::Success);
 
     // A subclass resolves through its parent registration (§2.2.1.2), and the
     // echoed ExplicitMessageClass keeps the spelling the client registered.
     let mut get = vec![0x27, 0, 0];
     get.extend_from_slice(b"ipm.note.sub\0");
-    let out2 = dispatch(&state, &sid, &get).await;
+    let out2 = dispatch_ctx(&state, &sid, &get).await;
     assert_eq!(rop_rv(&out2), RopErrorCode::Success);
     assert_eq!(
         u64::from_le_bytes(out2[6..14].try_into().expect("folder id")),
@@ -7554,6 +7631,7 @@ async fn receive_folder_state(
             .await
             .expect("in-memory store"),
     );
+    storage.init_schema().await.expect("schema");
     storage.init_schema().await.expect("schema init");
     let state = MapiState::new(
         cfg,
@@ -8055,15 +8133,35 @@ async fn set_search_criteria_first_call_requires_data() {
 }
 
 #[test]
-fn build_transfer_state_stream_frames_the_prop_list() {
-    let stream = build_transfer_state_stream(b"prop-list");
+fn build_transfer_state_stream_emits_tagged_prop_values() {
+    let mut state = std::collections::BTreeMap::new();
+    // PtypBinary state value: tag + u32 length + payload (§2.2.3.1.6/§2.2.3.1.11).
+    state.insert(0x0102_0003u32, b"prop-list".to_vec());
+    let stream = build_transfer_state_stream(Some(&state));
     assert!(
-        stream.windows(9).any(|w| w == b"prop-list"),
-        "the client's propList is relayed verbatim"
+        stream.windows(4).any(|w| w == 0x0102_0003u32.to_le_bytes()),
+        "the uploaded StateProperty tag is re-emitted"
     );
     assert!(
-        stream.len() > 9,
-        "the propList is framed by the IncrSyncState markers"
+        stream.windows(9).any(|w| w == b"prop-list"),
+        "the value payload is carried"
+    );
+    assert!(
+        stream.ends_with(
+            &crate::mapi::fxics::Marker::IncrSyncStateEnd
+                .value()
+                .to_le_bytes()
+        ),
+        "the state element closes with IncrSyncStateEnd"
+    );
+    // No IncrSyncEnd: a state stream is not a full download stream
+    // (§2.2.4.1.5).
+    assert!(
+        !stream.windows(4).any(|w| w
+            == crate::mapi::fxics::Marker::IncrSyncEnd
+                .value()
+                .to_le_bytes()),
+        "a state stream must not carry IncrSyncEnd"
     );
 }
 

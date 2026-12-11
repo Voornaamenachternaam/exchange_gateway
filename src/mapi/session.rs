@@ -213,9 +213,10 @@ pub enum Handle {
         /// The streamed property tag (read back from the request). Used to pick
         /// the body/attachment fetch path and to validate type compatibility.
         property_tag: crate::mapi::data::PropertyTag,
-        /// Lazily-materialised stream bytes (`None` = not fetched yet). Once
-        /// populated, `cursor` / `is_dirty` mutate the buffer in place.
-        data: Option<Vec<u8>>,
+        /// Lazily-materialised stream bytes (`None` = not fetched yet). Shared
+        /// behind an `Arc` so `RopCloneStream` is O(1) and copies-on-write: a
+        /// clone must not duplicate a multi-megabyte attachment buffer.
+        data: Option<std::sync::Arc<Vec<u8>>>,
         /// The stream's known length when it can be determined without a fetch:
         /// for an attachment stream this is the JMAP `attachments[].size`
         /// captured at OpenStream (so `OpenStream`/`GetStreamSize` report the
@@ -369,8 +370,13 @@ pub enum Handle {
         /// `IsContentsCollector`: true for a contents upload, false for a
         /// hierarchy upload.
         is_contents: bool,
-        /// Client-uploaded ICS state bytes (`propList`), bounded.
-        state: Vec<u8>,
+        /// Client-uploaded ICS state, one entry per `StateProperty` tag
+        /// (§2.2.13.9.1). Keyed by tag so a second `Begin` for a DIFFERENT
+        /// property does not discard the first — the `propList` handed back by
+        /// `RopSynchronizationGetTransferState` is built from this map.
+        state: std::collections::BTreeMap<u32, Vec<u8>>,
+        /// The property the current Begin/Continue run is filling.
+        state_property: Option<u32>,
         /// Total size declared by `RopSynchronizationUploadStateStreamBegin`.
         declared_state_len: Option<u32>,
     },
@@ -379,7 +385,10 @@ pub enum Handle {
     /// `RopFastTransferSourceGetBuffer` serves `buffer` in chunks exactly as
     /// it serves a [`Handle::FastTransferSource`].
     TransferState {
-        buffer: Vec<u8>,
+        /// Shared so repeated `RopSynchronizationGetTransferState` calls on
+        /// one collector do not multiply the stream (and its ICS state) by the
+        /// session's handle count.
+        buffer: std::sync::Arc<Vec<u8>>,
         cursor: usize,
         done: bool,
     },
@@ -403,6 +412,11 @@ pub enum Handle {
         search_flags: u32,
         /// True once a successful `RopSetSearchCriteria` has been applied.
         criteria_set: bool,
+        /// The filtered result set captured by the first contents-table open
+        /// of a STATIC search ([MS-OXCFOLD] §3.2.5.4: a static search must not
+        /// change until it is restarted). `None` for a dynamic search or
+        /// before the first open.
+        snapshot: Option<Vec<TableRow>>,
     },
 }
 
@@ -688,6 +702,10 @@ pub struct Session {
     /// Set by `RopSetSpooler` (§2.2.7.4): the client intends to act as a mail
     /// spooler. Purely informational for the gateway, which submits directly.
     is_spooler: bool,
+    /// `LogonFlags.Private` ([MS-OXCSTOR] §2.2.1.1.1) from the RopLogon that
+    /// created the session. `RopWritePerUserInformation` conditions its
+    /// trailing `ReplGuid` on it (§2.2.3.13.1).
+    is_private_logon: bool,
 }
 
 /// One row of the mailbox's receive-folder table ([MS-OXCSTOR] §2.2.1.4.2).
@@ -724,6 +742,15 @@ impl Session {
             "__search__:{}:{}",
             self.id, self.next_search_folder_id
         ))
+    }
+
+    /// Whether `folder_id` is a client-created search folder of this session.
+    /// A search folder lives inside the mailbox, so §3.2.5.3 accepts it as a
+    /// receive-folder target even though no JMAP mailbox backs it.
+    pub fn search_folder_id_exists(&self, folder_id: u64) -> bool {
+        self.handles
+            .values()
+            .any(|h| matches!(h, Handle::SearchFolder { folder_id: id, .. } if *id == folder_id))
     }
 
     /// Record a receive-folder registration for `message_class`
@@ -818,6 +845,17 @@ impl Session {
         self.is_spooler
     }
 
+    /// Record the `Private` bit of the RopLogon that created the session.
+    pub fn set_private_logon(&mut self, private: bool) {
+        self.is_private_logon = private;
+    }
+
+    /// Whether the session's logon carried `LogonFlags.Private`
+    /// ([MS-OXCSTOR] §2.2.1.1.1).
+    pub fn is_private_logon(&self) -> bool {
+        self.is_private_logon
+    }
+
     /// Pick the lowest free handle index in `[0, 255]`, install `handle`
     /// there, and return the index. Returns `None` if the table is full
     /// (all 256 slots in use). ROP clients choose their own output-handle
@@ -890,6 +928,11 @@ impl Session {
     /// existing item, bounded per stream by `max_attachment_bytes` at open
     /// time, and charging them to the compose budget would refuse a legitimate
     /// large download while a draft is open.
+    ///
+    /// A writable stream CLONED by `RopCloneStream` shares its buffer through
+    /// an `Arc`, so this total counts the shared bytes once per handle. That
+    /// over-count is deliberate: it can only make the budget refuse earlier,
+    /// never admit more memory than a client could pin.
     pub fn staged_compose_bytes(&self) -> usize {
         let streams = self
             .handles
@@ -897,7 +940,7 @@ impl Session {
             .filter_map(|h| match h {
                 Handle::Stream {
                     data, read_only, ..
-                } if !*read_only => data.as_ref().map(Vec::len),
+                } if !*read_only => data.as_ref().map(|d| d.len()),
                 _ => None,
             })
             .sum::<usize>();
@@ -947,6 +990,18 @@ impl SessionManager {
     /// `session_id`. Succeeds when the message is unlocked or already locked by
     /// the same session; returns `false` when ANOTHER session holds it.
     pub fn lock_message(&self, session_id: Uuid, message_id: u64) -> bool {
+        // Take the sessions READ guard across the liveness check and the
+        // insert. Teardown removes the session and releases its locks while
+        // holding the sessions WRITE guard, so the two are ordered: either
+        // this observes the session alive and teardown's release runs after
+        // the insert, or the session is already gone and the lock is refused.
+        // Without the guard, a lock inserted between `remove`'s map removal
+        // and its lock sweep leaked forever (the session that owned it no
+        // longer existed to release it).
+        let sessions = self.inner.read();
+        if !sessions.contains_key(&session_id) {
+            return false;
+        }
         let mut locks = self.message_locks.write();
         match locks.get(&message_id) {
             Some(owner) => *owner == session_id,
@@ -1009,6 +1064,7 @@ impl SessionManager {
             next_search_folder_id: 0,
             receive_folders: HashMap::new(),
             is_spooler: false,
+            is_private_logon: false,
         };
         self.inner.write().insert(id, session);
         id
@@ -1076,7 +1132,11 @@ impl SessionManager {
 
     /// Remove a session (called by `Disconnect` or on idle expiry).
     pub fn remove(&self, id: &Uuid) -> bool {
-        let removed = self.inner.write().remove(id);
+        // Hold the sessions write guard while the lock sweep runs: that is the
+        // ordering `lock_message` relies on to keep a lock from outliving its
+        // owner.
+        let mut guard = self.inner.write();
+        let removed = guard.remove(id);
         if let Some(mut s) = removed {
             // Dropping zeroes the Zeroize principal in-place.
             s.principal.zeroize();
@@ -1085,8 +1145,10 @@ impl SessionManager {
             self.notifications.clear_session(id);
             // A spooler lock dies with its owner ([MS-OXOMSG] §3.3.5.6).
             self.release_message_locks(id);
+            drop(guard);
             true
         } else {
+            drop(guard);
             false
         }
     }
@@ -1118,13 +1180,14 @@ impl SessionManager {
                 self.notifications.clear_session(k);
             }
         }
-        drop(guard);
         if !to_remove.is_empty() {
             // Locks die with their owning session ([MS-OXOMSG] §3.3.5.6).
+            // Released under the sessions write guard, like `remove`.
             self.message_locks
                 .write()
                 .retain(|_, owner| !to_remove.contains(owner));
         }
+        drop(guard);
         n
     }
 

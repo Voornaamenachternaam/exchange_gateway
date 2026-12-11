@@ -22,6 +22,20 @@ pub trait SafeDebug {
 /// window into a permanent Status 2 name collision.
 pub const PENDING_CALENDAR_CREATE_TTL_SECS: i64 = 7 * 24 * 3600;
 
+/// Ceiling on one mailbox's persisted receive-folder table
+/// ([MS-OXCSTOR] §2.2.1.4). A client can register an arbitrary message class,
+/// so without a cap one session could grow the table without bound; 1,024 is
+/// far above the handful of classes Outlook registers.
+pub const MAX_RECEIVE_FOLDER_ROWS: usize = 1024;
+
+/// The largest `GlobalCounter` a `LongTermID` can carry: 6 bytes
+/// ([MS-OXCDATA] §2.2.1.3.1).
+pub const MAX_LONG_TERM_COUNTER: u64 = (1u64 << 48) - 1;
+
+/// Attempts a GID reservation makes when a concurrent reservation wins the
+/// compare-and-swap. Each retry re-reads the counter, so one loss is normal.
+const GID_RESERVE_ATTEMPTS: usize = 8;
+
 /// Ids per `IN (...)` batch in [`Storage::get_email_keywords`]. SQLite's
 /// default bound-variable limit is 999 on old builds and 32766 on current
 /// ones; 500 keeps the statement comfortably under both and bounds the
@@ -745,8 +759,17 @@ impl Storage {
             .busy_timeout(Self::BUSY_TIMEOUT)
             .synchronous(SqliteSynchronous::Full)
             .foreign_keys(true);
+        // An in-memory SQLite database is per-connection: every pooled
+        // connection would get its OWN empty database, so a query on a
+        // different connection than the one that ran the schema fails with
+        // "no such table". One connection is the only correct pool size there.
+        let max_connections = if database_url.contains(":memory:") {
+            1
+        } else {
+            Self::POOL_SIZE
+        };
         let pool = SqlitePoolOptions::new()
-            .max_connections(Self::POOL_SIZE)
+            .max_connections(max_connections)
             .connect_with(options)
             .await
             .map_err(|e| {
@@ -5493,14 +5516,24 @@ impl Storage {
         &self,
         owner: &str,
     ) -> Result<Vec<(String, String, u64, u64)>> {
+        // A client may register an arbitrary number of message classes, so the
+        // table is read with a cap: `LIMIT cap+1` distinguishes "exactly at the
+        // cap" from "over it", and an over-cap table is a typed error rather
+        // than a silent truncation that would drop a registration.
         let rows = sqlx::query(
             "SELECT message_class, explicit_class, folder_id, modified \
-             FROM mapi_receive_folder WHERE owner = ?1 ORDER BY message_class",
+             FROM mapi_receive_folder WHERE owner = ?1 ORDER BY message_class LIMIT ?2",
         )
         .bind(owner)
+        .bind(i64::try_from(MAX_RECEIVE_FOLDER_ROWS + 1).unwrap_or(i64::MAX))
         .fetch_all(self.pool.as_ref())
         .await
         .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        if rows.len() > MAX_RECEIVE_FOLDER_ROWS {
+            return Err(GatewayError::Storage(format!(
+                "receive-folder table for {owner} exceeds the {MAX_RECEIVE_FOLDER_ROWS}-row cap"
+            )));
+        }
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let key: String = row.get("message_class");
@@ -5514,6 +5547,11 @@ impl Storage {
 
     /// Insert or replace one receive-folder registration (§3.2.5.3). The
     /// "Last-modification Time" column is set to `modified` by the caller.
+    ///
+    /// A registration that would push the mailbox past
+    /// `MAX_RECEIVE_FOLDER_ROWS` is refused: the row count is checked in the
+    /// same transaction as the write, so concurrent registrations cannot both
+    /// pass a stale count.
     pub async fn set_mapi_receive_folder(
         &self,
         owner: &str,
@@ -5522,6 +5560,25 @@ impl Storage {
         folder_id: u64,
         modified: u64,
     ) -> Result<()> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM mapi_receive_folder \
+             WHERE owner = ?1 AND message_class <> ?2",
+        )
+        .bind(owner)
+        .bind(message_class)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        if usize::try_from(count).unwrap_or(usize::MAX) >= MAX_RECEIVE_FOLDER_ROWS {
+            return Err(GatewayError::Storage(format!(
+                "receive-folder table for {owner} is at the {MAX_RECEIVE_FOLDER_ROWS}-row cap"
+            )));
+        }
         sqlx::query(
             "INSERT INTO mapi_receive_folder \
                 (owner, message_class, explicit_class, folder_id, modified) \
@@ -5534,10 +5591,86 @@ impl Storage {
         .bind(explicit_class)
         .bind(folder_id as i64)
         .bind(modified as i64)
-        .execute(self.pool.as_ref())
+        .execute(&mut *tx)
         .await
         .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        tx.commit()
+            .await
+            .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
         Ok(())
+    }
+
+    /// Insert one receive-folder registration ONLY when the class has none,
+    /// returning the row that is now stored (the caller's, or a concurrent
+    /// writer's). Seeding a §3.2.3 default must never overwrite a registration
+    /// the client made — and two sessions seeding the same default must not
+    /// race each other's value.
+    pub async fn insert_mapi_receive_folder_if_absent(
+        &self,
+        owner: &str,
+        message_class: &str,
+        explicit_class: &str,
+        folder_id: u64,
+        modified: u64,
+    ) -> Result<(String, u64, u64)> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        // Seeding must respect the same cap as an explicit registration: a
+        // table already at the cap refuses a NEW default row (an existing one
+        // is a no-op, so it is never refused).
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM mapi_receive_folder \
+             WHERE owner = ?1 AND message_class <> ?2",
+        )
+        .bind(owner)
+        .bind(message_class)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        if usize::try_from(count).unwrap_or(usize::MAX) >= MAX_RECEIVE_FOLDER_ROWS {
+            return Err(GatewayError::Storage(format!(
+                "receive-folder table for {owner} is at the {MAX_RECEIVE_FOLDER_ROWS}-row cap"
+            )));
+        }
+        sqlx::query(
+            "INSERT INTO mapi_receive_folder \
+                (owner, message_class, explicit_class, folder_id, modified) \
+             VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT(owner, message_class) DO NOTHING",
+        )
+        .bind(owner)
+        .bind(message_class)
+        .bind(explicit_class)
+        .bind(folder_id as i64)
+        .bind(modified as i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        let row = sqlx::query(
+            "SELECT explicit_class, folder_id, modified FROM mapi_receive_folder \
+             WHERE owner = ?1 AND message_class = ?2",
+        )
+        .bind(owner)
+        .bind(message_class)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        tx.commit()
+            .await
+            .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        match row {
+            Some(row) => Ok((
+                row.get::<String, _>("explicit_class"),
+                row.get::<i64, _>("folder_id") as u64,
+                row.get::<i64, _>("modified") as u64,
+            )),
+            None => Err(GatewayError::Storage(
+                "receive-folder seed vanished before it could be read back".to_string(),
+            )),
+        }
     }
 
     /// Delete one receive-folder registration (`RopSetReceiveFolder` with a
@@ -5550,6 +5683,151 @@ impl Storage {
             .await
             .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
         Ok(())
+    }
+
+    /// The mailbox's `GlobalCounter` for `object_id`, allocating the next one
+    /// when the object has never been converted ([MS-OXCDATA] §2.2.1.3.1,
+    /// [MS-OXCROPS] §2.2.3.8). The counter is 48 bits on the wire, so an
+    /// exhausted space is a typed error rather than a wrapped (aliasing) id.
+    pub async fn long_term_counter_for(&self, owner: &str, object_id: u64) -> Result<u64> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        let existing: Option<i64> = sqlx::query_scalar(
+            "SELECT global_counter FROM mapi_long_term_id WHERE owner = ?1 AND object_id = ?2",
+        )
+        .bind(owner)
+        .bind(object_id as i64)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        if let Some(counter) = existing {
+            return Ok(counter as u64);
+        }
+        let next: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(global_counter), 0) + 1 FROM mapi_long_term_id WHERE owner = ?1",
+        )
+        .bind(owner)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        let next = u64::try_from(next)
+            .map_err(|_| GatewayError::Storage("negative LongTermID counter".to_string()))?;
+        if next > MAX_LONG_TERM_COUNTER {
+            return Err(GatewayError::Storage(format!(
+                "mailbox {owner} exhausted its 48-bit LongTermID counter space"
+            )));
+        }
+        sqlx::query(
+            "INSERT INTO mapi_long_term_id (owner, object_id, global_counter) \
+             VALUES (?1, ?2, ?3)",
+        )
+        .bind(owner)
+        .bind(object_id as i64)
+        .bind(next as i64)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        tx.commit()
+            .await
+            .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        Ok(next)
+    }
+
+    /// The ObjectId a mailbox's `GlobalCounter` stands for, if it was issued.
+    pub async fn object_for_long_term_counter(
+        &self,
+        owner: &str,
+        counter: u64,
+    ) -> Result<Option<u64>> {
+        let row: Option<i64> = sqlx::query_scalar(
+            "SELECT object_id FROM mapi_long_term_id WHERE owner = ?1 AND global_counter = ?2",
+        )
+        .bind(owner)
+        .bind(counter as i64)
+        .fetch_optional(self.pool.as_ref())
+        .await
+        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        Ok(row.map(|v| v as u64))
+    }
+
+    /// Reserve `count` GIDs from the mailbox's durable counter
+    /// ([MS-OXCROPS] §2.2.13.13), returning the first one. The counter starts
+    /// at a random 48-bit value on first use, so ids are not guessable, and is
+    /// persisted, so a restart never re-issues a range.
+    pub async fn reserve_replica_gids(&self, owner: &str, count: u32) -> Result<u64> {
+        let batch = u64::from(count.max(1));
+        for _ in 0..GID_RESERVE_ATTEMPTS {
+            let mut tx = self
+                .pool
+                .begin()
+                .await
+                .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+            let current: Option<i64> =
+                sqlx::query_scalar("SELECT next_gid FROM mapi_gid_counter WHERE owner = ?1")
+                    .bind(owner)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+            let start = match current {
+                Some(v) => u64::try_from(v)
+                    .map_err(|_| GatewayError::Storage("negative GID counter".to_string()))?,
+                None => {
+                    let bytes = uuid::Uuid::new_v4().into_bytes();
+                    let mut raw = [0u8; 8];
+                    raw[..6].copy_from_slice(&bytes[..6]);
+                    (u64::from_le_bytes(raw) % (1u64 << 48)).max(1)
+                }
+            };
+            let end = start
+                .checked_add(batch)
+                .ok_or_else(|| GatewayError::Storage("GID counter overflow".to_string()))?;
+            if end > (1u64 << 48) {
+                return Err(GatewayError::Storage(format!(
+                    "mailbox {owner} exhausted its 48-bit GID space"
+                )));
+            }
+            // Compare-and-swap on the value just read: a concurrent reservation
+            // that won the race has already moved the counter, so this update
+            // touches zero rows and the range is NOT handed out twice.
+            let affected = match current {
+                Some(prev) => sqlx::query(
+                    "UPDATE mapi_gid_counter SET next_gid = ?2 \
+                     WHERE owner = ?1 AND next_gid = ?3",
+                )
+                .bind(owner)
+                .bind(end as i64)
+                .bind(prev)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?
+                .rows_affected(),
+                None => sqlx::query(
+                    "INSERT INTO mapi_gid_counter (owner, next_gid) VALUES (?1, ?2) \
+                     ON CONFLICT(owner) DO NOTHING",
+                )
+                .bind(owner)
+                .bind(end as i64)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?
+                .rows_affected(),
+            };
+            if affected == 1 {
+                tx.commit()
+                    .await
+                    .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+                return Ok(start);
+            }
+            tx.rollback()
+                .await
+                .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        }
+        Err(GatewayError::Storage(format!(
+            "mailbox {owner}: GID reservation lost {GID_RESERVE_ATTEMPTS} races"
+        )))
     }
 
     /// Drop the pending calendar-create intent for `(owner, href)`.

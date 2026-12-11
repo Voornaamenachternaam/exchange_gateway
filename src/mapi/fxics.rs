@@ -433,6 +433,14 @@ impl IcsStreamBuilder {
         self.push_marker(Marker::IncrSyncEnd);
         self.out
     }
+
+    /// Finalise with `marker` instead of `IncrSyncEnd` — a `state` element
+    /// closes with `IncrSyncStateEnd` and must NOT be followed by
+    /// `IncrSyncEnd`, which terminates a full download stream.
+    pub fn finish_with(mut self, marker: Marker) -> Vec<u8> {
+        self.push_marker(marker);
+        self.out
+    }
 }
 
 #[cfg(test)]

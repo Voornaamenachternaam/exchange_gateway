@@ -1239,12 +1239,20 @@ fn rop_restrict_decode_property_restriction() {
 
 #[test]
 fn rop_fast_transfer_source_get_buffer_roundtrip() {
-    // Request: BufferSize(2 LE) + TransferFlags(1).
-    let body: Vec<u8> = vec![0x00, 0x10, 0x00];
+    // Request: BufferSize(2 LE); MaximumBufferSize(2 LE) only when the
+    // extended form 0xBABE is used (§2.2.13.7.1).
+    let body: Vec<u8> = vec![0x00, 0x10];
     let mut cur = Buf::new(&body);
     let req = RopFastTransferSourceGetBufferRequest::decode(&mut cur).expect("decode");
     assert_eq!(req.buffer_size, 0x1000);
-    assert_eq!(req.transfer_flags, 0);
+    assert_eq!(req.maximum_buffer_size, None);
+    assert_eq!(cur.remaining(), 0);
+
+    let body: Vec<u8> = vec![0xBE, 0xBA, 0x00, 0x20];
+    let mut cur = Buf::new(&body);
+    let req = RopFastTransferSourceGetBufferRequest::decode(&mut cur).expect("decode");
+    assert_eq!(req.buffer_size, 0xBABE);
+    assert_eq!(req.maximum_buffer_size, Some(0x2000));
     assert_eq!(cur.remaining(), 0);
 
     // Response: RopId(0x4E) · InHandle(1) · RV(4 LE) · TransferStatus(2 LE)
@@ -1807,6 +1815,7 @@ fn create_folder_success_omits_the_existing_only_tail() {
         is_ghosted: 0,
         server_count: 0,
         server_count_unread: 0,
+        servers: Vec::new(),
     };
     let mut out = Vec::new();
     fresh.encode(&mut out);
@@ -2029,6 +2038,7 @@ fn rop_create_folder_failure_is_the_bare_envelope() {
         is_ghosted: 1,
         server_count: 1,
         server_count_unread: 0,
+        servers: Vec::new(),
     }
     .encode(&mut out);
     assert_eq!(out.len(), 6, "failure buffer ends at ReturnValue");

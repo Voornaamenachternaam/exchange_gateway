@@ -103,6 +103,11 @@ impl RopOptionsDataRequest {
 /// ([MS-OXCROPS] §2.2.7.9.1). Real values are "EX"/"SMTP"/"FAX".
 pub const MAX_OPTIONS_ADDRESS_TYPE: usize = 256;
 
+/// Cap on one `Servers` entry in `RopCreateFolder`'s ghosted tail
+/// ([MS-OXCROPS] §2.2.4.2.2). A server name is a DNS name; 255 octets is the
+/// protocol ceiling and bounds what one response can append.
+const MAX_SERVER_NAME_BYTES: usize = 255;
+
 /// `RopOptionsData` success response ([MS-OXCROPS] §2.2.7.9.2):
 ///   `RopId(0x6F) · InputHandleIndex · ReturnValue(4 LE) · Reserved(1)=0x01 ·
 ///    OptionsInfoSize(2 LE)=0 · HelpFileSize(2 LE)=0`.
@@ -463,7 +468,7 @@ fn take_terminated_mbcs(cur: &mut Buf<'_>) -> Result<String, DecodeError> {
 ///   `RopId(0x1C) · OutputHandleIndex · ReturnValue(4 LE) · FolderId(8 LE)
 ///    · IsExisting(1) · HasRules(1) · IsGhosted(1) · ServerCount(2 LE)
 ///    · ServerCountUnread(2 LE)[·]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RopCreateFolderSuccess {
     pub output_handle_index: u8,
     pub return_value: RopErrorCode,
@@ -473,6 +478,10 @@ pub struct RopCreateFolderSuccess {
     pub is_ghosted: u8,
     pub server_count: u16,
     pub server_count_unread: u16,
+    /// `Servers` ([MS-OXCROPS] §2.2.4.2.2): NUL-terminated ASCII names of the
+    /// servers holding a replica. Present (and non-empty) only for a ghosted
+    /// existing folder; the encoder caps the list at `server_count`.
+    pub servers: Vec<String>,
 }
 impl RopCreateFolderSuccess {
     pub fn encode(&self, out: &mut Vec<u8>) {
@@ -501,6 +510,17 @@ impl RopCreateFolderSuccess {
         }
         out.extend_from_slice(&self.server_count.to_le_bytes());
         out.extend_from_slice(&self.server_count_unread.to_le_bytes());
+        // §2.2.4.2.2 `Servers`: `ServerCount` NUL-terminated ASCII strings.
+        // A response that stops after the counts leaves the client reading the
+        // next ROP's bytes as the first server name.
+        for name in self.servers.iter().take(usize::from(self.server_count)) {
+            out.extend(
+                name.bytes()
+                    .filter(u8::is_ascii)
+                    .take(MAX_SERVER_NAME_BYTES),
+            );
+            out.push(0);
+        }
     }
 }
 
@@ -4216,25 +4236,42 @@ impl RopFastTransferSourceCopyPropertiesRequest {
     }
 }
 
-/// `RopFastTransferSourceGetBuffer` request (0x4E, MS-OXCFXICS §3.1.1.5).
-/// Body after LogonId + InputHandleIndex: `BufferSize(2 LE) · TransferFlags
-/// (1)`. The client polls with the maximum chunk size it can accept.
+/// `RopFastTransferSourceGetBuffer` request (0x4E, [MS-OXCROPS] §2.2.12.4.1).
+/// Body after LogonId + InputHandleIndex: `BufferSize(2 LE)` and, ONLY when
+/// `BufferSize == 0xBABE`, `MaximumBufferSize(2 LE)`. There is no
+/// `TransferFlags` field: reading one consumed the next ROP's RopId.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RopFastTransferSourceGetBufferRequest {
     pub input_handle_index: u8,
     pub buffer_size: u16,
-    pub transfer_flags: u8,
+    pub maximum_buffer_size: Option<u16>,
 }
 
 impl RopFastTransferSourceGetBufferRequest {
+    /// Sentinel `BufferSize` that announces a trailing `MaximumBufferSize`.
+    pub const MAX_BUFFER_SIZE_SENTINEL: u16 = 0xBABE;
+
     pub fn decode(cur: &mut Buf<'_>) -> Result<Self, DecodeError> {
         let buffer_size = cur.take_u16_le()?;
-        let transfer_flags = cur.take_u8()?;
+        let maximum_buffer_size = if buffer_size == Self::MAX_BUFFER_SIZE_SENTINEL {
+            Some(cur.take_u16_le()?)
+        } else {
+            None
+        };
         Ok(Self {
             input_handle_index: 0,
             buffer_size,
-            transfer_flags,
+            maximum_buffer_size,
         })
+    }
+
+    /// The chunk size to serve: the client's requested buffer, or the
+    /// announced maximum when the sentinel form was used.
+    pub fn effective_buffer_size(&self) -> u16 {
+        match self.maximum_buffer_size {
+            Some(max) => max,
+            None => self.buffer_size,
+        }
     }
 }
 
@@ -5422,7 +5459,11 @@ pub fn encode_read_recipient_row(
     email: &str,
     out: &mut Vec<u8>,
 ) {
-    let mut row = Vec::with_capacity(16 + email.len() + name.len());
+    // The encoder truncates each string to `MAX_RECIPIENT_STRING_UNITS`, so the
+    // capacity is capped at that width (2 bytes per UTF-16 unit) instead of
+    // scaling with the (backend-authored, unbounded) input length.
+    let cap = 16 + 4 * MAX_RECIPIENT_STRING_UNITS;
+    let mut row = Vec::with_capacity(cap.min(16 + email.len() + name.len()));
     encode_recipient_row(name, email, &mut row);
     out.extend_from_slice(&row_id.to_le_bytes());
     out.push(recipient_type);

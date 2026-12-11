@@ -942,3 +942,30 @@ CREATE TABLE IF NOT EXISTS mapi_receive_folder (
 
 INSERT OR IGNORE INTO schema_version (version, description)
 VALUES (17, 'v17: mapi_receive_folder persists the MAPI receive-folder table per mailbox (MS-OXCSTOR 3.2.3)');
+
+-- Durable MAPI identity counters (ROADMAP P1 item 11).
+--
+-- `RopLongTermIdFromId`/`RopIdFromLongTermId` ([MS-OXCROPS] §2.2.3.8/§2.2.3.9)
+-- carry a 48-bit `GlobalCounter` inside the mailbox's replica GUID. Our
+-- ObjectIds are 64-bit hashes, so the mapping is stored here rather than
+-- truncated into the wire field: an LTID handed to the client survives a
+-- restart and converts back to the SAME ObjectId.
+CREATE TABLE IF NOT EXISTS mapi_long_term_id (
+    owner TEXT NOT NULL,
+    object_id INTEGER NOT NULL,
+    global_counter INTEGER NOT NULL,
+    PRIMARY KEY (owner, object_id),
+    UNIQUE (owner, global_counter)
+);
+
+-- Per-mailbox `RopGetLocalReplicaIds` counter ([MS-OXCROPS] §2.2.13.13). A
+-- process-local clock-seeded counter restarts at a fresh random base, which can
+-- hand a client a GID range it already holds; persisting the next value makes
+-- allocation collision-free across gateway restarts.
+CREATE TABLE IF NOT EXISTS mapi_gid_counter (
+    owner TEXT NOT NULL PRIMARY KEY,
+    next_gid INTEGER NOT NULL
+);
+
+INSERT OR IGNORE INTO schema_version (version, description)
+VALUES (18, 'v18: mapi_long_term_id + mapi_gid_counter make MAPI identity allocation restart-safe (MS-OXCROPS 2.2.3.8/2.2.13.13)');

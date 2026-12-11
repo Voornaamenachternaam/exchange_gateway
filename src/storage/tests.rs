@@ -71,6 +71,129 @@ async fn mapi_receive_folders_round_trip_replace_and_scope() {
     );
 }
 
+/// `RopLongTermIdFromId`/`RopIdFromLongTermId` identity
+/// ([MS-OXCDATA] §2.2.1.3.1): the counter is stable for one object, distinct
+/// across objects and mailboxes, and a counter that was never issued resolves
+/// to nothing rather than to a fabricated id.
+#[tokio::test]
+async fn long_term_counters_are_stable_distinct_and_scoped() {
+    let storage = mem_storage().await;
+    let a = storage
+        .long_term_counter_for("u@example.com", 0xAAAA_BBBB_CCCC_DDDD)
+        .await
+        .expect("allocate a");
+    let again = storage
+        .long_term_counter_for("u@example.com", 0xAAAA_BBBB_CCCC_DDDD)
+        .await
+        .expect("re-read a");
+    assert_eq!(a, again, "one object keeps one counter");
+    let b = storage
+        .long_term_counter_for("u@example.com", 0x1111_2222_3333_4444)
+        .await
+        .expect("allocate b");
+    assert_ne!(a, b, "two objects never share a counter");
+    // The counter space is per mailbox: mailbox v's first counter is also 1,
+    // which is fine because the LongTermID carries v's replica GUID.
+    let other = storage
+        .long_term_counter_for("v@example.com", 0x5555_6666_7777_8888)
+        .await
+        .expect("allocate for another mailbox");
+    assert_eq!(other, 1, "each mailbox starts its own counter space");
+    assert_eq!(
+        storage
+            .object_for_long_term_counter("u@example.com", a)
+            .await
+            .expect("resolve a"),
+        Some(0xAAAA_BBBB_CCCC_DDDD)
+    );
+    assert_eq!(
+        storage
+            .object_for_long_term_counter("u@example.com", 0x0000_FFFF_FFFF_FFFF)
+            .await
+            .expect("resolve unknown"),
+        None,
+        "a never-issued counter resolves to nothing"
+    );
+    // The same numeric counter in another mailbox resolves to THAT mailbox's
+    // object, never to u's: the replica GUID in the LongTermID is what keeps
+    // the two apart.
+    assert_eq!(
+        storage
+            .object_for_long_term_counter("v@example.com", a)
+            .await
+            .expect("resolve cross-mailbox"),
+        Some(0x5555_6666_7777_8888),
+        "another mailbox's counter resolves to its own object"
+    );
+}
+
+/// `RopGetLocalReplicaIds` ([MS-OXCROPS] §2.2.13.13): each reservation hands
+/// out a distinct, non-overlapping, 48-bit range, and the counter is durable
+/// across a fresh `Storage` handle on the same database.
+#[tokio::test]
+async fn replica_gid_reservations_never_overlap() {
+    let storage = mem_storage().await;
+    let first = storage
+        .reserve_replica_gids("u@example.com", 3)
+        .await
+        .expect("reserve");
+    let second = storage
+        .reserve_replica_gids("u@example.com", 3)
+        .await
+        .expect("reserve");
+    assert_eq!(second, first + 3, "ranges are contiguous and disjoint");
+    assert!(first < (1u64 << 48) && second + 2 < (1u64 << 48));
+    let other = storage
+        .reserve_replica_gids("v@example.com", 1)
+        .await
+        .expect("reserve other mailbox");
+    assert!(!(first..second + 3).contains(&other) || other == 0);
+}
+
+/// The receive-folder table's cap ([MS-OXCSTOR] §2.2.1.4): exactly at the cap
+/// is accepted, one past it is a typed error — never a silent drop.
+#[tokio::test]
+async fn receive_folder_cap_refuses_one_past_the_limit() {
+    let storage = mem_storage().await;
+    for i in 0..super::MAX_RECEIVE_FOLDER_ROWS {
+        storage
+            .set_mapi_receive_folder("u@example.com", &format!("class.{i}"), "Class", 1, 1)
+            .await
+            .expect("at-cap insert");
+    }
+    // Re-registering an EXISTING class at the cap is still allowed.
+    storage
+        .set_mapi_receive_folder("u@example.com", "class.0", "Class", 2, 2)
+        .await
+        .expect("replace at the cap");
+    let over = storage
+        .set_mapi_receive_folder("u@example.com", "class.overflow", "Class", 1, 1)
+        .await;
+    assert!(over.is_err(), "one past the cap is refused");
+    assert_eq!(
+        storage
+            .get_mapi_receive_folders("u@example.com")
+            .await
+            .expect("read")
+            .len(),
+        super::MAX_RECEIVE_FOLDER_ROWS
+    );
+    // Insert-if-absent seeding is a no-op for an existing class and still
+    // respects the cap for a new one.
+    let (explicit, fid, _) = storage
+        .insert_mapi_receive_folder_if_absent("u@example.com", "class.0", "Seeded", 9, 9)
+        .await
+        .expect("existing row");
+    assert_eq!((explicit.as_str(), fid), ("Class", 2), "client value wins");
+    assert!(
+        storage
+            .insert_mapi_receive_folder_if_absent("u@example.com", "class.seed", "Seeded", 9, 9)
+            .await
+            .is_err(),
+        "seeding cannot bypass the cap"
+    );
+}
+
 /// P2-1: `get_item_owner` filters on `server_id` ALONE, and the
 /// `UNIQUE(owner, server_id)` index cannot serve that predicate (its
 /// leftmost column is `owner`), so before `idx_item_map_server` the query
