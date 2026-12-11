@@ -1068,6 +1068,21 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   snapshots + 2 jmap_calendar_deploy + 1 doc), clippy 0, fmt clean on
   rsvp.rs/message.rs/ews.rs/storage.rs (eas.rs pre-existing exception).
 
+- MAPI receive-folder writes are ONE statement each
+  (`INSERT … SELECT … WHERE (SELECT COUNT(*) …) < cap ON CONFLICT …`), so the
+  cap check and the write share a write lock: a deferred count-then-insert
+  made concurrent seeding fail with `SQLITE_BUSY_SNAPSHOT`. The upload-state
+  context also caps the number of distinct `StateProperty` values
+  (`MAX_SYNC_STATE_PROPERTIES` 64) — a zero-length `Begin` inserts an EMPTY
+  entry, so the byte budget alone cannot bound the map.
+- MAPI LongTermID counter allocation is ONE statement
+  (`INSERT … SELECT MAX(global_counter)+1 … ON CONFLICT(owner, object_id) DO
+  NOTHING RETURNING`), so concurrent conversions for one mailbox never collide
+  on `UNIQUE(owner, global_counter)`; a deferred read-then-insert mapped that
+  race to a spurious `DiskError`. `storage::tests::concurrent_long_term_counter_allocation_never_collides`
+  uses a FILE-backed pool (an in-memory pool is single-connection and would
+  serialise the burst, hiding the race) and fails against the old code.
+
 - PR #2046 (`eas-folder-management-and-mailbox-scoped-email-sync`) review
   triage COMPLETE: 4 substantive findings, all concurred with and fixed
   (no comment replies). (A/§2-l) `render_pending_email_op` is now
@@ -1302,3 +1317,94 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   served / 10,001 refused, payload at the ceiling / one byte under, oversized
   field refused before build, pre-clone size accuracy, duplicate rows). Reused
   `parking_lot::Mutex`/`Bytes`; no new dependency.
+
+- ROADMAP P1 item 11 (MAPI feature completeness) — final ROP sweep, delivered.
+  Post-HEAD audit (9e7a908) hardening: stream data is a shared
+  `Arc<parking_lot::RwLock<Vec<u8>>>` so `RopCloneStream` satisfies
+  [MS-OXCPRPT] §3.2.5.24 ("changes made to the stream in one Stream object MUST
+  be immediately visible in the other") with per-handle cursors; bookmark and
+  collapse-state row resolution go through the ACTIVE view
+  (`table_cursor_row_index`: raw rows when unrestricted, filtered rows when a
+  restriction is set) so a restricted table pins the visible message;
+  `RopGetReceiveFolder` seeds the §3.2.3 Inbox defaults BEFORE the parent-class
+  walk (after an exact-class hit), so `IPM.Note` cannot resolve to a client's
+  `""` registration; `Storage::reserve_replica_gids` is a CAS; the
+  receive-folder cap is enforced on the seeding path too.
+  `RopGetLocalReplicaIds` (0x7F) reserves a monotonic 6-byte GID range under the
+  user's `ReplGuid` (batch cap `MAX_GID_BATCH` → `NotEnoughMemory`) so repeated
+  calls never overlap; `RopSetLocalReplicaMidsetDeleted` (0x93) answers `Success`
+  because the "client GIDs are never reused" guarantee already holds (ids are
+  minted from JMAP; §2.2.3.2.4.8 deletes nothing server-side);
+  `RopOptionsData` (0x6F) answers the spec's EMPTY options block
+  (`Reserved=0x01`, `OptionsInfoSize=0`, `HelpFileSize=0`) and consumes a
+  NUL-terminated `AddressType` (bounded at 256 bytes) + `WantWin32`;
+  `RopTellVersion` (0x86) consumes `Version(6)` and acks with the bare
+  6-byte envelope. `RopGet/SetMessageStatus` (0x1F/0x20) enforce
+  `ecNullObject` (new `RopErrorCode::NullObject` = 0x000004B9, a plain 32-bit
+  code, NOT an HRESULT) when the input handle is not a Folder
+  ([MS-OXCMSG] §3.2.5.8/§3.2.5.9); Set echoes the PRE-request flags
+  (§2.2.3.8.2). `PidTagMessageStatus` (§2.2.1.8 in this revision) has only
+  `msRemoteDownload`/`msInConflict`/`msRemoteDelete` — remote-store signals a
+  store-owning gateway holds at 0; read/unread is PR_MESSAGE_FLAGS, never this
+  ROP (the old comment claiming mask bit 0x0001 toggles `$seen` was wrong).
+  `RopSetMessageReadFlag` success now emits the §2.2.6.11.2
+  `LogonId`+`ClientData(24)` tail when `ReadStatusChanged != 0` (the tail is
+  tied to the flag, not to the store type) and stops at `ReturnValue` on
+  failure. Two spec-table conformance tests pin the inventory:
+  `mapi::rops::tests::rop_ids_match_the_spec_table` parses the vendored
+  [MS-OXCROPS] id table at test time (constant value + derived name both ways;
+  0x9D accepted via its §2.2.12.3 section although the table says Reserved) and
+  `every_client_rop_is_dispatched_by_its_own_nibble` asserts each dispatch arm
+  lives in the dispatcher for its own high nibble and every client-to-server
+  spec ROP is dispatched — it caught `RopOptionsData` initially wired into
+  nibble 7. `RopCopyToStream` (0x3A) carries
+  `ReadByteCount`/`WrittenByteCount` on every return except the
+  null-destination (`0x00000503`) buffer, which is `DestHandleIndex(4)` + two
+  zero counts — a six-byte envelope would leave the client reading the next
+  ROP as the counts. Suite: 1955 lib + 56 + 3 + 10 + 6 + 5 + 10 + 15 + 11 + 10
+  + 8 + 1 + 8 + 1 doc = 2099 green, clippy 0 (`-D warnings`, only the
+  pre-existing unused-`headers` manifest warning), never-crash lints 0,
+  rustfmt clean on all touched files.
+
+## Session notes — MAPI receive-folder durability + store-wide spooler locks (2026-12-11)
+- The receive-folder table is now MAILBOX state, not session state:
+  `mapi_receive_folder` (owner-scoped, case-folded class key, explicit class,
+  folder id, FILETIME) is written before the ROP is acknowledged and loaded
+  on every access, so a registration survives a reconnect AND a gateway
+  restart. The §3.2.3 defaults ("" / "IPM" / "Report.IPM" → Inbox, "IPC" →
+  Root) are seeded on demand; the table MUST carry all of them, so a failed
+  read or an unresolvable Inbox is `DiskError`, never an incomplete table.
+  `RopSetReceiveFolder` validates the class grammar (§2.2.1.2.1), refuses to
+  re-point `IPM`/`Report.IPM` (`AccessDenied`), refuses ""+zero FID
+  (`GenericError`), validates the FID against the mailbox's own folders
+  (`NotFound`), and treats a zero FID as the §3.2.5.3 row DELETE. Every table
+  row carries the three §2.2.1.4.2 values in order (`PidTagFolderId`,
+  `PidTagMessageClass` PtypString8, `PidTagLastModificationTime`) — a missing
+  third value makes the client read the next row's flag byte as the FILETIME.
+- `RopSpoolerLockMessage` (§3.3.5.6) is STORE-WIDE: `SessionManager` owns
+  `message_id → owning session`; another client's `lstLock` answers
+  `ecNotInQueue` (0x80040601, new `RopErrorCode::NotInQueue`), unlock/finished
+  release only for the owner, and a lock is dropped when its session is
+  removed (`Disconnect`) or swept for idleness.
+- Review hardening (PR #2119): success-only response tails are gated on
+  `ReturnValue == Success` in `RopOpenMessage`, `RopReloadCachedInformation`,
+  `RopCreateFolder` and `RopGetLocalReplicaIds` (an error buffer that appends
+  the tail makes the client read the next chained ROP as payload);
+  `RopGetLocalReplicaIds` allocates from a DURABLE per-mailbox counter
+  (`mapi_gid_counter`) in ONE `INSERT … ON CONFLICT(owner) DO UPDATE … RETURNING`
+  statement (no read-then-CAS: a deferred read upgraded a stale WAL snapshot
+  and surfaced `SQLITE_BUSY_SNAPSHOT` as `DiskError`), so neither a concurrent
+  reservation nor a gateway restart can re-issue a range the client already
+  holds; a storage-less deployment falls back to a process-local counter
+  seeded from a random 48-bit epoch (overlap then only PROBABILISTIC — an
+  absolute no-reuse guarantee needs the durable store, which production
+  always wires); the `RopReadRecipients` regression test now parses the one-byte
+  `RowCount` and each framed `ReadRecipientRow` (the old test locked in a
+  two-byte count); the no-replicate delete test asserts the JMAP patch the
+  delete actually issues on a SAVED message; the compose stub implements
+  `Email/set` `update` (echoing `updated`, per RFC 8621 §5.3) so property
+  deletes are exercised for real.
+- Suite: 1943 lib + 56 + 3 + 10 + 6 + 5 + 10 + 15 + 11 + 10 + 8 + 1 + 8 + 1
+  doc = 2087 green, clippy 0 (`-D warnings`, only the pre-existing
+  unused-`headers` manifest warning), never-crash lints 0, rustfmt clean on
+  all touched files, release build warning-free.

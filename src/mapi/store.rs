@@ -392,6 +392,15 @@ pub const CONTACTS_BACKEND_ID: &str = "__contacts__";
 // Folder-id mapping
 // ----------------------------------------------------------------------------
 
+/// The replica id every ObjectId this gateway issues carries in its high 16
+/// bits ([MS-OXCDATA] §2.2.1.3.1: `ObjectId = REPLID(16) · GlobalCounter(48)`).
+/// A single-replica mailbox store, so one constant is enough; the matching
+/// `DatabaseGuid` is the mailbox's replica GUID ([MS-OXCSTOR] §2.2.1.1.2).
+pub const REPLID: u16 = 1;
+
+/// The 48-bit `GlobalCounter` half of an ObjectId.
+pub const GID_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+
 /// Fold the JMAP mailbox id (a backend string) into a stable 64-bit MAPI
 /// folder id. Outlook uses this id verbatim on `RopOpenFolder` and as the row
 /// key of a hierarchy table, so the mapping must be total+idempotent across
@@ -411,7 +420,21 @@ pub fn folder_id_from_backend(backend_id: &str) -> u64 {
     // Reserve the low bit so id 0 is never produced (0 == the sentinel the
     // client treats as "no folder"); branch with bit 1 to keep it nonzero.
     h |= 2;
-    h
+    // Stamp the replica id into the high 16 bits so the 48-bit counter IS the
+    // ObjectId's low half: `RopLongTermIdFromId` then preserves the counter
+    // ([MS-OXCSTOR] §3.2.5.8) and `RopIdFromLongTermId` rebuilds the ObjectId
+    // without a private table (§3.2.5.9 forbids an existence check).
+    (u64::from(REPLID) << 48) | (h & GID_MASK)
+}
+
+/// The `GlobalCounter` an ObjectId carries ([MS-OXCDATA] §2.2.1.3.1).
+pub fn gid_from_object_id(object_id: u64) -> u64 {
+    object_id & GID_MASK
+}
+
+/// The ObjectId for a `GlobalCounter` in this store's replica.
+pub fn object_id_from_gid(counter: u64) -> u64 {
+    (u64::from(REPLID) << 48) | (counter & GID_MASK)
 }
 
 /// Inverse: best-effort recovery of the backend id is not needed (the

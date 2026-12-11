@@ -213,9 +213,12 @@ pub enum Handle {
         /// The streamed property tag (read back from the request). Used to pick
         /// the body/attachment fetch path and to validate type compatibility.
         property_tag: crate::mapi::data::PropertyTag,
-        /// Lazily-materialised stream bytes (`None` = not fetched yet). Once
-        /// populated, `cursor` / `is_dirty` mutate the buffer in place.
-        data: Option<Vec<u8>>,
+        /// Lazily-materialised stream bytes (`None` = not fetched yet). The
+        /// buffer is SHARED between a stream and its `RopCloneStream` clone
+        /// ([MS-OXCPRPT] §3.2.5.24: "changes made to the stream in one Stream
+        /// object MUST be immediately visible in the other"), while each handle
+        /// keeps its own `cursor`.
+        data: Option<StreamBytes>,
         /// The stream's known length when it can be determined without a fetch:
         /// for an attachment stream this is the JMAP `attachments[].size`
         /// captured at OpenStream (so `OpenStream`/`GetStreamSize` report the
@@ -291,6 +294,11 @@ pub enum Handle {
         /// because `RopResetTable` zeroes it alongside the cursor; it is
         /// otherwise vestigial and never read by the bookmark ROPs.
         next_bookmark: u64,
+        /// Opaque client-defined collapse state for a categorized table
+        /// ([MS-OXCTABL] §2.2.2.19/§2.2.2.20), persisted by
+        /// `RopSetCollapseState` and echoed by `RopGetCollapseState`. Bounded
+        /// by `MAX_COLLAPSE_STATE_BYTES`.
+        collapse_state: Vec<u8>,
     },
     /// A FastTransfer *source* handle created by
     /// `RopFastTransferSourceCopy{Messages,Folder,To,Properties}`. The source
@@ -344,6 +352,83 @@ pub enum Handle {
         kind: FolderKind,
         /// Upload lifecycle (see [`FxDestinationState`]).
         state: FxDestinationState,
+        /// Whether the handle came from `RopSynchronizationConfigure` (a
+        /// synchronization download context, which can export a checkpoint
+        /// state) rather than `RopFastTransferDestinationConfigure` (which
+        /// cannot).
+        is_synchronization: bool,
+    },
+    /// A synchronization UPLOAD context ("collector") created by
+    /// `RopSynchronizationOpenCollector` ([MS-OXCFXICS] §2.2.3.2.4.1). It
+    /// carries the folder scope the client uploads against and the ICS state
+    /// the client fed in through the `RopSynchronizationUploadStateStream*`
+    /// ROPs. `RopSynchronizationGetTransferState` reads that state back through
+    /// a [`Handle::TransferState`].
+    ///
+    /// The gateway computes its deltas from its own durable journal, so the
+    /// uploaded bytes are never interpreted as a bookmark; they are RETAINED
+    /// (bounded by `MAX_SYNC_STATE_BYTES`) and echoed in the checkpoint stream
+    /// so the state is not silently discarded.
+    SyncUploadContext {
+        /// JMAP mailbox id / collection href of the folder the collector was
+        /// opened against (§2.2.3.2.4.1.1: the input MUST be a Folder object).
+        parent_backend_id: String,
+        kind: FolderKind,
+        /// `IsContentsCollector`: true for a contents upload, false for a
+        /// hierarchy upload.
+        is_contents: bool,
+        /// Client-uploaded ICS state, one entry per `StateProperty` tag
+        /// (§2.2.13.9.1). Keyed by tag so a second `Begin` for a DIFFERENT
+        /// property does not discard the first — the `propList` handed back by
+        /// `RopSynchronizationGetTransferState` is built from this map.
+        state: std::collections::BTreeMap<u32, Vec<u8>>,
+        /// The property the current Begin/Continue run is filling.
+        state_property: Option<u32>,
+        /// Total size declared by `RopSynchronizationUploadStateStreamBegin`.
+        declared_state_len: Option<u32>,
+    },
+    /// A FastTransfer download context for an ICS state, created by
+    /// `RopSynchronizationGetTransferState` ([MS-OXCFXICS] §2.2.3.2.3.1).
+    /// `RopFastTransferSourceGetBuffer` serves `buffer` in chunks exactly as
+    /// it serves a [`Handle::FastTransferSource`].
+    TransferState {
+        /// Shared so repeated `RopSynchronizationGetTransferState` calls on
+        /// one collector do not multiply the stream (and its ICS state) by the
+        /// session's handle count.
+        buffer: std::sync::Arc<Vec<u8>>,
+        cursor: usize,
+        done: bool,
+    },
+    /// A client-created SEARCH folder (`FolderType` 2, [MS-OXCFOLD]
+    /// §2.2.1.2.1) whose criteria are persisted by `RopSetSearchCriteria`
+    /// (§2.2.1.4). It is not backed by a JMAP mailbox: `RopGetContentsTable`
+    /// runs the search over `folder_ids` and applies `restriction`.
+    SearchFolder {
+        display_name: String,
+        /// Synthetic FID returned by `RopCreateFolder`.
+        folder_id: u64,
+        /// The raw restriction packet, echoed verbatim by
+        /// `RopGetSearchCriteria`.
+        restriction_data: Vec<u8>,
+        /// Decoded form of `restriction_data`, evaluated by the
+        /// contents-table matcher.
+        restriction: crate::mapi::restrict::SRestriction,
+        /// The folders the search covers (`FolderIds`).
+        folder_ids: Vec<u64>,
+        /// `SearchFlags` from the last `RopSetSearchCriteria`.
+        search_flags: u32,
+        /// True once a successful `RopSetSearchCriteria` has been applied.
+        criteria_set: bool,
+        /// The filtered result set captured by the first contents-table open
+        /// of a STATIC search ([MS-OXCFOLD] §3.2.5.4: a static search must not
+        /// change until it is restarted). `None` for a dynamic search or
+        /// before the first open.
+        snapshot: Option<Vec<TableRow>>,
+        /// Bumped by every `RopSetSearchCriteria`. A contents-table open
+        /// captures it before running the search and installs its snapshot
+        /// only while it is unchanged, so a search that started under the OLD
+        /// criteria can never overwrite the snapshot a restart cleared.
+        criteria_generation: u64,
     },
 }
 
@@ -380,6 +465,9 @@ impl Handle {
             Self::Table { .. } => HandleKind::Table,
             Self::FastTransferSource { .. } => HandleKind::FastTransferSource,
             Self::FastTransferDestination { .. } => HandleKind::FastTransferDestination,
+            Self::SyncUploadContext { .. } => HandleKind::SyncUploadContext,
+            Self::TransferState { .. } => HandleKind::TransferState,
+            Self::SearchFolder { .. } => HandleKind::SearchFolder,
         }
     }
 
@@ -398,6 +486,7 @@ impl Handle {
             parent_backend_id,
             kind,
             state,
+            ..
         } = self
         else {
             return Err(PutBufferReject::NotADestination);
@@ -559,6 +648,9 @@ pub enum HandleKind {
     Table,
     FastTransferSource,
     FastTransferDestination,
+    SyncUploadContext,
+    TransferState,
+    SearchFolder,
 }
 
 /// An entry in a session's handle table â€” kept for source compatibility with
@@ -609,6 +701,46 @@ pub struct Session {
     /// hold the `SessionManager` `RwLock` guard.
     pub last_seen: AtomicU64,
     pub created_at: Instant,
+    /// Monotonic counter behind `alloc_search_folder_id`. A client-created
+    /// search folder is session-local (no JMAP mailbox), so its FID only has to
+    /// be unique within the session and stable across re-opens of the handle.
+    next_search_folder_id: u64,
+    /// The mailbox's receive-folder table ([MS-OXCSTOR] §2.2.1.3/§2.2.1.4):
+    /// lowercased message class → registration. The durable copy lives in
+    /// storage (`mapi_receive_folder`); this map is the session's working set,
+    /// loaded at first use and kept in step with every mutation. Absent classes
+    /// fall back through their parent classes and finally to the Inbox
+    /// (§2.2.1.2).
+    receive_folders: HashMap<String, ReceiveFolderRow>,
+    /// Bumped by every receive-folder mutation and by every full replacement,
+    /// so a storage read that STARTED earlier can refuse to overwrite state a
+    /// later mutation already installed (the read is the slow half).
+    receive_folders_generation: u64,
+    /// Set by `RopSetSpooler` (§2.2.7.4): the client intends to act as a mail
+    /// spooler. Purely informational for the gateway, which submits directly.
+    is_spooler: bool,
+    /// `LogonFlags.Private` ([MS-OXCSTOR] §2.2.1.1.1) from the RopLogon that
+    /// created the session. `RopWritePerUserInformation` conditions its
+    /// trailing `ReplGuid` on it (§2.2.3.13.1).
+    is_private_logon: bool,
+}
+
+/// The bytes behind a `Handle::Stream`. An `RwLock` (not a bare `Vec`) so a
+/// clone shares the SAME buffer: writes through either handle are visible in
+/// both, as [MS-OXCPRPT] §3.2.5.24 requires, without an allocation per clone.
+/// All access happens under the session lock, so the lock is never contended.
+pub type StreamBytes = std::sync::Arc<parking_lot::RwLock<Vec<u8>>>;
+
+/// One row of the mailbox's receive-folder table ([MS-OXCSTOR] §2.2.1.4.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiveFolderRow {
+    /// The class exactly as the client registered it — echoed back as the
+    /// `ExplicitMessageClass` of `RopGetReceiveFolder`.
+    pub explicit_class: String,
+    /// `PidTagFolderId`: the FID mail of the class is delivered to.
+    pub folder_id: u64,
+    /// `PidTagLastModificationTime` (FILETIME, 100 ns since 1601-01-01 UTC).
+    pub modified: u64,
 }
 
 impl Session {
@@ -621,6 +753,147 @@ impl Session {
         // comparisons; sub-millisecond precision loss at startup is fine.
         self.last_seen
             .store(epoch_nanos(Instant::now()), Ordering::Relaxed);
+    }
+
+    /// Allocate a FID for a client-created search folder. The value is derived
+    /// from the session id and a monotonic counter through the same domain-
+    /// separated FNV projection `store::folder_id_from_backend` uses, so it is
+    /// stable for the lifetime of the handle and never 0.
+    pub fn alloc_search_folder_id(&mut self) -> u64 {
+        self.next_search_folder_id = self.next_search_folder_id.saturating_add(1);
+        crate::mapi::store::folder_id_from_backend(&format!(
+            "__search__:{}:{}",
+            self.id, self.next_search_folder_id
+        ))
+    }
+
+    /// Record a receive-folder registration for `message_class`
+    /// ([MS-OXCSTOR] §2.2.1.3). The class is matched case-insensitively;
+    /// `modified` is the row's FILETIME (§2.2.1.4.2).
+    pub fn set_receive_folder(&mut self, message_class: &str, folder_id: u64, modified: u64) {
+        self.receive_folders_generation = self.receive_folders_generation.wrapping_add(1);
+        self.receive_folders.insert(
+            message_class.to_ascii_lowercase(),
+            ReceiveFolderRow {
+                explicit_class: message_class.to_string(),
+                folder_id,
+                modified,
+            },
+        );
+    }
+
+    /// Delete a receive-folder registration (a `RopSetReceiveFolder` whose
+    /// FolderId is zero, [MS-OXCSTOR] §3.2.5.3). Returns whether a row existed.
+    pub fn remove_receive_folder(&mut self, message_class: &str) -> bool {
+        self.receive_folders_generation = self.receive_folders_generation.wrapping_add(1);
+        self.receive_folders
+            .remove(&message_class.to_ascii_lowercase())
+            .is_some()
+    }
+
+    /// The receive-folder map's mutation generation. A caller that reads the
+    /// durable table across an `await` captures this first and adopts its
+    /// snapshot only while it is unchanged.
+    pub fn receive_folders_generation(&self) -> u64 {
+        self.receive_folders_generation
+    }
+
+    /// Replace the working set with the rows loaded from storage. Returns
+    /// `false` (adopting nothing) when a mutation landed since `generation`
+    /// was captured: the in-memory map is then NEWER than the snapshot, and
+    /// installing the snapshot would resurrect the old folder id.
+    pub fn replace_receive_folders_if_unchanged(
+        &mut self,
+        generation: u64,
+        rows: impl IntoIterator<Item = (String, String, u64, u64)>,
+    ) -> bool {
+        if generation != self.receive_folders_generation {
+            return false;
+        }
+        self.receive_folders = rows
+            .into_iter()
+            .map(|(key, explicit_class, folder_id, modified)| {
+                (
+                    key.to_ascii_lowercase(),
+                    ReceiveFolderRow {
+                        explicit_class,
+                        folder_id,
+                        modified,
+                    },
+                )
+            })
+            .collect();
+        true
+    }
+
+    /// Whether a class is registered (exact, case-insensitive match).
+    pub fn has_receive_folder(&self, message_class: &str) -> bool {
+        self.receive_folders
+            .contains_key(&message_class.to_ascii_lowercase())
+    }
+
+    /// Exact-class registration, without the parent-chain walk. Used to answer
+    /// a class the client registered itself (or the IPC row) before the
+    /// Inbox-backed defaults are seeded.
+    pub fn receive_folder_exact(&self, message_class: &str) -> Option<(u64, String)> {
+        self.receive_folders
+            .get(&message_class.to_ascii_lowercase())
+            .map(|row| (row.folder_id, row.explicit_class.clone()))
+    }
+
+    /// Resolve the receive folder for `message_class`, walking parent classes
+    /// (`ipm.note.x` → `ipm.note` → `ipm`) per [MS-OXCSTOR] §2.2.1.2 ("that
+    /// class and all subclasses"). Returns the matched folder FID plus the
+    /// message class it was registered under (the `ExplicitMessageClass` the
+    /// response echoes). `None` when no class is registered.
+    pub fn receive_folder(&self, message_class: &str) -> Option<(u64, String)> {
+        let mut class = message_class.to_ascii_lowercase();
+        loop {
+            if let Some(row) = self.receive_folders.get(&class) {
+                return Some((row.folder_id, row.explicit_class.clone()));
+            }
+            let Some((parent, _)) = class.rsplit_once('.') else {
+                break;
+            };
+            if parent.is_empty() {
+                break;
+            }
+            class.truncate(parent.len());
+        }
+        self.receive_folders
+            .get("")
+            .map(|row| (row.folder_id, row.explicit_class.clone()))
+    }
+
+    /// All receive-folder registrations as `(class as registered, folder FID,
+    /// last-modification FILETIME)` triples, for `RopGetReceiveFolderTable`
+    /// ([MS-OXCROPS] §2.2.3.4.2).
+    pub fn receive_folder_entries(&self) -> Vec<(String, u64, u64)> {
+        self.receive_folders
+            .values()
+            .map(|row| (row.explicit_class.clone(), row.folder_id, row.modified))
+            .collect()
+    }
+
+    /// Record the client's spooler intent ([MS-OXOMSG] §2.2.5.1).
+    pub fn set_spooler(&mut self) {
+        self.is_spooler = true;
+    }
+
+    /// Whether the client has identified itself as a mail spooler.
+    pub fn is_spooler(&self) -> bool {
+        self.is_spooler
+    }
+
+    /// Record the `Private` bit of the RopLogon that created the session.
+    pub fn set_private_logon(&mut self, private: bool) {
+        self.is_private_logon = private;
+    }
+
+    /// Whether the session's logon carried `LogonFlags.Private`
+    /// ([MS-OXCSTOR] §2.2.1.1.1).
+    pub fn is_private_logon(&self) -> bool {
+        self.is_private_logon
     }
 
     /// Pick the lowest free handle index in `[0, 255]`, install `handle`
@@ -695,6 +968,11 @@ impl Session {
     /// existing item, bounded per stream by `max_attachment_bytes` at open
     /// time, and charging them to the compose budget would refuse a legitimate
     /// large download while a draft is open.
+    ///
+    /// A writable stream CLONED by `RopCloneStream` shares its buffer, so this
+    /// total counts the shared bytes once per handle. That over-count is
+    /// deliberate: it can only make the budget refuse earlier, never admit
+    /// more memory than a client could pin.
     pub fn staged_compose_bytes(&self) -> usize {
         let streams = self
             .handles
@@ -702,7 +980,7 @@ impl Session {
             .filter_map(|h| match h {
                 Handle::Stream {
                     data, read_only, ..
-                } if !*read_only => data.as_ref().map(Vec::len),
+                } if !*read_only => data.as_ref().map(|d| d.read().len()),
                 _ => None,
             })
             .sum::<usize>();
@@ -721,6 +999,14 @@ impl Session {
 pub struct SessionManager {
     inner: Arc<RwLock<HashMap<Uuid, Session>>>,
     idle_ttl: Duration,
+    /// Spooler locks ([MS-OXOMSG] §3.3.5.6), keyed by
+    /// `(canonical mailbox owner, message id)` → the session holding it. A lock
+    /// must be visible to every session OF THAT MAILBOX so a second client's
+    /// `lstLock` fails with `ecNotInQueue`, but two mailboxes may use the same
+    /// message id: without the owner in the key, one mailbox's lock would make
+    /// another mailbox's `lstLock` fail. The lock is released with the owning
+    /// session.
+    message_locks: Arc<RwLock<HashMap<(String, u64), Uuid>>>,
     /// Per-session notification sink registry (MS-OXCNOTIF). Lives outside the
     /// handle table because `tokio::sync::broadcast::Receiver` is neither
     /// `Clone` nor a cheap snapshot; the `NotificationWait` and post-wait
@@ -738,9 +1024,78 @@ impl SessionManager {
         Self {
             inner: Arc::new(RwLock::new(HashMap::new())),
             idle_ttl,
+            message_locks: Arc::new(RwLock::new(HashMap::new())),
             notifications: Arc::new(NotificationRegistry::new()),
         }
     }
+
+    /// `lstLock` ([MS-OXOMSG] §3.3.5.6): take the message's spooler lock for
+    /// `session_id`. Succeeds when the message is unlocked or already locked by
+    /// the same session; returns `false` when ANOTHER session holds it.
+    pub fn lock_message(&self, session_id: Uuid, message_id: u64) -> bool {
+        // Take the sessions READ guard across the liveness check and the
+        // insert. Teardown removes the session and releases its locks while
+        // holding the sessions WRITE guard, so the two are ordered: either
+        // this observes the session alive and teardown's release runs after
+        // the insert, or the session is already gone and the lock is refused.
+        // Without the guard, a lock inserted between `remove`'s map removal
+        // and its lock sweep leaked forever (the session that owned it no
+        // longer existed to release it).
+        let sessions = self.inner.read();
+        let Some(session) = sessions.get(&session_id) else {
+            return false;
+        };
+        let key = (canonicalize_owner(&session.principal.email), message_id);
+        let mut locks = self.message_locks.write();
+        match locks.get(&key) {
+            Some(owner) => *owner == session_id,
+            None => {
+                locks.insert(key, session_id);
+                true
+            }
+        }
+    }
+
+    /// `lstUnlock`/`lstFinished` ([MS-OXOMSG] §3.3.5.6): release the lock when
+    /// `session_id` owns it. An already-unlocked message is a no-op success;
+    /// another session's lock is refused.
+    pub fn unlock_message(&self, session_id: Uuid, message_id: u64) -> bool {
+        let owner_key = self
+            .inner
+            .read()
+            .get(&session_id)
+            .map(|s| canonicalize_owner(&s.principal.email));
+        let Some(owner_key) = owner_key else {
+            return false;
+        };
+        let key = (owner_key, message_id);
+        let mut locks = self.message_locks.write();
+        match locks.get(&key) {
+            Some(owner) if *owner == session_id => {
+                locks.remove(&key);
+                true
+            }
+            Some(_) => false,
+            None => true,
+        }
+    }
+
+    /// The session holding `message_id`'s spooler lock for `owner`, when
+    /// locked.
+    pub fn message_lock_owner(&self, owner: &str, message_id: u64) -> Option<Uuid> {
+        self.message_locks
+            .read()
+            .get(&(canonicalize_owner(owner), message_id))
+            .copied()
+    }
+
+    /// Drop every spooler lock owned by a session that is going away.
+    fn release_message_locks(&self, session_id: &Uuid) {
+        self.message_locks
+            .write()
+            .retain(|_, owner| owner != session_id);
+    }
+
     /// The default idle-TTL in whole seconds. The background sweeper in
     /// `main.rs` uses this to set its tick cadence.
     pub fn default_idle_secs() -> u64 {
@@ -763,6 +1118,11 @@ impl SessionManager {
             compose: HashMap::new(),
             last_seen: AtomicU64::new(epoch_nanos(Instant::now())),
             created_at: Instant::now(),
+            next_search_folder_id: 0,
+            receive_folders: HashMap::new(),
+            receive_folders_generation: 0,
+            is_spooler: false,
+            is_private_logon: false,
         };
         self.inner.write().insert(id, session);
         id
@@ -830,15 +1190,23 @@ impl SessionManager {
 
     /// Remove a session (called by `Disconnect` or on idle expiry).
     pub fn remove(&self, id: &Uuid) -> bool {
-        let removed = self.inner.write().remove(id);
+        // Hold the sessions write guard while the lock sweep runs: that is the
+        // ordering `lock_message` relies on to keep a lock from outliving its
+        // owner.
+        let mut guard = self.inner.write();
+        let removed = guard.remove(id);
         if let Some(mut s) = removed {
             // Dropping zeroes the Zeroize principal in-place.
             s.principal.zeroize();
             // Drop the session's notification sinks too, so the broadcast
             // receivers are released and don't linger past the session.
             self.notifications.clear_session(id);
+            // A spooler lock dies with its owner ([MS-OXOMSG] §3.3.5.6).
+            self.release_message_locks(id);
+            drop(guard);
             true
         } else {
+            drop(guard);
             false
         }
     }
@@ -870,6 +1238,14 @@ impl SessionManager {
                 self.notifications.clear_session(k);
             }
         }
+        if !to_remove.is_empty() {
+            // Locks die with their owning session ([MS-OXOMSG] §3.3.5.6).
+            // Released under the sessions write guard, like `remove`.
+            self.message_locks
+                .write()
+                .retain(|_, owner| !to_remove.contains(owner));
+        }
+        drop(guard);
         n
     }
 

@@ -925,5 +925,42 @@ CREATE TABLE IF NOT EXISTS mapi_draft_bcc (
     PRIMARY KEY (owner, draft_id)
 );
 
+-- Receive-folder table ([MS-OXCSTOR] §2.2.1.4/§3.2.5.3): one row per
+-- message class registered by a MAPI client, mailbox-scoped. The table is
+-- durable store state, not per-connection state, so a registration made by
+-- Outlook survives a reconnect, a session expiry or a gateway restart.
+-- `message_class` is the case-folded lookup key; `explicit_class` keeps the
+-- spelling the client used so `RopGetReceiveFolder` can echo it.
+CREATE TABLE IF NOT EXISTS mapi_receive_folder (
+    owner TEXT NOT NULL,
+    message_class TEXT NOT NULL,
+    explicit_class TEXT NOT NULL,
+    folder_id INTEGER NOT NULL,
+    modified INTEGER NOT NULL,
+    PRIMARY KEY (owner, message_class)
+);
+
 INSERT OR IGNORE INTO schema_version (version, description)
-VALUES (16, 'v16: email_submission_log deduplicates EAS SendMail by ClientId so a retry cannot submit the same message twice');
+VALUES (17, 'v17: mapi_receive_folder persists the MAPI receive-folder table per mailbox (MS-OXCSTOR 3.2.3)');
+
+-- `RopLongTermIdFromId`/`RopIdFromLongTermId` ([MS-OXCROPS] §2.2.3.8/§2.2.3.9)
+-- need no table: an ObjectId is `REPLID(16) · GlobalCounter(48)`
+-- ([MS-OXCDATA] §2.2.1.3.1), so the conversion keeps the counter and swaps the
+-- replica GUID in both directions ([MS-OXCSTOR] §3.2.5.8/§3.2.5.9). The
+-- former `mapi_long_term_id` mapping table is dropped on upgrade.
+DROP TABLE IF EXISTS mapi_long_term_id;
+
+-- Per-mailbox `RopGetLocalReplicaIds` counter ([MS-OXCROPS] §2.2.13.13). A
+-- process-local clock-seeded counter restarts at a fresh random base, which can
+-- hand a client a GID range it already holds; persisting the next value makes
+-- allocation collision-free across gateway restarts.
+CREATE TABLE IF NOT EXISTS mapi_gid_counter (
+    owner TEXT NOT NULL PRIMARY KEY,
+    next_gid INTEGER NOT NULL
+);
+
+INSERT OR IGNORE INTO schema_version (version, description)
+VALUES (18, 'v18: mapi_long_term_id + mapi_gid_counter make MAPI identity allocation restart-safe (MS-OXCROPS 2.2.3.8/2.2.13.13)');
+
+INSERT OR IGNORE INTO schema_version (version, description)
+VALUES (19, 'v19: LongTermID conversions are pure REPLID+GlobalCounter arithmetic; mapi_long_term_id dropped (MS-OXCSTOR 3.2.5.8/3.2.5.9)');

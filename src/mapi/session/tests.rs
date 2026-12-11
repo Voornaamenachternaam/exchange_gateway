@@ -25,6 +25,7 @@ fn table_handle() -> Handle {
         restriction: crate::mapi::restrict::SRestriction::default(),
         sort_orders: Vec::new(),
         next_bookmark: 0,
+        collapse_state: Vec::new(),
     }
 }
 
@@ -38,6 +39,88 @@ fn set_logon_id_roundtrips() {
     // Setting again on a vanished session reports false.
     let stray = Uuid::new_v4();
     assert!(!mgr.set_logon_id(&stray, 1));
+}
+
+/// A receive-folder table read is the SLOW half of a `SetReceiveFolder`: a
+/// snapshot that started before a mutation must not be adopted afterwards, or
+/// the session would revert to the previous folder id the store no longer
+/// holds.
+#[test]
+fn stale_receive_folder_snapshot_is_not_adopted_after_a_mutation() {
+    let mgr = SessionManager::new();
+    let id = mgr.create(principal("u@example.com"));
+    let generation = mgr
+        .with_session_mut(&id, |s| s.receive_folders_generation())
+        .expect("session");
+    // The concurrent mutation: SetReceiveFolder("IPM.Note", 42) committed and
+    // mirrored while the read was in flight.
+    mgr.with_session_mut(&id, |s| s.set_receive_folder("IPM.Note", 42, 7))
+        .expect("session");
+    let adopted = mgr
+        .with_session_mut(&id, |s| {
+            s.replace_receive_folders_if_unchanged(
+                generation,
+                vec![("ipm.note".to_string(), "IPM.Note".to_string(), 9, 1)],
+            )
+        })
+        .expect("session");
+    assert!(!adopted, "the older snapshot must be refused");
+    let row = mgr
+        .with_session_mut(&id, |s| s.receive_folder_exact("IPM.Note"))
+        .flatten();
+    assert_eq!(
+        row.map(|(fid, _)| fid),
+        Some(42),
+        "the newer registration survives"
+    );
+    // A snapshot read from the CURRENT generation is adopted normally.
+    let generation = mgr
+        .with_session_mut(&id, |s| s.receive_folders_generation())
+        .expect("session");
+    let adopted = mgr
+        .with_session_mut(&id, |s| {
+            s.replace_receive_folders_if_unchanged(
+                generation,
+                vec![("ipm.note".to_string(), "IPM.Note".to_string(), 9, 1)],
+            )
+        })
+        .expect("session");
+    assert!(adopted);
+    let row = mgr
+        .with_session_mut(&id, |s| s.receive_folder_exact("IPM.Note"))
+        .flatten();
+    assert_eq!(row.map(|(fid, _)| fid), Some(9));
+}
+
+/// §3.3.5.6 spooler locks are per MAILBOX: two accounts may use the same
+/// message id, and one account's lock must never block the other's.
+#[test]
+fn spooler_locks_are_scoped_to_the_mailbox() {
+    let mgr = SessionManager::new();
+    let a = mgr.create(principal("a@example.com"));
+    let b = mgr.create(principal("b@example.com"));
+    let a2 = mgr.create(principal("A@Example.com "));
+    assert!(mgr.lock_message(a, 7));
+    assert!(
+        mgr.lock_message(b, 7),
+        "another mailbox's identical message id is not blocked"
+    );
+    assert!(
+        !mgr.lock_message(a2, 7),
+        "a second session on the SAME mailbox is refused"
+    );
+    assert!(
+        mgr.lock_message(a, 7),
+        "re-locking by the holder is a no-op success"
+    );
+    assert_eq!(mgr.message_lock_owner("a@example.com", 7), Some(a));
+    assert_eq!(mgr.message_lock_owner("b@example.com", 7), Some(b));
+    assert!(mgr.unlock_message(a, 7));
+    assert!(
+        mgr.lock_message(a2, 7),
+        "the same mailbox can take the lock once released"
+    );
+    assert_eq!(mgr.message_lock_owner("a@example.com", 7), Some(a2));
 }
 
 #[test]

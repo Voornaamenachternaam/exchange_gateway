@@ -1700,6 +1700,11 @@ pub struct JmapClient {
     /// identity set changes rarely, so it is cached per account for
     /// [`IDENTITY_CACHE_TTL`] to avoid a round-trip on every send.
     identity_cache: IdentityCache,
+    /// Hard ceiling on one JMAP response body (see
+    /// [`MAX_API_RESPONSE_BYTES`]). The body is read incrementally and the
+    /// decode is refused once the ceiling is crossed, so a hostile or
+    /// malfunctioning backend cannot drive an unbounded allocation.
+    max_response_bytes: usize,
 }
 
 /// Per-account `Identity/get` cache: `username:accountId` → (fetched-at, list).
@@ -2064,6 +2069,73 @@ fn non_empty_not_created(data: &Value) -> Option<&Value> {
         .filter(|v| v.as_object().is_none_or(|o| !o.is_empty()))
 }
 
+/// A JMAP API response body that crossed [`MAX_API_RESPONSE_BYTES`]. Distinct
+/// from [`MessageTooLarge`] (which is about the REQUEST the gateway sent) so a
+/// log line says which side of the call was oversized.
+#[derive(Debug)]
+pub struct ApiResponseTooLarge {
+    pub size: usize,
+    pub limit: usize,
+}
+
+impl std::fmt::Display for ApiResponseTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "JMAP response body of {} bytes exceeds the gateway ceiling of {} bytes",
+            self.size, self.limit
+        )
+    }
+}
+
+impl std::error::Error for ApiResponseTooLarge {}
+
+/// Ceiling on one JMAP API response body. A `Mailbox/query` walk or an
+/// `Email/get` page is bounded by the request, but the RESPONSE is authored by
+/// the backend; `resp.json()`/`resp.text()` previously buffered whatever it
+/// sent. 64 MiB is far above any page the gateway requests.
+pub const MAX_API_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Read a response body with a hard ceiling, incrementally.
+async fn read_body_bounded(
+    mut resp: reqwest::Response,
+    limit: usize,
+    unconfirmed_on_transport: bool,
+) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len > limit as u64
+    {
+        return Err(anyhow::Error::new(ApiResponseTooLarge {
+            size: usize::try_from(len).unwrap_or(usize::MAX),
+            limit,
+        }));
+    }
+    let mut body: Vec<u8> = Vec::with_capacity(
+        resp.content_length()
+            .and_then(|l| usize::try_from(l).ok())
+            .unwrap_or(0)
+            .min(limit),
+    );
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        if unconfirmed_on_transport {
+            anyhow::Error::new(SubmissionUnconfirmed(format!(
+                "JMAP response body could not be read (the batch may have been applied): {e}"
+            )))
+        } else {
+            anyhow!("JMAP response body could not be read: {}", e)
+        }
+    })? {
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err(anyhow::Error::new(ApiResponseTooLarge {
+                size: body.len().saturating_add(chunk.len()),
+                limit,
+            }));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 impl JmapClient {
     /// Standard Email/get property list (RFC 8621 §4.1.3) covering everything
     /// the gateway needs to render EWS/EAS: the metadata used by SyncFolderItems
@@ -2152,6 +2224,7 @@ impl JmapClient {
             health_probes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             request_permits: Arc::new(tokio::sync::Semaphore::new(DEFAULT_MAX_CONCURRENT_REQUESTS)),
             identity_cache: Arc::new(DashMap::new()),
+            max_response_bytes: MAX_API_RESPONSE_BYTES,
         })
     }
 
@@ -2164,6 +2237,12 @@ impl JmapClient {
     /// `AppState` with `GATEWAY_JMAP_MAX_CONCURRENT_REQUESTS`.
     pub fn with_concurrency_limit(mut self, max: usize) -> Self {
         self.request_permits = Arc::new(tokio::sync::Semaphore::new(max.max(1)));
+        self
+    }
+
+    /// Override the response-body ceiling (tests drive a small one).
+    pub fn with_max_response_bytes(mut self, max: usize) -> Self {
+        self.max_response_bytes = max.max(1024);
         self
     }
 
@@ -2913,9 +2992,15 @@ impl JmapClient {
                 }
             })?;
 
+        let limit = self.max_response_bytes;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            // The error body is for the log/message only; a truncated or
+            // oversized one must not fail the call differently.
+            let body = read_body_bounded(resp, limit, false)
+                .await
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_else(|e| format!("<unreadable body: {e}>"));
             if unconfirmed_on_transport && status.is_server_error() {
                 return Err(anyhow::Error::new(SubmissionUnconfirmed(format!(
                     "JMAP submission returned {status} (the batch may have been applied): {body}"
@@ -2924,7 +3009,8 @@ impl JmapClient {
             return Err(anyhow!("JMAP API call returned {}: {}", status, body));
         }
 
-        resp.json::<JmapResponse>().await.map_err(|e| {
+        let body = read_body_bounded(resp, limit, unconfirmed_on_transport).await?;
+        serde_json::from_slice::<JmapResponse>(&body).map_err(|e| {
             if unconfirmed_on_transport {
                 anyhow::Error::new(SubmissionUnconfirmed(format!(
                     "JMAP submission response could not be decoded (the batch may have been applied): {e}"
@@ -7267,6 +7353,13 @@ impl JmapClient {
 
     /// Page size for [`Self::query_all_mailboxes`]'s `Mailbox/query` walk.
     const MAILBOX_QUERY_PAGE: u64 = 500;
+    /// Hard ceiling on a `Mailbox/query` walk. The walk stops at the server's
+    /// `total` (or a short page); these bounds only stop a server that lies
+    /// about `total` or ignores `position` from growing the result without
+    /// limit. 10,000 matches the gateway's directory/OAB account ceiling.
+    const MAX_MAILBOXES: usize = 10_000;
+    /// `MAX_MAILBOXES` at the smallest legal page still fits in 10,000 pages.
+    const MAX_MAILBOX_QUERY_PAGES: u64 = 10_000;
 
     /// Objects per `Email/get` / `Email/import` call on the copy path, kept
     /// within the RFC 8620 §2 minimum `maxObjectsInGet`/`maxObjectsInSet`.
@@ -7295,6 +7388,8 @@ impl JmapClient {
 
         let mut all: Vec<JmapMailbox> = Vec::new();
         let mut position: u64 = 0;
+        let mut pages: u64 = 0;
+        let mut previous_ids: Option<Vec<String>> = None;
         // RFC 8620 §5.5: a server MAY apply a lower `limit` than requested, and
         // the back-referenced `Mailbox/get` is subject to `maxObjectsInGet`
         // (§5.3) — result references become ordinary arguments before method
@@ -7354,16 +7449,22 @@ impl JmapClient {
             let mut page_len: u64 = 0;
             let mut total: Option<u64> = None;
             let mut saw_get = false;
+            let mut page_ids: Vec<String> = Vec::new();
             for (method, data, _) in response.method_responses {
                 if method == "error" {
                     return Err(anyhow!("Mailbox/query returned method error: {}", data));
                 }
                 if method == "Mailbox/query" {
-                    page_len = data
+                    page_ids = data
                         .get("ids")
                         .and_then(|v| v.as_array())
-                        .map(|a| a.len() as u64)
-                        .unwrap_or(0);
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    page_len = page_ids.len() as u64;
                     total = data.get("total").and_then(|v| v.as_u64());
                     // RFC 8620 §5.5: the query state must not change across the
                     // walk, or the pages are not a single consistent result set.
@@ -7425,7 +7526,29 @@ impl JmapClient {
             if page_len == 0 {
                 break;
             }
+            // A hostile or broken server that ignores `position` (or lies about
+            // `total`) must not grow this walk without bound: the page content
+            // has to change, and the walk has a hard page/row ceiling.
+            pages = pages.saturating_add(1);
+            if previous_ids.as_deref() == Some(page_ids.as_slice()) {
+                return Err(anyhow!(
+                    "Mailbox/query returned the same page twice; refusing a non-progressing walk"
+                ));
+            }
+            previous_ids = Some(page_ids);
+            if pages > Self::MAX_MAILBOX_QUERY_PAGES {
+                return Err(anyhow!(
+                    "Mailbox/query walk exceeded {} pages",
+                    Self::MAX_MAILBOX_QUERY_PAGES
+                ));
+            }
             position += page_len;
+            if all.len() > Self::MAX_MAILBOXES {
+                return Err(anyhow!(
+                    "Mailbox/query returned more than {} mailboxes",
+                    Self::MAX_MAILBOXES
+                ));
+            }
             match total {
                 Some(t) => {
                     if all.len() as u64 >= t {
