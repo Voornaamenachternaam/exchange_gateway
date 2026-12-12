@@ -1410,3 +1410,46 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   doc = 2087 green, clippy 0 (`-D warnings`, only the pre-existing
   unused-`headers` manifest warning), never-crash lints 0, rustfmt clean on
   all touched files, release build warning-free.
+
+## PR #2119 review triage — Execute budget + wire hardening (2026-12-12)
+- Every Execute response is bounded at `MAX_EXECUTE_RESPONSE_BYTES` (8 MiB).
+  `RopContext::budget` is checked BEFORE dispatching the next ROP and before
+  encoding a property response; an over-budget property ROP answers
+  `NotEnoughMemory`, and the chain-level refusal uses the
+  `RopBufferTooSmall` tail (`RopId · SizeNeeded(2)`, [MS-OXCROPS]
+  §2.2.15.1.1, saturated to `u16::MAX`). `size_needed` uses the unexecuted
+  INPUT size as a lower-bound proxy for the output buffer (documented risk).
+- Property ROP responses are bounded BEFORE allocation:
+  `PropertyValue::encoded_size` mirrors every encoder cap and
+  `estimated_property_response_bytes` sums the tagged values;
+  `RopGetPropertiesSpecific`/`All` refuse a response past the remaining
+  budget. `RopGetPropertiesAll`'s `PropertyValueCount` is the number of
+  values ACTUALLY encoded, not the requested tag count (a short cell vector
+  desynchronised the client).
+- `RopCopyToStream` refuses a same-handle copy (`src_idx == dest_idx`) with
+  `InvalidParameter` before either cursor moves: the source read advances the
+  same cursor the destination write would use, so the validated extent would
+  not be the written extent. Copies between distinct handles (including
+  clones with independent cursors) still work.
+- `RopSetSearchCriteria` treats a STOP-only request (empty `RestrictionData`
+  and `FolderIds` + the STOP flag) as a transition: with criteria already set
+  it returns `Success` without touching the flags or the retained snapshot, so
+  a completed dynamic population keeps its results ([MS-OXCFOLD] §3.2.5.4); a
+  STOP that accompanies new criteria still cancels that initial population.
+- `replace_receive_folders_if_unchanged` BUMPS `receive_folders_generation`
+  on adoption, so two refreshes that captured the same generation cannot both
+  install: the first completion wins and the later finisher is refused (an
+  older read cannot overwrite a newer snapshot). A `SetReceiveFolder`
+  mutation bumps the same generation, so an in-flight refresh cannot resurrect
+  the previous folder id.
+- Restriction wire: `FuzzyLevel` is TWO 16-bit words (`FuzzyLevelLow`,
+  `FuzzyLevelHigh`) and `PropertyRestriction`/`ContentRestriction` carry a
+  `TaggedValue`; `RopGetSearchCriteria` honours `UseUnicode`
+  (`encode_in_encoding`).
+- `RopLongTermIdFromId` validates the ObjectId's REPLID (`store::REPLID` only;
+  zero/foreign → `NotFound`) before encoding; `RopIdFromLongTermId` validates
+  the GUID. Both directions are pure conversions with no mapping table.
+- Suite on `118271f`: 1992 lib + 56 + 3 + 10 + 6 + 5 + 10 + 15 + 11 + 10 + 8
+  + 1 + 8 + 1 doc = 2136 green; clippy `--all-targets -D warnings` 0,
+  never-crash lints 0, release warning-free, rustfmt clean. CI run 48992595850
+  green.
