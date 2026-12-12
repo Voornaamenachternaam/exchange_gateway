@@ -451,19 +451,19 @@ fn sieve_test(r: &SRestriction) -> Option<String> {
             ..
         } => {
             let header = match content_tag.property_id {
-                0x0037 => "Subject",                              // PR_SUBJECT
-                0x0C1A | 0x0C1F | 0x5D01 => "From",               // sender name/smtp
-                0x0E04 => "To",                                   // PR_DISPLAY_TO
-                0x0E03 => "Cc",                                   // PR_DISPLAY_CC
+                0x0037 => "Subject",                                // PR_SUBJECT
+                0x0C1A | 0x0C1F | 0x5D01 => "From",                 // sender name/smtp
+                0x0E04 => "To",                                     // PR_DISPLAY_TO
+                0x0E03 => "Cc",                                     // PR_DISPLAY_CC
                 0x0076 | 0x0C1E => "To", // intended/the RCPT representative
-                0x1000 => return body_test(fuzzy_level.0, value), // PR_BODY
+                0x1000 => return body_test(fuzzy_level.low, value), // PR_BODY
                 _ => return None,
             };
             let needle = match value {
                 PropertyValue::String(s) | PropertyValue::String8(s) => s.clone(),
                 _ => return None,
             };
-            let fl = fuzzy_level.0;
+            let fl = fuzzy_level.low;
             let expr = if fl & FuzzyLevel::FL_PREFIX != 0 {
                 format!("header :matches \"{header}\" \"{}*\"", sieve_quote(&needle))
             } else if fl & FuzzyLevel::FL_SUBSTRING != 0 || fl & 0x0000_0003 == 0x0000_0003 {

@@ -938,6 +938,7 @@ async fn get_properties_specific_propagates_contact_photo_lookup_failure() {
             username: "u@example.com",
             password: Some(&pw),
             logon_id: 0,
+            budget: super::MAX_EXECUTE_RESPONSE_BYTES,
             subscription_manager: None,
             push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
             storage: None,
@@ -954,6 +955,109 @@ async fn get_properties_specific_propagates_contact_photo_lookup_failure() {
         crate::mapi::rops::RopErrorCode::from_u32(rv),
         crate::mapi::rops::RopErrorCode::NetworkError,
         "a photo-lookup outage must be retryable, not Success+NULLs"
+    );
+}
+
+/// A single property ROP whose encoded response would exceed the remaining
+/// Execute budget is refused with a typed error BEFORE allocating, so one ROP
+/// cannot overshoot the aggregate bound ([MS-OXCROPS] §2.2.15.1). The same
+/// request succeeds once the budget is large enough, so removing the guard
+/// makes this test fail.
+#[tokio::test]
+async fn get_properties_specific_refuses_a_response_past_the_execute_budget() {
+    let (state, sid) = state_with_session();
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            3,
+            crate::mapi::session::Handle::Message {
+                backend_id: String::new(),
+                mailbox_id: String::new(),
+                kind: crate::mapi::session::FolderKind::Mail,
+                is_new: false,
+            },
+        );
+    });
+    // Three PT_STRING tags that materialise as typed NULLs (no backend), so
+    // the encoded response is 3 x (2-byte type prefix) = 6 bytes.
+    let mut body = vec![0x07u8, 0, 3];
+    body.extend_from_slice(&0u16.to_le_bytes()); // PropertySizeLimit
+    body.extend_from_slice(&0u16.to_le_bytes()); // WantUnicode
+    body.extend_from_slice(&3u16.to_le_bytes()); // TagCount
+    for _ in 0..3 {
+        body.extend_from_slice(&0x001Fu16.to_le_bytes()); // PR_DISPLAY_NAME
+        body.extend_from_slice(&0x001Au16.to_le_bytes()); // PT_STRING
+    }
+    let mut cur = crate::mapi::rops::Buf::new(&body);
+    cur.take_u8().ok();
+    let mut out = Vec::new();
+    let snap = state.sessions.get(&sid).expect("session");
+    let pw = secrecy::SecretString::from("pw");
+    execute_one_rop(
+        crate::mapi::rops::RopId::ROP_GET_PROPERTIES_SPECIFIC,
+        &mut cur,
+        &mut out,
+        &RopContext {
+            session_id: &sid,
+            sessions: &state.sessions,
+            snap: &snap,
+            jmap: None,
+            caldav: None,
+            carddav: None,
+            cfg: &Config::test_with_mail_domain("example.com"),
+            username: "u@example.com",
+            password: Some(&pw),
+            logon_id: 0,
+            budget: 5,
+            subscription_manager: None,
+            push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
+            storage: None,
+        },
+    )
+    .await
+    .expect("dispatch");
+    assert_eq!(
+        crate::mapi::rops::RopErrorCode::from_u32(u32::from_le_bytes([
+            out[2], out[3], out[4], out[5]
+        ])),
+        crate::mapi::rops::RopErrorCode::NotEnoughMemory,
+        "a response past the budget is a typed error, not an oversized allocation"
+    );
+
+    // The SAME request fits once the budget covers it.
+    let mut cur = crate::mapi::rops::Buf::new(&body);
+    cur.take_u8().ok();
+    let mut out = Vec::new();
+    let cfg = Config::test_with_mail_domain("example.com");
+    execute_one_rop(
+        crate::mapi::rops::RopId::ROP_GET_PROPERTIES_SPECIFIC,
+        &mut cur,
+        &mut out,
+        &RopContext {
+            session_id: &sid,
+            sessions: &state.sessions,
+            snap: &snap,
+            jmap: None,
+            caldav: None,
+            carddav: None,
+            cfg: &cfg,
+            username: "u@example.com",
+            password: Some(&pw),
+            logon_id: 0,
+            budget: 64,
+            subscription_manager: None,
+            push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
+            storage: None,
+        },
+    )
+    .await
+    .expect("dispatch");
+    assert_eq!(out[0], 0x07);
+    assert_eq!(
+        crate::mapi::rops::RopErrorCode::from_u32(u32::from_le_bytes([
+            out[2], out[3], out[4], out[5]
+        ])),
+        crate::mapi::rops::RopErrorCode::Success,
+        "the guard must not reject a response that fits"
     );
 }
 
@@ -1036,6 +1140,7 @@ async fn set_columns_after_query_rows_rematerialises_from_retained_source() {
                     username: "u@example.com",
                     password: None,
                     logon_id: 0,
+                    budget: super::MAX_EXECUTE_RESPONSE_BYTES,
                     subscription_manager: None,
                     push_registry: &std::sync::Arc::new(
                         crate::jmap_push::PushMonitorRegistry::new(),
@@ -1105,6 +1210,126 @@ async fn set_columns_after_query_rows_rematerialises_from_retained_source() {
 /// cells (not typed NULLs). This is the core Phase-2 wiring: the
 /// dispatcher's earlier stages produce bare row ids; the QueryRows arm
 /// consults the row's `source` to drive `store::email_to_cells`.
+/// `PropertyValue::encoded_size` must be the exact length `encode` writes,
+/// because `PropertySizeLimit` decisions are made from it without building the
+/// bytes.
+#[test]
+fn property_value_encoded_size_matches_the_encoder() {
+    use crate::mapi::data::PropertyValue;
+    let values = vec![
+        PropertyValue::Null,
+        PropertyValue::Boolean(true),
+        PropertyValue::Integer16(-2),
+        PropertyValue::Integer32(9),
+        PropertyValue::Integer64(1 << 40),
+        PropertyValue::Floating32(1.5),
+        PropertyValue::Floating64(2.5),
+        PropertyValue::Currency(3),
+        PropertyValue::Time(4),
+        PropertyValue::Guid([7u8; 16]),
+        PropertyValue::ErrorCode(0x8007_000E),
+        PropertyValue::String("héllo".into()),
+        PropertyValue::String8("hello".into()),
+        PropertyValue::Binary(vec![0u8; 300]),
+        PropertyValue::Opaque {
+            property_type: crate::mapi::data::PropertyType::PTYP_INTEGER32,
+            bytes: vec![1, 2, 3],
+        },
+    ];
+    for v in values {
+        let mut buf = Vec::new();
+        v.encode(&mut buf);
+        assert_eq!(v.encoded_size(), buf.len(), "size for {v:?}");
+    }
+}
+
+/// [MS-OXCPRPT] §2.2.2.2: a value larger than `PropertySizeLimit` is returned
+/// as `PtypErrorCode`/`NotEnoughMemory`, never as the oversized bytes. A zero
+/// limit is unbounded.
+#[test]
+fn property_size_limit_substitutes_oversized_values_with_error_codes() {
+    use crate::mapi::data::PropertyValue;
+    let mut cells = vec![
+        PropertyValue::String("x".repeat(100)),
+        PropertyValue::Integer32(7),
+        PropertyValue::Binary(vec![0u8; 40]),
+    ];
+    super::apply_property_size_limit(&mut cells, 16);
+    assert!(matches!(cells[0], PropertyValue::ErrorCode(0x8007_000E)));
+    assert!(matches!(cells[1], PropertyValue::Integer32(7)));
+    assert!(matches!(cells[2], PropertyValue::ErrorCode(0x8007_000E)));
+    let mut unbounded = vec![PropertyValue::String("x".repeat(100))];
+    super::apply_property_size_limit(&mut unbounded, 0);
+    assert!(matches!(unbounded[0], PropertyValue::String(_)));
+}
+
+/// A single `RopQueryRows` must not blow the aggregate Execute budget: it
+/// stops encoding rows once the remaining budget is spent. `RowCount` is a
+/// MAXIMUM ([MS-OXCTABL] §2.2.5.4.1), so serving fewer rows is legal and the
+/// client asks for the next page.
+#[tokio::test]
+async fn query_rows_clamps_its_rows_to_the_execute_budget() {
+    let (state, sid) = state_with_session();
+    let subject = "x".repeat(100);
+    let rows: Vec<crate::mapi::session::TableRow> = (0..10)
+        .map(|i| crate::mapi::session::TableRow {
+            row_id: i,
+            cells: vec![crate::mapi::data::PropertyValue::String(subject.clone())],
+            source: None,
+        })
+        .collect();
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            5,
+            crate::mapi::session::Handle::Table {
+                kind: crate::mapi::session::FolderKind::Mail,
+                parent_handle: -1,
+                parent_backend_id: "I".into(),
+                column_set: vec![crate::mapi::data::PropertyTag::new(
+                    crate::mapi::data::PropertyType::PTYP_STRING,
+                    crate::mapi::store::PR_SUBJECT,
+                )],
+                rows,
+                window_start: 0,
+                page_source: None,
+                cursor: 0,
+                total: 10,
+                restriction: crate::mapi::restrict::SRestriction::default(),
+                sort_orders: Vec::new(),
+                next_bookmark: 0,
+                collapse_state: Vec::new(),
+            },
+        );
+    });
+    // RopQueryRows (0x15) · LogonId(0) · handle(5) · Flags(0) · ForwardRead(0)
+    // · RowCount(10 LE).
+    let body = [0x15u8, 0, 5, 0, 0, 10, 0];
+    // A generous budget serves every requested row.
+    let out = dispatch_budgeted(&state, &sid, &body, 1 << 20).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    assert_eq!(u16::from_le_bytes(out[7..9].try_into().expect("count")), 10);
+    // Rewind the table cursor for the second page.
+    state.sessions.with_session_mut(&sid, |s| {
+        if let Some(crate::mapi::session::Handle::Table { cursor, .. }) = s.handle_mut(5) {
+            *cursor = 0;
+        }
+    });
+    // A small budget truncates the page well before all ten rows, but still
+    // serves at least one (progress) and stays near the budget.
+    let out = dispatch_budgeted(&state, &sid, &body, 300).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    let served = u16::from_le_bytes(out[7..9].try_into().expect("count"));
+    assert!(
+        (1..10).contains(&served),
+        "a 300-byte budget serves some, not all, rows: {served}"
+    );
+    assert!(
+        out.len() < 300 + 210,
+        "the response is bounded by the budget plus one row, got {}",
+        out.len()
+    );
+}
+
 #[tokio::test]
 async fn query_rows_materialises_email_subject_and_mid() {
     let mut cfg = Config::test_with_mail_domain("example.com");
@@ -1193,6 +1418,7 @@ async fn query_rows_materialises_email_subject_and_mid() {
         username: "u@example.com",
         password: None,
         logon_id: 0,
+        budget: super::MAX_EXECUTE_RESPONSE_BYTES,
         subscription_manager: None,
         push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
         storage: None,
@@ -1228,6 +1454,7 @@ async fn query_rows_materialises_email_subject_and_mid() {
             username: "u@example.com",
             password: None,
             logon_id: 0,
+            budget: super::MAX_EXECUTE_RESPONSE_BYTES,
             subscription_manager: None,
             push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
             storage: None,
@@ -1339,6 +1566,7 @@ async fn execute_rop_open_folder_handles_header_after_ropid() {
             username: "u@example.com",
             password: None,
             logon_id: 0,
+            budget: super::MAX_EXECUTE_RESPONSE_BYTES,
             subscription_manager: None,
             push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
             storage: None,
@@ -1493,6 +1721,7 @@ async fn execute_rop_open_folder_resolves_folder_id_not_input_handle() {
             username: "u@example.com",
             password: Some(&password),
             logon_id: 0,
+            budget: super::MAX_EXECUTE_RESPONSE_BYTES,
             subscription_manager: None,
             push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
             storage: None,
@@ -1544,6 +1773,7 @@ async fn execute_rop_open_folder_resolves_folder_id_not_input_handle() {
             username: "u@example.com",
             password: Some(&password),
             logon_id: 0,
+            budget: super::MAX_EXECUTE_RESPONSE_BYTES,
             subscription_manager: None,
             push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
             storage: None,
@@ -2315,6 +2545,17 @@ fn install_stream(
 
 /// Drive one ROP through `execute_one_rop`, returning its response bytes.
 async fn dispatch(state: &MapiState, sid: &uuid::Uuid, body: &[u8]) -> Vec<u8> {
+    dispatch_budgeted(state, sid, body, super::MAX_EXECUTE_RESPONSE_BYTES).await
+}
+
+/// Like [`dispatch`] but with an explicit remaining Execute budget, so the
+/// aggregate-response clamp can be driven without allocating 8 MiB.
+async fn dispatch_budgeted(
+    state: &MapiState,
+    sid: &uuid::Uuid,
+    body: &[u8],
+    budget: usize,
+) -> Vec<u8> {
     let mut cur = Buf::new(body);
     cur.take_u8().ok(); // consume RopId (dispatcher convention)
     let mut out = Vec::new();
@@ -2334,6 +2575,7 @@ async fn dispatch(state: &MapiState, sid: &uuid::Uuid, body: &[u8]) -> Vec<u8> {
             username: "u@example.com",
             password: None,
             logon_id: 0,
+            budget,
             subscription_manager: None,
             push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
             storage: None,
@@ -2403,9 +2645,10 @@ async fn undispatched_rops_return_typed_no_support_and_stay_aligned() {
         // PropertyTagCount(2)=0 — same delegation, same folder-handle answer.
         (0x7A, vec![0x00, 0x03, 0x00, 0x00], RopErrorCode::NotFound),
         // RopSetLocalReplicaMidsetDeleted (0x93): LogonId · InputHandleIndex ·
-        // DataSize(2)=0. The gateway never keys identity on client GIDs, so
-        // the advisory "these ids are unusable" guarantee already holds.
-        (0x93, vec![0x00, 0x03, 0x00, 0x00], RopErrorCode::Success),
+        // DataSize(2)=0. The server MUST record the ranges in its deleted-item
+        // list (§3.2.5.9.4.8); the gateway has no such list, so it answers the
+        // typed unsupported result instead of a false success.
+        (0x93, vec![0x00, 0x03, 0x00, 0x00], RopErrorCode::NoSupport),
     ];
 
     for (rop_id, body, expected) in cases {
@@ -2684,26 +2927,21 @@ async fn metadata_rops_answer_truthfully_and_stay_aligned() {
     let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x51, &new_mail).await;
     assert_eq!(rop_rv(&probe), RopErrorCode::NoSupport);
     assert_eq!(probe.len(), 6, "typed error, no invented notification");
-    // RopExpandRow (0x59) / RopCollapseRow (0x5A): flat table, zero rows.
+    // RopExpandRow (0x59) / RopCollapseRow (0x5A): the gateway emits no
+    // category rows, so any CategoryId is nonexistent and a TABLE handle
+    // answers ecNotFound ([MS-OXCTABL] §3.2.5.17) — never a `Success · 0` that
+    // acknowledges a category it never reported.
     let mut expand = vec![0x00, 0x02];
     expand.extend_from_slice(&10u16.to_le_bytes());
     expand.extend_from_slice(&0u64.to_le_bytes());
     let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x59, &expand).await;
-    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
-    assert_eq!(probe.len(), 12);
-    assert_eq!(
-        u32::from_le_bytes(probe[6..10].try_into().expect("expanded")),
-        0
-    );
-    assert_eq!(
-        u16::from_le_bytes(probe[10..12].try_into().expect("rows")),
-        0
-    );
+    assert_eq!(rop_rv(&probe), RopErrorCode::NotFound);
+    assert_eq!(probe.len(), 6, "typed error, no invented category");
     let mut collapse = vec![0x00, 0x02];
     collapse.extend_from_slice(&0u64.to_le_bytes());
     let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x5A, &collapse).await;
-    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
-    assert_eq!(probe.len(), 10);
+    assert_eq!(rop_rv(&probe), RopErrorCode::NotFound);
+    assert_eq!(probe.len(), 6, "typed error, no invented category");
     // RopAbortSubmit (0x34): nothing is ever queued -> NotFound.
     let mut abort = vec![0x00, 0x01];
     abort.extend_from_slice(&[0u8; 16]);
@@ -2752,11 +2990,13 @@ async fn region_lock_rops_consume_lock_flags_and_keep_the_chain_aligned() {
     lock.extend_from_slice(&0u64.to_le_bytes());
     lock.extend_from_slice(&16u64.to_le_bytes());
     lock.extend_from_slice(&1u32.to_le_bytes()); // LockFlags
+    // The lock is not enforced, so the handler answers the typed
+    // `MAPI_E_NO_SUPPORT` rather than a false success.
     let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x5B, &lock).await;
-    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
+    assert_eq!(rop_rv(&probe), RopErrorCode::NoSupport);
     assert_eq!(probe.len(), 6);
     let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x5C, &lock).await;
-    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
+    assert_eq!(rop_rv(&probe), RopErrorCode::NoSupport);
     assert_eq!(probe.len(), 6);
 }
 
@@ -3254,10 +3494,13 @@ async fn get_buffer_honours_a_zero_maximum_without_consuming_data() {
     let copy_body: Vec<u8> = vec![0x4B, 0, 5, 6, 0, 0, 0];
     let out = dispatch(&state, &sid, &copy_body).await;
     assert_eq!(rop_rv(&out), RopErrorCode::Success);
-    let before = match state.sessions.get(&sid).expect("session").handles.get(&6) {
-        Some(crate::mapi::session::Handle::FastTransferSource { buffer, .. }) => buffer.len(),
-        other => panic!("expected FastTransferSource, got {other:?}"),
-    };
+    let (before_len, before_cursor) =
+        match state.sessions.get(&sid).expect("session").handles.get(&6) {
+            Some(crate::mapi::session::Handle::FastTransferSource { buffer, cursor, .. }) => {
+                (buffer.len(), *cursor)
+            }
+            other => panic!("expected FastTransferSource, got {other:?}"),
+        };
 
     // BufferSize = 0xBABE sentinel, MaximumBufferSize = 0.
     let gb = vec![0x4E, 0, 6, 0xBE, 0xBA, 0x00, 0x00];
@@ -3274,11 +3517,18 @@ async fn get_buffer_honours_a_zero_maximum_without_consuming_data() {
         0,
         "no data may be returned past the client's maximum"
     );
-    let after = match state.sessions.get(&sid).expect("session").handles.get(&6) {
-        Some(crate::mapi::session::Handle::FastTransferSource { buffer, .. }) => buffer.len(),
+    let (after_len, after_cursor) = match state.sessions.get(&sid).expect("session").handles.get(&6)
+    {
+        Some(crate::mapi::session::Handle::FastTransferSource { buffer, cursor, .. }) => {
+            (buffer.len(), *cursor)
+        }
         other => panic!("expected FastTransferSource, got {other:?}"),
     };
-    assert_eq!(after, before, "the source must not have been consumed");
+    assert_eq!(
+        (after_len, after_cursor),
+        (before_len, before_cursor),
+        "the source cursor AND buffer must be unchanged (an empty InProgress          must not consume a byte)"
+    );
 
     // A normal follow-up still delivers the whole stream.
     let gb = vec![0x4E, 0, 6, 0xFF, 0xFF, 0];
@@ -3304,14 +3554,15 @@ async fn static_search_snapshot_is_not_adopted_after_a_criteria_restart() {
         rop_rv(&dispatch(&state, &sid, &create).await),
         RopErrorCode::Success
     );
-    let generation = state
+    let (generation, folder_id) = state
         .sessions
         .with_session_mut(&sid, |s| match s.handle_mut(7) {
             Some(crate::mapi::session::Handle::SearchFolder {
                 criteria_generation,
+                folder_id,
                 ..
-            }) => *criteria_generation,
-            _ => 0,
+            }) => (*criteria_generation, *folder_id),
+            _ => (0, 0),
         })
         .expect("session");
     let rows = vec![crate::mapi::session::TableRow {
@@ -3319,30 +3570,55 @@ async fn static_search_snapshot_is_not_adopted_after_a_criteria_restart() {
         cells: Vec::new(),
         source: None,
     }];
-    // An empty first search is InvalidParameter, which still proves the
-    // request reached the handle without mutating it.
+    // A VALID restart through the ROP: an empty resAnd over one folder with
+    // no stop bit. This is the production path that clears the snapshot and
+    // bumps the criteria generation — removing that bump makes this test fail.
+    let restriction = [0x00u8, 0x00, 0x00];
     let mut set = vec![0x30, 0, 7];
-    set.extend_from_slice(&0u16.to_le_bytes());
-    set.extend_from_slice(&0u16.to_le_bytes());
+    set.extend_from_slice(&u16::try_from(restriction.len()).expect("len").to_le_bytes());
+    set.extend_from_slice(&restriction);
+    set.extend_from_slice(&1u16.to_le_bytes());
+    set.extend_from_slice(&crate::mapi::store::folder_id_from_backend("mbx").to_le_bytes());
     set.extend_from_slice(&0u32.to_le_bytes());
     assert_eq!(
         rop_rv(&dispatch(&state, &sid, &set).await),
-        RopErrorCode::InvalidParameter
+        RopErrorCode::Success,
+        "a valid restart must be accepted"
     );
-    // Simulate the restart's effect: snapshot cleared, generation bumped.
-    state.sessions.with_session_mut(&sid, |s| {
-        if let Some(crate::mapi::session::Handle::SearchFolder {
-            snapshot,
-            criteria_generation,
-            ..
-        }) = s.handle_mut(7)
-        {
-            *snapshot = None;
-            *criteria_generation = criteria_generation.wrapping_add(1);
-        }
-    });
-    // The in-flight search from BEFORE the restart tries to install its rows.
-    super::adopt_static_search_snapshot(&state.sessions, &sid, 7, generation, rows.clone());
+    let after_restart = state
+        .sessions
+        .with_session_mut(&sid, |s| match s.handle_mut(7) {
+            Some(crate::mapi::session::Handle::SearchFolder {
+                criteria_generation,
+                snapshot,
+                ..
+            }) => {
+                assert!(snapshot.is_none(), "the restart clears the snapshot");
+                *criteria_generation
+            }
+            _ => 0,
+        })
+        .expect("session");
+    assert_eq!(
+        after_restart,
+        generation.wrapping_add(1),
+        "the restart advances the criteria generation"
+    );
+    // The in-flight search from BEFORE the restart tries to install its rows:
+    // the generation no longer matches, so adoption is refused and the opener
+    // is told (None) not to serve its stale rows.
+    assert!(
+        super::adopt_static_search_snapshot(
+            &state.sessions,
+            &sid,
+            7,
+            generation,
+            folder_id,
+            rows.clone(),
+        )
+        .is_none(),
+        "rows captured under the old criteria must not be adopted"
+    );
     let snapshot = state
         .sessions
         .with_session_mut(&sid, |s| match s.handle_mut(7) {
@@ -3350,50 +3626,96 @@ async fn static_search_snapshot_is_not_adopted_after_a_criteria_restart() {
             _ => None,
         })
         .flatten();
-    assert!(
-        snapshot.is_none(),
-        "rows captured under the old criteria must not be adopted"
-    );
+    assert!(snapshot.is_none(), "the stale rows were not installed");
     // A search that started AFTER the restart adopts normally.
     let current = state
         .sessions
         .with_session_mut(&sid, |s| match s.handle_mut(7) {
             Some(crate::mapi::session::Handle::SearchFolder {
                 criteria_generation,
+                folder_id,
                 ..
-            }) => Some(*criteria_generation),
+            }) => Some((*criteria_generation, *folder_id)),
             _ => None,
         })
         .flatten()
         .expect("search folder");
-    super::adopt_static_search_snapshot(&state.sessions, &sid, 7, current, rows.clone());
-    let snapshot = state
-        .sessions
-        .with_session_mut(&sid, |s| match s.handle_mut(7) {
-            Some(crate::mapi::session::Handle::SearchFolder { snapshot, .. }) => snapshot.clone(),
-            _ => None,
-        })
-        .flatten();
+    let served = super::adopt_static_search_snapshot(
+        &state.sessions,
+        &sid,
+        7,
+        current.0,
+        current.1,
+        rows.clone(),
+    )
+    .expect("the current criteria adopts");
     assert_eq!(
-        snapshot.as_ref().map(|r| r.len()),
-        Some(rows.len()),
+        served.len(),
+        rows.len(),
         "the current criteria's rows are kept"
     );
+    assert_eq!(served.first().map(|r| r.row_id), Some(1));
+
+    // FIRST-WINS: a second opener of the SAME generation with a DIFFERENT row
+    // set gets the retained snapshot, never its own rows.
+    let competing = vec![crate::mapi::session::TableRow {
+        row_id: 99,
+        cells: Vec::new(),
+        source: None,
+    }];
+    let served = super::adopt_static_search_snapshot(
+        &state.sessions,
+        &sid,
+        7,
+        current.0,
+        current.1,
+        competing,
+    )
+    .expect("the same generation is still valid");
     assert_eq!(
-        snapshot.as_ref().and_then(|r| r.first()).map(|r| r.row_id),
-        Some(1)
+        served.first().map(|r| r.row_id),
+        Some(1),
+        "the first adopted snapshot wins over a competing opener's rows"
+    );
+
+    // FOLDER IDENTITY: a search folder REPLACED at the same handle index with
+    // the same generation value must reject the OLD folder's rows.
+    let replacement_folder_id = folder_id.wrapping_add(0x1000);
+    state.sessions.with_session_mut(&sid, |s| {
+        if let Some(crate::mapi::session::Handle::SearchFolder { folder_id, .. }) = s.handle_mut(7)
+        {
+            *folder_id = replacement_folder_id;
+        }
+    });
+    assert!(
+        super::adopt_static_search_snapshot(&state.sessions, &sid, 7, current.0, folder_id, rows,)
+            .is_none(),
+        "rows from a replaced search folder must not be adopted"
     );
 }
 
 /// A calendar item's property read must FAIL CLOSED: a CalDAV outage cannot be
 /// rendered as an item with no properties (GetPropertiesList would report an
 /// empty tag list as a success and the client would cache a blank appointment).
+/// The stub RECORDS the REPORT, so the test exercises the backend failure
+/// rather than passing because no CalDAV client was configured.
 #[tokio::test]
 async fn calendar_item_properties_outage_is_disk_error_not_blank() {
+    let hits: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let app = axum::Router::new()
+        .fallback(caldav_report_fail_stub)
+        .layer(axum::Extension(hits.clone()));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
     let mut cfg = Config::test_with_mail_domain("example.com");
     cfg.mapi_enabled = true;
     cfg.jmap_base = "http://127.0.0.1:1".into();
-    cfg.caldav_base = "http://127.0.0.1:1/dav/cal".into();
+    cfg.caldav_base = base.clone();
     cfg.email_enabled = true;
     let state = MapiState::new(
         cfg,
@@ -3417,10 +3739,139 @@ async fn calendar_item_properties_outage_is_disk_error_not_blank() {
             },
         );
     });
+    let caldav = crate::caldav::CaldavClient::new_from_base(&base).expect("caldav client");
     let pw = secrecy::SecretString::from("pw");
-    let out = dispatch_with_backend(&state, &sid, None, Some(&pw), &[0x09, 0, 3]).await;
+    let out =
+        dispatch_with_caldav_backend(&state, &sid, Some(&caldav), Some(&pw), &[0x09, 0, 3]).await;
     assert_eq!(out.len(), 6, "typed error, no fabricated tag list");
     assert_eq!(rop_rv(&out), RopErrorCode::DiskError);
+    let hits = hits.lock().unwrap().clone();
+    assert!(
+        hits.iter().any(|m| m == "PROPFIND"),
+        "calendar discovery ran first: {hits:?}"
+    );
+    assert!(
+        hits.iter().any(|m| m == "REPORT"),
+        "the handler must have issued the CalDAV REPORT, got {hits:?}"
+    );
+}
+
+/// The SUCCESS half of the calendar item read: discovery (PROPFIND) finds the
+/// collection, the REPORT returns one VEVENT, and the item's properties are
+/// materialised (not typed-NULL). This pins the absolute-collection-URL fix:
+/// `query_events` rejects the old relative href, so this test failed before it.
+#[tokio::test]
+async fn calendar_item_properties_read_returns_the_caldav_event() {
+    let hits: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let app = axum::Router::new()
+        .fallback(caldav_calendar_ok_stub)
+        .layer(axum::Extension(hits.clone()));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    cfg.jmap_base = "http://127.0.0.1:1".into();
+    cfg.caldav_base = base.clone();
+    cfg.email_enabled = true;
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    let row = crate::mapi::store::message_id_from_jmap("evt-1");
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            3,
+            crate::mapi::session::Handle::Message {
+                backend_id: format!("{row:016x}"),
+                mailbox_id: String::new(),
+                kind: FolderKind::Calendar,
+                is_new: false,
+            },
+        );
+    });
+    let caldav = crate::caldav::CaldavClient::new_from_base(&base).expect("caldav client");
+    let pw = secrecy::SecretString::from("pw");
+    let out =
+        dispatch_with_caldav_backend(&state, &sid, Some(&caldav), Some(&pw), &[0x09, 0, 3]).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    assert!(
+        out.len() > 8,
+        "the event's properties are materialised, got {} bytes",
+        out.len()
+    );
+    let hits = hits.lock().unwrap().clone();
+    assert!(
+        hits.iter().any(|m| m == "REPORT"),
+        "REPORT was issued: {hits:?}"
+    );
+}
+
+async fn caldav_calendar_ok_stub(
+    axum::Extension(hits): axum::Extension<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+    req: axum::extract::Request,
+) -> (axum::http::StatusCode, String) {
+    let method = req.method().to_string();
+    hits.lock().unwrap().push(method.clone());
+    if method == "PROPFIND" {
+        return (
+            axum::http::StatusCode::MULTI_STATUS,
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+<D:multistatus xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\
+<D:response><D:href>/dav/cal/u/default/</D:href>\
+<D:propstat><D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype>\
+<D:displayname>Calendar</D:displayname></D:prop>\
+<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"
+                .to_string(),
+        );
+    }
+    (
+        axum::http::StatusCode::MULTI_STATUS,
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+<D:multistatus xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\
+<D:response><D:href>/dav/cal/u/default/evt-1.ics</D:href>\
+<D:propstat><D:prop><D:getetag>\"e1\"</D:getetag><C:calendar-data>\
+BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//gw//EN\r\nBEGIN:VEVENT\r\nUID:evt-1\r\n\
+SUMMARY:Team sync\r\nDTSTART:20260101T100000Z\r\nDTEND:20260101T110000Z\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n</C:calendar-data></D:prop>\
+<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"
+            .to_string(),
+    )
+}
+
+async fn caldav_report_fail_stub(
+    axum::Extension(hits): axum::Extension<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+    req: axum::extract::Request,
+) -> (axum::http::StatusCode, String) {
+    let method = req.method().to_string();
+    hits.lock().unwrap().push(method.clone());
+    if method == "PROPFIND" {
+        // One confirmed calendar collection so discovery succeeds and the
+        // handler proceeds to the REPORT that this test makes fail.
+        return (
+            axum::http::StatusCode::MULTI_STATUS,
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+<D:multistatus xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\
+<D:response><D:href>/dav/cal/u/default/</D:href>\
+<D:propstat><D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype>\
+<D:displayname>Calendar</D:displayname></D:prop>\
+<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"
+                .to_string(),
+        );
+    }
+    (
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        "boom".to_string(),
+    )
 }
 
 #[tokio::test]
@@ -3461,9 +3912,11 @@ async fn restrict_and_query_position_filter_table() {
 
     // RopRestrict: RopId(0x14) ┬Ę LogonId(0) ┬Ę InHandle(7) ┬Ę RestrictFlags(0)
     // ┬Ę RestrictionDataSize(2 LE) ┬Ę SRestriction: Property(0x04) ┬Ę
-    // RelOp EQ(2) ┬Ę Tag(type=0x0003,id=0x0017) ┬Ę PropertyValue row-form
-    // Integer32(4 bytes)=5.
-    let mut rdata = vec![0x04, 2];
+    // RelOp EQ(4) ┬Ę Tag(type=0x0003,id=0x0017) ┬Ę TaggedValue tag ┬Ę
+    // PropertyValue row-form Integer32(4 bytes)=5.
+    let mut rdata = vec![0x04, 4];
+    rdata.extend_from_slice(&0x0003u16.to_le_bytes());
+    rdata.extend_from_slice(&0x0017u16.to_le_bytes());
     rdata.extend_from_slice(&0x0003u16.to_le_bytes());
     rdata.extend_from_slice(&0x0017u16.to_le_bytes());
     rdata.extend_from_slice(&5i32.to_le_bytes());
@@ -3645,7 +4098,9 @@ async fn bookmark_on_a_restricted_table_pins_the_visible_row() {
         );
     });
     // Restrict to importance == 5 -> the visible view is exactly [row_id 5].
-    let mut rdata = vec![0x04u8, 2];
+    let mut rdata = vec![0x04u8, 4];
+    rdata.extend_from_slice(&0x0003u16.to_le_bytes());
+    rdata.extend_from_slice(&0x0017u16.to_le_bytes());
     rdata.extend_from_slice(&0x0003u16.to_le_bytes());
     rdata.extend_from_slice(&0x0017u16.to_le_bytes());
     rdata.extend_from_slice(&5i32.to_le_bytes());
@@ -3657,9 +4112,12 @@ async fn bookmark_on_a_restricted_table_pins_the_visible_row() {
         RopErrorCode::Success
     );
 
-    // CreateBookmark: 4-byte header, no body.
-    let bm = dispatch(&state, &sid, &[0x1B, 0, 7, 0]).await;
+    // CreateBookmark: the 3-byte header (RopId · LogonId · InputHandleIndex)
+    // with NO body ([MS-OXCROPS] §2.2.5.11.1). The response echoes the
+    // request's InputHandleIndex, not a nonexistent OutputHandleIndex.
+    let bm = dispatch(&state, &sid, &[0x1B, 0, 7]).await;
     assert_eq!(rop_rv(&bm), RopErrorCode::Success);
+    assert_eq!(bm[1], 7, "the response echoes InputHandleIndex");
     let size = u16::from_le_bytes([bm[6], bm[7]]);
     assert_eq!(size, 4, "a ULONG bookmark");
     let bookmark = u32::from_le_bytes([bm[8], bm[9], bm[10], bm[11]]);
@@ -5759,6 +6217,7 @@ async fn submit_with_window(
         username: "u@example.com",
         password: Some(&pw),
         logon_id: 0,
+        budget: super::MAX_EXECUTE_RESPONSE_BYTES,
         subscription_manager: None,
         push_registry: &state.push_registry,
         storage: Some(storage),
@@ -6059,6 +6518,7 @@ async fn put_buffer_out(
             username: "u@example.com",
             password: None,
             logon_id: 0,
+            budget: super::MAX_EXECUTE_RESPONSE_BYTES,
             subscription_manager: None,
             push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
             storage: None,
@@ -6188,6 +6648,7 @@ async fn synchronization_configure_consumes_its_whole_body_and_leaves_the_chain_
             username: "u@example.com",
             password: None,
             logon_id: 0,
+            budget: super::MAX_EXECUTE_RESPONSE_BYTES,
             subscription_manager: None,
             push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
             storage: None,
@@ -6307,6 +6768,7 @@ async fn synchronization_imports_consume_their_bodies_and_keep_the_chain_aligned
                 username: "u@example.com",
                 password: None,
                 logon_id: 0,
+                budget: super::MAX_EXECUTE_RESPONSE_BYTES,
                 subscription_manager: None,
                 push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
                 storage: None,
@@ -6376,6 +6838,7 @@ async fn configure(state: &MapiState, sid: &uuid::Uuid, source_operation: u8) ->
             username: "u@example.com",
             password: None,
             logon_id: 0,
+            budget: super::MAX_EXECUTE_RESPONSE_BYTES,
             subscription_manager: None,
             push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
             storage: None,
@@ -6579,6 +7042,7 @@ async fn import_hierarchy_change_echoes_the_input_handle_index() {
             username: "u@example.com",
             password: None,
             logon_id: 0,
+            budget: super::MAX_EXECUTE_RESPONSE_BYTES,
             subscription_manager: None,
             push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
             storage: None,
@@ -6851,6 +7315,21 @@ async fn dispatch_with_backend(
     password: Option<&secrecy::SecretString>,
     body: &[u8],
 ) -> Vec<u8> {
+    dispatch_with_backend_consumed(state, sid, jmap, password, body)
+        .await
+        .0
+}
+
+/// Like [`dispatch_with_backend`] but also returns the number of request bytes
+/// the ROP consumed, so a test can prove the handler did not read into the
+/// following ROP in a chained Execute.
+async fn dispatch_with_backend_consumed(
+    state: &MapiState,
+    sid: &uuid::Uuid,
+    jmap: Option<&crate::jmap::JmapClient>,
+    password: Option<&secrecy::SecretString>,
+    body: &[u8],
+) -> (Vec<u8>, usize) {
     let mut cur = Buf::new(body);
     cur.take_u8().ok();
     let mut out = Vec::new();
@@ -6870,6 +7349,46 @@ async fn dispatch_with_backend(
             username: "u@example.com",
             password,
             logon_id: 0,
+            budget: super::MAX_EXECUTE_RESPONSE_BYTES,
+            subscription_manager: None,
+            push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
+            storage: None,
+        },
+    )
+    .await
+    .expect("dispatch ok");
+    (out, cur.position())
+}
+
+/// Dispatch one ROP with an injected CalDAV client (and no JMAP client), so a
+/// test can exercise the actual REPORT path rather than a missing client.
+async fn dispatch_with_caldav_backend(
+    state: &MapiState,
+    sid: &uuid::Uuid,
+    caldav: Option<&crate::caldav::CaldavClient>,
+    password: Option<&secrecy::SecretString>,
+    body: &[u8],
+) -> Vec<u8> {
+    let mut cur = Buf::new(body);
+    cur.take_u8().ok();
+    let mut out = Vec::new();
+    let snap = state.sessions.get(sid).expect("session");
+    execute_one_rop(
+        RopId::from_u8(body[0]),
+        &mut cur,
+        &mut out,
+        &RopContext {
+            session_id: sid,
+            sessions: &state.sessions,
+            snap: &snap,
+            jmap: None,
+            caldav,
+            carddav: None,
+            cfg: &state.cfg,
+            username: "u@example.com",
+            password,
+            logon_id: 0,
+            budget: super::MAX_EXECUTE_RESPONSE_BYTES,
             subscription_manager: None,
             push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
             storage: None,
@@ -7465,10 +7984,21 @@ async fn bookmark_roundtrip_on_a_paged_contents_table() {
     let (rv, served, _) = query_mids(&state, &sid, &jmap, &pw, 2).await;
     assert_eq!((rv, served), (RopErrorCode::Success, 2), "cursor is at 2");
 
-    // RopCreateBookmark: RopId · LogonId · InputHandleIndex ·
-    // OutputHandleIndex. It must load the cursor row first.
-    let bookmark_out =
-        dispatch_with_backend(&state, &sid, Some(&jmap), Some(&pw), &[0x1B, 0, 5, 0]).await;
+    // RopCreateBookmark: RopId · LogonId · InputHandleIndex — NO body
+    // ([MS-OXCROPS] §2.2.5.11.1). A trailing ROP follows so the consumed-byte
+    // count proves the handler did not eat the next RopId.
+    let (bookmark_out, consumed) = dispatch_with_backend_consumed(
+        &state,
+        &sid,
+        Some(&jmap),
+        Some(&pw),
+        &[0x1B, 0, 5, 0x01, 0x00, 5],
+    )
+    .await;
+    assert_eq!(
+        consumed, 3,
+        "CreateBookmark consumes exactly its 3-byte request"
+    );
     assert_eq!(rop_rv(&bookmark_out), RopErrorCode::Success);
     // §2.2.5.11.2: the success buffer is
     // ReturnValue · BookmarkSize(2) · Bookmark.
@@ -7527,7 +8057,9 @@ async fn bookmark_roundtrip_on_a_paged_contents_table() {
 fn importance_restrict_body() -> Vec<u8> {
     // RopRestrict (0x14) · LogonId · InHandle(5) · RestrictFlags(0) ·
     // RestrictionDataSize(2 LE) · SRestriction(Property: PR_IMPORTANCE == 5).
-    let mut rdata = vec![0x04u8, 2];
+    let mut rdata = vec![0x04u8, 4];
+    rdata.extend_from_slice(&0x0003u16.to_le_bytes());
+    rdata.extend_from_slice(&0x0017u16.to_le_bytes());
     rdata.extend_from_slice(&0x0003u16.to_le_bytes());
     rdata.extend_from_slice(&0x0017u16.to_le_bytes());
     rdata.extend_from_slice(&5i32.to_le_bytes());
@@ -7714,10 +8246,12 @@ async fn long_term_id_rops_round_trip_on_the_wire() {
         "the 24-byte LongTermID follows the header"
     );
     let ltid = out[6..30].to_vec();
+    let mut counter = [0u8; 8];
+    counter[2..].copy_from_slice(&ltid[16..22]);
     assert_eq!(
-        u64::from_le_bytes(ltid[16..24].try_into().expect("counter")),
-        root_fid & crate::mapi::store::GID_MASK,
-        "the FID's own counter survives the conversion"
+        u64::from_be_bytes(counter),
+        crate::mapi::store::gid_from_object_id(root_fid),
+        "the FID's own counter survives the conversion (6-byte big-endian GLOBCNT)"
     );
 
     let mut body2 = vec![0x44, 0, 0]; // IdFromLongTermId
@@ -7738,11 +8272,12 @@ async fn long_term_id_rops_round_trip_on_the_wire() {
     let gid_out = dispatch_ctx(&state, &sid, &gid_body).await;
     assert_eq!(rop_rv(&gid_out), RopErrorCode::Success);
     let mut counter = [0u8; 8];
-    counter[..6].copy_from_slice(&gid_out[22..28]);
-    let reserved = u64::from_le_bytes(counter);
+    counter[2..].copy_from_slice(&gid_out[22..28]);
+    let reserved = u64::from_be_bytes(counter);
     let mut from_gid = vec![0x44, 0, 0];
     from_gid.extend_from_slice(&ltid[..16]);
-    from_gid.extend_from_slice(&reserved.to_le_bytes());
+    from_gid.extend_from_slice(&reserved.to_be_bytes()[2..]);
+    from_gid.extend_from_slice(&[0u8; 2]);
     let out_gid = dispatch_ctx(&state, &sid, &from_gid).await;
     assert_eq!(
         rop_rv(&out_gid),
@@ -8137,6 +8672,7 @@ async fn dispatch_ctx(state: &MapiState, sid: &uuid::Uuid, body: &[u8]) -> Vec<u
             username: "u@example.com",
             password: Some(&pw),
             logon_id: 0,
+            budget: super::MAX_EXECUTE_RESPONSE_BYTES,
             subscription_manager: None,
             push_registry: &state.push_registry,
             storage: state.storage.as_ref(),
@@ -8466,6 +9002,8 @@ async fn set_receive_folder_fails_closed_when_the_mailbox_lookup_fails() {
         .expect("bind");
     let base = format!("http://{}", listener.local_addr().expect("addr"));
     let session_base = base.clone();
+    let hits: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let app = axum::Router::new()
         .route(
             "/session",
@@ -8488,13 +9026,58 @@ async fn set_receive_folder_fails_closed_when_the_mailbox_lookup_fails() {
         )
         .route(
             "/",
-            post(|| async {
-                (
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    "scripted outage",
-                )
-            }),
-        );
+            post(
+                |axum::Extension(hits): axum::Extension<
+                    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+                >,
+                 axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    // The Inbox-role resolution MUST succeed so the test reaches
+                    // the target inventory; the inventory then fails.
+                    let inbox_lookup = body
+                        .get("methodCalls")
+                        .and_then(|v| v.as_array())
+                        .map(|calls| {
+                            calls.iter().any(|call| {
+                                call.get(0).and_then(|m| m.as_str()) == Some("Mailbox/query")
+                                    && call
+                                        .get(1)
+                                        .and_then(|args| args.get("filter"))
+                                        .and_then(|f| f.get("role"))
+                                        .and_then(|r| r.as_str())
+                                        == Some("inbox")
+                            })
+                        })
+                        .unwrap_or(false);
+                    if inbox_lookup {
+                        hits.lock().unwrap().push("inbox".into());
+                        return (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({
+                                "methodResponses": [[
+                                    "Mailbox/query",
+                                    {
+                                        "accountId": "a",
+                                        "queryState": "q",
+                                        "canCalculateChanges": false,
+                                        "position": 0,
+                                        "ids": ["mbx-inbox"],
+                                        "total": 1
+                                    },
+                                    "mq0"
+                                ]],
+                                "sessionState": "s"
+                            })),
+                        );
+                    }
+                    hits.lock().unwrap().push("inventory".into());
+                    (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(serde_json::json!({"error": "scripted outage"})),
+                    )
+                },
+            ),
+        )
+        .layer(axum::Extension(hits.clone()));
     tokio::spawn(async move {
         axum::serve(listener, app).await.expect("serve");
     });
@@ -8518,6 +9101,15 @@ async fn set_receive_folder_fails_closed_when_the_mailbox_lookup_fails() {
         rop_rv(&out),
         RopErrorCode::DiskError,
         "an unvalidatable registration is a typed error"
+    );
+    let hits = hits.lock().unwrap().clone();
+    assert!(
+        hits.iter().any(|h| h == "inbox"),
+        "the Inbox seeding succeeded first: {hits:?}"
+    );
+    assert!(
+        hits.iter().any(|h| h == "inventory"),
+        "the target inventory lookup was reached and failed: {hits:?}"
     );
 }
 
@@ -8623,6 +9215,64 @@ async fn synchronization_get_transfer_state_rejects_a_non_sync_handle() {
     let (state, sid) = state_with_session();
     let out = dispatch(&state, &sid, &[0x82, 0, 5, 6]).await;
     assert_eq!(rop_rv(&out), RopErrorCode::InvalidParameter);
+}
+
+/// [MS-OXCROPS] §2.2.13.8: each transfer-state stream is retained in the
+/// session, so the total is capped. A new stream that would push the session
+/// past `MAX_SESSION_TRANSFER_STATE_BYTES` is refused with `NotEnoughMemory`
+/// and installs nothing; REPLACING an existing slot excludes that slot's
+/// buffer from the total, so a reused index is not charged twice.
+#[tokio::test]
+async fn synchronization_get_transfer_state_bounds_retained_streams() {
+    let (state, sid) = state_with_session();
+    let cap = super::MAX_SESSION_TRANSFER_STATE_BYTES;
+    // A near-ceiling TransferState at handle 5.
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            5,
+            crate::mapi::session::Handle::TransferState {
+                buffer: std::sync::Arc::new(vec![0u8; cap - 40]),
+                cursor: 0,
+                done: false,
+                forbidden: Vec::new(),
+            },
+        );
+        let mut state_map = std::collections::BTreeMap::new();
+        state_map.insert(0x4000_0003u32, vec![0xAAu8; 64]);
+        s.set_handle(
+            3,
+            crate::mapi::session::Handle::SyncUploadContext {
+                parent_backend_id: "mbx".into(),
+                kind: crate::mapi::session::FolderKind::Mail,
+                is_contents: true,
+                state: state_map,
+                state_property: None,
+                declared_state_len: None,
+            },
+        );
+    });
+    // New stream into a FRESH slot: the live near-ceiling buffer plus the new
+    // stream exceeds the cap.
+    let out = dispatch(&state, &sid, &[0x82, 0, 3, 6]).await;
+    assert_eq!(
+        rop_rv(&out),
+        RopErrorCode::NotEnoughMemory,
+        "the retained streams are bounded"
+    );
+    let snap = state.sessions.get(&sid).expect("session");
+    assert!(
+        !snap.handles.contains_key(&6),
+        "a refused stream installs nothing"
+    );
+
+    // Replacing the near-ceiling slot excludes its buffer, so the same small
+    // stream fits.
+    let out = dispatch(&state, &sid, &[0x82, 0, 3, 5]).await;
+    assert_eq!(
+        rop_rv(&out),
+        RopErrorCode::Success,
+        "a replaced slot is not double-counted"
+    );
 }
 
 #[tokio::test]
@@ -8766,7 +9416,7 @@ fn build_transfer_state_stream_emits_tagged_prop_values() {
     // scan cannot tell a missing count from a present one).
     let value = b"idset-value";
     state.insert(0x6796_0102u32, value.to_vec());
-    let stream = build_transfer_state_stream(Some(&state));
+    let (stream, _forbidden) = build_transfer_state_stream(Some(&state));
     let mut expected = Vec::new();
     expected.extend_from_slice(
         &crate::mapi::fxics::Marker::IncrSyncStateBegin
@@ -8941,15 +9591,15 @@ async fn get_local_replica_ids_reserves_monotonic_ranges() {
     assert_eq!(rop_rv(&probe2), RopErrorCode::Success);
     let mut second = [0u8; 6];
     second.copy_from_slice(&probe2[22..28]);
-    let first_u = u64::from_le_bytes([
-        first[0], first[1], first[2], first[3], first[4], first[5], 0, 0,
-    ]);
-    let second_u = u64::from_le_bytes([
-        second[0], second[1], second[2], second[3], second[4], second[5], 0, 0,
-    ]);
+    // GLOBCNT is high-order-first ([MS-OXCFXICS] §2.2.2.5), so decode it
+    // BIG-endian — a little-endian read reverses the range and makes any
+    // monotonic comparison meaningless.
+    let globcnt = |b: [u8; 6]| b.iter().fold(0u64, |acc, &x| (acc << 8) | u64::from(x));
+    let first_u = globcnt(first);
+    let second_u = globcnt(second);
     assert!(
         second_u >= first_u + 100,
-        "the second batch starts after the first (no overlap)"
+        "the second batch starts after the first (no overlap): {first_u} -> {second_u}"
     );
     assert_eq!(
         &probe[6..22],
@@ -9037,4 +9687,305 @@ async fn message_status_rops_require_a_folder_handle() {
     let (probe, _s) = chained_rop_and_sentinel(&state, &sid, 0x1F, &get_msg).await;
     assert_eq!(rop_rv(&probe), RopErrorCode::NullObject);
     assert_eq!(probe.len(), 6, "failure buffer is the bare envelope");
+}
+
+/// [MS-OXCSTOR] §3.2.5.8: the ObjectId's REPLID MUST be a valid mapping-table
+/// entry (and MUST NOT be zero); an unknown replica is ecNotFound, never
+/// silently mapped onto this mailbox's replica GUID.
+#[tokio::test]
+async fn long_term_id_from_id_rejects_a_foreign_or_zero_replica() {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    );
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    for object_id in [
+        crate::mapi::store::object_id_from_parts(0, 5),
+        crate::mapi::store::object_id_from_parts(2, 0),
+        crate::mapi::store::object_id_from_parts(7, 5),
+    ] {
+        let mut body = vec![0x43, 0, 0];
+        body.extend_from_slice(&object_id.to_le_bytes());
+        let out = dispatch_ctx(&state, &sid, &body).await;
+        assert_eq!(out.len(), 6, "typed failure, no fabricated LongTermID");
+        assert_eq!(
+            rop_rv(&out),
+            RopErrorCode::NotFound,
+            "object_id={object_id:#x}"
+        );
+    }
+}
+
+/// §3.2.5.3: `RopSetReceiveFolder(IPC, 0)` deletes the row. The §3.2.3
+/// defaults are seeded on FIRST use only, so a later lookup must not
+/// resurrect a registration the client removed (the class then falls back to
+/// the empty-class default, as for any unregistered class).
+#[tokio::test]
+async fn deleting_the_ipc_receive_folder_is_not_resurrected() {
+    let (state, sid, storage) = receive_folder_state(vec![("mbx-inbox", Some("inbox"))]).await;
+    let root = crate::mapi::store::folder_id_from_backend("ROOT");
+    let inbox = crate::mapi::store::folder_id_from_backend("mbx-inbox");
+
+    let out = dispatch_ctx(&state, &sid, &get_receive_folder_body("IPC")).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    assert_eq!(
+        u64::from_le_bytes(out[6..14].try_into().expect("fid")),
+        root,
+        "a fresh mailbox seeds IPC -> Root"
+    );
+
+    let out = dispatch_ctx(&state, &sid, &set_receive_folder_body(0, "IPC")).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    assert!(
+        !storage
+            .get_mapi_receive_folders("u@example.com")
+            .await
+            .expect("read")
+            .iter()
+            .any(|(key, _, _, _)| key == "ipc"),
+        "the IPC row is gone from the store"
+    );
+
+    let out = dispatch_ctx(&state, &sid, &get_receive_folder_body("IPC")).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    assert_eq!(
+        u64::from_le_bytes(out[6..14].try_into().expect("fid")),
+        inbox,
+        "the deleted IPC row is not re-seeded; the empty-class default applies"
+    );
+}
+
+/// §3.2.5.4 first-wins: two concurrent opens of an unpopulated static search
+/// both run the backend. The FIRST completed set is the one the search keeps;
+/// the later finisher must not overwrite it (the backend may have changed in
+/// between).
+#[tokio::test]
+async fn static_search_adoption_is_first_wins() {
+    let (state, sid) = state_with_session();
+    let mut create = vec![0x1C, 0, 3, 7, 2, 0, 0];
+    create.extend_from_slice(b"Search\0");
+    create.push(0);
+    assert_eq!(
+        rop_rv(&dispatch(&state, &sid, &create).await),
+        RopErrorCode::Success
+    );
+    let (generation, folder_id) = state
+        .sessions
+        .with_session_mut(&sid, |s| match s.handle_mut(7) {
+            Some(crate::mapi::session::Handle::SearchFolder {
+                criteria_generation,
+                folder_id,
+                ..
+            }) => (*criteria_generation, *folder_id),
+            _ => (0, 0),
+        })
+        .expect("session");
+    let first = vec![crate::mapi::session::TableRow {
+        row_id: 1,
+        cells: Vec::new(),
+        source: None,
+    }];
+    let second = vec![crate::mapi::session::TableRow {
+        row_id: 2,
+        cells: Vec::new(),
+        source: None,
+    }];
+    let served_first =
+        super::adopt_static_search_snapshot(&state.sessions, &sid, 7, generation, folder_id, first)
+            .expect("first adoption");
+    let served_second = super::adopt_static_search_snapshot(
+        &state.sessions,
+        &sid,
+        7,
+        generation,
+        folder_id,
+        second,
+    )
+    .expect("second opener of the same generation");
+    assert_eq!(served_first.first().map(|r| r.row_id), Some(1));
+    assert_eq!(
+        served_second.first().map(|r| r.row_id),
+        Some(1),
+        "the later finisher is SERVED the first set, not its own rows"
+    );
+    let snapshot = state
+        .sessions
+        .with_session_mut(&sid, |s| match s.handle_mut(7) {
+            Some(crate::mapi::session::Handle::SearchFolder { snapshot, .. }) => snapshot.clone(),
+            _ => None,
+        })
+        .flatten();
+    assert_eq!(
+        snapshot.as_ref().and_then(|r| r.first()).map(|r| r.row_id),
+        Some(1),
+        "the first captured set wins"
+    );
+}
+
+/// [MS-OXCFXICS] §2.2.4.1: a FastTransfer stream may be split between atoms or
+/// inside a `varSizeValue`, never strictly inside a marker/propDef/length. The
+/// state stream is two 4-byte markers when empty, so a 5-byte limit must yield
+/// 4 bytes, not a marker plus a torn byte of the next.
+#[test]
+fn transfer_state_split_never_tears_an_atom() {
+    let (empty, forbidden) = super::build_transfer_state_stream(None);
+    assert_eq!(empty.len(), 8, "two 4-byte markers");
+    assert_eq!(super::legal_transfer_take(empty.len(), 0, 5, &forbidden), 4);
+    assert_eq!(super::legal_transfer_take(empty.len(), 0, 4, &forbidden), 4);
+    assert_eq!(super::legal_transfer_take(empty.len(), 0, 8, &forbidden), 8);
+    assert_eq!(
+        super::legal_transfer_take(empty.len(), 0, 3, &forbidden),
+        0,
+        "a buffer too small for the first marker yields nothing (client retries)"
+    );
+    // A state value is a varSizeValue: a cut inside it IS legal.
+    let mut state = std::collections::BTreeMap::new();
+    state.insert(0x4017_0003u32, vec![0u8; 16]);
+    let (stream, forbidden) = super::build_transfer_state_stream(Some(&state));
+    // marker(0..4) tag(4..8) length(8..12) value(12..28) end-marker(28..32)
+    assert_eq!(stream.len(), 32);
+    assert_eq!(
+        super::legal_transfer_take(stream.len(), 0, 16, &forbidden),
+        16
+    );
+    assert_eq!(
+        super::legal_transfer_take(stream.len(), 0, 10, &forbidden),
+        8,
+        "10 lands inside the length lexeme; cut at the preceding atom boundary"
+    );
+    assert_eq!(
+        super::legal_transfer_take(stream.len(), 0, 9, &forbidden),
+        8,
+        "9 lands inside the length lexeme"
+    );
+    assert_eq!(
+        super::legal_transfer_take(stream.len(), 0, 31, &forbidden),
+        28,
+        "31 lands inside the end marker"
+    );
+}
+
+/// §2.2.5.16.3 / §2.2.5.17.3: CollapseRow/ExpandRow answer `ecNotFound` on a
+/// non-table handle. Answering `Success · 0` claimed a collapse on a handle
+/// that has no rows at all.
+#[tokio::test]
+async fn collapse_and_expand_row_report_a_nonexistent_category() {
+    let (state, sid) = state_with_session();
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            8,
+            crate::mapi::session::Handle::Table {
+                kind: FolderKind::Mail,
+                parent_handle: -1,
+                parent_backend_id: "I".into(),
+                column_set: Vec::new(),
+                rows: Vec::new(),
+                window_start: 0,
+                page_source: None,
+                cursor: 0,
+                total: 0,
+                restriction: crate::mapi::restrict::SRestriction::default(),
+                sort_orders: Vec::new(),
+                next_bookmark: 0,
+                collapse_state: Vec::new(),
+            },
+        );
+        s.set_handle(
+            9,
+            crate::mapi::session::Handle::Folder {
+                backend_id: "ROOT".into(),
+                kind: FolderKind::Root,
+            },
+        );
+    });
+    let expand_body = |handle: u8| {
+        let mut b = vec![0x59, 0, handle];
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        b
+    };
+    let collapse_body = |handle: u8| {
+        let mut b = vec![0x5A, 0, handle];
+        b.extend_from_slice(&0u64.to_le_bytes());
+        b
+    };
+    // A folder handle and an unknown handle are both non-table objects:
+    // [MS-OXCTABL] §3.2.5.17/§3.2.5.18 make that ecNotSupported
+    // (0x80040102), not a missing category.
+    for handle in [9u8, 77] {
+        assert_eq!(
+            rop_rv(&dispatch(&state, &sid, &expand_body(handle)).await),
+            RopErrorCode::NoSupport,
+            "ExpandRow handle {handle}"
+        );
+        assert_eq!(
+            rop_rv(&dispatch(&state, &sid, &collapse_body(handle)).await),
+            RopErrorCode::NoSupport,
+            "CollapseRow handle {handle}"
+        );
+    }
+    // A TABLE handle answers ecNotFound: the gateway never emits a category
+    // id, so every CategoryId the client can name is nonexistent
+    // ([MS-OXCTABL] §3.2.5.17). Success here would acknowledge a category that
+    // was never reported.
+    assert_eq!(
+        rop_rv(&dispatch(&state, &sid, &expand_body(8)).await),
+        RopErrorCode::NotFound,
+        "ExpandRow on a table with no categories"
+    );
+    assert_eq!(
+        rop_rv(&dispatch(&state, &sid, &collapse_body(8)).await),
+        RopErrorCode::NotFound,
+        "CollapseRow on a table with no categories"
+    );
+}
+
+/// §2.2.13.13 exhaustion answers the typed `NotEnoughMemory`, not a retryable
+/// `DiskError` (which would make the client retry a permanent condition).
+#[tokio::test]
+async fn get_local_replica_ids_reports_exhaustion_as_not_enough_memory() {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    let storage = std::sync::Arc::new(
+        crate::storage::Storage::new("sqlite::memory:")
+            .await
+            .expect("in-memory store"),
+    );
+    storage.init_schema().await.expect("schema");
+    storage
+        .reserve_replica_gids("u@example.com", 1)
+        .await
+        .expect("seed");
+    sqlx::query("UPDATE mapi_gid_counter SET next_gid = ?1 WHERE owner = ?2")
+        .bind((1i64 << 48) - 1)
+        .bind("u@example.com")
+        .execute(storage.pool())
+        .await
+        .expect("force the counter to the top");
+    let state = MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    )
+    .with_storage(storage);
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    let mut body = vec![0x7F, 0, 0];
+    body.extend_from_slice(&10u32.to_le_bytes());
+    let out = dispatch_ctx(&state, &sid, &body).await;
+    assert_eq!(
+        rop_rv(&out),
+        RopErrorCode::NotEnoughMemory,
+        "permanent exhaustion is typed"
+    );
 }

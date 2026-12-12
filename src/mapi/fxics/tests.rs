@@ -190,3 +190,30 @@ proptest::proptest! {
         proptest::prop_assert!(t.open.is_empty());
     }
 }
+
+/// [MS-OXCFXICS] §2.2.1.1.1/§3.3.5.13: `MetaTagIdsetGiven` is declared
+/// PtypInteger32 but its value MUST be handled as PtypBinary, so the state
+/// `propValue` carries a 4-byte length before the IDSET bytes. The §4 example
+/// (line 14342) shows `03 00 17 40  38 00 00 00  <56 bytes>`.
+#[test]
+fn idset_given_state_property_is_length_prefixed_as_binary() {
+    let payload = [0xAAu8; 56];
+    let mut b = IcsStreamBuilder::new();
+    b.push_state_property(0x4017_0003, &payload);
+    let mut out = b.finish_with(Marker::IncrSyncStateEnd);
+    out.truncate(out.len() - 4); // drop the trailing state marker
+    assert_eq!(&out[..4], &[0x03, 0x00, 0x17, 0x40], "propDef");
+    assert_eq!(
+        u32::from_le_bytes(out[4..8].try_into().expect("len")),
+        56,
+        "Binary value is length-prefixed despite the Int32 tag"
+    );
+    assert_eq!(&out[8..], &payload);
+
+    // A genuine fixed-size Int32 state property still has NO length lexeme.
+    let mut int32 = IcsStreamBuilder::new();
+    int32.push_state_property(0x4000_0003, &[1, 2, 3, 4]);
+    let mut out = int32.finish_with(Marker::IncrSyncStateEnd);
+    out.truncate(out.len() - 4);
+    assert_eq!(&out[..8], &[0x03, 0x00, 0x00, 0x40, 1, 2, 3, 4]);
+}

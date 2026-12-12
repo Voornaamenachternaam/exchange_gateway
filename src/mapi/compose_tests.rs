@@ -2367,9 +2367,12 @@ async fn read_recipients_response_is_byte_bounded_and_pageable() {
     assert_eq!(rest[0].0, next, "pagination resumes exactly at RowId");
 }
 
-/// One Execute chain must not retain an unbounded response: the aggregate
-/// budget stops the chain with a typed error once the accumulated output
-/// reaches the limit, so 1,024 large reads cannot build gigabytes.
+/// One Execute chain must not retain an unbounded response: once the
+/// accumulated output reaches the aggregate budget the chain STOPS before the
+/// next ROP runs and answers `RopBufferTooSmall` carrying the unexecuted input
+/// suffix ([MS-OXCROPS] §3.2.4.3), so the client can resend exactly those
+/// requests. It must never answer an error for a ROP that never ran, and it
+/// must never emit a partial response.
 #[tokio::test]
 async fn execute_chain_stops_at_the_aggregate_response_budget() {
     let (base, _record) = spawn_stub(Vec::new(), None, Vec::new(), false).await;
@@ -2380,25 +2383,70 @@ async fn execute_chain_stops_at_the_aggregate_response_budget() {
         .map(|i| recipient_row(i + 1, 1, &long_name, &format!("r{i}@example.com")))
         .collect();
     run(&state, &sid, modify_recipients_body(MESSAGE_HANDLE, &rows)).await;
-    // 512 ReadRecipients ROPs: each response is tens of KiB, so the chain
-    // would reach tens of MiB without the aggregate bound.
+    // The response to ONE ReadRecipients; every ROP below requests the same
+    // rows, so each response has exactly this length.
+    let mut one = vec![0x0F, 0, MESSAGE_HANDLE];
+    one.extend_from_slice(&0u32.to_le_bytes());
+    one.extend_from_slice(&0u16.to_le_bytes());
+    let single = run(&state, &sid, one.clone()).await.len();
+    assert!(single > 0, "a single ReadRecipients returns rows");
+    // 512 ReadRecipients ROPs: each response is bounded at 256 KiB, so the
+    // chain would reach >100 MiB without the aggregate bound.
     let mut body = Vec::new();
     for _ in 0..512 {
-        body.extend_from_slice(&[0x0F, 0, MESSAGE_HANDLE]);
-        body.extend_from_slice(&0u32.to_le_bytes());
-        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(&one);
     }
-    let payload = run(&state, &sid, body).await;
+    let payload = run(&state, &sid, body.clone()).await;
     assert!(
-        payload.len() <= 8 * 1024 * 1024 + 256 * 1024,
-        "the chain stays within the aggregate budget, got {}",
+        payload.len() <= 8 * 1024 * 1024 + single,
+        "the chain stays within the aggregate budget plus one response, got {}",
         payload.len()
     );
-    // The chain ends with the typed error, not a silently dropped ROP.
-    // `ecNotEnoughMemory` = 0x8007000E ([MS-OXCDATA] §2.4).
+    // The chain ends with `RopBufferTooSmall`: 0xFF · SizeNeeded(2) · the
+    // unprocessed input suffix. The suffix is a whole number of `one` requests;
+    // find the count the gateway returned.
+    let mut tail = None;
+    // Search the LONGEST matching suffix first: the requests repeat, so a
+    // shorter suffix can also match inside a served response.
+    for m in (1..=512usize).rev() {
+        let suffix_len = m * one.len();
+        if payload.len() < suffix_len + 3 {
+            continue;
+        }
+        let cut = payload.len() - suffix_len;
+        if payload[cut - 3] == 0xFF && payload[cut..] == body[body.len() - suffix_len..] {
+            tail = Some(m);
+            break;
+        }
+    }
+    let unprocessed = tail.expect("RopBufferTooSmall carries the unprocessed ROPs");
+    let served = 512 - unprocessed;
     assert!(
-        payload.ends_with(&[0x0F, 0, 0x0E, 0x00, 0x07, 0x80]),
-        "the overflow ROP answers NotEnoughMemory, not a silent drop"
+        served > 0 && unprocessed > 0,
+        "the chain was truncated at the budget"
+    );
+    let cut = payload.len() - unprocessed * one.len();
+    assert_eq!(
+        payload[cut - 3],
+        0xFF,
+        "RopBufferTooSmall is the last response"
+    );
+    assert!(
+        cut > 0,
+        "the chain served at least one response before the marker"
+    );
+    // `SizeNeeded` is the output buffer size that would finish the chain,
+    // saturated to its 2-byte field ([MS-OXCROPS] §2.2.15.1.1).
+    let size_needed = u16::from_le_bytes([payload[cut - 2], payload[cut - 1]]);
+    let needed = cut + unprocessed * one.len();
+    assert_eq!(
+        usize::from(size_needed),
+        needed.min(u16::MAX as usize),
+        "SizeNeeded is the needed size saturated to u16"
+    );
+    assert!(
+        payload.len() + single > 8 * 1024 * 1024,
+        "the next ROP would have exceeded the budget"
     );
 }
 

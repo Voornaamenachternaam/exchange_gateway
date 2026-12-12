@@ -4042,15 +4042,16 @@ impl RopCreateBookmarkRequest {
     }
 }
 
-/// `RopCreateBookmark` success response (§2.2.7.5.2):
-///   `RopId · OutputHandleIndex · ReturnValue(4) · Bookmark(4 LE)`. A MAPI
-///   Bookmark is a `ULONG` (4 bytes) per MS-OXCTABL; the gateway pins it to
-///   the row's stable `row_id` (NOT the absolute cursor index) so a bookmark
-///   survives a `RopSortTable` reorder — `RopSeekRowBookmark` resolves it by
-///   scanning the table for the matching `row_id`.
+/// `RopCreateBookmark` success response ([MS-OXCROPS] §2.2.5.11.2):
+///   `RopId · InputHandleIndex · ReturnValue(4) · BookmarkSize(2 LE) ·
+///   Bookmark`. A MAPI Bookmark is a `ULONG` (4 bytes) per MS-OXCTABL; the
+///   gateway pins it to the row's stable `row_id` (NOT the absolute cursor
+///   index) so a bookmark survives a `RopSortTable` reorder —
+///   `RopSeekRowBookmark` resolves it by scanning the table for the matching
+///   `row_id`. The response echoes the REQUEST's InputHandleIndex.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RopCreateBookmarkResponse {
-    pub output_handle_index: u8,
+    pub input_handle_index: u8,
     pub return_value: RopErrorCode,
     pub bookmark: u32,
 }
@@ -4058,7 +4059,7 @@ pub struct RopCreateBookmarkResponse {
 impl RopCreateBookmarkResponse {
     pub fn encode(&self, out: &mut Vec<u8>) {
         out.push(RopId::ROP_CREATE_BOOKMARK.to_u8());
-        out.push(self.output_handle_index);
+        out.push(self.input_handle_index);
         out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
         // §2.2.5.11.2: `BookmarkSize(2) · Bookmark`. The size prefix is
         // mandatory — a bare 4-byte bookmark is read as its own size.
@@ -4753,8 +4754,9 @@ impl RopGetSearchCriteriaRequest {
 /// RestrictionSize(2 LE) · RestrictionData[] · LogonId(1) ·
 /// FolderIdCount(2 LE) · FolderIds[] · SearchFlags(4 LE)`. The values echo the
 /// criteria persisted on the search-folder handle by `RopSetSearchCriteria`.
-/// The restriction packet is echoed in the encoding the client supplied (the
-/// gateway's clients are Unicode); `UseUnicode` is not re-encoded.
+/// The restriction packet is re-encoded in the encoding the request's
+/// `UseUnicode` selects ([MS-OXCROPS] §2.2.4.5.1): PtypString for 1,
+/// PtypString8 for 0.
 #[derive(Debug, Clone)]
 pub struct RopGetSearchCriteriaSuccess {
     pub input_handle_index: u8,
@@ -4789,12 +4791,12 @@ impl RopGetSearchCriteriaSuccess {
 ///   `RopId · InputHandleIndex · ReturnValue(4 LE) · LongTermId(24)`.
 ///
 /// The 24-byte `LongTermId` is `DatabaseGuid(16) · GlobalCounter(6) · Pad(2)`
-/// ([MS-OXCDATA] §2.2.1.3.1). The gateway's short-term ids are full 64-bit
-/// hashes, so the mapping is LOSSLESS: a 14-byte store-GUID prefix, the high
-/// 16 id bits in the GUID's tail, then the low 48 bits as the counter and a
-/// zero pad. `RopIdFromLongTermId` reverses it; long-term ids are opaque to
-/// clients (no public folders are hosted), so the GUID is never compared for
-/// store identity.
+/// ([MS-OXCDATA] §2.2.1.3.1). The conversion is LOSSLESS and table-free: the
+/// `DatabaseGuid` is the mailbox's replica GUID and the `GlobalCounter` is the
+/// ObjectId's own 48-bit counter, written high-order-first. `RopIdFromLongTermId`
+/// swaps the counter back under `store::REPLID` ([MS-OXCSTOR]
+/// §3.2.5.8/§3.2.5.9); the GUID is compared for store identity, so an id from
+/// another mailbox is `NotFound`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RopLongTermIdFromIdSuccess {
     pub input_handle_index: u8,

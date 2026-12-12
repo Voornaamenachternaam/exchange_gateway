@@ -198,7 +198,7 @@ fn matcher_size_ignores_the_error_code_of_a_streamed_payload() {
         PropertyValue::Binary(vec![0u8; 10240]),
     )];
     let r = SRestriction::Size {
-        relop: SizeRelOp(0),
+        relop: SizeRelOp(RelOp::GE.to_u8()),
         tag: tag(0x3701, 0x0102),
         size: 1024,
     };
@@ -341,14 +341,14 @@ fn matcher_content_case_insensitive_substring() {
         PropertyValue::String("Hello World".into()),
     )];
     let sub = SRestriction::Content {
-        fuzzy_level: FuzzyLevel::from_u16(FuzzyLevel::FL_SUBSTRING | 0x2000),
+        fuzzy_level: FuzzyLevel::from_wire(FuzzyLevel::FL_SUBSTRING, FuzzyLevel::FL_IGNORECASE),
         content_tag: tag(0x0037, 0x001F),
         property_tag: tag(0x0037, 0x001F),
         value: PropertyValue::String("WORLD".into()),
     };
     assert!(sub.matches(&row));
     let nope = SRestriction::Content {
-        fuzzy_level: FuzzyLevel::from_u16(FuzzyLevel::FL_SUBSTRING | 0x2000),
+        fuzzy_level: FuzzyLevel::from_wire(FuzzyLevel::FL_SUBSTRING, FuzzyLevel::FL_IGNORECASE),
         content_tag: tag(0x0037, 0x001F),
         property_tag: tag(0x0037, 0x001F),
         value: PropertyValue::String("missing".into()),
@@ -383,4 +383,154 @@ fn matcher_bitmask_and_and_or_not() {
     ]);
     // unread OR big = true; NOT unread = false -> AND false.
     assert!(!and.matches(&small_unread));
+}
+
+/// [MS-OXCDATA] §2.12.3.3: the RelOp wire values are
+/// LT=0, LE=1, GT=2, GE=3, EQ=4, NE=5.
+#[test]
+fn relop_values_match_the_spec_table() {
+    assert_eq!(RelOp::LT.to_u8(), 0x00);
+    assert_eq!(RelOp::LE.to_u8(), 0x01);
+    assert_eq!(RelOp::GT.to_u8(), 0x02);
+    assert_eq!(RelOp::GE.to_u8(), 0x03);
+    assert_eq!(RelOp::EQ.to_u8(), 0x04);
+    assert_eq!(RelOp::NE.to_u8(), 0x05);
+}
+
+/// The PropertyRestriction wire is `RestrictType(4) · RelOp · PropTag ·
+/// TaggedValue(PropTag · Value)` ([MS-OXCDATA] §2.12.3.5.2). The second tag
+/// is mandatory: omitting it makes the client's next field parse as a tag.
+#[test]
+fn property_restriction_wire_carries_the_tagged_value_tag() {
+    let r = SRestriction::Property {
+        relop: RelOp::EQ,
+        tag: tag(0x0017, 0x0003),
+        value: PropertyValue::Integer32(5),
+    };
+    let mut buf = Vec::new();
+    r.encode(&mut buf);
+    assert_eq!(
+        buf,
+        vec![
+            0x04, // resProperty
+            0x04, // RelOp = EQ
+            0x03, 0x00, 0x17, 0x00, // PropTag PtypInteger32 0x0017
+            0x03, 0x00, 0x17, 0x00, // TaggedValue tag
+            0x05, 0x00, 0x00, 0x00, // value 5
+        ]
+    );
+}
+
+/// The ContentRestriction wire carries FuzzyLevelLow AND FuzzyLevelHigh
+/// before the two tags ([MS-OXCDATA] §2.12.4.2).
+#[test]
+fn content_restriction_reads_both_fuzzy_words() {
+    let r = SRestriction::Content {
+        fuzzy_level: FuzzyLevel::from_wire(FuzzyLevel::FL_PREFIX, FuzzyLevel::FL_IGNORECASE),
+        content_tag: tag(0x0037, 0x001F),
+        property_tag: tag(0x0037, 0x001F),
+        value: PropertyValue::String("foo".to_string()),
+    };
+    let mut buf = Vec::new();
+    r.encode(&mut buf);
+    assert_eq!(&buf[0..3], &[0x03, 0x02, 0x00]); // resContent, low=FL_PREFIX
+    assert_eq!(&buf[3..5], &[0x01, 0x00]); // high=FL_IGNORECASE
+    let mut cur = Buf::new(&buf);
+    let got = SRestriction::decode(&mut cur).unwrap();
+    assert_eq!(got, r);
+    assert_eq!(cur.remaining(), 0);
+}
+
+/// The matcher must honour the spec's RelOp order (0=LT … 5=NE), not the
+/// historical GE/GT/EQ/NE/LE/LT table.
+#[test]
+fn matcher_relop_order_matches_the_spec() {
+    let row: Vec<CellForMatcher> = vec![cell(0x0E08, 0x0003, PropertyValue::Integer32(10))];
+    let cases = [
+        (RelOp::LT, 20, true),
+        (RelOp::LT, 10, false),
+        (RelOp::LE, 10, true),
+        (RelOp::LE, 9, false),
+        (RelOp::GT, 9, true),
+        (RelOp::GT, 10, false),
+        (RelOp::GE, 10, true),
+        (RelOp::GE, 11, false),
+        (RelOp::EQ, 10, true),
+        (RelOp::EQ, 11, false),
+        (RelOp::NE, 11, true),
+        (RelOp::NE, 10, false),
+    ];
+    for (relop, value, expected) in cases {
+        let r = SRestriction::Property {
+            relop,
+            tag: tag(0x0E08, 0x0003),
+            value: PropertyValue::Integer32(value),
+        };
+        assert_eq!(r.matches(&row), expected, "relop={relop:?} value={value}");
+    }
+}
+
+/// SizeRestriction uses the same RelOp order (§2.12.3.7.1).
+#[test]
+fn size_relop_order_matches_the_spec() {
+    let row: Vec<CellForMatcher> = vec![cell(0x0E08, 0x0003, PropertyValue::Integer32(10))];
+    let wire_size = 4u32; // PtypInteger32
+    let cases = [
+        (SizeRelOp(0), wire_size + 1, true), // LT
+        (SizeRelOp(0), wire_size, false),    // LT
+        (SizeRelOp(1), wire_size, true),     // LE
+        (SizeRelOp(2), wire_size - 1, true), // GT
+        (SizeRelOp(2), wire_size, false),    // GT
+        (SizeRelOp(3), wire_size, true),     // GE
+        (SizeRelOp(4), wire_size, true),     // EQ
+        (SizeRelOp(5), wire_size + 1, true), // NE
+    ];
+    for (relop, size, expected) in cases {
+        let r = SRestriction::Size {
+            relop,
+            tag: tag(0x0E08, 0x0003),
+            size,
+        };
+        assert_eq!(
+            r.matches(&row),
+            expected,
+            "size relop={relop:?} size={size}"
+        );
+    }
+}
+
+/// [MS-OXCROPS] §2.2.4.5.1: `UseUnicode` selects PtypString vs PtypString8 for
+/// the returned `RestrictionData`. The re-encoder must rewrite BOTH the
+/// property tag type and the value encoding, so a Unicode-captured criteria
+/// answered with `UseUnicode=0` is a well-formed ASCII restriction.
+#[test]
+fn encode_in_encoding_rewrites_string_tags_and_values() {
+    let r = SRestriction::Property {
+        relop: RelOp::EQ,
+        tag: tag(0x0037, 0x001F), // PR_SUBJECT, PtypString
+        value: PropertyValue::String("A".to_string()),
+    };
+
+    let mut unicode = Vec::new();
+    r.encode_in_encoding(&mut unicode, true);
+    // RestrictionType(1) RelOp(1) Tag(4): the tag starts at index 2.
+    assert_eq!(&unicode[2..6], &[0x1F, 0x00, 0x37, 0x00]);
+    assert_eq!(unicode.last().copied(), Some(0));
+
+    let mut ascii = Vec::new();
+    r.encode_in_encoding(&mut ascii, false);
+    // RestrictionType(1) RelOp(1) Tag(4): the tag type is PtypString8 (0x1E).
+    assert_eq!(&ascii[2..6], &[0x1E, 0x00, 0x37, 0x00]);
+    // The TaggedValue repeats the tag with the same PtypString8 type.
+    assert_eq!(&ascii[6..10], &[0x1E, 0x00, 0x37, 0x00]);
+    // Value: PtypString8 is NUL-terminated with NO length prefix
+    // ([MS-OXCDATA] §2.11.2.1), so the bytes are just 'A', NUL.
+    assert_eq!(&ascii[10..], &[b'A', 0x00]);
+
+    // Decoding the ASCII form and re-encoding as Unicode restores the original.
+    let mut cur = Buf::new(&ascii);
+    let decoded = SRestriction::decode(&mut cur).expect("ascii restriction");
+    let mut back = Vec::new();
+    decoded.encode_in_encoding(&mut back, true);
+    assert_eq!(back, unicode);
 }

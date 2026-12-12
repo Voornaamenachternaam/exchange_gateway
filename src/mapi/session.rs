@@ -398,6 +398,9 @@ pub enum Handle {
         buffer: std::sync::Arc<Vec<u8>>,
         cursor: usize,
         done: bool,
+        /// Byte ranges a buffer split must not fall inside ([MS-OXCFXICS]
+        /// §2.2.4.1); empty means the whole stream is splittable.
+        forbidden: Vec<(usize, usize)>,
     },
     /// A client-created SEARCH folder (`FolderType` 2, [MS-OXCFOLD]
     /// §2.2.1.2.1) whose criteria are persisted by `RopSetSearchCriteria`
@@ -407,8 +410,9 @@ pub enum Handle {
         display_name: String,
         /// Synthetic FID returned by `RopCreateFolder`.
         folder_id: u64,
-        /// The raw restriction packet, echoed verbatim by
-        /// `RopGetSearchCriteria`.
+        /// The raw restriction packet from `RopSetSearchCriteria`; kept for
+        /// diagnostics. `RopGetSearchCriteria` re-encodes `restriction` in
+        /// the encoding its `UseUnicode` flag selects.
         restriction_data: Vec<u8>,
         /// Decoded form of `restriction_data`, evaluated by the
         /// contents-table matcher.
@@ -802,6 +806,11 @@ impl Session {
     /// `false` (adopting nothing) when a mutation landed since `generation`
     /// was captured: the in-memory map is then NEWER than the snapshot, and
     /// installing the snapshot would resurrect the old folder id.
+    ///
+    /// A successful replacement BUMPS the generation, so two refreshes that
+    /// captured the same generation cannot both adopt: whichever completes
+    /// first invalidates the other, and an older read can never overwrite a
+    /// newer snapshot.
     pub fn replace_receive_folders_if_unchanged(
         &mut self,
         generation: u64,
@@ -823,6 +832,7 @@ impl Session {
                 )
             })
             .collect();
+        self.receive_folders_generation = self.receive_folders_generation.wrapping_add(1);
         true
     }
 

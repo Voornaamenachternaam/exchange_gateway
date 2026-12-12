@@ -1,6 +1,6 @@
 use super::{
     Arc, CalendarDeliveryWrite, EmailSubmissionClaim, EwsPrimeCursor, FolderUpsertParams,
-    KEYWORD_BASELINE_QUERY_CHUNK, MeetingRsvpRecord, Row, Storage, TaskFields,
+    GidReserveError, KEYWORD_BASELINE_QUERY_CHUNK, MeetingRsvpRecord, Row, Storage, TaskFields,
     normalize_caldav_path,
 };
 
@@ -255,7 +255,7 @@ async fn item_map_server_index_serves_get_item_owner_as_a_seek() {
     let storage = mem_storage().await;
     let plan = sqlx::query("EXPLAIN QUERY PLAN SELECT owner FROM item_map WHERE server_id = ?1")
         .bind("srv-1")
-        .fetch_all(storage.pool.as_ref())
+        .fetch_all(storage.pool())
         .await
         .expect("query plan")
         .iter()
@@ -1451,7 +1451,7 @@ async fn init_schema_migrates_pre_backend_task_note_columns() {
     // The href/uid indexes exist on both tables.
     for table in ["task_map", "note_map"] {
         let indexes: Vec<String> = sqlx::query(&format!("PRAGMA index_list({table})"))
-            .fetch_all(storage.pool.as_ref())
+            .fetch_all(storage.pool())
             .await
             .expect("index list")
             .iter()
@@ -2199,7 +2199,7 @@ async fn meeting_rsvp_sequence_column_migrates_in_place() {
     let storage = mem_storage().await;
     // Simulate the pre-column table shape.
     sqlx::query("DROP TABLE meeting_rsvp")
-        .execute(storage.pool.as_ref())
+        .execute(storage.pool())
         .await
         .expect("drop");
     sqlx::query(
@@ -2215,20 +2215,20 @@ async fn meeting_rsvp_sequence_column_migrates_in_place() {
                 UNIQUE(owner, uid, instance_key)
             )",
     )
-    .execute(storage.pool.as_ref())
+    .execute(storage.pool())
     .await
     .expect("legacy table");
 
     // A legacy row records a delivered RSVP with no sequence.
     sqlx::query("INSERT INTO meeting_rsvp (owner, uid, instance_key, decision, message_id) VALUES ('attendee@example.com', 'evt-9', '', 1, '<m@example.com>')")
-            .execute(storage.pool.as_ref())
+            .execute(storage.pool())
             .await
             .expect("legacy row");
 
     storage.init_schema().await.expect("migration");
 
     let columns = sqlx::query("PRAGMA table_info(meeting_rsvp)")
-        .fetch_all(storage.pool.as_ref())
+        .fetch_all(storage.pool())
         .await
         .expect("probe");
     assert!(
@@ -3410,7 +3410,7 @@ async fn get_email_keywords_batches_rows_chunks_and_fails_closed() {
     sqlx::query(
         "UPDATE email_keyword_baseline SET keywords_json = 'not json' WHERE email_id = 'a'",
     )
-    .execute(storage.pool.as_ref())
+    .execute(storage.pool())
     .await
     .unwrap();
     let err = storage
@@ -3682,4 +3682,26 @@ async fn rotate_contact_cleanup_does_not_revive_a_completed_record() {
             .is_empty(),
         "a row deleted by another sweep must not be re-inserted"
     );
+}
+
+/// A mailbox that has handed out its whole 48-bit space is a PERMANENT
+/// exhaustion, reported as the typed `GidReserveError::Exhausted` so the ROP
+/// answers `NotEnoughMemory` rather than a retryable `DiskError`.
+#[tokio::test]
+async fn exhausted_replica_gid_space_is_a_typed_error() {
+    let storage = mem_storage().await;
+    storage
+        .reserve_replica_gids("u@example.com", 1)
+        .await
+        .expect("seed the counter row");
+    sqlx::query("UPDATE mapi_gid_counter SET next_gid = ?1 WHERE owner = ?2")
+        .bind((1i64 << 48) - 1)
+        .bind("u@example.com")
+        .execute(storage.pool())
+        .await
+        .expect("force the counter to the top");
+    match storage.reserve_replica_gids("u@example.com", 10).await {
+        Err(GidReserveError::Exhausted) => {}
+        other => panic!("expected Exhausted, got {other:?}"),
+    }
 }

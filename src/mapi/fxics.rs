@@ -391,14 +391,25 @@ fn is_known_marker_value(v: u32) -> bool {
 #[derive(Debug, Default)]
 pub struct IcsStreamBuilder {
     out: Vec<u8>,
+    /// Byte ranges that a buffer split MUST NOT fall strictly inside
+    /// ([MS-OXCFXICS] §2.2.4.1: a stream may be split between atoms or inside a
+    /// `varSizeValue`, never inside a marker/propDef/length/fixedSizeValue).
+    /// Recorded for the state stream so `RopFastTransferSourceGetBuffer` can
+    /// choose a legal cut.
+    forbidden: Vec<(usize, usize)>,
 }
 
 impl IcsStreamBuilder {
     pub fn new() -> Self {
-        Self { out: Vec::new() }
+        Self {
+            out: Vec::new(),
+            forbidden: Vec::new(),
+        }
     }
     pub fn push_marker(&mut self, m: Marker) {
+        let start = self.out.len();
         self.out.extend_from_slice(&m.value().to_le_bytes());
+        self.forbidden.push((start, start + 4));
     }
     /// Push a `propValue` element whose wire format (MS-OXCFXICS §2.2.4.1)
     /// is `<tag(4)> <value>` for fixed types and PtypBinary/PtypServerId,
@@ -427,11 +438,21 @@ impl IcsStreamBuilder {
     /// every non-fixed type is length-prefixed here — unlike a download
     /// `propValue`, whose Binary value carries no length lexeme.
     pub fn push_state_property(&mut self, tag: u32, bytes: &[u8]) {
+        let tag_start = self.out.len();
         self.out.extend_from_slice(&tag.to_le_bytes());
+        self.forbidden.push((tag_start, tag_start + 4));
+        // MetaTagIdsetGiven (0x40170003) is declared PtypInteger32 but its
+        // value MUST be handled as PtypBinary ([MS-OXCFXICS] §2.2.1.1.1,
+        // §3.3.5.13), so the wire carries a 4-byte length before the IDSET
+        // bytes even though `fixed_size()` reports 4 (the §4 example at
+        // 14342-14348 shows `03 00 17 40  38 00 00 00  <56 bytes>`).
+        const META_TAG_IDSET_GIVEN: u32 = 0x4017_0003;
         let pt = crate::mapi::data::PropertyType::from_u16((tag & 0xFFFF) as u16);
-        if pt.fixed_size().is_none() {
+        if tag == META_TAG_IDSET_GIVEN || pt.fixed_size().is_none() {
+            let len_start = self.out.len();
             let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
             self.out.extend_from_slice(&len.to_le_bytes());
+            self.forbidden.push((len_start, len_start + 4));
         }
         self.out.extend_from_slice(bytes);
     }
@@ -455,6 +476,13 @@ impl IcsStreamBuilder {
     pub fn finish_with(mut self, marker: Marker) -> Vec<u8> {
         self.push_marker(marker);
         self.out
+    }
+
+    /// Finalise like [`Self::finish_with`] and also return the forbidden split
+    /// ranges, so a chunker can cut the stream only at a legal boundary.
+    pub fn finish_with_parts(mut self, marker: Marker) -> (Vec<u8>, Vec<(usize, usize)>) {
+        self.push_marker(marker);
+        (self.out, self.forbidden)
     }
 }
 

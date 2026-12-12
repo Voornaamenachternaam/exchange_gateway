@@ -392,14 +392,34 @@ pub const CONTACTS_BACKEND_ID: &str = "__contacts__";
 // Folder-id mapping
 // ----------------------------------------------------------------------------
 
-/// The replica id every ObjectId this gateway issues carries in its high 16
-/// bits ([MS-OXCDATA] §2.2.1.3.1: `ObjectId = REPLID(16) · GlobalCounter(48)`).
+/// The replica id every ObjectId this gateway issues carries
+/// ([MS-OXCDATA] §2.2.1.1/§2.2.1.2: `ReplicaId(16) · GlobalCounter(48)`).
 /// A single-replica mailbox store, so one constant is enough; the matching
 /// `DatabaseGuid` is the mailbox's replica GUID ([MS-OXCSTOR] §2.2.1.1.2).
 pub const REPLID: u16 = 1;
 
 /// The 48-bit `GlobalCounter` half of an ObjectId.
 pub const GID_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+
+/// Compose the 8-byte Folder/Message ID wire image into the little-endian
+/// `u64` the ROP layer reads and writes verbatim ([MS-OXCDATA] §2.2.1.1/§2.2.1.2,
+/// [MS-OXCFXICS] §2.2.2.5). On the wire `ReplicaId` is 2 bytes little-endian
+/// and `GlobalCounter` is 6 bytes BIG-endian (the ICS "high-order bytes first"
+/// form), so the bytes are `ReplicaId_LE · GlobalCounter_BE`; treating them as
+/// a little-endian `u64` keeps `to_le_bytes()`/`take_u64_le()` correct at every
+/// call site. The logical `(replid, globcnt)` pair is recovered with
+/// [`replid_from_object_id`] / [`gid_from_object_id`].
+pub fn object_id_from_parts(replid: u16, globcnt: u64) -> u64 {
+    let mut bytes = [0u8; 8];
+    bytes[..2].copy_from_slice(&replid.to_le_bytes());
+    bytes[2..].copy_from_slice(&(globcnt & GID_MASK).to_be_bytes()[2..]);
+    u64::from_le_bytes(bytes)
+}
+
+/// The `ReplicaId` of an ObjectId — the first two wire bytes.
+pub fn replid_from_object_id(object_id: u64) -> u16 {
+    u16::from_le_bytes([(object_id & 0xFF) as u8, ((object_id >> 8) & 0xFF) as u8])
+}
 
 /// Fold the JMAP mailbox id (a backend string) into a stable 64-bit MAPI
 /// folder id. Outlook uses this id verbatim on `RopOpenFolder` and as the row
@@ -420,21 +440,22 @@ pub fn folder_id_from_backend(backend_id: &str) -> u64 {
     // Reserve the low bit so id 0 is never produced (0 == the sentinel the
     // client treats as "no folder"); branch with bit 1 to keep it nonzero.
     h |= 2;
-    // Stamp the replica id into the high 16 bits so the 48-bit counter IS the
-    // ObjectId's low half: `RopLongTermIdFromId` then preserves the counter
-    // ([MS-OXCSTOR] §3.2.5.8) and `RopIdFromLongTermId` rebuilds the ObjectId
-    // without a private table (§3.2.5.9 forbids an existence check).
-    (u64::from(REPLID) << 48) | (h & GID_MASK)
+    // Stamp the replica id into the ID's own field so the 48-bit counter IS
+    // the ObjectId's GlobalCounter: `RopLongTermIdFromId` then preserves the
+    // counter ([MS-OXCSTOR] §3.2.5.8) and `RopIdFromLongTermId` rebuilds the
+    // ObjectId without a private table (§3.2.5.9 forbids an existence check).
+    object_id_from_parts(REPLID, h & GID_MASK)
 }
 
 /// The `GlobalCounter` an ObjectId carries ([MS-OXCDATA] §2.2.1.3.1).
 pub fn gid_from_object_id(object_id: u64) -> u64 {
-    object_id & GID_MASK
+    let b = object_id.to_le_bytes();
+    u64::from_be_bytes([0, 0, b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
 /// The ObjectId for a `GlobalCounter` in this store's replica.
 pub fn object_id_from_gid(counter: u64) -> u64 {
-    (u64::from(REPLID) << 48) | (counter & GID_MASK)
+    object_id_from_parts(REPLID, counter)
 }
 
 /// Inverse: best-effort recovery of the backend id is not needed (the
@@ -2090,6 +2111,27 @@ pub fn all_attachment_tags() -> Vec<PropertyTag> {
         t(T::PTYP_STRING, TAG_ATTACH_DISPOSITION),
         t(T::PTYP_BINARY, PR_ATTACH_ENCODING),
         t(T::PTYP_BINARY, PR_ATTACH_DATA_BIN),
+    ]
+}
+
+/// Canonical FOLDER property set for `RopGetPropertiesAll` on a folder handle.
+///
+/// Exactly the tags `mailbox_to_cells` can materialise. A folder handle that
+/// answered the MESSAGE list instead returned every folder property as a typed
+/// NULL — a client saw an empty hierarchy row with no `PR_DISPLAY_NAME`, so a
+/// folder tree built from `GetPropertiesAll` was blank.
+pub fn all_folder_tags() -> Vec<PropertyTag> {
+    use crate::mapi::data::PropertyType as T;
+    let t = |ty: T, id: u16| PropertyTag::new(ty, id);
+    vec![
+        t(T::PTYP_INTEGER64, PR_FOLDER_ID),
+        t(T::PTYP_INTEGER64, PR_PARENT_FOLDER_ID),
+        t(T::PTYP_STRING, PR_DISPLAY_NAME),
+        t(T::PTYP_STRING, PR_CONTAINER_CLASS),
+        t(T::PTYP_INTEGER32, PR_CONTENT_COUNT),
+        t(T::PTYP_INTEGER32, PR_CONTENT_UNREAD),
+        t(T::PTYP_INTEGER32, PR_CHILD_COUNT),
+        t(T::PTYP_BINARY, PR_ENTRYID),
     ]
 }
 

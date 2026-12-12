@@ -179,3 +179,18 @@ fn logon_success_envelope_matches_the_spec_layout() {
     assert_ne!(other.mailbox_guid, env.mailbox_guid);
     assert_ne!(other.repl_guid, env.repl_guid);
 }
+
+/// [MS-OXCDATA] §2.2.1.1: the ObjectId's high 16 bits are the REPLID. The
+/// logon envelope MUST advertise the SAME id the store stamps into every
+/// Folder/Message id, or a client-minted id from `RopGetLocalReplicaIds`
+/// would name a replica the store never uses.
+#[test]
+fn advertised_repl_id_matches_the_store_object_ids() {
+    let (_, repl_id, _) = super::mailbox_identity("u@example.com");
+    assert_eq!(repl_id, crate::mapi::store::REPLID);
+    assert_ne!(repl_id, 0, "a REPLID MUST NOT be zero (§3.2.5.8)");
+    let fid = crate::mapi::store::folder_id_from_backend("ROOT");
+    assert_eq!(crate::mapi::store::replid_from_object_id(fid), repl_id);
+    let mid = crate::mapi::store::message_id_from_jmap("m1");
+    assert_eq!(crate::mapi::store::replid_from_object_id(mid), repl_id);
+}

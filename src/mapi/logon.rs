@@ -50,7 +50,10 @@ pub enum LogonOutcome {
         envelope: Box<RopLogonSuccess>,
     },
     Failure {
-        logon_id: u8,
+        /// The client's requested `OutputHandleIndex` from the RopLogon
+        /// request ([MS-OXCROPS] §2.2.3.1.5). The failure response carries
+        /// this — NOT the request's LogonId — in the OutputHandleIndex byte.
+        output_handle_index: u8,
         error: RopErrorCode,
     },
 }
@@ -122,13 +125,13 @@ pub async fn logon_basic(
 ) -> LogonOutcome {
     let Some(local) = recipient_local_name(&req.essdn) else {
         return LogonOutcome::Failure {
-            logon_id: req.logon_id,
+            output_handle_index: req.output_handle_index,
             error: RopErrorCode::InvalidParameter,
         };
     };
     let Some(email) = compose_email(&local, cfg) else {
         return LogonOutcome::Failure {
-            logon_id: req.logon_id,
+            output_handle_index: req.output_handle_index,
             error: RopErrorCode::InvalidParameter,
         };
     };
@@ -140,7 +143,7 @@ pub async fn logon_basic(
             Some(actual) if actual == expected_org => {}
             _ => {
                 return LogonOutcome::Failure {
-                    logon_id: req.logon_id,
+                    output_handle_index: req.output_handle_index,
                     error: RopErrorCode::AccessDenied,
                 };
             }
@@ -148,13 +151,13 @@ pub async fn logon_basic(
     }
     let Some(pw) = password else {
         return LogonOutcome::Failure {
-            logon_id: req.logon_id,
+            output_handle_index: req.output_handle_index,
             error: RopErrorCode::AccessDenied,
         };
     };
     if !auth_verifier.verify(&email, pw).await {
         return LogonOutcome::Failure {
-            logon_id: req.logon_id,
+            output_handle_index: req.output_handle_index,
             error: RopErrorCode::AccessDenied,
         };
     }
@@ -168,7 +171,7 @@ pub async fn logon_basic(
         Err(error) => {
             tracing::warn!(error = %error, "logon: cannot resolve well-known folder ids");
             return LogonOutcome::Failure {
-                logon_id: req.logon_id,
+                output_handle_index: req.output_handle_index,
                 error: RopErrorCode::DiskError,
             };
         }
@@ -249,9 +252,12 @@ fn mailbox_identity(email: &str) -> ([u8; 16], u16, [u8; 16]) {
     repl_guid.copy_from_slice(&digest[16..32]);
     repl_guid[6] = (repl_guid[6] & 0x0F) | 0x40;
     repl_guid[8] = (repl_guid[8] & 0x3F) | 0x80;
-    // ReplId is the short form of the REPLGUID; 0 is reserved, so force a
-    // nonzero value.
-    let repl_id = (u16::from_le_bytes([digest[0], digest[1]]) & 0x7FFF) | 1;
+    // ReplId is the short form of the REPLGUID and MUST be the SAME value the
+    // store stamps into every Folder/Message ObjectId ([MS-OXCDATA] §2.2.1.1:
+    // `REPLID(16) · GlobalCounter(48)`). A hash-derived value here would make
+    // the client-minted ids from `RopGetLocalReplicaIds` name a replica the
+    // store never uses, so reuse the store's single replica id.
+    let repl_id = crate::mapi::store::REPLID;
     (mailbox_guid, repl_id, repl_guid)
 }
 

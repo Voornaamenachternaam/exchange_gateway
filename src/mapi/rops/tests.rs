@@ -1099,7 +1099,8 @@ fn rop_seek_row_bookmark_decode() {
 
 #[test]
 fn rop_create_bookmark_roundtrip() {
-    // Request body: empty (header only; the 4-byte dispatcher header includes OutputHandleIndex).
+    // [MS-OXCROPS] §2.2.5.11.1: the request is the 3-byte header
+    // (RopId · LogonId · InputHandleIndex) with no body.
     let body: Vec<u8> = vec![];
     let mut cur = Buf::new(&body);
     let _ = RopCreateBookmarkRequest::decode(&mut cur).expect("decode");
@@ -1107,7 +1108,7 @@ fn rop_create_bookmark_roundtrip() {
 
     let mut out = Vec::new();
     RopCreateBookmarkResponse {
-        output_handle_index: 9,
+        input_handle_index: 9,
         return_value: RopErrorCode::Success,
         bookmark: 0x1234_5678,
     }
@@ -1209,8 +1210,9 @@ fn rop_restrict_decode_property_restriction() {
     tag.encode(&mut tag_bytes);
     let mut rdata = Vec::new();
     rdata.push(crate::mapi::restrict::RestrictionType::Property.to_u8());
-    rdata.push(2); // RelOp EQ
+    rdata.push(4); // RelOp EQ
     rdata.extend_from_slice(&tag_bytes);
+    rdata.extend_from_slice(&tag_bytes); // TaggedValue's own tag
     // PropertyValue in row form: decode_row reads the value per the TAG's
     // property type (Integer32 => 4 LE bytes, NO type-word prefix).
     rdata.extend_from_slice(&42i32.to_le_bytes());

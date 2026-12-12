@@ -777,3 +777,41 @@ async fn replacing_a_sink_releases_the_prior_monitor_lease() {
     assert!(mgr.notifications().unregister(&id, 4));
     assert_eq!(registry.monitor_count(), 0);
 }
+
+/// Two refreshes that captured the SAME generation must not both adopt:
+/// the first successful replacement bumps the generation, so a later
+/// completion of an older-started read is refused. Without the bump both
+/// succeed and the last finisher's (possibly older) snapshot wins.
+#[test]
+fn only_one_receive_folder_refresh_per_generation_is_adopted() {
+    let mgr = SessionManager::new();
+    let id = mgr.create(principal("u@example.com"));
+    let generation = mgr
+        .with_session_mut(&id, |s| s.receive_folders_generation())
+        .expect("session");
+    let first = mgr
+        .with_session_mut(&id, |s| {
+            s.replace_receive_folders_if_unchanged(
+                generation,
+                vec![("ipm".to_string(), "IPM".to_string(), 11, 1)],
+            )
+        })
+        .expect("session");
+    assert!(first, "the first refresh adopts");
+    let second = mgr
+        .with_session_mut(&id, |s| {
+            s.replace_receive_folders_if_unchanged(
+                generation,
+                vec![("ipm".to_string(), "IPM".to_string(), 22, 1)],
+            )
+        })
+        .expect("session");
+    assert!(
+        !second,
+        "a same-generation refresh must not overwrite the first"
+    );
+    let row = mgr
+        .with_session_mut(&id, |s| s.receive_folder_exact("IPM"))
+        .flatten();
+    assert_eq!(row.map(|(fid, _)| fid), Some(11));
+}

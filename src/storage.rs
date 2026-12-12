@@ -5693,7 +5693,11 @@ impl Storage {
     /// ([MS-OXCROPS] §2.2.13.13), returning the first one. The counter starts
     /// at a random 48-bit value on first use, so ids are not guessable, and is
     /// persisted, so a restart never re-issues a range.
-    pub async fn reserve_replica_gids(&self, owner: &str, count: u32) -> Result<u64> {
+    pub async fn reserve_replica_gids(
+        &self,
+        owner: &str,
+        count: u32,
+    ) -> std::result::Result<u64, GidReserveError> {
         let batch = u64::from(count.max(1));
         // A first reservation starts at a random 48-bit value so a GID from a
         // previous gateway life is never handed out again; a later one
@@ -5703,11 +5707,9 @@ impl Storage {
         // exhaustion check).
         let seed = gid_seed(&uuid::Uuid::new_v4().into_bytes(), batch);
         let first_end = seed + batch;
-        let mut conn = self
-            .pool
-            .acquire()
-            .await
-            .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        let mut conn = self.pool.acquire().await.map_err(|e| {
+            GidReserveError::Storage(GatewayError::Storage(format!("DB error: {}", e)))
+        })?;
         // Reserve AND advance in ONE statement, so two concurrent callers can
         // never read the same counter and then have one fail to upgrade its
         // read snapshot (SQLITE_BUSY_SNAPSHOT). The `WHERE` refuses the
@@ -5725,11 +5727,11 @@ impl Storage {
         .bind(1i64 << 48)
         .fetch_optional(&mut *conn)
         .await
-        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
-        let start = start.ok_or_else(|| {
-            GatewayError::Storage(format!("mailbox {owner} exhausted its 48-bit GID space"))
-        })?;
-        u64::try_from(start).map_err(|_| GatewayError::Storage("negative GID counter".to_string()))
+        .map_err(|e| GidReserveError::Storage(GatewayError::Storage(format!("DB error: {}", e))))?;
+        let start = start.ok_or(GidReserveError::Exhausted)?;
+        u64::try_from(start).map_err(|_| {
+            GidReserveError::Storage(GatewayError::Storage("negative GID counter".to_string()))
+        })
     }
 
     /// Drop the pending calendar-create intent for `(owner, href)`.
@@ -6238,6 +6240,26 @@ pub struct UserConfigRow {
     pub binary_data: Option<String>,
     pub change_key: i64,
 }
+
+/// Why a durable GID reservation failed. `Exhausted` is a PERMANENT condition
+/// (the mailbox has handed out its whole 48-bit space) and must surface as a
+/// typed `NotEnoughMemory`, never as a retryable storage/`DiskError`.
+#[derive(Debug)]
+pub enum GidReserveError {
+    Exhausted,
+    Storage(crate::error::GatewayError),
+}
+
+impl std::fmt::Display for GidReserveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exhausted => f.write_str("the mailbox exhausted its 48-bit GID space"),
+            Self::Storage(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for GidReserveError {}
 
 impl Storage {
     /// Fetch a persisted UserConfiguration object by (owner, folder, name).

@@ -435,6 +435,28 @@ impl PropertyValue {
         }
     }
 
+    /// Number of bytes [`Self::encode`] writes for this value. Mirrors the
+    /// encoder's caps exactly, so a caller can enforce a wire-size limit
+    /// (`RopGetPropertiesSpecific`'s `PropertySizeLimit`) without building the
+    /// bytes first.
+    pub fn encoded_size(&self) -> usize {
+        match self {
+            Self::Null => 0,
+            Self::Boolean(_) => 1,
+            Self::Integer16(_) => 2,
+            Self::Integer32(_) | Self::Floating32(_) | Self::ErrorCode(_) => 4,
+            Self::Integer64(_) | Self::Floating64(_) | Self::Currency(_) | Self::Time(_) => 8,
+            Self::Guid(_) => 16,
+            Self::String(s) => {
+                let max_units = u16::MAX as usize / 2;
+                s.encode_utf16().take(max_units).count() * 2 + 2
+            }
+            Self::String8(s) => s.len().min(u16::MAX as usize) + 1,
+            Self::Binary(b) => 2 + b.len().min(u16::MAX as usize),
+            Self::Opaque { bytes, .. } => bytes.len(),
+        }
+    }
+
     /// Decode a property value in the **row form** (MS-OXCDATA §2.11.2.1
     /// PropertyValue Structure): `PtypString`/`PtypString8` are NUL-terminated
     /// with NO length prefix and `PtypBinary` is a 2-byte count prefix + bytes.

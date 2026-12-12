@@ -1075,13 +1075,15 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   context also caps the number of distinct `StateProperty` values
   (`MAX_SYNC_STATE_PROPERTIES` 64) — a zero-length `Begin` inserts an EMPTY
   entry, so the byte budget alone cannot bound the map.
-- MAPI LongTermID counter allocation is ONE statement
-  (`INSERT … SELECT MAX(global_counter)+1 … ON CONFLICT(owner, object_id) DO
-  NOTHING RETURNING`), so concurrent conversions for one mailbox never collide
-  on `UNIQUE(owner, global_counter)`; a deferred read-then-insert mapped that
-  race to a spurious `DiskError`. `storage::tests::concurrent_long_term_counter_allocation_never_collides`
-  uses a FILE-backed pool (an in-memory pool is single-connection and would
-  serialise the burst, hiding the race) and fails against the old code.
+- MAPI LongTermID conversion is PURE ARITHMETIC, with no mapping table: an
+  ObjectId is `REPLID(16) · GlobalCounter(48)` ([MS-OXCDATA] §2.2.1.3.1) and a
+  LongTermId is `DatabaseGuid(16) · GlobalCounter(48) · Pad(2)`, so
+  `RopLongTermIdFromId` keeps the counter and swaps in the mailbox's replica
+  GUID, and `RopIdFromLongTermId` swaps in `store::REPLID`
+  ([MS-OXCSTOR] §3.2.5.8/§3.2.5.9). `object_id_from_parts` puts the ReplicaId
+  in the FIRST two wire bytes (little-endian) and the GlobalCounter big-endian
+  after it; `gid_from_object_id` reads from byte 2. There is no
+  `mapi_long_term_id` table (dropped in schema v19).
 
 - PR #2046 (`eas-folder-management-and-mailbox-scoped-email-sync`) review
   triage COMPLETE: 4 substantive findings, all concurred with and fixed
