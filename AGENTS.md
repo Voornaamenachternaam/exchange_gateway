@@ -1322,6 +1322,12 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   `parking_lot::Mutex`/`Bytes`; no new dependency.
 
 - ROADMAP P1 item 11 (MAPI feature completeness) — final ROP sweep, delivered.
+  A BINARY `ContentRestriction` compares bytes (`content_match` → Horspool
+  `bytes_contains`): [MS-OXCDATA] §2.12.4.1 says `FuzzyLevelLow` "applies to
+  both binary and string properties", so FULLSTRING/PREFIX/SUBSTRING work on
+  `PtypBinary` cells; the high-word modifiers stay string-only. Pinned by
+  `content_restriction_matches_binary_values` +
+  `binary_substring_scan_handles_overlaps_and_misses`.
   Post-HEAD audit (9e7a908) hardening: stream data is a shared
   `Arc<parking_lot::RwLock<Vec<u8>>>` so `RopCloneStream` satisfies
   [MS-OXCPRPT] §3.2.5.24 ("changes made to the stream in one Stream object MUST

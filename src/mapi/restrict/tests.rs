@@ -441,6 +441,74 @@ fn content_restriction_reads_both_fuzzy_words() {
     assert_eq!(cur.remaining(), 0);
 }
 
+/// [MS-OXCDATA] §2.12.4.1: `FuzzyLevelLow` applies to BINARY properties too
+/// ("applies to both binary and string properties"), so a Content restriction
+/// over a binary column compares bytes — equality, prefix, substring. Before
+/// this, every Binary/Binary pair fell through to "no match".
+#[test]
+fn content_restriction_matches_binary_values() {
+    let binary_tag = tag(0x3701, 0x0102); // PR_ATTACH_DATA_BIN
+    let cases = [
+        (FuzzyLevel::FL_FULLSTRING, b"abcd".as_slice(), true),
+        (FuzzyLevel::FL_FULLSTRING, b"abc".as_slice(), false),
+        (FuzzyLevel::FL_FULLSTRING, b"".as_slice(), false),
+        (FuzzyLevel::FL_PREFIX, b"ab".as_slice(), true),
+        (FuzzyLevel::FL_PREFIX, b"bc".as_slice(), false),
+        (FuzzyLevel::FL_PREFIX, b"abcdef".as_slice(), false),
+        (FuzzyLevel::FL_SUBSTRING, b"bc".as_slice(), true),
+        (FuzzyLevel::FL_SUBSTRING, b"abcd".as_slice(), true),
+        (FuzzyLevel::FL_SUBSTRING, b"".as_slice(), true),
+        (FuzzyLevel::FL_SUBSTRING, b"ae".as_slice(), false),
+        (FuzzyLevel::FL_SUBSTRING, b"abcdef".as_slice(), false),
+    ];
+    let row: Vec<CellForMatcher> = vec![cell(
+        0x3701,
+        0x0102,
+        PropertyValue::Binary(b"abcd".to_vec()),
+    )];
+    for (low, needle, expected) in cases {
+        let r = SRestriction::Content {
+            fuzzy_level: FuzzyLevel::from_wire(low, 0),
+            content_tag: binary_tag,
+            property_tag: binary_tag,
+            value: PropertyValue::Binary(needle.to_vec()),
+        };
+        assert_eq!(
+            r.matches(&row),
+            expected,
+            "low={low:#06x} needle={needle:?}"
+        );
+    }
+}
+
+/// The Horspool scan behind the binary SUBSTRING match must handle the
+/// self-overlap and near-miss shapes that a naive first-byte scan gets wrong,
+/// and must terminate on a needle longer than the haystack.
+#[test]
+fn binary_substring_scan_handles_overlaps_and_misses() {
+    let binary_tag = tag(0x3701, 0x0102);
+    let contains = |haystack: &[u8], needle: &[u8]| {
+        let row: Vec<CellForMatcher> = vec![cell(
+            0x3701,
+            0x0102,
+            PropertyValue::Binary(haystack.to_vec()),
+        )];
+        SRestriction::Content {
+            fuzzy_level: FuzzyLevel::from_wire(FuzzyLevel::FL_SUBSTRING, 0),
+            content_tag: binary_tag,
+            property_tag: binary_tag,
+            value: PropertyValue::Binary(needle.to_vec()),
+        }
+        .matches(&row)
+    };
+    assert!(contains(b"aaaaab", b"aaab"));
+    assert!(contains(b"abcabcabd", b"abcabd"));
+    assert!(contains(b"ababac", b"abac"));
+    assert!(!contains(b"abcabcabc", b"abcabd"));
+    assert!(!contains(b"a", b"aa"));
+    assert!(contains(b"aa", b"aa"));
+}
+
 /// The matcher must honour the spec's RelOp order (0=LT … 5=NE), not the
 /// historical GE/GT/EQ/NE/LE/LT table.
 #[test]

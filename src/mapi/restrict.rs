@@ -987,6 +987,18 @@ fn scalar_ord_impl(lhs: &PropertyValue, rhs: &PropertyValue) -> Option<ScalarOrd
 
 fn content_match(fl: &FuzzyLevel, lhs: &PropertyValue, rhs: &PropertyValue) -> bool {
     use PropertyValue as V;
+    // [MS-OXCDATA] §2.12.4.1: `FuzzyLevelLow` (FULLSTRING/SUBSTRING/PREFIX)
+    // applies to BINARY properties too — only the high-word modifiers are
+    // string-only. Byte equality/prefix/substring, no case folding.
+    if let (V::Binary(a), V::Binary(b)) = (lhs, rhs) {
+        if fuzzy_substring(*fl) {
+            return bytes_contains(a, b);
+        }
+        if fuzzy_prefix(*fl) {
+            return a.starts_with(b);
+        }
+        return a == b;
+    }
     let (lh, rh) = match (lhs, rhs) {
         (V::String(a), V::String(b)) => (a.clone(), b.clone()),
         (V::String8(a), V::String8(b)) => (a.clone(), b.clone()),
@@ -1038,6 +1050,34 @@ fn str_starts_with(haystack: &str, needle: &str, ignore: bool) -> bool {
     } else {
         haystack.starts_with(needle)
     }
+}
+
+/// Byte-substring test for a BINARY `ContentRestriction`
+/// ([MS-OXCDATA] §2.12.4.1). Boyer–Moore–Horspool, so a large needle against
+/// a large cell stays linear on average instead of the naive `windows` scan.
+fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let m = needle.len();
+    let mut skip = [m; 256];
+    for (i, b) in needle[..m - 1].iter().enumerate() {
+        skip[usize::from(*b)] = m - 1 - i;
+    }
+    let last = m - 1;
+    let mut i = 0;
+    while i + m <= haystack.len() {
+        if haystack[i + last] == needle[last] && haystack[i..i + m] == *needle {
+            return true;
+        }
+        // Every index in `skip` is at least 1 (entries come from positions
+        // below `last`, and the default is `m`), so the scan always advances.
+        i += skip[usize::from(haystack[i + last])];
+    }
+    false
 }
 
 fn bitmask_match(rel_op: BitMaskRelOp, lhs: &PropertyValue, mask: u32) -> bool {
