@@ -481,6 +481,41 @@ fn content_restriction_matches_binary_values() {
     }
 }
 
+/// A Content restriction mixes PtypString and PtypString8 freely (the row cell
+/// and the restriction value need not share an encoding), and the LEFT operand
+/// is always the row cell: a PREFIX match must test "row starts with value",
+/// never the reverse.
+#[test]
+fn mixed_string_encodings_keep_the_operand_order() {
+    let value_tag = tag(0x0037, 0x001F); // PtypString
+    let prefix = |row_value: PropertyValue, needle: &str| {
+        let row: Vec<CellForMatcher> = vec![cell(0x0037, 0x001E, row_value)];
+        SRestriction::Content {
+            fuzzy_level: FuzzyLevel::from_wire(FuzzyLevel::FL_PREFIX, 0),
+            content_tag: value_tag,
+            property_tag: value_tag,
+            value: PropertyValue::String(needle.to_string()),
+        }
+        .matches(&row)
+    };
+    // Row is String8, the restriction value is String.
+    assert!(prefix(PropertyValue::String8("abc".to_string()), "ab"));
+    assert!(!prefix(PropertyValue::String8("ab".to_string()), "abc"));
+    // Row is String, the restriction value is String8.
+    let row: Vec<CellForMatcher> = vec![cell(
+        0x0037,
+        0x001F,
+        PropertyValue::String("abc".to_string()),
+    )];
+    let r = SRestriction::Content {
+        fuzzy_level: FuzzyLevel::from_wire(FuzzyLevel::FL_PREFIX, 0),
+        content_tag: value_tag,
+        property_tag: value_tag,
+        value: PropertyValue::String8("ab".to_string()),
+    };
+    assert!(r.matches(&row));
+}
+
 /// The Horspool scan behind the binary SUBSTRING match must handle the
 /// self-overlap and near-miss shapes that a naive first-byte scan gets wrong,
 /// and must terminate on a needle longer than the haystack.
