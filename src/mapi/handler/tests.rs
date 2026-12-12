@@ -4019,6 +4019,36 @@ async fn copy_to_stream_missing_destination_is_the_null_destination_buffer() {
     assert_eq!(cursor, Some(0));
 }
 
+/// A same-handle copy would advance the cursor it then writes through, so the
+/// extent validated before the copy is not the extent written. It must be
+/// refused with both cursors untouched ([MS-OXCPRPT] §3.2.5.19).
+#[tokio::test]
+async fn copy_to_stream_rejects_a_same_handle_copy() {
+    let (state, sid) = state_with_session();
+    install_stream(&state, &sid, 3, b"abcdef".to_vec(), 2, false);
+    let mut body = vec![0x3A, 0, 3, 3];
+    body.extend_from_slice(&2u64.to_le_bytes());
+    let out = dispatch_ctx(&state, &sid, &body).await;
+    assert_eq!(out[0], 0x3A);
+    assert_eq!(
+        rop_rv(&out),
+        RopErrorCode::InvalidParameter,
+        "a same-handle copy is refused, not silently allowed to grow the stream"
+    );
+    let (cursor, len) = state
+        .sessions
+        .with_handle(&sid, 3, |h| match h {
+            crate::mapi::session::Handle::Stream { data, cursor, .. } => {
+                Some((*cursor, data.as_ref().map(|d| d.read().len()).unwrap_or(0)))
+            }
+            _ => None,
+        })
+        .flatten()
+        .expect("stream");
+    assert_eq!(cursor, 2, "the refused copy moves neither cursor");
+    assert_eq!(len, 6, "the refused copy does not grow the stream");
+}
+
 /// A copy must obey the same per-stream ceiling as `RopWriteStream`, and it
 /// must refuse BEFORE the source cursor moves.
 #[tokio::test]
@@ -9760,6 +9790,68 @@ async fn deleting_the_ipc_receive_folder_is_not_resurrected() {
         inbox,
         "the deleted IPC row is not re-seeded; the empty-class default applies"
     );
+}
+
+/// [MS-OXCFOLD] §3.2.5.4: STOP has no effect after a dynamic search's initial
+/// population completes. A STOP-only `RopSetSearchCriteria` must leave the
+/// retained results, the flags and the criteria generation untouched; treating
+/// it as replacement criteria cleared the snapshot and the next table open
+/// returned an empty folder.
+#[tokio::test]
+async fn stop_after_completed_search_preserves_the_snapshot() {
+    let (state, sid) = state_with_session();
+    let mut create = vec![0x1C, 0, 3, 7, 2, 0, 0];
+    create.extend_from_slice(b"Search\0");
+    create.push(0);
+    assert_eq!(
+        rop_rv(&dispatch(&state, &sid, &create).await),
+        RopErrorCode::Success
+    );
+    // Simulate a completed dynamic population.
+    state.sessions.with_session_mut(&sid, |s| {
+        if let Some(crate::mapi::session::Handle::SearchFolder {
+            criteria_set,
+            snapshot,
+            search_flags,
+            criteria_generation,
+            ..
+        }) = s.handle_mut(7)
+        {
+            *criteria_set = true;
+            *snapshot = Some(vec![crate::mapi::session::TableRow {
+                row_id: 1,
+                cells: Vec::new(),
+                source: None,
+            }]);
+            *search_flags = 0;
+            *criteria_generation = 5;
+        }
+    });
+    // STOP-only SetSearchCriteria: RestrictionDataSize=0, FolderCount=0, STOP.
+    let mut body = vec![0x30, 0, 7];
+    body.extend_from_slice(&0u16.to_le_bytes());
+    body.extend_from_slice(&0u16.to_le_bytes());
+    body.extend_from_slice(&SEARCH_FLAG_STOP.to_le_bytes());
+    let out = dispatch(&state, &sid, &body).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    let (has_snapshot, flags, generation) = state
+        .sessions
+        .with_session_mut(&sid, |s| match s.handle_mut(7) {
+            Some(crate::mapi::session::Handle::SearchFolder {
+                snapshot,
+                search_flags,
+                criteria_generation,
+                ..
+            }) => (snapshot.is_some(), *search_flags, *criteria_generation),
+            _ => (false, 99, 0),
+        })
+        .expect("session");
+    assert!(
+        has_snapshot,
+        "STOP after completion must not clear the results"
+    );
+    assert_eq!(flags, 0, "STOP-only does not replace the criteria flags");
+    assert_eq!(generation, 5, "STOP-only does not restart the search");
 }
 
 /// §3.2.5.4 first-wins: two concurrent opens of an unpopulated static search

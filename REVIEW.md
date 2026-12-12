@@ -32,6 +32,7 @@ and the evidence is cited.
 | 11 | A stale receive-folder snapshot must not overwrite a newer mutation | inline | Fixed | `receive_folders_generation` + `replace_receive_folders_if_unchanged`; tests `stale_receive_folder_snapshot_is_not_adopted_after_a_mutation`, `only_one_receive_folder_refresh_per_generation_is_adopted`. |
 | 12 | `RopSetReceiveFolder("IPC", 0)` must not be resurrected | inline | Refuted (already correct) | Every successful `SetReceiveFolder` (including a zero-FID delete) seeds the Inbox defaults first, so the table is non-empty afterwards and `seed_root_receive_folder` only seeds an empty (fresh) table. Test `deleting_the_ipc_receive_folder_is_not_resurrected`. |
 | 13 | A Calendar/Contacts message handle must not be looked up as a JMAP email | inline | Fixed | `materialize_handle_properties` dispatches on the handle's own `kind`; calendar read tests `calendar_item_properties_read_returns_the_caldav_event` / `..._outage_is_disk_error_not_blank`, and `execute_rop_set_properties_rejects_contact_and_calendar_messages`. |
+| 13b | STOP after a completed dynamic search must preserve its results | inline | Fixed | `RopSetSearchCriteria` treats a STOP-only request as a transition (flags/snapshot untouched); test `stop_after_completed_search_preserves_the_snapshot`. |
 | 14 | A zero-output search must not be cached as a match for another folder | inline | Fixed | `adopt_static_search_snapshot` requires the folder identity and criteria generation; tests `static_search_adoption_is_first_wins`, `static_search_snapshot_is_not_adopted_after_a_criteria_restart`. |
 | 15 | Transfer-state live-byte accounting must exclude released/replaced handles | inline | Fixed | The sum excludes the replaced slot and only counts `Handle::TransferState`; test `synchronization_get_transfer_state_bounds_retained_streams`. |
 | 16 | `ICSTREAM` split points must not tear atoms | inline | Fixed | `build_transfer_state_stream` returns forbidden ranges; `transfer_state_split_never_tears_an_atom`. |
@@ -86,7 +87,7 @@ record are the resolution.
 
 ```text
 # cargo test
-test result: ok. 1990 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 18.60s   (lib)
+test result: ok. 1992 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 18.60s   (lib)
 test result: ok. 56 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.18s     (bin)
 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s     (concurrency_models)
 test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s    (cross_user_authorization)
