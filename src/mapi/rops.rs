@@ -1347,6 +1347,15 @@ pub enum RopErrorCode {
     /// handle does not reference a Folder object. A plain 32-bit error code,
     /// not an HRESULT.
     NullObject,
+    /// ecUnableToAbort (0x80040114, [MS-OXCTABL] §3.2.5.6): there was no
+    /// asynchronous table operation to abort.
+    UnableToAbort,
+    /// ecBufferTooSmall (0x0000047D, [MS-OXCDATA] §2.4): a row exists but the
+    /// response buffer cannot carry even one.
+    BufferTooSmall,
+    /// MAPI_E_BUSY (0x8004010B, [MS-OXCDATA] §2.4): a table operation failed
+    /// because a separate operation was in progress. The caller retries.
+    Busy,
     /// MAPI_E_NO_ACCESS (0x80070005) is `AccessDenied`; this is the tx-level
     /// "the change was rejected by the store" variant
     /// MAPI_E_SUBMIT_TOO_FAST (0x80040609) suppressed; clients retry.
@@ -1374,6 +1383,9 @@ impl RopErrorCode {
             0x80040609u32 => Self::SubmitNotSupported,
             0x80004005u32 => Self::GenericError,
             0x000004B9u32 => Self::NullObject,
+            0x80040114u32 => Self::UnableToAbort,
+            0x0000047Du32 => Self::BufferTooSmall,
+            0x8004010Bu32 => Self::Busy,
             other => Self::Unknown(other),
         }
     }
@@ -1396,6 +1408,9 @@ impl RopErrorCode {
             Self::SubmitNotSupported => 0x80040609,
             Self::GenericError => 0x80004005,
             Self::NullObject => 0x000004B9,
+            Self::UnableToAbort => 0x80040114,
+            Self::BufferTooSmall => 0x0000047D,
+            Self::Busy => 0x8004010B,
             Self::Unknown(v) => v,
         }
     }

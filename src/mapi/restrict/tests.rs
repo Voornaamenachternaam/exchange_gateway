@@ -534,3 +534,70 @@ fn encode_in_encoding_rewrites_string_tags_and_values() {
     decoded.encode_in_encoding(&mut back, true);
     assert_eq!(back, unicode);
 }
+
+/// [MS-OXCDATA] §2.12.5.1: only the TaggedValue tag's TYPE is used, and it
+/// MUST equal the outer type with the MultivalueFlag masked off. An Integer32
+/// outer tag beside a String8 TaggedValue used to be accepted, then
+/// re-encoded as Integer32 + Integer32 + string bytes.
+#[test]
+fn property_restriction_rejects_a_mismatched_tagged_value() {
+    let mut buf = vec![
+        0x04, // resProperty
+        0x04, // RelOp = EQ
+    ];
+    tag(0x0037, 0x001F).encode(&mut buf); // outer PtypInteger32
+    tag(0x0037, 0x001E).encode(&mut buf); // inner PtypString8
+    let mut cur = Buf::new(&buf);
+    assert_eq!(
+        SRestriction::decode(&mut cur),
+        Err(DecodeError::InvalidValue)
+    );
+}
+
+/// A multivalue outer tag (0x1003) with the scalar base as its TaggedValue
+/// (0x001F) is legal; the encoder must write the SCALAR tag, not repeat the
+/// multivalue one (which made the client read an array count as the value).
+#[test]
+fn multivalue_property_encodes_the_scalar_tagged_value_tag() {
+    let r = SRestriction::Property {
+        relop: RelOp::EQ,
+        tag: tag(0x0037, 0x1003),
+        value: PropertyValue::Integer32(5),
+    };
+    let mut buf = Vec::new();
+    r.encode(&mut buf);
+    assert_eq!(&buf[2..6], &[0x03, 0x10, 0x37, 0x00], "outer stays 0x1003");
+    assert_eq!(&buf[6..10], &[0x03, 0x00, 0x37, 0x00], "inner is scalar");
+    let mut cur = Buf::new(&buf);
+    assert_eq!(SRestriction::decode(&mut cur), Ok(r));
+}
+
+/// `encode_in_encoding` must convert a MULTIVALUE string tag too, preserving
+/// the 0x1000 flag; converting only the scalar form left an 0x101E outer tag
+/// beside a Unicode value.
+#[test]
+fn multivalue_string_tag_switches_encoding_without_dropping_the_flag() {
+    let r = SRestriction::Content {
+        fuzzy_level: FuzzyLevel::from_u16(FuzzyLevel::FL_SUBSTRING),
+        content_tag: tag(0x0037, 0x101E),
+        property_tag: tag(0x0037, 0x001E),
+        value: PropertyValue::String8("foo".to_string()),
+    };
+    let mut buf = Vec::new();
+    r.encode_in_encoding(&mut buf, true);
+    let mut cur = Buf::new(&buf);
+    let got = SRestriction::decode(&mut cur).expect("decode");
+    match got {
+        SRestriction::Content {
+            content_tag,
+            property_tag,
+            value,
+            ..
+        } => {
+            assert_eq!(content_tag.property_type.to_u16(), 0x101F);
+            assert_eq!(property_tag.property_type.to_u16(), 0x001F);
+            assert_eq!(value, PropertyValue::String("foo".to_string()));
+        }
+        other => panic!("expected Content, got {other:?}"),
+    }
+}

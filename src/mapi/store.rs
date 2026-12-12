@@ -401,6 +401,14 @@ pub const REPLID: u16 = 1;
 /// The 48-bit `GlobalCounter` half of an ObjectId.
 pub const GID_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 
+/// The namespace of every **store-derived** ObjectId: the top bit of the
+/// 48-bit counter is always clear. `RopGetLocalReplicaIds` reserves client
+/// GIDs from the complementary half (`Storage::reserve_replica_gids` seeds its
+/// counter with bit 47 set), so a client-minted id can never equal the id of a
+/// folder or message the store derived from a backend hash — the two
+/// allocators are disjoint by construction, not by probability.
+pub const HASH_GID_MASK: u64 = 0x0000_7FFF_FFFF_FFFF;
+
 /// Compose the 8-byte Folder/Message ID wire image into the little-endian
 /// `u64` the ROP layer reads and writes verbatim ([MS-OXCDATA] §2.2.1.1/§2.2.1.2,
 /// [MS-OXCFXICS] §2.2.2.5). On the wire `ReplicaId` is 2 bytes little-endian
@@ -444,7 +452,9 @@ pub fn folder_id_from_backend(backend_id: &str) -> u64 {
     // the ObjectId's GlobalCounter: `RopLongTermIdFromId` then preserves the
     // counter ([MS-OXCSTOR] §3.2.5.8) and `RopIdFromLongTermId` rebuilds the
     // ObjectId without a private table (§3.2.5.9 forbids an existence check).
-    object_id_from_parts(REPLID, h & GID_MASK)
+    // The hash is confined to the store-derived half of the counter space so
+    // it can never name a client GID ([`HASH_GID_MASK`]).
+    object_id_from_parts(REPLID, h & HASH_GID_MASK)
 }
 
 /// The `GlobalCounter` an ObjectId carries ([MS-OXCDATA] §2.2.1.3.1).

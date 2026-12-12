@@ -34,7 +34,7 @@
 //   OOF manager writes), so the two writers never clobber each other.
 
 use crate::mapi::data::{PropertyTag, PropertyType, PropertyValue, TaggedPropertyValue};
-use crate::mapi::restrict::SRestriction;
+use crate::mapi::restrict::{FuzzyLevel, SRestriction};
 use crate::mapi::rops::{Buf, DecodeError};
 use std::fmt::Write as _;
 
@@ -421,12 +421,15 @@ fn sieve_quote(s: &str) -> String {
 /// Translate a MAPI `SRestriction` to a Sieve test expression (`allof` /
 /// `anyof` / `not` / header tests). Returns `None` when any node is not
 /// expressible; the caller then marks the rule ST_ERROR rather than
-/// running a partial (wrong) condition.
-fn sieve_test(r: &SRestriction) -> Option<String> {
+/// running a partial (wrong) condition. Every Sieve extension the rendered
+/// test depends on is pushed onto `reqs` (RFC 5228 §3.2: a script that uses an
+/// extension without `require`-ing it is rejected as a whole, which would stop
+/// EVERY rule in the script from running).
+fn sieve_test(r: &SRestriction, reqs: &mut Vec<&'static str>) -> Option<String> {
     use crate::mapi::restrict::{FuzzyLevel, RelOp};
     match r {
         SRestriction::And(children) => {
-            let tests: Option<Vec<String>> = children.iter().map(sieve_test).collect();
+            let tests: Option<Vec<String>> = children.iter().map(|c| sieve_test(c, reqs)).collect();
             let tests = tests?;
             match tests.len() {
                 0 => Some("true".to_string()),
@@ -435,7 +438,7 @@ fn sieve_test(r: &SRestriction) -> Option<String> {
             }
         }
         SRestriction::Or(children) => {
-            let tests: Option<Vec<String>> = children.iter().map(sieve_test).collect();
+            let tests: Option<Vec<String>> = children.iter().map(|c| sieve_test(c, reqs)).collect();
             let tests = tests?;
             match tests.len() {
                 0 => Some("true".to_string()),
@@ -443,7 +446,7 @@ fn sieve_test(r: &SRestriction) -> Option<String> {
                 _ => Some(format!("anyof({})", tests.join(", "))),
             }
         }
-        SRestriction::Not(inner) => Some(format!("not ({})", sieve_test(inner)?)),
+        SRestriction::Not(inner) => Some(format!("not ({})", sieve_test(inner, reqs)?)),
         SRestriction::Content {
             fuzzy_level,
             content_tag,
@@ -451,28 +454,40 @@ fn sieve_test(r: &SRestriction) -> Option<String> {
             ..
         } => {
             let header = match content_tag.property_id {
-                0x0037 => "Subject",                                // PR_SUBJECT
-                0x0C1A | 0x0C1F | 0x5D01 => "From",                 // sender name/smtp
-                0x0E04 => "To",                                     // PR_DISPLAY_TO
-                0x0E03 => "Cc",                                     // PR_DISPLAY_CC
+                0x0037 => "Subject",                                   // PR_SUBJECT
+                0x0C1A | 0x0C1F | 0x5D01 => "From",                    // sender name/smtp
+                0x0E04 => "To",                                        // PR_DISPLAY_TO
+                0x0E03 => "Cc",                                        // PR_DISPLAY_CC
                 0x0076 | 0x0C1E => "To", // intended/the RCPT representative
-                0x1000 => return body_test(fuzzy_level.low, value), // PR_BODY
+                0x1000 => return body_test(*fuzzy_level, value, reqs), // PR_BODY
                 _ => return None,
             };
             let needle = match value {
                 PropertyValue::String(s) | PropertyValue::String8(s) => s.clone(),
                 _ => return None,
             };
+            // MAPI is case-SENSITIVE unless FL_IGNORECASE/FL_LOOSE is set;
+            // Sieve's default comparator folds ASCII case, so a case-sensitive
+            // restriction needs the octet comparator or it over-matches.
+            let cmp = sieve_comparator(*fuzzy_level);
             let fl = fuzzy_level.low;
             let expr = if fl & FuzzyLevel::FL_PREFIX != 0 {
-                format!("header :matches \"{header}\" \"{}*\"", sieve_quote(&needle))
+                format!(
+                    "header :matches{cmp} \"{header}\" \"{}\"",
+                    sieve_glob_literal(&needle)
+                )
             } else if fl & FuzzyLevel::FL_SUBSTRING != 0 || fl & 0x0000_0003 == 0x0000_0003 {
-                format!("header :contains \"{header}\" \"{}\"", sieve_quote(&needle))
+                format!(
+                    "header :contains{cmp} \"{header}\" \"{}\"",
+                    sieve_quote(&needle)
+                )
             } else if fl == FuzzyLevel::FL_FULLSTRING {
-                format!("header :is \"{header}\" \"{}\"", sieve_quote(&needle))
+                format!("header :is{cmp} \"{header}\" \"{}\"", sieve_quote(&needle))
             } else {
-                // Unknown fuzzy bits: substring is the safest superset match.
-                format!("header :contains \"{header}\" \"{}\"", sieve_quote(&needle))
+                // Unknown fuzzy bits: the rule cannot be represented faithfully
+                // (a broader substring match would fire on mail MAPI does not
+                // select), so it becomes ST_ERROR instead of half-firing.
+                return None;
             };
             Some(expr)
         }
@@ -493,7 +508,12 @@ fn sieve_test(r: &SRestriction) -> Option<String> {
                 PropertyValue::String(s) | PropertyValue::String8(s) => s.clone(),
                 _ => return None,
             };
-            Some(format!("header :is \"{header}\" \"{}\"", sieve_quote(&s)))
+            // A Property equality is case-sensitive in MAPI; `:is` alone uses
+            // the case-insensitive default comparator.
+            Some(format!(
+                "header :is :comparator \"i;octet\" \"{header}\" \"{}\"",
+                sieve_quote(&s)
+            ))
         }
         SRestriction::Exist { tag, .. } => {
             // "Exists" on subject/from: header presence test.
@@ -511,13 +531,60 @@ fn sieve_test(r: &SRestriction) -> Option<String> {
     }
 }
 
-fn body_test(fl: u16, value: &PropertyValue) -> Option<String> {
+fn body_test(
+    fl: FuzzyLevel,
+    value: &PropertyValue,
+    reqs: &mut Vec<&'static str>,
+) -> Option<String> {
+    // The `body` extension is required for ANY `body` test (RFC 5228 §3.2);
+    // omitting it makes the backend reject the whole script.
+    reqs.push("body");
     let needle = match value {
         PropertyValue::String(s) | PropertyValue::String8(s) => s.clone(),
         _ => return None,
     };
-    let _ = fl; // body has no Sieve :is/:matches variants worth distinguishing
-    Some(format!("body :contains \"{}\"", sieve_quote(&needle)))
+    // Body matching honours the SAME three modes as a header test; always
+    // translating to `:contains` made a FULLSTRING body filter fire on every
+    // message whose body merely mentioned the phrase.
+    let cmp = sieve_comparator(fl);
+    let low = fl.low;
+    if low & FuzzyLevel::FL_PREFIX != 0 {
+        Some(format!(
+            "body :matches{cmp} \"{}\"",
+            sieve_glob_literal(&needle)
+        ))
+    } else if low & FuzzyLevel::FL_SUBSTRING != 0 || low & 0x0000_0003 == 0x0000_0003 {
+        Some(format!("body :contains{cmp} \"{}\"", sieve_quote(&needle)))
+    } else if low == FuzzyLevel::FL_FULLSTRING {
+        Some(format!("body :is{cmp} \"{}\"", sieve_quote(&needle)))
+    } else {
+        None
+    }
+}
+
+/// Sieve comparator clause matching MAPI's case sensitivity. An empty string
+/// means "use the default" (case-insensitive).
+fn sieve_comparator(fl: FuzzyLevel) -> &'static str {
+    let ignore = fl.high & (FuzzyLevel::FL_IGNORECASE | FuzzyLevel::FL_LOOSE) != 0;
+    if ignore {
+        ""
+    } else {
+        " :comparator \"i;octet\""
+    }
+}
+
+/// Quote `s` as a Sieve string literal after escaping the `:matches` glob
+/// metacharacters, then append the wildcard for a prefix test.
+fn sieve_glob_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 1);
+    for c in s.chars() {
+        if matches!(c, '\\' | '*' | '?') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('*');
+    sieve_quote(&out)
 }
 
 /// One decoded ActionBlock (MS-OXORULE §2.2.5.1), minus the fields we
@@ -635,19 +702,21 @@ fn sieve_for_rule(
         return Err(rule.state & !ST_ERROR);
     }
     let mut cur = Buf::new(&rule.condition);
+    // Extensions the rendered TEST uses (e.g. `body`) plus the ones the
+    // actions add below; `render_script` emits them as one `require` list.
+    let mut reqs: Vec<&'static str> = Vec::new();
     let condition = if rule.condition.is_empty() {
         // No condition: the spec treats an absent restriction as "always".
         Some("true".to_string())
     } else {
         let rst = SRestriction::decode(&mut cur).map_err(|_| rule.state | ST_ERROR)?;
-        Some(sieve_test(&rst).ok_or(rule.state | ST_ERROR)?)
+        Some(sieve_test(&rst, &mut reqs).ok_or(rule.state | ST_ERROR)?)
     };
     let Some(cond) = condition else {
         return Err(rule.state | ST_ERROR);
     };
     let actions = decode_rule_actions(&rule.actions).map_err(|_| rule.state | ST_ERROR)?;
     let mut cmds: Vec<String> = Vec::new();
-    let mut reqs: Vec<&'static str> = Vec::new();
     for a in &actions {
         match a {
             RuleAction::Move { dest_folder_id } => {

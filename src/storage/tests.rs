@@ -85,9 +85,10 @@ fn gid_seed_always_leaves_room_for_the_batch() {
             "seed {seed} + batch {batch} must fit the 48-bit space"
         );
     }
-    // A zero byte pattern starts at 1, not 0 (0 is a valid GID but a seed of 0
-    // would make the first reservation indistinguishable from "unset").
-    assert_eq!(super::gid_seed(&[0u8; 16], 4), 1);
+    // A zero byte pattern yields the client-half BASE, not 0: a seed of 0
+    // would be indistinguishable from "unset", and a reserved GID must never
+    // start below 2^47 (the store-derived ObjectId half).
+    assert_eq!(super::gid_seed(&[0u8; 16], 4), 1u64 << 47);
 }
 
 /// `RopGetLocalReplicaIds` ([MS-OXCROPS] §2.2.13.13): each reservation hands
@@ -106,11 +107,38 @@ async fn replica_gid_reservations_never_overlap() {
         .expect("reserve");
     assert_eq!(second, first + 3, "ranges are contiguous and disjoint");
     assert!(first < (1u64 << 48) && second + 2 < (1u64 << 48));
+    // The whole reservation lives in the CLIENT-GID half, which no
+    // store-derived ObjectId may enter.
+    assert!(
+        first >= (1u64 << 47),
+        "a reserved GID must start in the client half, got {first:#x}"
+    );
     let other = storage
         .reserve_replica_gids("v@example.com", 1)
         .await
         .expect("reserve other mailbox");
     assert!(!(first..second + 3).contains(&other) || other == 0);
+}
+
+/// The counter is keyed by the NORMALIZED address (`ReplGuid` lowercases and
+/// trims), so two spellings of one mailbox share one counter instead of
+/// starting two independent random ranges that could overlap.
+#[tokio::test]
+async fn gid_counter_is_shared_across_case_variants_of_one_mailbox() {
+    let storage = mem_storage().await;
+    let first = storage
+        .reserve_replica_gids("Alice@Example.com", 2)
+        .await
+        .expect("reserve mixed case");
+    let second = storage
+        .reserve_replica_gids("  alice@example.com ", 2)
+        .await
+        .expect("reserve lower case");
+    assert_eq!(
+        second,
+        first + 2,
+        "both spellings must advance ONE counter (got {first} then {second})"
+    );
 }
 
 /// A concurrent GID burst must hand out DISJOINT ranges. The reservation is
@@ -243,6 +271,25 @@ async fn receive_folder_cap_refuses_one_past_the_limit() {
             .is_err(),
         "seeding cannot bypass the cap"
     );
+    // Even a table already over the cap (legacy data) must accept an UPDATE of
+    // an existing class: the cap only refuses a NEW row.
+    sqlx::query(
+        "INSERT INTO mapi_receive_folder \
+            (owner, message_class, explicit_class, folder_id, modified) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )
+    .bind("u@example.com")
+    .bind("legacy.extra")
+    .bind("Class")
+    .bind(1i64)
+    .bind(1i64)
+    .execute(storage.pool())
+    .await
+    .expect("legacy over-cap row");
+    storage
+        .set_mapi_receive_folder("u@example.com", "class.1", "Class", 3, 3)
+        .await
+        .expect("update at over-cap");
 }
 
 /// P2-1: `get_item_owner` filters on `server_id` ALONE, and the

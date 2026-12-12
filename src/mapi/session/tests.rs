@@ -14,6 +14,7 @@ fn principal(email: &str) -> SessionPrincipal {
 fn table_handle() -> Handle {
     Handle::Table {
         kind: FolderKind::Mail,
+        is_hierarchy: false,
         parent_handle: -1,
         parent_backend_id: String::new(),
         column_set: Vec::new(),
@@ -60,6 +61,7 @@ fn stale_receive_folder_snapshot_is_not_adopted_after_a_mutation() {
         .with_session_mut(&id, |s| {
             s.replace_receive_folders_if_unchanged(
                 generation,
+                1,
                 vec![("ipm.note".to_string(), "IPM.Note".to_string(), 9, 1)],
             )
         })
@@ -81,6 +83,7 @@ fn stale_receive_folder_snapshot_is_not_adopted_after_a_mutation() {
         .with_session_mut(&id, |s| {
             s.replace_receive_folders_if_unchanged(
                 generation,
+                2,
                 vec![("ipm.note".to_string(), "IPM.Note".to_string(), 9, 1)],
             )
         })
@@ -793,6 +796,7 @@ fn only_one_receive_folder_refresh_per_generation_is_adopted() {
         .with_session_mut(&id, |s| {
             s.replace_receive_folders_if_unchanged(
                 generation,
+                1,
                 vec![("ipm".to_string(), "IPM".to_string(), 11, 1)],
             )
         })
@@ -802,6 +806,7 @@ fn only_one_receive_folder_refresh_per_generation_is_adopted() {
         .with_session_mut(&id, |s| {
             s.replace_receive_folders_if_unchanged(
                 generation,
+                2,
                 vec![("ipm".to_string(), "IPM".to_string(), 22, 1)],
             )
         })
@@ -814,4 +819,42 @@ fn only_one_receive_folder_refresh_per_generation_is_adopted() {
         .with_session_mut(&id, |s| s.receive_folder_exact("IPM"))
         .flatten();
     assert_eq!(row.map(|(fid, _)| fid), Some(11));
+}
+
+/// Completion order must not matter: a refresh that STARTED later wins even
+/// when it finishes first, and the earlier-started one is then refused.
+#[test]
+fn an_older_started_receive_folder_refresh_never_overwrites_a_newer_one() {
+    let mgr = SessionManager::new();
+    let id = mgr.create(principal("u@example.com"));
+    let generation = mgr
+        .with_session_mut(&id, |s| s.receive_folders_generation())
+        .expect("session");
+    let later = mgr
+        .with_session_mut(&id, |s| {
+            s.replace_receive_folders_if_unchanged(
+                generation,
+                2,
+                vec![("ipm".to_string(), "IPM".to_string(), 22, 1)],
+            )
+        })
+        .expect("session");
+    assert!(later, "the later-started refresh adopts first");
+    let earlier = mgr
+        .with_session_mut(&id, |s| {
+            s.replace_receive_folders_if_unchanged(
+                generation,
+                1,
+                vec![("ipm".to_string(), "IPM".to_string(), 11, 1)],
+            )
+        })
+        .expect("session");
+    assert!(
+        !earlier,
+        "an older-started read completing late must not overwrite the newer one"
+    );
+    let row = mgr
+        .with_session_mut(&id, |s| s.receive_folder_exact("IPM"))
+        .flatten();
+    assert_eq!(row.map(|(fid, _)| fid), Some(22));
 }

@@ -1072,9 +1072,10 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   (`INSERT … SELECT … WHERE (SELECT COUNT(*) …) < cap ON CONFLICT …`), so the
   cap check and the write share a write lock: a deferred count-then-insert
   made concurrent seeding fail with `SQLITE_BUSY_SNAPSHOT`. The upload-state
-  context also caps the number of distinct `StateProperty` values
-  (`MAX_SYNC_STATE_PROPERTIES` 64) — a zero-length `Begin` inserts an EMPTY
-  entry, so the byte budget alone cannot bound the map.
+  map is bounded by the `SyncState::VALID_TAGS` whitelist (the four
+  [MS-OXCFXICS] §2.2.1.1.1–§2.2.1.1.4 state properties), so even a
+  zero-length `Begin` (which inserts an EMPTY entry the byte budget cannot
+  see) can add at most four nodes.
 - MAPI LongTermID conversion is PURE ARITHMETIC, with no mapping table: an
   ObjectId is `REPLID(16) · GlobalCounter(48)` ([MS-OXCDATA] §2.2.1.3.1) and a
   LongTermId is `DatabaseGuid(16) · GlobalCounter(48) · Pad(2)`, so
@@ -1334,9 +1335,11 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   receive-folder cap is enforced on the seeding path too.
   `RopGetLocalReplicaIds` (0x7F) reserves a monotonic 6-byte GID range under the
   user's `ReplGuid` (batch cap `MAX_GID_BATCH` → `NotEnoughMemory`) so repeated
-  calls never overlap; `RopSetLocalReplicaMidsetDeleted` (0x93) answers `Success`
-  because the "client GIDs are never reused" guarantee already holds (ids are
-  minted from JMAP; §2.2.3.2.4.8 deletes nothing server-side);
+  calls never overlap; `RopSetLocalReplicaMidsetDeleted` (0x93) answers
+  `NoSupport` because §3.2.5.9.4.8 requires the server to add the ranges to a
+  deleted-item list the gateway does not maintain — acknowledging would be a
+  false success (the "client GIDs are never reused" guarantee holds
+  independently: ids are minted from JMAP);
   `RopOptionsData` (0x6F) answers the spec's EMPTY options block
   (`Reserved=0x01`, `OptionsInfoSize=0`, `HelpFileSize=0`) and consumes a
   NUL-terminated `AddressType` (bounded at 256 bytes) + `WantWin32`;
@@ -1412,13 +1415,15 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   all touched files, release build warning-free.
 
 ## PR #2119 review triage — Execute budget + wire hardening (2026-12-12)
-- Every Execute response is bounded at `MAX_EXECUTE_RESPONSE_BYTES` (8 MiB).
+- An Execute chain is bounded at `MAX_EXECUTE_RESPONSE_BYTES` (8 MiB).
   `RopContext::budget` is checked BEFORE dispatching the next ROP and before
   encoding a property response; an over-budget property ROP answers
-  `NotEnoughMemory`, and the chain-level refusal uses the
+  `NotEnoughMemory`, and the chain-level stop uses the
   `RopBufferTooSmall` tail (`RopId · SizeNeeded(2)`, [MS-OXCROPS]
-  §2.2.15.1.1, saturated to `u16::MAX`). `size_needed` uses the unexecuted
-  INPUT size as a lower-bound proxy for the output buffer (documented risk).
+  §2.2.15.1.1, saturated to `u16::MAX`). `size_needed` is the saturated
+  already-written + unexecuted-input total, not the suffix length. The bound
+  is per-CHAIN plus per-chunked-ROP (see the accepted risk below): one
+  non-chunked table/state encoder can still exceed it in a single response.
 - Property ROP responses are bounded BEFORE allocation:
   `PropertyValue::encoded_size` mirrors every encoder cap and
   `estimated_property_response_bytes` sums the tagged values;
@@ -1431,6 +1436,20 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   same cursor the destination write would use, so the validated extent would
   not be the written extent. Copies between distinct handles (including
   clones with independent cursors) still work.
+- The chain-level budget stop is pinned by
+  `execute_chain_defers_the_unexecuted_suffix_at_the_budget`: `RopReadStream`
+  advances the stream cursor, so the test proves the deferred ROP did NOT run
+  (cursor == bytes served), that the tail carries exactly the unexecuted input
+  bytes, and that replaying them continues at the served offset.
+  `execute_chain_stops_at_the_aggregate_response_budget` parses the payload
+  RESPONSE BY RESPONSE (one response per chained ROP, each exactly consumed).
+- Accepted risk (documented, not silent): the aggregate bound stops the chain
+  before the next ROP and the chunked ROPs (`ReadStream`/`GetBuffer`/
+  `ReadRecipients`/`QueryRows`) and property ROPs clamp to the remaining
+  budget, but a SINGLE table/state encoder that is not chunked (hierarchy
+  rows, receive-folder table, transfer-state stream) can still encode more
+  than 8 MiB in one response — it is bounded by the user's own folder/mailbox
+  count, and fixing it needs per-encoder truncation semantics.
 - `RopSetSearchCriteria` treats a STOP-only request (empty `RestrictionData`
   and `FolderIds` + the STOP flag) as a transition: with criteria already set
   it returns `Success` without touching the flags or the retained snapshot, so
@@ -1438,8 +1457,10 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   STOP that accompanies new criteria still cancels that initial population.
 - `replace_receive_folders_if_unchanged` BUMPS `receive_folders_generation`
   on adoption, so two refreshes that captured the same generation cannot both
-  install: the first completion wins and the later finisher is refused (an
-  older read cannot overwrite a newer snapshot). A `SetReceiveFolder`
+  install, AND orders them by a monotonic START ticket
+  (`begin_receive_folder_refresh` -> `receive_folders_last_adopted_seq`): a
+  refresh that STARTED earlier is refused even when it finishes later, so
+  completion order cannot decide which snapshot wins. A `SetReceiveFolder`
   mutation bumps the same generation, so an in-flight refresh cannot resurrect
   the previous folder id.
 - Restriction wire: `FuzzyLevel` is TWO 16-bit words (`FuzzyLevelLow`,
@@ -1453,3 +1474,17 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   + 1 + 8 + 1 doc = 2136 green; clippy `--all-targets -D warnings` 0,
   never-crash lints 0, release warning-free, rustfmt clean. CI run 48992595850
   green.
+- Post-`dba9262` doc/comment audit round: every claim in this section was
+  re-checked against the code. Corrected: the receive-folder refresh rule (a
+  monotonic START ticket, not "first completion wins"), the Execute budget
+  wording (a per-chain bound plus chunked-ROP clamps, with the non-chunked
+  single-encoder risk now in the accepted-risk list), the search-folder scope
+  mapping (unknown FID dropped; recursive Root expands to every top-level
+  mailbox), `SizeNeeded` (saturated written+unexecuted total), and the stale
+  `gid_seed` zero-pattern assertion (the seed starts at the 2^47 client-half
+  base, never at 1). New regression test
+  `execute_chain_defers_the_unexecuted_suffix_at_the_budget` proves the
+  deferred ROP did not run and that the replayed suffix resumes at the served
+  offset. Suite: 2016 lib + 56 + 3 + 10 + 6 + 5 + 10 + 15 + 11 + 10 + 8 + 1
+  + 8 + 1 doc = 2160 green; clippy `--all-targets -D warnings` 0, never-crash
+  lints 0, release warning-free, rustfmt clean on touched files.

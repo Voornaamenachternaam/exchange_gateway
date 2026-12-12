@@ -60,6 +60,7 @@ fn destination() -> Handle {
         kind: FolderKind::Mail,
         state: FxDestinationState::Staging,
         is_synchronization: false,
+        sync: Default::default(),
     }
 }
 

@@ -112,6 +112,30 @@ pub struct CalendarCollectionProps {
     pub display_name_verified: bool,
 }
 
+/// Largest CalDAV response body the gateway will decode. A REPORT/
+/// addressbook-query answer is untrusted input; reading it with
+/// `Response::text()` would buffer an unbounded body before any parse.
+pub const MAX_CALDAV_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Largest error-page preview retained for a log/error message.
+const CALDAV_ERROR_PREVIEW_BYTES: usize = 4 * 1024;
+
+/// Read a response body with a hard byte ceiling, failing closed before the
+/// buffer can grow past `limit`.
+async fn read_body_bounded(mut resp: reqwest::Response, limit: usize) -> anyhow::Result<String> {
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > limit {
+            return Err(anyhow::anyhow!(
+                "CalDAV response body exceeds the {limit}-byte ceiling"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf)
+        .map_err(|e| anyhow::anyhow!("CalDAV response body is not valid UTF-8: {e}"))
+}
+
 impl CaldavClient {
     pub fn new(cfg: &Config) -> Result<Self> {
         let client = reqwest::Client::builder()
@@ -245,7 +269,7 @@ impl CaldavClient {
                 resp.status()
             ));
         }
-        Ok(resp.text().await?)
+        read_body_bounded(resp, MAX_CALDAV_BODY_BYTES).await
     }
 
     pub async fn find_user_calendars(&self, username: &str, password: &str) -> Result<Vec<String>> {
@@ -296,7 +320,9 @@ impl CaldavClient {
 
         let status = resp.status();
         if !status.is_success() && status != reqwest::StatusCode::MULTI_STATUS {
-            let body_preview = resp.text().await.unwrap_or_default();
+            let body_preview = read_body_bounded(resp, CALDAV_ERROR_PREVIEW_BYTES)
+                .await
+                .unwrap_or_default();
             tracing::error!(
                 "caldav: PROPFIND on {} returned status {}: {}",
                 home_url,
@@ -314,7 +340,7 @@ impl CaldavClient {
             ));
         }
 
-        let body = match resp.text().await {
+        let body = match read_body_bounded(resp, MAX_CALDAV_BODY_BYTES).await {
             Ok(b) => b,
             Err(e) => {
                 tracing::error!(
@@ -469,7 +495,9 @@ impl CaldavClient {
             // was NOT created. Reporting success would map a nonexistent
             // collection into `folder_map`.
             207 => {
-                let body_preview = resp.text().await.unwrap_or_default();
+                let body_preview = read_body_bounded(resp, CALDAV_ERROR_PREVIEW_BYTES)
+                    .await
+                    .unwrap_or_default();
                 Err(anyhow!(
                     "MKCALENDAR {} returned 207 Multi-Status (creation rejected): {}",
                     url,
@@ -483,7 +511,9 @@ impl CaldavClient {
             // 301/302 redirects: resolve like a browser would be wrong; treat
             // as an error unless the later query succeeds.
             _ => {
-                let body_preview = resp.text().await.unwrap_or_default();
+                let body_preview = read_body_bounded(resp, CALDAV_ERROR_PREVIEW_BYTES)
+                    .await
+                    .unwrap_or_default();
                 Err(anyhow!(
                     "MKCALENDAR {} returned {}: {}",
                     url,
@@ -587,7 +617,9 @@ impl CaldavClient {
         // as an empty inventory, which reconcile misread as "every mirror row
         // was deleted remotely" and tombstone the whole collection.
         if status != reqwest::StatusCode::MULTI_STATUS {
-            let body_preview = resp.text().await.unwrap_or_default();
+            let body_preview = read_body_bounded(resp, CALDAV_ERROR_PREVIEW_BYTES)
+                .await
+                .unwrap_or_default();
             return Err(anyhow!(
                 "calendar-query REPORT on {} returned {} (expected 207 Multi-Status): {}",
                 collection_href,
@@ -599,7 +631,7 @@ impl CaldavClient {
                 }
             ));
         }
-        Ok(resp.text().await?)
+        read_body_bounded(resp, MAX_CALDAV_BODY_BYTES).await
     }
 
     /// The user's Tasks collection href (`/{cal}/{user}/Tasks/`).
@@ -671,9 +703,11 @@ impl CaldavClient {
         // the body's `<D:propstat>`. A rejected displayname is a failure, not a
         // silent success.
         if status.as_u16() == 207 {
-            let body = resp.text().await.map_err(|e| {
-                anyhow!("PROPPATCH displayname response body could not be read: {e}")
-            })?;
+            let body = read_body_bounded(resp, MAX_CALDAV_BODY_BYTES)
+                .await
+                .map_err(|e| {
+                    anyhow!("PROPPATCH displayname response body could not be read: {e}")
+                })?;
             if !multistatus_displayname_ok(&body) {
                 return Err(anyhow!(
                     "PROPPATCH displayname rejected: {}",
@@ -709,7 +743,9 @@ impl CaldavClient {
         }
         if !resp.status().is_success() {
             let status = resp.status();
-            let body_preview = resp.text().await.unwrap_or_default();
+            let body_preview = read_body_bounded(resp, CALDAV_ERROR_PREVIEW_BYTES)
+                .await
+                .unwrap_or_default();
             return Err(anyhow!(
                 "GET {} returned {}: {}",
                 url,
@@ -726,7 +762,10 @@ impl CaldavClient {
             .get(ETAG)
             .and_then(|v| v.to_str().ok())
             .map(normalize_etag_to_internal);
-        Ok(Some((resp.text().await?, etag)))
+        Ok(Some((
+            read_body_bounded(resp, MAX_CALDAV_BODY_BYTES).await?,
+            etag,
+        )))
     }
 
     /// Verify a calendar COLLECTION at `collection_href` with a `Depth: 0`
@@ -768,7 +807,9 @@ impl CaldavClient {
         }
         let status = resp.status();
         if !status.is_success() && status != reqwest::StatusCode::MULTI_STATUS {
-            let body_preview = resp.text().await.unwrap_or_default();
+            let body_preview = read_body_bounded(resp, CALDAV_ERROR_PREVIEW_BYTES)
+                .await
+                .unwrap_or_default();
             return Err(anyhow!(
                 "PROPFIND {} returned {}: {}",
                 url,
@@ -780,7 +821,7 @@ impl CaldavClient {
                 }
             ));
         }
-        let body = resp.text().await?;
+        let body = read_body_bounded(resp, MAX_CALDAV_BODY_BYTES).await?;
         let multistatus: Multistatus = quick_xml::de::from_str(&body).map_err(|e| {
             anyhow!(
                 "PROPFIND {} returned an unparseable multistatus: {}",
@@ -830,7 +871,9 @@ impl CaldavClient {
         }
         if !resp.status().is_success() {
             let status = resp.status();
-            let body_preview = resp.text().await.unwrap_or_default();
+            let body_preview = read_body_bounded(resp, CALDAV_ERROR_PREVIEW_BYTES)
+                .await
+                .unwrap_or_default();
             return Err(anyhow!(
                 "DELETE {} returned {}: {}",
                 url,
@@ -850,8 +893,7 @@ impl CaldavClient {
         // status fails closed so the caller does not drop the mapping or journal
         // a delete for a collection that is still present.
         if resp.status().as_u16() == 207 {
-            let body = resp
-                .text()
+            let body = read_body_bounded(resp, MAX_CALDAV_BODY_BYTES)
                 .await
                 .map_err(|e| anyhow!("DELETE {} 207 body could not be read: {}", url, e))?;
             if !multistatus_delete_confirmed(&body) {
@@ -920,7 +962,9 @@ impl CaldavClient {
         // NOT a snapshot: returning its body would parse as "no events" and the
         // caller's deletion sweep would tombstone every event it holds.
         if status != reqwest::StatusCode::MULTI_STATUS {
-            let body_preview = resp.text().await.unwrap_or_default();
+            let body_preview = read_body_bounded(resp, CALDAV_ERROR_PREVIEW_BYTES)
+                .await
+                .unwrap_or_default();
             tracing::error!(
                 "caldav: REPORT on {} returned status {}: {}",
                 collection_href,
@@ -942,7 +986,7 @@ impl CaldavClient {
             ));
         }
 
-        let body = match resp.text().await {
+        let body = match read_body_bounded(resp, MAX_CALDAV_BODY_BYTES).await {
             Ok(b) => b,
             Err(e) => {
                 tracing::error!(
@@ -990,7 +1034,7 @@ impl CaldavClient {
             .get(ETAG)
             .and_then(|v| v.to_str().ok())
             .map(normalize_etag_to_internal);
-        Ok((resp.text().await?, etag))
+        Ok((read_body_bounded(resp, MAX_CALDAV_BODY_BYTES).await?, etag))
     }
 
     /// Fetch the current server-side ETag for a CalDAV resource via PROPFIND.
@@ -1019,7 +1063,7 @@ impl CaldavClient {
         if !resp.status().is_success() && resp.status().as_u16() != 207 {
             return Ok(None);
         }
-        let body = resp.text().await?;
+        let body = read_body_bounded(resp, MAX_CALDAV_BODY_BYTES).await?;
         Ok(parse_etag_from_multistatus(&body))
     }
 
@@ -1053,7 +1097,9 @@ impl CaldavClient {
         let status = resp.status();
 
         if !status.is_success() {
-            let body_preview = resp.text().await.unwrap_or_default();
+            let body_preview = read_body_bounded(resp, CALDAV_ERROR_PREVIEW_BYTES)
+                .await
+                .unwrap_or_default();
             return Err(anyhow!("CalDAV MOVE failed: {} - {}", status, body_preview));
         }
 

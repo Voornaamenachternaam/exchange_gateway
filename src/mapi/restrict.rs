@@ -324,6 +324,37 @@ pub fn restriction_referenced_tags(r: &SRestriction) -> Vec<PropertyTag> {
     out
 }
 
+/// `MultivalueFlag`: set in a property type when the property is an array
+/// ([MS-OXCDATA] §2.11.1). A restriction's outer tag may be multivalue while
+/// its TaggedValue carries the scalar base type (§2.12.5.1).
+const MV_FLAG: u16 = 0x1000;
+
+fn scalar_base_tag(tag: crate::mapi::data::PropertyTag) -> crate::mapi::data::PropertyTag {
+    let raw = tag.property_type.to_u16();
+    if raw & MV_FLAG != 0 {
+        crate::mapi::data::PropertyTag::new(
+            crate::mapi::data::PropertyType::from_u16(raw & !MV_FLAG),
+            tag.property_id,
+        )
+    } else {
+        tag
+    }
+}
+
+/// §2.12.5.1: only the TYPE portion of the TaggedValue's tag is used (its
+/// property id is ignored), and the two types MUST be equal after masking off
+/// the MultivalueFlag. A mismatched pair made the decoder read the value with
+/// the wrong width, so it is refused instead of producing a garbage value.
+fn tagged_value_compatible(
+    outer: crate::mapi::data::PropertyTag,
+    inner: crate::mapi::data::PropertyTag,
+) -> bool {
+    let masked = |tag: crate::mapi::data::PropertyTag| {
+        crate::mapi::data::PropertyType::from_u16(tag.property_type.to_u16() & !MV_FLAG)
+    };
+    masked(outer) == masked(inner)
+}
+
 impl SRestriction {
     /// Decode an `SRestriction` tree from the cursor, enforcing the recursion
     /// budget so a deeply-nested attacker tree fails closed.
@@ -360,6 +391,9 @@ impl SRestriction {
                 let fuzzy_level = FuzzyLevel::from_wire(low, high);
                 let content_tag = PropertyTag::decode(cur)?;
                 let property_tag = PropertyTag::decode(cur)?;
+                if !tagged_value_compatible(content_tag, property_tag) {
+                    return Err(DecodeError::InvalidValue);
+                }
                 // [MS-OXCDATA] §2.12.3.4.1: the value is typed by the
                 // TaggedValue's OWN tag; the outer tag names the column.
                 let value = PropertyValue::decode_row(cur, &property_tag)?;
@@ -373,9 +407,13 @@ impl SRestriction {
             RestrictionType::Property => {
                 let relop = RelOp::from_u8(cur.take_u8()?);
                 let tag = PropertyTag::decode(cur)?;
-                // The TaggedValue carries its own PropertyTag (id ignored,
-                // type MUST match) before the value.
+                // The TaggedValue carries its own PropertyTag; only its TYPE
+                // is used and it must match the outer type with the
+                // MultivalueFlag masked off (§2.12.5.1).
                 let tagged_tag = PropertyTag::decode(cur)?;
+                if !tagged_value_compatible(tag, tagged_tag) {
+                    return Err(DecodeError::InvalidValue);
+                }
                 let value = PropertyValue::decode_row(cur, &tagged_tag)?;
                 Self::Property { relop, tag, value }
             }
@@ -481,9 +519,10 @@ impl SRestriction {
                 out.push(RestrictionType::Property.to_u8());
                 out.push(relop.to_u8());
                 tag.encode(out);
-                // The TaggedValue repeats the property tag; its id is ignored
-                // on decode and its type MUST match (§2.12.3.5).
-                tag.encode(out);
+                // §2.12.3.5: the TaggedValue repeats the property id with the
+                // SCALAR type. Writing the outer multivalue tag here made the
+                // client read an array count where the value begins.
+                scalar_base_tag(*tag).encode(out);
                 value.encode(out);
             }
             Self::CompareProperties {
@@ -558,13 +597,20 @@ impl SRestriction {
     fn with_string_encoding(&self, unicode: bool) -> Self {
         use crate::mapi::data::PropertyType as T;
         let tag = |t: crate::mapi::data::PropertyTag| {
-            if t.property_type == T::PTYP_STRING || t.property_type == T::PTYP_STRING8 {
+            let raw = t.property_type.to_u16();
+            let base = raw & !MV_FLAG;
+            let is_string = base == T::PTYP_STRING.to_u16() || base == T::PTYP_STRING8.to_u16();
+            if is_string {
+                // Preserve the multivalue flag: converting only the scalar form
+                // left an outer 0x101E beside a Unicode inner value, a type
+                // mismatch (§2.12.4.1).
+                let converted = if unicode {
+                    T::PTYP_STRING.to_u16()
+                } else {
+                    T::PTYP_STRING8.to_u16()
+                };
                 crate::mapi::data::PropertyTag::new(
-                    if unicode {
-                        T::PTYP_STRING
-                    } else {
-                        T::PTYP_STRING8
-                    },
+                    crate::mapi::data::PropertyType::from_u16(converted | (raw & MV_FLAG)),
                     t.property_id,
                 )
             } else {
@@ -812,9 +858,25 @@ impl PropertyTag {
 /// `FuzzyLevelHigh` bit that requests a case-insensitive comparison
 /// ([MS-OXCDATA] §2.12.3.4.1). It lives in the HIGH word, not the low one.
 const FL_IGNORECASE: u16 = FuzzyLevel::FL_IGNORECASE;
+const FL_IGNORENONSPACE: u16 = FuzzyLevel::FL_IGNORENONSPACE;
+const FL_LOOSE: u16 = FuzzyLevel::FL_LOOSE;
 
 fn fuzzy_ignore_case(fl: FuzzyLevel) -> bool {
-    fl.high & FL_IGNORECASE != 0
+    // FL_LOOSE implies case-insensitivity ([MS-OXCDATA] §2.12.4.1).
+    fl.high & (FL_IGNORECASE | FL_LOOSE) != 0
+}
+
+fn fuzzy_ignore_nonspace(fl: FuzzyLevel) -> bool {
+    fl.high & (FL_IGNORENONSPACE | FL_LOOSE) != 0
+}
+
+/// Decompose and drop combining marks so an accented letter matches its base
+/// letter under FL_IGNORENONSPACE/FL_LOOSE.
+fn fold_nonspace(s: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    s.nfd()
+        .filter(|c| !unicode_normalization::char::is_combining_mark(*c))
+        .collect()
 }
 
 fn fuzzy_substring(fl: FuzzyLevel) -> bool {
@@ -933,6 +995,11 @@ fn content_match(fl: &FuzzyLevel, lhs: &PropertyValue, rhs: &PropertyValue) -> b
         _ => return false,
     };
     let ignore = fuzzy_ignore_case(*fl);
+    let (lh, rh) = if fuzzy_ignore_nonspace(*fl) {
+        (fold_nonspace(&lh), fold_nonspace(&rh))
+    } else {
+        (lh, rh)
+    };
     if fuzzy_substring(*fl) {
         return str_contains(&lh, &rh, ignore);
     }

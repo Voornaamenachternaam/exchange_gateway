@@ -60,6 +60,28 @@ fn folder_id_is_total_and_nonzero() {
     assert_ne!(folder_id_from_backend("I"), folder_id_from_backend("J"));
 }
 
+/// A store-derived ObjectId never enters the CLIENT-GID half of the counter
+/// space: bit 47 of its GlobalCounter stays clear, so a `RopGetLocalReplicaIds`
+/// reservation (which starts with bit 47 SET) can never name an existing
+/// folder or message.
+#[test]
+fn store_derived_ids_keep_the_client_gid_half_free() {
+    for backend in ["ROOT", "I", "J", "inbox", "a@example.com", "", "\u{0}odd"] {
+        let id = folder_id_from_backend(backend);
+        let counter = gid_from_object_id(id);
+        assert_eq!(
+            counter & (1 << 47),
+            0,
+            "counter of {backend:?} entered the client-GID half: {counter:#x}"
+        );
+        assert!(
+            counter <= super::HASH_GID_MASK,
+            "counter masked: {counter:#x}"
+        );
+        assert_eq!(super::replid_from_object_id(id), super::REPLID);
+    }
+}
+
 #[test]
 fn email_subject_cell_string() {
     let e = email("hi", false);

@@ -85,6 +85,139 @@ pub struct JmapMailPageSource {
     pub generation: u64,
 }
 
+/// The client-uploaded ICS checkpoint state of a synchronization context
+/// ([MS-OXCFXICS] §2.2.3.2.2.1.1). The four valid `StateProperty` tags are
+/// `MetaTagIdsetGiven`, `MetaTagCnsetSeen`, `MetaTagCnsetSeenFAI` and
+/// `MetaTagCnsetRead`; anything else is not ICS state.
+///
+/// `completed` is the published state that `RopSynchronizationGetTransferState`
+/// exports. A `Begin`/`Continue` run assembles into `pending`, which is
+/// published only by a successful `End` that received exactly the declared
+/// number of bytes — so a checkpoint is never exported half-written, and a
+/// second `Begin` for the same tag cannot erase the completed value before its
+/// replacement is complete.
+#[derive(Debug, Default, Clone)]
+pub struct SyncState {
+    pub completed: std::collections::BTreeMap<u32, Vec<u8>>,
+    pub pending: Vec<u8>,
+    pub pending_tag: Option<u32>,
+    pub declared_len: Option<u32>,
+}
+
+/// Outcome of starting a sync-state upload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncBegin {
+    Ok,
+    /// The tag is not one of the four ICS state properties.
+    InvalidTag,
+    /// The declared size (or the resulting aggregate) exceeds the cap.
+    TooLarge,
+}
+
+/// Outcome of appending a sync-state chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncAppend {
+    Ok,
+    /// No `Begin` is active.
+    NoActive,
+    /// The chunk would exceed the length declared by `Begin`.
+    ExceedsDeclared,
+    /// The resulting aggregate would exceed the cap.
+    ExceedsCap,
+}
+
+impl SyncState {
+    /// The four ICS state properties ([MS-OXCFXICS] §2.2.1.1.1-§2.2.1.1.4).
+    pub const VALID_TAGS: [u32; 4] = [
+        0x4017_0003, // MetaTagIdsetGiven (PtypInteger32 carrying an IDSET)
+        0x6796_0102, // MetaTagCnsetSeen
+        0x67DA_0102, // MetaTagCnsetSeenFAI
+        0x67D2_0102, // MetaTagCnsetRead
+    ];
+
+    pub fn is_valid_tag(tag: u32) -> bool {
+        Self::VALID_TAGS.contains(&tag)
+    }
+
+    /// Begin a replacement upload for `tag`. The replacement is assembled in
+    /// `pending`; the completed value stays visible until `end` publishes it.
+    /// `TooLarge` means the declared size (or the resulting aggregate) exceeds
+    /// `cap`; the caller maps it to `NotEnoughMemory`.
+    pub fn begin(&mut self, tag: u32, declared: u32, cap: usize) -> SyncBegin {
+        if !Self::is_valid_tag(tag) {
+            return SyncBegin::InvalidTag;
+        }
+        let declared_usize = usize::try_from(declared).unwrap_or(usize::MAX);
+        if declared_usize > cap {
+            return SyncBegin::TooLarge;
+        }
+        // A completed value for this tag is REPLACED, so it is not part of the
+        // total the new run must fit.
+        let replaced = self.completed.get(&tag).map(Vec::len).unwrap_or(0);
+        let total = self
+            .completed
+            .values()
+            .map(Vec::len)
+            .sum::<usize>()
+            .saturating_sub(replaced);
+        if total.saturating_add(declared_usize) > cap {
+            return SyncBegin::TooLarge;
+        }
+        self.pending.clear();
+        self.pending_tag = Some(tag);
+        self.declared_len = Some(declared);
+        SyncBegin::Ok
+    }
+
+    /// Append a Continue chunk. Refuses a chunk that would exceed the declared
+    /// length or the aggregate cap, and a chunk with no active Begin.
+    pub fn append(&mut self, chunk: &[u8], cap: usize) -> SyncAppend {
+        let Some(declared) = self.declared_len else {
+            return SyncAppend::NoActive;
+        };
+        let next = self.pending.len().saturating_add(chunk.len());
+        if next > usize::try_from(declared).unwrap_or(usize::MAX) {
+            return SyncAppend::ExceedsDeclared;
+        }
+        let replaced = self
+            .pending_tag
+            .and_then(|tag| self.completed.get(&tag))
+            .map(Vec::len)
+            .unwrap_or(0);
+        let total = self
+            .completed
+            .values()
+            .map(Vec::len)
+            .sum::<usize>()
+            .saturating_sub(replaced);
+        if total.saturating_add(next) > cap {
+            return SyncAppend::ExceedsCap;
+        }
+        self.pending.extend_from_slice(chunk);
+        SyncAppend::Ok
+    }
+
+    /// Finish the active upload: publish it only when the accumulated length
+    /// matches the declared length exactly. The active upload is cleared in
+    /// every case, so a Continue after End cannot append to a finished run.
+    /// Returns `false` on a length mismatch (the caller answers a typed error).
+    pub fn end(&mut self) -> bool {
+        let Some(tag) = self.pending_tag.take() else {
+            self.declared_len = None;
+            return false;
+        };
+        let declared = self.declared_len.take();
+        let exact = declared
+            .map(|d| usize::try_from(d).unwrap_or(usize::MAX))
+            .is_some_and(|d| d == self.pending.len());
+        let value = std::mem::take(&mut self.pending);
+        if exact {
+            self.completed.insert(tag, value);
+        }
+        exact
+    }
+}
+
 /// The kind of object a session handle indexes, plus the backend-resolved
 /// state the ROP dispatcher needs to drive the matching op against Stalwart.
 #[derive(Debug, Clone)]
@@ -257,6 +390,11 @@ pub enum Handle {
         parent_backend_id: String,
         /// The MAPI column set established by the last successful RopSetColumns.
         column_set: Vec<crate::mapi::data::PropertyTag>,
+        /// True for a `RopGetHierarchyTable` result. `RopExpandRow`/
+        /// `RopCollapseRow` are only valid on a CONTENTS table
+        /// ([MS-OXCTABL] §3.2.5.17/§3.2.5.18: a hierarchy table is
+        /// `ecNotSupported`).
+        is_hierarchy: bool,
         /// Materialised rows: each row carries its 64-bit MAPI row id (a
         /// folder id / message id / contact href-hash) and the pre-resolved
         /// property values for the current column set, ready to serialise on
@@ -357,6 +495,11 @@ pub enum Handle {
         /// state) rather than `RopFastTransferDestinationConfigure` (which
         /// cannot).
         is_synchronization: bool,
+        /// The client-uploaded ICS checkpoint state. A synchronization download
+        /// context MUST accept the initial state upload after Configure
+        /// ([MS-OXCFXICS] §3.3.4.3.2); an ordinary FastTransfer destination
+        /// never receives one.
+        sync: SyncState,
     },
     /// A synchronization UPLOAD context ("collector") created by
     /// `RopSynchronizationOpenCollector` ([MS-OXCFXICS] §2.2.3.2.4.1). It
@@ -377,15 +520,10 @@ pub enum Handle {
         /// `IsContentsCollector`: true for a contents upload, false for a
         /// hierarchy upload.
         is_contents: bool,
-        /// Client-uploaded ICS state, one entry per `StateProperty` tag
-        /// (§2.2.13.9.1). Keyed by tag so a second `Begin` for a DIFFERENT
-        /// property does not discard the first — the `propList` handed back by
-        /// `RopSynchronizationGetTransferState` is built from this map.
-        state: std::collections::BTreeMap<u32, Vec<u8>>,
-        /// The property the current Begin/Continue run is filling.
-        state_property: Option<u32>,
-        /// Total size declared by `RopSynchronizationUploadStateStreamBegin`.
-        declared_state_len: Option<u32>,
+        /// Client-uploaded ICS state ([MS-OXCFXICS] §2.2.13.9.1). The
+        /// `propList` handed back by `RopSynchronizationGetTransferState` is
+        /// built from `completed`.
+        sync: SyncState,
     },
     /// A FastTransfer download context for an ICS state, created by
     /// `RopSynchronizationGetTransferState` ([MS-OXCFXICS] §2.2.3.2.3.1).
@@ -423,6 +561,17 @@ pub enum Handle {
         search_flags: u32,
         /// True once a successful `RopSetSearchCriteria` has been applied.
         criteria_set: bool,
+        /// True while a contents-table open is RUNNING the search. A STOP
+        /// received while this is true cancels that in-flight run.
+        population_started: bool,
+        /// True once a search run has been adopted at least once. A STOP after
+        /// that must not suppress a later open ([MS-OXCFOLD] §3.2.5.4: it only
+        /// cancels an initial population); a restart clears it.
+        populated: bool,
+        /// Set by a STOP request. A contents-table open that has not populated
+        /// the search yet serves an empty table instead of running it, and an
+        /// in-flight open discards its result.
+        stopped: bool,
         /// The filtered result set captured by the first contents-table open
         /// of a STATIC search ([MS-OXCFOLD] §3.2.5.4: a static search must not
         /// change until it is restarted). `None` for a dynamic search or
@@ -720,6 +869,12 @@ pub struct Session {
     /// so a storage read that STARTED earlier can refuse to overwrite state a
     /// later mutation already installed (the read is the slow half).
     receive_folders_generation: u64,
+    /// Monotonic START ticket for receive-folder refreshes. Adoption requires
+    /// `ticket > last_adopted_ticket`, so a refresh that started earlier can
+    /// never overwrite the result of one that started later, even when both
+    /// captured the same generation.
+    receive_folders_refresh_seq: u64,
+    receive_folders_last_adopted_seq: u64,
     /// Set by `RopSetSpooler` (§2.2.7.4): the client intends to act as a mail
     /// spooler. Purely informational for the gateway, which submits directly.
     is_spooler: bool,
@@ -802,21 +957,32 @@ impl Session {
         self.receive_folders_generation
     }
 
+    /// Take a START ticket for a receive-folder refresh. The ticket orders
+    /// adoptions by the time the read STARTED, not by the time it finished.
+    pub fn begin_receive_folder_refresh(&mut self) -> u64 {
+        self.receive_folders_refresh_seq = self.receive_folders_refresh_seq.wrapping_add(1);
+        self.receive_folders_refresh_seq
+    }
+
     /// Replace the working set with the rows loaded from storage. Returns
     /// `false` (adopting nothing) when a mutation landed since `generation`
-    /// was captured: the in-memory map is then NEWER than the snapshot, and
-    /// installing the snapshot would resurrect the old folder id.
+    /// was captured — the in-memory map is then NEWER than the snapshot — or
+    /// when a refresh that STARTED LATER has already been adopted.
     ///
-    /// A successful replacement BUMPS the generation, so two refreshes that
-    /// captured the same generation cannot both adopt: whichever completes
-    /// first invalidates the other, and an older read can never overwrite a
-    /// newer snapshot.
+    /// A successful replacement BUMPS the generation and records the ticket, so
+    /// an older-started read can never overwrite a newer one regardless of the
+    /// completion order: if the later-started refresh finishes first, the
+    /// earlier one is refused by the ticket; if the earlier one finishes first,
+    /// the later one still adopts because its ticket is larger.
     pub fn replace_receive_folders_if_unchanged(
         &mut self,
         generation: u64,
+        ticket: u64,
         rows: impl IntoIterator<Item = (String, String, u64, u64)>,
     ) -> bool {
-        if generation != self.receive_folders_generation {
+        if generation != self.receive_folders_generation
+            || ticket <= self.receive_folders_last_adopted_seq
+        {
             return false;
         }
         self.receive_folders = rows
@@ -833,6 +999,24 @@ impl Session {
             })
             .collect();
         self.receive_folders_generation = self.receive_folders_generation.wrapping_add(1);
+        self.receive_folders_last_adopted_seq = ticket;
+        true
+    }
+
+    /// Adopt a seeded row only while no mutation landed since `generation` was
+    /// captured. A concurrent `SetReceiveFolder` is NEWER, so its value must
+    /// win over the insert-if-absent result read before it.
+    pub fn set_receive_folder_if_unchanged(
+        &mut self,
+        generation: u64,
+        message_class: &str,
+        folder_id: u64,
+        modified: u64,
+    ) -> bool {
+        if generation != self.receive_folders_generation {
+            return false;
+        }
+        self.set_receive_folder(message_class, folder_id, modified);
         true
     }
 
@@ -979,20 +1163,27 @@ impl Session {
     /// time, and charging them to the compose budget would refuse a legitimate
     /// large download while a draft is open.
     ///
-    /// A writable stream CLONED by `RopCloneStream` shares its buffer, so this
-    /// total counts the shared bytes once per handle. That over-count is
-    /// deliberate: it can only make the budget refuse earlier, never admit
-    /// more memory than a client could pin.
+    /// A writable stream CLONED by `RopCloneStream` shares its `Arc` cell, so
+    /// the shared payload is charged EXACTLY ONCE (identity, not per handle):
+    /// counting it per handle would refuse a write that fits. The write guards
+    /// subtract the destination cell's current charge before adding its new
+    /// length, so a clone never makes the budget see double.
     pub fn staged_compose_bytes(&self) -> usize {
+        let mut charged: std::collections::HashSet<usize> = std::collections::HashSet::new();
         let streams = self
             .handles
             .values()
             .filter_map(|h| match h {
                 Handle::Stream {
                     data, read_only, ..
-                } if !*read_only => data.as_ref().map(|d| d.read().len()),
+                } if !*read_only => data.as_ref().map(|d| {
+                    let key = std::sync::Arc::as_ptr(d) as usize;
+                    (key, d.read().len())
+                }),
                 _ => None,
             })
+            .filter(|(key, _)| charged.insert(*key))
+            .map(|(_, len)| len)
             .sum::<usize>();
         let attachments = self
             .compose
@@ -1131,6 +1322,8 @@ impl SessionManager {
             next_search_folder_id: 0,
             receive_folders: HashMap::new(),
             receive_folders_generation: 0,
+            receive_folders_refresh_seq: 0,
+            receive_folders_last_adopted_seq: 0,
             is_spooler: false,
             is_private_logon: false,
         };
@@ -1250,10 +1443,13 @@ impl SessionManager {
         }
         if !to_remove.is_empty() {
             // Locks die with their owning session ([MS-OXOMSG] §3.3.5.6).
-            // Released under the sessions write guard, like `remove`.
+            // Released under the sessions write guard, like `remove`. A set
+            // keeps the sweep linear in the lock count instead of scanning the
+            // expired vector once per lock while the write guard is held.
+            let expired: std::collections::HashSet<Uuid> = to_remove.iter().copied().collect();
             self.message_locks
                 .write()
-                .retain(|_, owner| !to_remove.contains(owner));
+                .retain(|_, owner| !expired.contains(owner));
         }
         drop(guard);
         n

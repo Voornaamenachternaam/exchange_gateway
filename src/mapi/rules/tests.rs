@@ -4,6 +4,7 @@ use super::{
     StoredRule, decode_rule_actions, jmap_rights_to_mapi, mapi_rights_to_jmap, parse_rules,
     render_script, rules_to_block, strip_rules_block,
 };
+use crate::mapi::restrict::FuzzyLevel;
 
 fn sample_rule() -> StoredRule {
     StoredRule {
@@ -72,7 +73,7 @@ fn render_generates_fileinto_and_stop() {
         (id == 0x0102_0304_0506_0708).then(|| "mbox-42".to_string())
     });
     assert!(script.contains("vacation \"away\";"));
-    assert!(script.contains("header :contains \"Subject\" \"foo\""));
+    assert!(script.contains("header :contains :comparator \"i;octet\" \"Subject\" \"foo\""));
     assert!(script.contains("fileinto \"mbox-42\";"));
     assert!(script.contains("stop;"));
     assert_eq!(rules[0].state & ST_ERROR, 0);
@@ -112,4 +113,102 @@ fn rights_mapping_roundtrip_subset() {
     assert!(back & RIGHTS_CREATE != 0);
     assert!(back & RIGHTS_FOLDER_OWNER != 0);
     assert!(back & RIGHTS_FOLDER_VISIBLE != 0);
+}
+
+/// A FULLSTRING body restriction is an exact-body test, not a substring
+/// search: translating it to `body :contains` fired on every message that
+/// merely mentioned the phrase.
+#[test]
+fn body_filter_fullstring_is_not_a_substring_match() {
+    let r = crate::mapi::restrict::SRestriction::Content {
+        fuzzy_level: FuzzyLevel::from_u16(FuzzyLevel::FL_FULLSTRING),
+        content_tag: PropertyTag::new(PropertyType::PTYP_STRING, 0x1000),
+        property_tag: PropertyTag::new(PropertyType::PTYP_STRING, 0x1000),
+        value: PropertyValue::String("needle".into()),
+    };
+    let expr = super::sieve_test(&r, &mut Vec::new()).expect("translatable");
+    assert!(expr.starts_with("body :is"), "{expr}");
+    assert!(!expr.contains(":contains"), "{expr}");
+}
+
+/// A prefix body test must escape the `:matches` glob metacharacters before
+/// appending the wildcard, or `a*b` becomes a wildcard of its own.
+#[test]
+fn body_filter_prefix_escapes_glob_metacharacters() {
+    let r = crate::mapi::restrict::SRestriction::Content {
+        fuzzy_level: FuzzyLevel::from_u16(FuzzyLevel::FL_PREFIX),
+        content_tag: PropertyTag::new(PropertyType::PTYP_STRING, 0x1000),
+        property_tag: PropertyTag::new(PropertyType::PTYP_STRING, 0x1000),
+        value: PropertyValue::String("a*b?c".into()),
+    };
+    let expr = super::sieve_test(&r, &mut Vec::new()).expect("translatable");
+    assert!(expr.starts_with("body :matches"), "{expr}");
+    assert!(expr.contains(r"a\\*b\\?c*"), "{expr}");
+}
+
+/// A `body` test without `require "body"` makes the backend reject the WHOLE
+/// script (RFC 5228 §3.2), so every rule would stop running — including the
+/// ones with no body condition. The rendered script must declare it.
+#[test]
+fn body_condition_requires_the_body_extension() {
+    let mut rule = sample_rule();
+    rule.condition = {
+        let rst = crate::mapi::restrict::SRestriction::Content {
+            fuzzy_level: FuzzyLevel::from_u16(FuzzyLevel::FL_FULLSTRING),
+            content_tag: PropertyTag::new(PropertyType::PTYP_STRING, 0x1000),
+            property_tag: PropertyTag::new(PropertyType::PTYP_STRING, 0x1000),
+            value: PropertyValue::String("needle".into()),
+        };
+        let mut c = Vec::new();
+        rst.encode(&mut c);
+        c
+    };
+    // A Delete action adds no extension of its own, so `body` can only come
+    // from the condition.
+    rule.actions = {
+        let mut a = Vec::new();
+        a.extend_from_slice(&1u16.to_le_bytes());
+        let mut block = Vec::new();
+        block.push(0x0A); // OP_DELETE
+        block.extend_from_slice(&0u32.to_le_bytes());
+        block.extend_from_slice(&0u32.to_le_bytes());
+        a.extend_from_slice(&u16::try_from(block.len()).unwrap().to_le_bytes());
+        a.extend_from_slice(&block);
+        a
+    };
+    let (script, rules) = render_script("", &[rule], &|_| None);
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].state & ST_ERROR, 0, "rule must stay executable");
+    assert!(
+        script.contains("require [\"body\"]"),
+        "the body test needs its extension declared:\n{script}"
+    );
+    assert!(script.contains("body :is"), "{script}");
+}
+
+/// Without FL_IGNORECASE a MAPI header test is case-SENSITIVE; Sieve's default
+/// comparator folds ASCII case, so the octet comparator must be pinned.
+#[test]
+fn case_sensitive_header_filter_uses_the_octet_comparator() {
+    let r = crate::mapi::restrict::SRestriction::Content {
+        fuzzy_level: FuzzyLevel::from_u16(FuzzyLevel::FL_SUBSTRING),
+        content_tag: PropertyTag::new(PropertyType::PTYP_STRING, 0x0037),
+        property_tag: PropertyTag::new(PropertyType::PTYP_STRING, 0x0037),
+        value: PropertyValue::String("Foo".into()),
+    };
+    let expr = super::sieve_test(&r, &mut Vec::new()).expect("translatable");
+    assert!(expr.contains(r#":comparator "i;octet""#), "{expr}");
+}
+
+/// FL_IGNORECASE keeps the default (case-insensitive) comparator.
+#[test]
+fn case_insensitive_header_filter_uses_the_default_comparator() {
+    let r = crate::mapi::restrict::SRestriction::Content {
+        fuzzy_level: FuzzyLevel::from_wire(FuzzyLevel::FL_SUBSTRING, FuzzyLevel::FL_IGNORECASE),
+        content_tag: PropertyTag::new(PropertyType::PTYP_STRING, 0x0037),
+        property_tag: PropertyTag::new(PropertyType::PTYP_STRING, 0x0037),
+        value: PropertyValue::String("Foo".into()),
+    };
+    let expr = super::sieve_test(&r, &mut Vec::new()).expect("translatable");
+    assert!(!expr.contains(":comparator"), "{expr}");
 }

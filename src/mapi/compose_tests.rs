@@ -2259,6 +2259,50 @@ fn parse_read_recipients(payload: &[u8]) -> Vec<(u32, u8, String, String)> {
     rows
 }
 
+/// Parse a CHAIN of `RopReadRecipients` responses response by response. Each
+/// response must begin at a ROP boundary with its own RopId + handle, be
+/// exactly consumed (the single-response parser asserts that), and be either a
+/// `Success` page or the six-byte `ecBufferTooSmall` envelope.
+fn parse_read_recipients_chain(payload: &[u8]) -> Vec<Vec<(u32, u8, String, String)>> {
+    let mut pages = Vec::new();
+    let mut pos = 0usize;
+    while pos < payload.len() {
+        let rest = payload.get(pos..).expect("response start");
+        assert_eq!(
+            rest[0], 0x0F,
+            "each response starts with its RopId at {pos}"
+        );
+        assert_eq!(rest[1], MESSAGE_HANDLE, "the response echoes the handle");
+        let rv = u32::from_le_bytes(rest[2..6].try_into().expect("return value"));
+        if rv == crate::mapi::rops::RopErrorCode::BufferTooSmall.to_u32() {
+            // [MS-OXCROPS] §2.2.6.6.3: the failure envelope ends at
+            // `ReturnValue`, so exactly 6 bytes belong to this response.
+            pages.push(Vec::new());
+            pos += 6;
+            continue;
+        }
+        assert_eq!(rv, 0, "a page response is Success");
+        let count = usize::from(rest[6]);
+        let mut end = 7usize;
+        for _ in 0..count {
+            // RowId(4) · RecipientType(1) · CodePageId(2) · Reserved(2).
+            end += 9;
+            let size = usize::from(u16::from_le_bytes(
+                rest.get(end..end + 2)
+                    .expect("row size")
+                    .try_into()
+                    .expect("2 bytes"),
+            ));
+            end += 2 + size;
+        }
+        pages.push(parse_read_recipients(
+            rest.get(..end).expect("one response"),
+        ));
+        pos += end;
+    }
+    pages
+}
+
 fn take_utf16z(buf: &[u8], pos: &mut usize) -> String {
     let mut units = Vec::new();
     loop {
@@ -2367,12 +2411,17 @@ async fn read_recipients_response_is_byte_bounded_and_pageable() {
     assert_eq!(rest[0].0, next, "pagination resumes exactly at RowId");
 }
 
-/// One Execute chain must not retain an unbounded response: once the
-/// accumulated output reaches the aggregate budget the chain STOPS before the
-/// next ROP runs and answers `RopBufferTooSmall` carrying the unexecuted input
-/// suffix ([MS-OXCROPS] §3.2.4.3), so the client can resend exactly those
-/// requests. It must never answer an error for a ROP that never ran, and it
-/// must never emit a partial response.
+/// A 512-ROP Execute chain of identical `ReadRecipients` requests must keep
+/// its TOTAL response near the aggregate budget instead of the ~130 MiB the
+/// per-ROP 256 KiB cap alone would allow. The mechanism is the per-ROP clamp
+/// (`ctx.budget` shrinks as the chain fills), so the later requests serve
+/// progressively shorter prefixes of the same row list and finally answer the
+/// six-byte `ecBufferTooSmall` envelope; the client pages by `RowId`.
+///
+/// The payload is parsed RESPONSE BY RESPONSE: every response must start at a
+/// ROP boundary with its own RopId/handle and be exactly consumed, the number
+/// of responses must equal the number of ROPs sent, and a corrupted response
+/// length cannot hide behind a suffix match.
 #[tokio::test]
 async fn execute_chain_stops_at_the_aggregate_response_budget() {
     let (base, _record) = spawn_stub(Vec::new(), None, Vec::new(), false).await;
@@ -2402,51 +2451,177 @@ async fn execute_chain_stops_at_the_aggregate_response_budget() {
         "the chain stays within the aggregate budget plus one response, got {}",
         payload.len()
     );
-    // The chain ends with `RopBufferTooSmall`: 0xFF · SizeNeeded(2) · the
-    // unprocessed input suffix. The suffix is a whole number of `one` requests;
-    // find the count the gateway returned.
+    let pages = parse_read_recipients_chain(&payload);
+    assert_eq!(
+        pages.len(),
+        512,
+        "every chained ReadRecipients answers exactly one response"
+    );
+    assert_eq!(
+        pages.first().map(Vec::len),
+        Some(parse_read_recipients(&run(&state, &sid, one.clone()).await).len()),
+        "the first response is a full page"
+    );
+    let full = pages[0].len();
+    assert!(full > 0, "a full page carries rows");
+    assert!(
+        pages
+            .iter()
+            .all(|p| p.len() <= full && p[..] == pages[0][..p.len()]),
+        "every response is a PREFIX of the same row list (the shrinking budget          serves fewer rows, never a split row)"
+    );
+    assert!(
+        pages.iter().any(Vec::is_empty),
+        "the budget clamp answered the tail of the chain with ecBufferTooSmall"
+    );
+    assert!(
+        !payload.contains(&0xFF),
+        "a fully consumed chain carries no RopBufferTooSmall suffix"
+    );
+}
+
+/// A chain that fills the aggregate budget must STOP before the next ROP and
+/// answer `RopBufferTooSmall` carrying the unexecuted input suffix
+/// ([MS-OXCROPS] §3.2.4.3), never run that ROP and discard its reply.
+/// `RopReadStream` makes premature execution observable: every served chunk
+/// advances the stream cursor, so a deferred request leaves the cursor at
+/// exactly the bytes actually served, and replaying the suffix continues from
+/// there without a gap or a repeat.
+#[tokio::test]
+async fn execute_chain_defers_the_unexecuted_suffix_at_the_budget() {
+    let (base, _record) = spawn_stub(Vec::new(), None, Vec::new(), false).await;
+    let (state, sid) = compose_state(&base);
+    // A position-dependent filler proves the replay resumes at the exact
+    // offset: a re-read or a skipped chunk changes the first replayed byte.
+    let total = 20 * 1024 * 1024usize;
+    let filler: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            BODY_STREAM,
+            Handle::Stream {
+                source_handle_index: MESSAGE_HANDLE,
+                kind: FolderKind::Mail,
+                backend_id: String::new(),
+                mailbox_id: String::new(),
+                property_tag: crate::mapi::data::PropertyTag::new(
+                    PropertyType::PTYP_BINARY,
+                    store::PR_BODY,
+                ),
+                data: Some(Arc::new(parking_lot::RwLock::new(filler))),
+                known_len: Some(total as u64),
+                cursor: 0,
+                is_dirty: false,
+                read_only: true,
+            },
+        );
+    });
+    // 200 identical ReadStream ROPs, 5 bytes each.
+    let one = [0x2Cu8, 0, BODY_STREAM, 0xFF, 0xFF];
+    let mut input = Vec::with_capacity(200 * one.len());
+    for _ in 0..200 {
+        input.extend_from_slice(&one);
+    }
+    let payload = run(&state, &sid, input.clone()).await;
+
+    // Walk the responses until the `RopBufferTooSmall` tail.
+    let mut pos = 0usize;
+    let mut responses = 0usize;
+    let mut served = 0usize;
     let mut tail = None;
-    // Search the LONGEST matching suffix first: the requests repeat, so a
-    // shorter suffix can also match inside a served response.
-    for m in (1..=512usize).rev() {
-        let suffix_len = m * one.len();
-        if payload.len() < suffix_len + 3 {
-            continue;
-        }
-        let cut = payload.len() - suffix_len;
-        if payload[cut - 3] == 0xFF && payload[cut..] == body[body.len() - suffix_len..] {
-            tail = Some(m);
+    while pos < payload.len() {
+        let rest = payload.get(pos..).expect("response start");
+        if rest[0] == 0xFF {
+            let size_needed = usize::from(u16::from_le_bytes(
+                rest[1..3].try_into().expect("size needed"),
+            ));
+            tail = Some((size_needed, rest[3..].to_vec()));
             break;
         }
+        assert_eq!(rest[0], 0x2C, "each response is a RopReadStream");
+        assert_eq!(rest[1], BODY_STREAM, "the response echoes the handle");
+        assert_eq!(
+            u32::from_le_bytes(rest[2..6].try_into().expect("return value")),
+            0,
+            "a served chunk is Success"
+        );
+        let size = usize::from(u16::from_le_bytes(
+            rest[6..8].try_into().expect("data size"),
+        ));
+        served += size;
+        responses += 1;
+        pos += 8 + size;
     }
-    let unprocessed = tail.expect("RopBufferTooSmall carries the unprocessed ROPs");
-    let served = 512 - unprocessed;
+    let (size_needed, unexecuted) = tail.expect("the chain defers the tail");
     assert!(
-        served > 0 && unprocessed > 0,
-        "the chain was truncated at the budget"
+        responses > 100,
+        "the budget really filled before deferring: {responses} responses"
     );
-    let cut = payload.len() - unprocessed * one.len();
+    let expected_unexecuted = input.get(responses * one.len()..).expect("suffix");
     assert_eq!(
-        payload[cut - 3],
-        0xFF,
-        "RopBufferTooSmall is the last response"
+        unexecuted, expected_unexecuted,
+        "the tail carries exactly the unexecuted input bytes"
     );
-    assert!(
-        cut > 0,
-        "the chain served at least one response before the marker"
-    );
-    // `SizeNeeded` is the output buffer size that would finish the chain,
-    // saturated to its 2-byte field ([MS-OXCROPS] §2.2.15.1.1).
-    let size_needed = u16::from_le_bytes([payload[cut - 2], payload[cut - 1]]);
-    let needed = cut + unprocessed * one.len();
+    // [MS-OXCROPS] §2.2.15.1.1: `SizeNeeded` is the saturated total the client
+    // would need for the whole chain (already-written output plus the
+    // unexecuted input), NOT the suffix length.
+    let needed = u16::try_from(pos.saturating_add(expected_unexecuted.len())).unwrap_or(u16::MAX);
     assert_eq!(
-        usize::from(size_needed),
-        needed.min(u16::MAX as usize),
-        "SizeNeeded is the needed size saturated to u16"
+        size_needed,
+        usize::from(needed),
+        "SizeNeeded is the saturated total response size"
     );
-    assert!(
-        payload.len() + single > 8 * 1024 * 1024,
-        "the next ROP would have exceeded the budget"
+
+    // The deferred ROP did NOT run: the cursor is exactly the served bytes.
+    let cursor = state
+        .sessions
+        .with_session_mut(&sid, |s| {
+            s.handle(BODY_STREAM).and_then(|h| match h {
+                Handle::Stream { cursor, .. } => Some(*cursor),
+                _ => None,
+            })
+        })
+        .flatten()
+        .expect("the stream handle survives");
+    assert_eq!(
+        cursor, served as u64,
+        "a deferred request must not advance the stream"
+    );
+
+    // Replaying the suffix continues exactly where the chain stopped.
+    let replay = run(&state, &sid, unexecuted.clone()).await;
+    let mut replay_pos = 0usize;
+    let mut replayed = 0usize;
+    let mut first = None;
+    while replay_pos < replay.len() {
+        let rest = replay.get(replay_pos..).expect("replay response");
+        assert_eq!(rest[0], 0x2C);
+        let size = usize::from(u16::from_le_bytes(
+            rest[6..8].try_into().expect("data size"),
+        ));
+        let chunk = rest.get(8..8 + size).expect("chunk");
+        first.get_or_insert_with(|| chunk.first().copied());
+        replayed += size;
+        replay_pos += 8 + size;
+    }
+    assert_eq!(
+        first,
+        Some(Some((served % 251) as u8)),
+        "the replay resumes at the served offset, not before or after it"
+    );
+    let cursor = state
+        .sessions
+        .with_session_mut(&sid, |s| {
+            s.handle(BODY_STREAM).and_then(|h| match h {
+                Handle::Stream { cursor, .. } => Some(*cursor),
+                _ => None,
+            })
+        })
+        .flatten()
+        .expect("the stream handle survives");
+    assert_eq!(
+        cursor,
+        (served + replayed) as u64,
+        "the replayed suffix advances the cursor by exactly its bytes"
     );
 }
 
@@ -2526,4 +2701,32 @@ async fn delete_properties_no_replicate_delegates_to_delete_properties() {
             "delete 0x{rop:02X} clears the subject on the backend: {patch:?}"
         );
     }
+}
+
+/// [MS-OXCMSG] §2.2.3.6.2: `RowCount` MUST be less than 0xFF, so one
+/// `RopReadRecipients` response carries at most 254 rows; the client pages on
+/// the next `RowId`. The table may legitimately hold more.
+#[tokio::test]
+async fn read_recipients_caps_the_page_at_254_rows() {
+    let (state, sid) = compose_state("http://127.0.0.1:1");
+    run(&state, &sid, create_message_body()).await;
+    let rows: Vec<Vec<u8>> = (1..=300u32)
+        .map(|i| recipient_row(i, 1, "", &format!("u{i}@example.com")))
+        .collect();
+    run(&state, &sid, modify_recipients_body(MESSAGE_HANDLE, &rows)).await;
+    let payload = run(
+        &state,
+        &sid,
+        vec![0x0F, 0, MESSAGE_HANDLE, 0, 0, 0, 0, 0, 0],
+    )
+    .await;
+    assert_eq!(payload.first().copied(), Some(0x0F));
+    assert_eq!(
+        return_value(&payload, 2),
+        crate::mapi::rops::RopErrorCode::Success
+    );
+    assert_eq!(
+        payload[6], 254,
+        "one page never exceeds the 0xFF wire limit"
+    );
 }

@@ -69,13 +69,18 @@ pub struct Storage {
 }
 
 /// The starting `GlobalCounter` for a mailbox's first GID reservation: a
-/// random value whose range `[seed, seed + batch]` always fits the 48-bit
-/// space, so the random seed can never be mistaken for exhaustion.
+/// random value in the CLIENT-GID half of the 48-bit space (bit 47 set).
+/// Every store-derived ObjectId keeps that bit clear
+/// ([`crate::mapi::store::HASH_GID_MASK`]), so a first reservation can never
+/// name an existing folder or message, and the range always fits the space so
+/// the random seed can never be mistaken for exhaustion. A later reservation
+/// continues from the stored counter instead of re-seeding.
 fn gid_seed(bytes: &[u8; 16], batch: u64) -> u64 {
     let mut raw = [0u8; 8];
     raw[..6].copy_from_slice(&bytes[..6]);
-    let span = (1u64 << 48) - batch.max(1);
-    (u64::from_le_bytes(raw) % span) + 1
+    let half = 1u64 << 47;
+    let span = half.saturating_sub(batch.max(1)).max(1);
+    half + (u64::from_le_bytes(raw) % span)
 }
 
 impl Storage {
@@ -5578,6 +5583,8 @@ impl Storage {
              SELECT ?1, ?2, ?3, ?4, ?5 \
              WHERE (SELECT COUNT(*) FROM mapi_receive_folder \
                     WHERE owner = ?1 AND message_class <> ?2) < ?6 \
+                OR EXISTS (SELECT 1 FROM mapi_receive_folder \
+                    WHERE owner = ?1 AND message_class = ?2) \
              ON CONFLICT(owner, message_class) DO UPDATE SET \
                 explicit_class = excluded.explicit_class, \
                 folder_id = excluded.folder_id, \
@@ -5690,21 +5697,30 @@ impl Storage {
     }
 
     /// Reserve `count` GIDs from the mailbox's durable counter
-    /// ([MS-OXCROPS] §2.2.13.13), returning the first one. The counter starts
-    /// at a random 48-bit value on first use, so ids are not guessable, and is
-    /// persisted, so a restart never re-issues a range.
+    /// ([MS-OXCROPS] §2.2.13.13), returning the first one. The counter lives in
+    /// the CLIENT-GID half of the 48-bit space (bit 47 set) while every
+    /// store-derived ObjectId keeps that bit clear, so a reserved range can
+    /// never name an existing folder/message; it starts at a random value on
+    /// first use, so ids are not guessable, and is persisted, so a restart
+    /// never re-issues a range.
+    ///
+    /// The row is keyed by the SAME normalized address the mailbox `ReplGuid`
+    /// is derived from (`logon::mailbox_identity` lowercases and trims), so
+    /// two spellings of one mailbox share one counter instead of starting two
+    /// random ranges that could overlap.
     pub async fn reserve_replica_gids(
         &self,
         owner: &str,
         count: u32,
     ) -> std::result::Result<u64, GidReserveError> {
+        let owner = owner.trim().to_ascii_lowercase();
         let batch = u64::from(count.max(1));
-        // A first reservation starts at a random 48-bit value so a GID from a
-        // previous gateway life is never handed out again; a later one
-        // continues from the stored counter. The seed's own range must fit, so
-        // it can never reject a mailbox that still has room (the seed is only
-        // used when no counter row exists; the SQL `WHERE` below is the real
-        // exhaustion check).
+        // A first reservation starts at a random value in the CLIENT-GID half
+        // so a GID from a previous gateway life is never handed out again; a
+        // later one continues from the stored counter. The seed's own range
+        // must fit, so it can never reject a mailbox that still has room (the
+        // seed is only used when no counter row exists; the SQL `WHERE` below
+        // is the real exhaustion check).
         let seed = gid_seed(&uuid::Uuid::new_v4().into_bytes(), batch);
         let first_end = seed + batch;
         let mut conn = self.pool.acquire().await.map_err(|e| {
