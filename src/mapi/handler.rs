@@ -14019,9 +14019,9 @@ async fn rop_arm_rop_synchronization_get_transfer_state(
 ///
 /// `propList = *propValue` ([MS-OXCFXICS] §2.2.4.1.2) — each uploaded state
 /// value MUST be re-emitted as a tagged `propValue`, not as the raw payload
-/// bytes. The tag comes from the upload's `StateProperty`. For `PtypBinary`
-/// the propValue length lexeme is NOT used (§2.2.4.1.1); every other variable
-/// type is length-prefixed by `push_property`.
+/// bytes. The tag comes from the upload's `StateProperty`, and every
+/// non-fixed type is length-prefixed by `push_state_property` (§2.2.1.1.2's
+/// checkpoint example), unlike a download `propValue` (§2.2.4.1.1).
 /// The stream ENDS at `IncrSyncStateEnd`: `IncrSyncEnd` terminates a full
 /// download stream, and a state stream is not one.
 fn build_transfer_state_stream(
