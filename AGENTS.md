@@ -1495,3 +1495,16 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   offset. Suite: 2016 lib + 56 + 3 + 10 + 6 + 5 + 10 + 15 + 11 + 10 + 8 + 1
   + 8 + 1 doc = 2160 green; clippy `--all-targets -D warnings` 0, never-crash
   lints 0, release warning-free, rustfmt clean on touched files.
+- Post-`09a226b` review round: ROADMAP item 11 corrected where it disagreed
+  with the code — `TransportNewMail` answers `NoSupport` (it does not
+  acknowledge the hint), `ExpandRow`/`CollapseRow` answer
+  `NoSupport`/`NotFound` (not `Success` with zero rows), a session search
+  folder is `NotFound` for `SetReceiveFolder`, the `state` `propValue` DOES
+  carry a 4-byte length (§2.2.4.1.5 / §2.2.1.1.2 — `push_state_property`,
+  unlike a download `propValue`), and
+  `metadata_rops_answer_truthfully_and_stay_aligned` sends one probe per
+  `Execute`. A receive-folder row persisted under the pre-`object_id_from_parts`
+  layout is dropped and re-seeded (see the receive-folder bullet above). Suite:
+  2017 lib + 56 + 3 + 10 + 6 + 5 + 10 + 15 + 11 + 10 + 8 + 1 + 8 + 1 doc =
+  2161 green; clippy `--all-targets -D warnings` 0, never-crash lints 0,
+  release warning-free, rustfmt clean on touched files.
