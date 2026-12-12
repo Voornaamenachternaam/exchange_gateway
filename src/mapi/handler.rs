@@ -12325,6 +12325,25 @@ async fn load_receive_folders(ctx: &RopContext<'_>) -> Result<(), RopErrorCode> 
             tracing::warn!(error = %e, "receive folder: table read failed");
             RopErrorCode::DiskError
         })?;
+    // A row written by a build whose ObjectId layout put the ReplicaId in the
+    // HIGH half can never resolve: every folder id this build issues carries
+    // `REPLID` in the low 16 bits ([MS-OXCDATA] §2.2.1.3.1). Drop such a row
+    // so the §3.2.3 defaults re-seed and the client can re-register it — the
+    // alternative is answering `RopGetReceiveFolder` with an id
+    // `RopOpenFolder` rejects.
+    let rows = rows
+        .into_iter()
+        .filter(|(key, _, folder_id, _)| {
+            let current = is_current_folder_id_layout(*folder_id);
+            if !current {
+                tracing::warn!(
+                    class = %key,
+                    "receive folder: dropping a row written with a foreign ObjectId layout"
+                );
+            }
+            current
+        })
+        .collect::<Vec<_>>();
     ctx.sessions.with_session_mut(ctx.session_id, |s| {
         s.replace_receive_folders_if_unchanged(generation, ticket, rows);
     });
@@ -12362,6 +12381,15 @@ async fn persist_receive_folder(
     Ok(())
 }
 
+/// True when `folder_id` uses this build's ObjectId layout: `ReplicaId` in the
+/// low 16 bits, `GlobalCounter` in the six high bytes ([MS-OXCDATA]
+/// §2.2.1.3.1). A row persisted by a build that put the ReplicaId in the HIGH
+/// half names a folder this build can never resolve, so every reader treats it
+/// as absent.
+fn is_current_folder_id_layout(folder_id: u64) -> bool {
+    crate::mapi::store::replid_from_object_id(folder_id) == crate::mapi::store::REPLID
+}
+
 /// Seed one §3.2.3 default WITHOUT overwriting a registration that already
 /// exists. The defaults are applied to every mailbox on first use; an upsert
 /// would silently replace a client's own `SetReceiveFolder` (e.g. "" →
@@ -12389,6 +12417,25 @@ async fn seed_receive_folder(
                 tracing::warn!(error = %e, "receive folder: seed failed");
                 RopErrorCode::DiskError
             })?;
+        // A pre-upgrade row cannot resolve, so it is not "present": overwrite
+        // it with the seed instead of mirroring an id `RopOpenFolder` rejects.
+        if !is_current_folder_id_layout(stored_fid) {
+            tracing::warn!(
+                class = %key,
+                "receive folder: replacing a row written with a foreign ObjectId layout"
+            );
+            storage
+                .set_mapi_receive_folder(ctx.username, &key, class, folder_id, modified)
+                .await
+                .map_err(|e| {
+                    tracing::warn!(error = %e, "receive folder: replace failed");
+                    RopErrorCode::DiskError
+                })?;
+            ctx.sessions.with_session_mut(ctx.session_id, |s| {
+                s.set_receive_folder_if_unchanged(generation, class, folder_id, modified)
+            });
+            return Ok(());
+        }
         ctx.sessions.with_session_mut(ctx.session_id, |s| {
             s.set_receive_folder_if_unchanged(generation, &explicit, stored_fid, stored_modified)
         });

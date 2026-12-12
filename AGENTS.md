@@ -1386,6 +1386,13 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   row carries the three §2.2.1.4.2 values in order (`PidTagFolderId`,
   `PidTagMessageClass` PtypString8, `PidTagLastModificationTime`) — a missing
   third value makes the client read the next row's flag byte as the FILETIME.
+  A row persisted by a build whose ObjectId layout put the `ReplicaId` in the
+  HIGH half cannot resolve against this build's ids ([MS-OXCDATA] §2.2.1.3.1:
+  `ReplicaId(2 LE) · GlobalCounter(6 BE)`), so the refresh DROPS it (warn) and
+  the seed path REPLACES it with the §3.2.3 default — otherwise
+  `RopGetReceiveFolder` would answer an id `RopOpenFolder` rejects
+  (`is_current_folder_id_layout`, pinned by
+  `stale_object_id_layout_receive_folder_row_is_dropped_and_reseeded`).
 - `RopSpoolerLockMessage` (§3.3.5.6) is STORE-WIDE: `SessionManager` owns
   `message_id → owning session`; another client's `lstLock` answers
   `ecNotInQueue` (0x80040601, new `RopErrorCode::NotInQueue`), unlock/finished

@@ -9178,6 +9178,65 @@ async fn set_receive_folder_persists_across_sessions() {
     );
 }
 
+/// A receive-folder row written by a build whose ObjectId layout put the
+/// ReplicaId in the HIGH half cannot resolve against this build's folder ids,
+/// so the refresh drops it and the §3.2.3 defaults re-seed. Without the drop,
+/// `RopGetReceiveFolder` answers a stale Inbox id that `RopOpenFolder` rejects.
+#[tokio::test]
+async fn stale_object_id_layout_receive_folder_row_is_dropped_and_reseeded() {
+    let (state, sid, storage) =
+        receive_folder_state(vec![("mbx-archive", None), ("mbx-inbox", Some("inbox"))]).await;
+    let inbox = crate::mapi::store::folder_id_from_backend("mbx-inbox");
+    // The pre-`object_id_from_parts` layout: ReplicaId in the high 16 bits.
+    let stale = (u64::from(crate::mapi::store::REPLID) << 48) | 0x0000_1234_5678_9abc;
+    assert_ne!(
+        crate::mapi::store::replid_from_object_id(stale),
+        crate::mapi::store::REPLID,
+        "the fixture must carry a foreign REPLID"
+    );
+    storage
+        .set_mapi_receive_folder("u@example.com", "ipm", "IPM", stale, 1)
+        .await
+        .expect("seed a pre-upgrade row");
+
+    let out = dispatch_ctx(&state, &sid, &get_receive_folder_body("IPM.Note")).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    assert_eq!(
+        u64::from_le_bytes(out[6..14].try_into().expect("fid")),
+        inbox,
+        "the seeded Inbox default replaces the unresolvable row"
+    );
+    let persisted = storage
+        .get_mapi_receive_folders("u@example.com")
+        .await
+        .expect("read");
+    assert!(
+        persisted
+            .iter()
+            .any(|(key, _, fid, _)| key == "ipm" && *fid == inbox),
+        "the default re-seeded over the stale row: {persisted:?}"
+    );
+    assert!(
+        !persisted.iter().any(|(_, _, fid, _)| *fid == stale),
+        "the stale id is gone: {persisted:?}"
+    );
+
+    // A CLIENT registration (not one of the seeded defaults) is only cleaned by
+    // the refresh filter: with the row still mirrored, the parent-chain walk
+    // would answer the unresolvable id.
+    storage
+        .set_mapi_receive_folder("u@example.com", "ipm.note.x", "IPM.Note.X", stale, 2)
+        .await
+        .expect("seed a pre-upgrade client row");
+    let out = dispatch_ctx(&state, &sid, &get_receive_folder_body("IPM.Note.X")).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    assert_eq!(
+        u64::from_le_bytes(out[6..14].try_into().expect("fid")),
+        inbox,
+        "the stale client row is not served; the Inbox default answers"
+    );
+}
+
 /// §3.2.5.3: the IPM and Report.IPM rows are not client-configurable.
 #[tokio::test]
 async fn set_receive_folder_rejects_ipm_and_report_ipm() {
