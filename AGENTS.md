@@ -1542,3 +1542,39 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   sessions. Gate: 2178 green (2034 lib + 56 + 3 + 10 + 6 + 5 + 10 + 15 + 11
   + 10 + 8 + 1 + 8 + 1 doc), clippy `--all-targets -D warnings` 0, never-crash
   lints 0, rustfmt clean on all touched files.
+- PR #2119 review round after `2b27a16` (2026-12-13) — every comment posted
+  after that commit (44 inline threads, including outside-diff findings) was
+  read against the source and deduplicated by root cause; 18 were concurred
+  and fixed (most already landed in `2b27a16`), 2 deferred with a documented
+  risk, 1 refuted, and the test-only hardening deferred with rationale.
+  Delivered this round: (1) an `Execute` chain now reserves the WHOLE
+  unexecuted input suffix up front and rejects a body too large to continue
+  intact with transport code 9 BEFORE any ROP runs (a mid-ROP truncation could
+  drop complete ROPs or end inside a write) —
+  `execute_rejects_a_body_too_large_to_continue_intact`; (2) CalDAV gained
+  `MAX_CALDAV_BODY_BYTES` + typed `CalDavBodyTooLarge`, and
+  `query_calendar_components` falls back to the etag-only inventory +
+  per-resource GETs when a `calendar-query` REPORT's aggregate `calendar-data`
+  overflows the cap, so a large Tasks/Notes collection reconciles instead of
+  failing forever (`caldav_body_too_large_is_a_typed_downcastable_error`,
+  `etag_only_multistatus_parses_without_calendar_data`); (3) `absolute_url`
+  refuses a href outside the configured base origin (scheme/host/port) BEFORE
+  attaching the user's Basic credentials, and `query_events`/
+  `report_calendar_query` route through it (`absolute_url_rejects_a_foreign_origin`
+  + the updated `resolve_resource_url_treats_leading_slash_href_as_absolute_path`);
+  (4) `RopDeleteFolder`/`RopHardDeleteMessagesAndSubfolders` prune every
+  receive-folder registration that pointed into the deleted subtree
+  (`Storage::delete_mapi_receive_folders_in`), so `RopGetReceiveFolder` never
+  returns a destination `RopOpenFolder` cannot resolve
+  (`delete_mapi_receive_folders_in_drops_only_matching_targets`). Also
+  strengthened `receive_folder_cap_refuses_one_past_the_limit` (the over-cap
+  READ is a typed `DiskError`) and `open_folder_resolves_a_client_search_folder_fid`
+  (two search folders, the requested one opened). DEFERRED (risk register):
+  spooler-lock queue membership (the gateway has no spooler queue to validate
+  against) and `GetOwningServers` ESSDN for a missing public FID (no
+  public-folder replicas). REFUTED: `SetMessageStatus` "should apply the
+  masked change" — §2.2.1.8 defines only remote-store bits, which a
+  store-owning gateway holds at 0. Gate: 2189 green (2045 lib + 56 + 3 + 10
+  + 6 + 5 + 10 + 15 + 11 + 10 + 8 + 1 + 8 + 1 doc), clippy `--all-targets
+  -D warnings` 0, never-crash lints 0, release build 0 warnings, rustfmt clean
+  on all touched files.
