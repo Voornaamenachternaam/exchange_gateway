@@ -171,6 +171,38 @@ fn undefined_fuzzy_precision_becomes_st_error() {
 /// ones with no body condition. The rendered script must declare it.
 #[test]
 fn body_condition_requires_the_body_extension() {
+    let mut rule = sample_rule(); // Move action (fileinto)
+    rule.condition = {
+        let rst = crate::mapi::restrict::SRestriction::Content {
+            fuzzy_level: FuzzyLevel::from_u16(FuzzyLevel::FL_FULLSTRING),
+            content_tag: PropertyTag::new(PropertyType::PTYP_STRING, 0x1000),
+            property_tag: PropertyTag::new(PropertyType::PTYP_STRING, 0x1000),
+            value: PropertyValue::String("needle".into()),
+        };
+        let mut c = Vec::new();
+        rst.encode(&mut c);
+        c
+    };
+    let (script, rules) = render_script("", &[rule], &|_| Some("Archive".to_string()));
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].state & ST_ERROR, 0, "rule must stay executable");
+    let require_line = script
+        .lines()
+        .find(|l| l.starts_with("require ["))
+        .expect("a require line");
+    assert!(
+        require_line.contains("\"body\""),
+        "the body test needs its extension declared: {require_line}\n{script}"
+    );
+    assert!(script.contains("body :is"), "{script}");
+}
+
+/// RFC 5173 §5: Sieve's default `:text` transform on `body` matches EVERY
+/// text part, while MAPI's PR_BODY is a single value. A Delete rule whose body
+/// condition matches a secondary part could discard a message MAPI keeps, so
+/// such a rule is refused (ST_ERROR) rather than rendered as `discard`.
+#[test]
+fn delete_rule_with_body_condition_is_refused() {
     let mut rule = sample_rule();
     rule.condition = {
         let rst = crate::mapi::restrict::SRestriction::Content {
@@ -183,8 +215,6 @@ fn body_condition_requires_the_body_extension() {
         rst.encode(&mut c);
         c
     };
-    // A Delete action adds no extension of its own, so `body` can only come
-    // from the condition.
     rule.actions = {
         let mut a = Vec::new();
         a.extend_from_slice(&1u16.to_le_bytes());
@@ -198,12 +228,61 @@ fn body_condition_requires_the_body_extension() {
     };
     let (script, rules) = render_script("", &[rule], &|_| None);
     assert_eq!(rules.len(), 1);
-    assert_eq!(rules[0].state & ST_ERROR, 0, "rule must stay executable");
-    assert!(
-        script.contains("require [\"body\"]"),
-        "the body test needs its extension declared:\n{script}"
+    assert_ne!(
+        rules[0].state & ST_ERROR,
+        0,
+        "a discarding rule with a body condition is not server-executable"
     );
-    assert!(script.contains("body :is"), "{script}");
+    assert!(
+        !script.contains("discard"),
+        "must not render a discard:\n{script}"
+    );
+    assert!(
+        !script.contains("body :is"),
+        "must not render the body test:\n{script}"
+    );
+}
+
+/// A `require`-looking line inside a multi-line string is vacation reply DATA,
+/// not a top-level declaration: stripping it would corrupt the reply body, and
+/// the real top-level `require` must still be extracted.
+#[test]
+fn require_inside_a_multiline_string_is_preserved() {
+    let base = "require [\"vacation\"];\nvacation text:\nA note:\nrequire [\"body\"];\n.\n";
+    let (script, _rules) = render_script(base, &[sample_rule()], &|_| Some("Archive".to_string()));
+    let require_line = script
+        .lines()
+        .find(|l| l.starts_with("require ["))
+        .expect("a require line");
+    assert!(
+        !require_line.contains("\"body\""),
+        "a require inside the text: string must not be treated as a declaration: {require_line}"
+    );
+    assert!(
+        script.contains("require [\"body\"];"),
+        "the in-body line is preserved verbatim:\n{script}"
+    );
+}
+
+/// A `require`-looking line inside a bracketed comment is a comment, not a
+/// declaration; it must be preserved and not merged into the top-level
+/// `require`.
+#[test]
+fn require_inside_a_block_comment_is_preserved() {
+    let base = "/*\nrequire [\"body\"];\n*/\nrequire [\"vacation\"];\nvacation \"away\";\n";
+    let (script, _rules) = render_script(base, &[], &|_| None);
+    let require_line = script
+        .lines()
+        .find(|l| l.starts_with("require ["))
+        .expect("a require line");
+    assert!(
+        !require_line.contains("\"body\""),
+        "a require inside a comment must not be extracted: {require_line}"
+    );
+    assert!(
+        script.contains("require [\"body\"];"),
+        "the commented line is preserved:\n{script}"
+    );
 }
 
 /// A base script that already contains a command (e.g. a `vacation` action)

@@ -9987,7 +9987,7 @@ async fn run_search_folder_stop_flag_is_empty_without_touching_the_backend() {
     // short-circuits before any network call.
     let jc = crate::jmap::JmapClient::new("http://127.0.0.1:1").expect("client");
     let pw = secrecy::SecretString::from("pw".to_string());
-    let rows = run_search_folder(
+    let outcome = run_search_folder(
         &cfg,
         &jc,
         "u@example.com",
@@ -9996,8 +9996,11 @@ async fn run_search_folder_stop_flag_is_empty_without_touching_the_backend() {
         SEARCH_FLAG_STOP,
     )
     .await
-    .expect("STOP returns an empty result");
-    assert!(rows.is_empty());
+    .expect("STOP returns a stopped signal");
+    assert!(
+        outcome.is_none(),
+        "STOP short-circuits with no backend query (None, not Some(empty))"
+    );
 }
 
 #[tokio::test]
@@ -10082,6 +10085,29 @@ async fn search_folder_criteria_persist_and_drive_the_contents_table() {
         u32::from_le_bytes(out[6..10].try_into().expect("row count")),
         0,
         "a stopped search yields an empty contents table"
+    );
+
+    // Opening the contents table must NOT mark a stopped search complete: a
+    // search that never ran is not "completed, zero results".
+    let out = dispatch(&state, &sid, &[0x31, 0, 7, 0, 1, 1]).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    let rsize = usize::from(u16::from_le_bytes(
+        out[6..8].try_into().expect("restriction size"),
+    ));
+    let fcount_off = 8 + rsize + 1;
+    let fcount = usize::from(u16::from_le_bytes(
+        out[fcount_off..fcount_off + 2].try_into().expect("count"),
+    ));
+    let flags_off = fcount_off + 2 + fcount * 8;
+    let search_state = u32::from_le_bytes(
+        out[flags_off..flags_off + 4]
+            .try_into()
+            .expect("search flags"),
+    );
+    assert_eq!(
+        search_state & super::SEARCH_STATE_COMPLETE,
+        0,
+        "a stopped search stays non-complete after the contents-table open"
     );
 }
 

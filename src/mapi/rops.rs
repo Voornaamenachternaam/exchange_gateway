@@ -5572,6 +5572,11 @@ pub fn encode_recipient_row(name: &str, email: &str, out: &mut Vec<u8>) {
         push_utf16_nul(out, name, MAX_RECIPIENT_STRING_UNITS);
     }
     out.extend_from_slice(&0u16.to_le_bytes()); // RecipientColumnCount
+    // RecipientProperties is a PropertyRow ([MS-OXCDATA] §2.8.3.2), and every
+    // PropertyRow starts with a Flag byte (§2.8.1.1). With zero columns the
+    // row still carries the StandardPropertyRow flag (0x00) and no values;
+    // omitting it makes the client read the next row's bytes as the flag.
+    out.push(0x00);
 }
 
 /// Encode one `ReadRecipientRow` ([MS-OXCROPS] §2.2.6.6.2.1):

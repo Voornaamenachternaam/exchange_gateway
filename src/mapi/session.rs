@@ -883,6 +883,16 @@ pub struct Session {
     /// captured the same generation.
     receive_folders_refresh_seq: u64,
     receive_folders_last_adopted_seq: u64,
+    /// Per-class START ticket of the seed (or legacy replacement) that last
+    /// wrote the row. A seed may replace an earlier SEED for the same class
+    /// only when it started later (`ticket > seed_seq[class]`). A class absent
+    /// here but present in `receive_folders` was written by a client mutation
+    /// or a full refresh and is authoritative — a seed never overwrites it.
+    /// This is SEPARATE from `receive_folders_last_adopted_seq`: a single-row
+    /// seed must not advance the full-table watermark, or a full snapshot that
+    /// started earlier (and carries custom registrations the seed did not
+    /// read) would be wrongly rejected and its registrations dropped.
+    receive_folders_seed_seq: HashMap<String, u64>,
     /// Set by `RopSetSpooler` (§2.2.7.4): the client intends to act as a mail
     /// spooler. Purely informational for the gateway, which submits directly.
     is_spooler: bool,
@@ -952,6 +962,10 @@ impl Session {
     /// `modified` is the row's FILETIME (§2.2.1.4.2).
     pub fn set_receive_folder(&mut self, message_class: &str, folder_id: u64, modified: u64) {
         self.receive_folders_generation = self.receive_folders_generation.wrapping_add(1);
+        // A client registration is authoritative: drop any seed ownership so a
+        // later seed can never overwrite it.
+        self.receive_folders_seed_seq
+            .remove(&message_class.to_ascii_lowercase());
         self.receive_folders.insert(
             message_class.to_ascii_lowercase(),
             ReceiveFolderRow {
@@ -966,6 +980,8 @@ impl Session {
     /// FolderId is zero, [MS-OXCSTOR] §3.2.5.3). Returns whether a row existed.
     pub fn remove_receive_folder(&mut self, message_class: &str) -> bool {
         self.receive_folders_generation = self.receive_folders_generation.wrapping_add(1);
+        self.receive_folders_seed_seq
+            .remove(&message_class.to_ascii_lowercase());
         self.receive_folders
             .remove(&message_class.to_ascii_lowercase())
             .is_some()
@@ -1025,15 +1041,22 @@ impl Session {
             })
             .collect();
         self.receive_folders_last_adopted_seq = ticket;
+        // The refresh adopts the whole durable table; every class it installs
+        // is now authoritative, so no seed owns any of them.
+        self.receive_folders_seed_seq.clear();
         true
     }
 
-    /// Adopt a seeded row only while no mutation landed since `generation` was
-    /// captured AND no refresh/seed that STARTED LATER has already been
-    /// adopted. A concurrent `SetReceiveFolder` is NEWER, so its value must
-    /// win over the insert-if-absent result read before it; likewise a refresh
-    /// that started after this seed but adopted a newer registration must not
-    /// be overwritten by the seed's stale insert result.
+    /// Adopt a SEEDED row (a §3.2.3 default) only while no client mutation
+    /// landed since `generation` was captured. A seed never overwrites a row
+    /// the working set already OWNS (a client registration or a full-refresh
+    /// adoption): it only fills a class that is absent, or replaces an earlier
+    /// SEED for the same class when this seed STARTED LATER (per-class
+    /// `seed_seq`). Crucially, a seed does NOT advance the full-table refresh
+    /// watermark `receive_folders_last_adopted_seq`: a single-row seed
+    /// advancing it would make a full snapshot that started EARLIER be
+    /// rejected, dropping the custom registrations that snapshot carried.
+    /// Returns whether the row was adopted.
     pub fn set_receive_folder_if_unchanged(
         &mut self,
         generation: u64,
@@ -1042,25 +1065,74 @@ impl Session {
         folder_id: u64,
         modified: u64,
     ) -> bool {
-        if generation != self.receive_folders_generation
-            || ticket <= self.receive_folders_last_adopted_seq
+        if generation != self.receive_folders_generation {
+            return false;
+        }
+        let key = message_class.to_ascii_lowercase();
+        // A row present but not seed-owned came from a client registration or
+        // a full refresh; it is authoritative and a seed must not overwrite it.
+        if self.receive_folders.contains_key(&key)
+            && !self.receive_folders_seed_seq.contains_key(&key)
         {
             return false;
         }
-        self.receive_folders_last_adopted_seq = ticket;
-        // Adopt the seeded row WITHOUT bumping the mutation generation: the
-        // seed comes from the same durable snapshot a refresh reads, so it is
-        // NOT a client mutation. Bumping here would make a later-STARTED
-        // refresh (which read newer storage) refuse to install, so an earlier
-        // seed could invalidate a newer snapshot.
+        if let Some(&prev) = self.receive_folders_seed_seq.get(&key)
+            && ticket <= prev
+        {
+            return false;
+        }
+        // Adopt WITHOUT bumping the mutation generation: a seed is not a
+        // client mutation, and bumping here would make a later-STARTED refresh
+        // refuse to install its newer snapshot.
         self.receive_folders.insert(
-            message_class.to_ascii_lowercase(),
+            key.clone(),
             ReceiveFolderRow {
                 explicit_class: message_class.to_string(),
                 folder_id,
                 modified,
             },
         );
+        self.receive_folders_seed_seq.insert(key, ticket);
+        true
+    }
+
+    /// Adopt a legacy-layout row's REPLACEMENT. Unlike a plain seed this DOES
+    /// overwrite the working set, but only when the existing row is itself the
+    /// legacy-layout row being replaced (or absent): a resolvable row adopted
+    /// by a refresh is newer and is left untouched, so the replacement never
+    /// regresses a newer registration. Like a seed it does NOT advance the
+    /// full-table refresh watermark.
+    pub fn replace_legacy_receive_folder_if_unchanged(
+        &mut self,
+        generation: u64,
+        ticket: u64,
+        message_class: &str,
+        folder_id: u64,
+        modified: u64,
+    ) -> bool {
+        if generation != self.receive_folders_generation {
+            return false;
+        }
+        let key = message_class.to_ascii_lowercase();
+        if let Some(existing) = self.receive_folders.get(&key) {
+            if crate::mapi::store::is_current_folder_id_layout(existing.folder_id) {
+                return false;
+            }
+            if let Some(&prev) = self.receive_folders_seed_seq.get(&key)
+                && ticket <= prev
+            {
+                return false;
+            }
+        }
+        self.receive_folders.insert(
+            key.clone(),
+            ReceiveFolderRow {
+                explicit_class: message_class.to_string(),
+                folder_id,
+                modified,
+            },
+        );
+        self.receive_folders_seed_seq.insert(key, ticket);
         true
     }
 
@@ -1368,6 +1440,7 @@ impl SessionManager {
             receive_folders_generation: 0,
             receive_folders_refresh_seq: 0,
             receive_folders_last_adopted_seq: 0,
+            receive_folders_seed_seq: HashMap::new(),
             is_spooler: false,
             is_private_logon: false,
         };

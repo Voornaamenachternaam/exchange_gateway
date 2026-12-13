@@ -1322,8 +1322,8 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   `parking_lot::Mutex`/`Bytes`; no new dependency.
 
 - ROADMAP P1 item 11 (MAPI feature completeness) — final ROP sweep, delivered.
-  A BINARY `ContentRestriction` compares bytes (`content_match` → Horspool
-  `bytes_contains`): [MS-OXCDATA] §2.12.4.1 says `FuzzyLevelLow` "applies to
+  A BINARY `ContentRestriction` compares bytes (`content_match` → linear-time
+  `memchr::memmem::find` `bytes_contains`): [MS-OXCDATA] §2.12.4.1 says `FuzzyLevelLow` "applies to
   both binary and string properties", so FULLSTRING/PREFIX/SUBSTRING work on
   `PtypBinary` cells; the high-word modifiers stay string-only. Pinned by
   `content_restriction_matches_binary_values` +
@@ -1337,7 +1337,8 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   restriction is set) so a restricted table pins the visible message;
   `RopGetReceiveFolder` seeds the §3.2.3 Inbox defaults BEFORE the parent-class
   walk (after an exact-class hit), so `IPM.Note` cannot resolve to a client's
-  `""` registration; `Storage::reserve_replica_gids` is a CAS; the
+  `""` registration; `Storage::reserve_replica_gids` is an upsert
+  (`ON CONFLICT … DO UPDATE`); the
   receive-folder cap is enforced on the seeding path too.
   `RopGetLocalReplicaIds` (0x7F) reserves a monotonic 6-byte GID range under the
   user's `ReplGuid` (batch cap `MAX_GID_BATCH` → `NotEnoughMemory`) so repeated
@@ -1436,7 +1437,8 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   §2.2.15.1.1). `SizeNeeded` is reported as the conservative upper bound
   `u16::MAX` (the exact deferred output size is unknowable without executing
   the deferred ROPs, and the 8 MiB budget exceeds a u16); `RequestBuffers` is
-  the unexecuted input suffix truncated to the space still available. The bound
+  the INTACT unexecuted input suffix (the chain reserves it up front and rejects
+  a body too large to continue intact). The bound
   is per-CHAIN plus per-chunked-ROP (see the accepted risk below): one
   non-chunked table/state encoder can still exceed it in a single response.
 - Property ROP responses are bounded BEFORE allocation:
@@ -1631,3 +1633,83 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   GetOwningServers-for-a-folder (single store), and the "silent deletion" framing
   of the reconcile GET (the old `continue` retained the row; the fix upgrades it
   to fail-closed propagation).
+
+## PR #2119 review triage — post-`2bd755c` round 2 (2026-12-13)
+CodeRabbit's 21 actionable comments on head `2bd755c` (1 review body, 0 new
+inline) audited; every finding triaged. Delivered:
+- **Sieve `require` scanner** (`rules.rs::take_require_extensions`): recognizes
+  declarations ONLY in top-level code — a single left-to-right pass tracks
+  multi-line `text:` strings, `/* */` block comments and `#` comments, so a
+  `require`-looking line inside a vacation reply or comment is preserved
+  verbatim and never merged into the top-level declaration (no per-line
+  `contains(';')` rescan). Tests: `require_inside_a_multiline_string_is_preserved`,
+  `require_inside_a_block_comment_is_preserved`.
+- **Delete + body condition is REFUSED** (`rules.rs`): Sieve's default `:text`
+  body test matches EVERY text part while MAPI's PR_BODY is one value, so a
+  `discard` translated from a body condition could drop a message MAPI keeps.
+  Such a rule is `ST_ERROR` (not rendered), and a `body` test still declares the
+  `body` extension. Tests: `delete_rule_with_body_condition_is_refused`,
+  `body_condition_requires_the_body_extension`. Case-insensitive Subject/body
+  predicates keep the `i;ascii-casemap` under-match, which is CONSERVATIVE (a
+  message MAPI would match but Sieve does not is left in place — never
+  discarded/mis-filed); a non-ASCII needle is refused. Documented in
+  `sieve_comparator`; accepted risk in the PR register.
+- **CalDAV multistatus root** (`caldav.rs::body_has_multistatus_root`): the
+  shared `report_calendar_query` now requires a real DAV `multistatus` root
+  after 207, so an empty/non-DAV body is a typed error, never an authoritative
+  empty inventory (a genuinely empty `<multistatus/>` still passes). Test:
+  `calendar_query_rejects_an_empty_207_body`.
+- **FastTransfer split-range recording** (`fxics.rs::IcsStreamBuilder`):
+  `forbidden` ranges are recorded ONLY when `with_forbidden()` is set (the state
+  builder that calls `finish_with_parts`); the download builder's `finish()`
+  path no longer accumulates O(messages) unused ranges. Test:
+  `fixed_size_state_value_is_recorded_as_indivisible`.
+- **ROP inventory hardening** (`rops/tests.rs::rop_ids_match_the_spec_table`):
+  rejects a duplicate RopId constant value and validates the constant NAME
+  against the spec for every value (0x9D kept as the documented exception).
+- **Logon / recipient-row wire** (prior-round fixes confirmed + tested):
+  `logon_basic` refuses a non-private logon BEFORE creating a session
+  (`AccessDenied`), and `encode_recipient_row` appends the StandardPropertyRow
+  Flag byte 0x00 after `RecipientColumnCount` even when it is zero
+  (`zero_column_recipient_row_carries_the_property_row_flag`). The added byte
+  makes `RecipientRowSize` (= `row.len()`) include it; the Execute-budget
+  compose test now tolerates the `RopBufferTooSmall` chain-stop tail its
+  slightly larger rows can reach (`parse_read_recipients_chain` parses the
+  0xFF tail; `execute_chain_stops_at_the_aggregate_response_budget`).
+- **Receive-folder seeding watermark** (`session.rs`): a single-row seed must
+  NOT advance the full-table refresh watermark `receive_folders_last_adopted_seq`
+  (doing so would reject a full snapshot that STARTED earlier and drop the
+  custom registrations it carried). Seeds now carry a SEPARATE per-class
+  `receive_folders_seed_seq`: a seed fills an absent class or replaces an
+  earlier SEED for the same class only when it started later, and never
+  overwrites a client registration or a full-refresh adoption. `set_receive_folder`
+  / `remove_receive_folder` clear the class's seed ownership; a full refresh
+  clears the whole seed map. Legacy-layout replacement
+  (`replace_legacy_receive_folder_if_unchanged`) follows the same rule and only
+  overwrites a legacy (unresolvable) row. Tests:
+  `a_later_seed_replaces_an_earlier_seed_but_not_a_client_row`,
+  `a_legacy_replacement_overwrites_a_legacy_row_but_not_a_valid_one`,
+  `a_seed_does_not_overwrite_a_refresh_that_started_later`,
+  `a_seed_adoption_does_not_invalidate_a_later_refresh`.
+- **Handler legacy-layout CAS** (prior round): `seed_receive_folder` uses the
+  CAS `replace_mapi_receive_folder_if_unchanged` and adopts the WINNING row when
+  a concurrent `SetReceiveFolder` already re-pointed the class
+  (`replace_receive_folder_is_a_cas_and_never_clobbers_a_newer_row`).
+- **Docs**: AGENTS.md/ROADMAP.md updated — `reserve_replica_gids` is an
+  `ON CONFLICT … DO UPDATE` upsert (test `concurrent_replica_gid_reservations_never_overlap`),
+  `bytes_contains` uses `memchr::memmem::find`, the Execute `RequestBuffers` is
+  the INTACT unexecuted suffix (or the body is rejected), and the receive-folder
+  refresh test is `an_older_started_receive_folder_refresh_never_overwrites_a_newer_one`.
+Accepted risks (documented, not silent): (a) a completed search population does
+NOT emit an [MS-OXCNOTIF] `SearchCompleted` (0x0080) table notification — clients
+poll `RopGetSearchCriteria`; (b) `query_events` (the EAS VEVENT path) fails
+closed with `CalDavBodyTooLarge` above the 64 MiB body ceiling rather than doing
+the etag-inventory + per-resource GET fallback the Tasks/Notes
+`query_calendar_components` path uses (rare; no data loss; tracked in ROADMAP);
+(c) the Sieve ASCII case-fold under-match above. REFUTED: the folder-prune
+"multi-step not retryable" finding — `delete_mapi_receive_folders_in` is ONE
+atomic `DELETE … IN (…)`, the mailbox destroy is idempotent, and a failure is a
+retryable `DiskError`. Gate: 2067 lib + 56 + 3 + 10 + 6 + 5 + 10 + 15 + 11 + 10
++ 8 + 1 + 8 + 1 doc = 2211 green, clippy `--all-targets -D warnings` 0,
+never-crash lints 0, rustfmt clean on all touched files, release build
+warning-free.

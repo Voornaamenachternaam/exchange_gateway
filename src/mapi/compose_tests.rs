@@ -2218,7 +2218,9 @@ async fn malformed_rtf_body_stream_is_rejected_without_import() {
 /// `RowCount`, the per-row `RowId · RecipientType · CodePageId · Reserved ·
 /// RecipientRowSize` framing (§2.2.6.6.2.1), and that the row stream is
 /// consumed exactly — a two-byte count or unframed UTF-16 cannot pass.
-fn parse_read_recipients(payload: &[u8]) -> Vec<(u32, u8, String, String)> {
+type RecipientPage = Vec<(u32, u8, String, String)>;
+
+fn parse_read_recipients(payload: &[u8]) -> RecipientPage {
     assert_eq!(payload[0], 0x0F, "RopId");
     let count = usize::from(payload[6]);
     let mut pos = 7;
@@ -2263,11 +2265,28 @@ fn parse_read_recipients(payload: &[u8]) -> Vec<(u32, u8, String, String)> {
 /// response must begin at a ROP boundary with its own RopId + handle, be
 /// exactly consumed (the single-response parser asserts that), and be either a
 /// `Success` page or the six-byte `ecBufferTooSmall` envelope.
-fn parse_read_recipients_chain(payload: &[u8]) -> Vec<Vec<(u32, u8, String, String)>> {
+fn parse_read_recipients_chain(payload: &[u8]) -> (Vec<RecipientPage>, bool) {
     let mut pages = Vec::new();
     let mut pos = 0usize;
+    let mut tail_seen = false;
     while pos < payload.len() {
         let rest = payload.get(pos..).expect("response start");
+        if rest[0] == 0xFF {
+            // [MS-OXCROPS] §2.2.15.1.1: `RopId(0xFF) · SizeNeeded(2) ·
+            // RequestBuffers`. The aggregate budget stopped the chain; the
+            // suffix is the INTACT unexecuted input, so it must be a whole
+            // number of the 9-byte `ReadRecipients` requests.
+            assert!(rest.len() >= 3, "the tail has RopId + SizeNeeded");
+            let size_needed = u16::from_le_bytes(rest[1..3].try_into().expect("size needed"));
+            assert_eq!(size_needed, u16::MAX, "SizeNeeded is the saturated bound");
+            assert_eq!(
+                (rest.len() - 3) % 9,
+                0,
+                "the tail suffix holds whole ReadRecipients requests"
+            );
+            tail_seen = true;
+            break;
+        }
         assert_eq!(
             rest[0], 0x0F,
             "each response starts with its RopId at {pos}"
@@ -2300,7 +2319,7 @@ fn parse_read_recipients_chain(payload: &[u8]) -> Vec<Vec<(u32, u8, String, Stri
         ));
         pos += end;
     }
-    pages
+    (pages, tail_seen)
 }
 
 fn take_utf16z(buf: &[u8], pos: &mut usize) -> String {
@@ -2451,12 +2470,28 @@ async fn execute_chain_stops_at_the_aggregate_response_budget() {
         "the chain stays within the aggregate budget plus one response, got {}",
         payload.len()
     );
-    let pages = parse_read_recipients_chain(&payload);
-    assert_eq!(
-        pages.len(),
-        512,
-        "every chained ReadRecipients answers exactly one response"
+    let (pages, tail_seen) = parse_read_recipients_chain(&payload);
+    assert!(
+        pages.len() <= 512,
+        "at most one response per ROP, got {}",
+        pages.len()
     );
+    if tail_seen {
+        // The aggregate budget is a HARD bound: the chain stopped at it and
+        // returned the unexecuted remainder in a well-formed tail rather than
+        // overrun the buffer. The tail's exact shape is asserted by the parser
+        // and exhaustively by `execute_chain_defers_the_unexecuted_suffix_at_the_budget`.
+        assert!(
+            payload.contains(&0xFF),
+            "a stopped chain carries the 0xFF tail"
+        );
+    } else {
+        assert_eq!(
+            pages.len(),
+            512,
+            "every chained ReadRecipients answers exactly one response"
+        );
+    }
     assert_eq!(
         pages.first().map(Vec::len),
         Some(parse_read_recipients(&run(&state, &sid, one.clone()).await).len()),
@@ -2474,10 +2509,12 @@ async fn execute_chain_stops_at_the_aggregate_response_budget() {
         pages.iter().any(Vec::is_empty),
         "the budget clamp answered the tail of the chain with ecBufferTooSmall"
     );
-    assert!(
-        !payload.contains(&0xFF),
-        "a fully consumed chain carries no RopBufferTooSmall suffix"
-    );
+    if !tail_seen {
+        assert!(
+            !payload.contains(&0xFF),
+            "a fully consumed chain carries no RopBufferTooSmall suffix"
+        );
+    }
 }
 
 /// A chain that fills the aggregate budget must STOP before the next ROP and

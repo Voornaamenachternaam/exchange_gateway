@@ -429,6 +429,15 @@ pub fn replid_from_object_id(object_id: u64) -> u16 {
     u16::from_le_bytes([(object_id & 0xFF) as u8, ((object_id >> 8) & 0xFF) as u8])
 }
 
+/// True when `folder_id` uses this build's ObjectId layout: `ReplicaId` in the
+/// low 16 bits, `GlobalCounter` in the six high bytes ([MS-OXCDATA]
+/// §2.2.1.3.1). A row persisted by a build that put the ReplicaId in the HIGH
+/// half names a folder this build can never resolve, so every reader treats it
+/// as absent and the seed path replaces it.
+pub fn is_current_folder_id_layout(folder_id: u64) -> bool {
+    replid_from_object_id(folder_id) == REPLID
+}
+
 /// Fold the JMAP mailbox id (a backend string) into a stable 64-bit MAPI
 /// folder id. Outlook uses this id verbatim on `RopOpenFolder` and as the row
 /// key of a hierarchy table, so the mapping must be total+idempotent across

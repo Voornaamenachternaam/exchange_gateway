@@ -330,6 +330,29 @@ async fn spawn_any_status_stub(status: axum::http::StatusCode) -> String {
     base
 }
 
+/// A stub that answers EVERY path with `status` and a fixed `body`, so the
+/// multistatus-validation paths can be driven with an arbitrary payload.
+async fn spawn_status_body_stub(status: axum::http::StatusCode, body: &'static str) -> String {
+    use axum::response::Response;
+    use axum::routing::any;
+
+    let handler = move || async move {
+        Response::builder()
+            .status(status)
+            .header("content-type", "application/xml")
+            .body(axum::body::Body::from(body))
+            .unwrap()
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let app = axum::Router::new().fallback(any(handler));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    base
+}
+
 /// RFC 4791 §5.3.1.1: a MKCALENDAR 207 means the collection was NOT created
 /// (one or more DAV:set instructions could not be applied). Reporting it as
 /// success would persist a `folder_map` row for a nonexistent collection.
@@ -370,6 +393,48 @@ async fn mkcalendar_207_is_a_creation_failure() {
             .unwrap(),
         "a 405 MKCALENDAR means the collection already existed"
     );
+}
+
+/// RFC 4918 §13: a calendar-query 207 must BE a DAV multistatus. A 207 with an
+/// EMPTY body parses as zero items, which the Tasks/Notes reconcile reads as
+/// "every mirror row was deleted remotely" and tombstones the whole
+/// collection. The main and etag-only REPORT attempts share the validation.
+#[tokio::test]
+async fn calendar_query_rejects_an_empty_207_body() {
+    use axum::http::StatusCode;
+
+    let empty =
+        CaldavClient::new_from_base(&spawn_status_body_stub(StatusCode::MULTI_STATUS, "").await)
+            .unwrap();
+    assert!(
+        empty
+            .query_calendar_components("/cal/u/Tasks/", "VTODO", "u", "pw")
+            .await
+            .is_err(),
+        "an empty 207 body is not an authoritative empty inventory"
+    );
+    assert!(
+        empty
+            .query_calendar_etags("/cal/u/Tasks/", "VTODO", "u", "pw")
+            .await
+            .is_err(),
+        "the etag-only path must validate the multistatus too"
+    );
+
+    // A genuinely empty multistatus IS a valid empty inventory.
+    let valid = CaldavClient::new_from_base(
+        &spawn_status_body_stub(
+            StatusCode::MULTI_STATUS,
+            r#"<D:multistatus xmlns:D="DAV:"/>"#,
+        )
+        .await,
+    )
+    .unwrap();
+    let items = valid
+        .query_calendar_etags("/cal/u/Tasks/", "VTODO", "u", "pw")
+        .await
+        .unwrap();
+    assert!(items.is_empty(), "an empty multistatus yields zero items");
 }
 
 #[tokio::test]

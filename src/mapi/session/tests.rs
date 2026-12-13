@@ -968,3 +968,110 @@ fn a_seed_adoption_does_not_invalidate_a_later_refresh() {
         .flatten();
     assert_eq!(row.map(|(fid, _)| fid), Some(222));
 }
+
+/// Seeds for the SAME class are ordered by START ticket: a later-started seed
+/// replaces an earlier one, but a seed never overwrites a CLIENT registration
+/// (which owns its class until the client changes it).
+#[test]
+fn a_later_seed_replaces_an_earlier_seed_but_not_a_client_row() {
+    let mgr = SessionManager::new();
+    let id = mgr.create(principal("u@example.com"));
+    let generation = mgr
+        .with_session_mut(&id, |s| s.receive_folders_generation())
+        .expect("session");
+    let t1 = mgr
+        .with_session_mut(&id, |s| s.begin_receive_folder_refresh())
+        .expect("session");
+    assert!(
+        mgr.with_session_mut(&id, |s| {
+            s.set_receive_folder_if_unchanged(generation, t1, "IPM", 111, 1)
+        })
+        .expect("session")
+    );
+    let t2 = mgr
+        .with_session_mut(&id, |s| s.begin_receive_folder_refresh())
+        .expect("session");
+    assert!(
+        mgr.with_session_mut(&id, |s| {
+            s.set_receive_folder_if_unchanged(generation, t2, "IPM", 222, 1)
+        })
+        .expect("session"),
+        "a later-started seed replaces an earlier seed"
+    );
+    let row = mgr
+        .with_session_mut(&id, |s| s.receive_folder_exact("IPM"))
+        .flatten();
+    assert_eq!(row.map(|(fid, _)| fid), Some(222));
+
+    // A client registration owns its class: a later seed must not overwrite it.
+    mgr.with_session_mut(&id, |s| s.set_receive_folder("IPM", 333, 2))
+        .expect("session");
+    let generation = mgr
+        .with_session_mut(&id, |s| s.receive_folders_generation())
+        .expect("session");
+    let t3 = mgr
+        .with_session_mut(&id, |s| s.begin_receive_folder_refresh())
+        .expect("session");
+    assert!(
+        !mgr.with_session_mut(&id, |s| {
+            s.set_receive_folder_if_unchanged(generation, t3, "IPM", 444, 3)
+        })
+        .expect("session"),
+        "a seed must not overwrite a client registration"
+    );
+    let row = mgr
+        .with_session_mut(&id, |s| s.receive_folder_exact("IPM"))
+        .flatten();
+    assert_eq!(row.map(|(fid, _)| fid), Some(333));
+}
+
+/// A legacy-layout replacement overwrites a legacy row but never a resolvable
+/// one a refresh already adopted (that row is newer).
+#[test]
+fn a_legacy_replacement_overwrites_a_legacy_row_but_not_a_valid_one() {
+    let mgr = SessionManager::new();
+    let id = mgr.create(principal("u@example.com"));
+    let legacy = 0x1111_0000_0000_0000u64; // ReplicaId in the high half
+    mgr.with_session_mut(&id, |s| s.set_receive_folder("IPM", legacy, 1))
+        .expect("session");
+    let generation = mgr
+        .with_session_mut(&id, |s| s.receive_folders_generation())
+        .expect("session");
+    let ticket = mgr
+        .with_session_mut(&id, |s| s.begin_receive_folder_refresh())
+        .expect("session");
+    assert!(
+        mgr.with_session_mut(&id, |s| {
+            s.replace_legacy_receive_folder_if_unchanged(generation, ticket, "IPM", 7, 2)
+        })
+        .expect("session"),
+        "a legacy row is replaced"
+    );
+    let row = mgr
+        .with_session_mut(&id, |s| s.receive_folder_exact("IPM"))
+        .flatten();
+    assert_eq!(row.map(|(fid, _)| fid), Some(7));
+
+    // A resolvable row (current layout) must NOT be regressed by a stale
+    // replacement.
+    let valid = crate::mapi::store::folder_id_from_backend("mbx");
+    mgr.with_session_mut(&id, |s| s.set_receive_folder("IPM", valid, 3))
+        .expect("session");
+    let generation = mgr
+        .with_session_mut(&id, |s| s.receive_folders_generation())
+        .expect("session");
+    let ticket = mgr
+        .with_session_mut(&id, |s| s.begin_receive_folder_refresh())
+        .expect("session");
+    assert!(
+        !mgr.with_session_mut(&id, |s| {
+            s.replace_legacy_receive_folder_if_unchanged(generation, ticket, "IPM", 9, 4)
+        })
+        .expect("session"),
+        "a valid row is not overwritten"
+    );
+    let row = mgr
+        .with_session_mut(&id, |s| s.receive_folder_exact("IPM"))
+        .flatten();
+    assert_eq!(row.map(|(fid, _)| fid), Some(valid));
+}

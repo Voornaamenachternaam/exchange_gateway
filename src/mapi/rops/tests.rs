@@ -2334,8 +2334,25 @@ fn rop_ids_match_the_spec_table() {
         };
         assert_eq!(name, &expected, "0x{value:02X} is {spec_name} in the spec");
     }
+    // Reject duplicate values outright: two constants sharing one value make
+    // the forward check pass on the first and the reverse check skip the
+    // second, so a bogus extra name would slip through unseen.
+    let mut seen_values = std::collections::HashSet::new();
     for (value, name) in &declared {
-        if spec.iter().any(|(v, _)| v == value) {
+        assert!(
+            seen_values.insert(*value),
+            "{name} (0x{value:02X}) duplicates another RopId constant's value"
+        );
+    }
+    for (value, name) in &declared {
+        if let Some((_, spec_name)) = spec.iter().find(|(v, _)| v == value) {
+            // The value is a spec ROP, so the constant's NAME must match the
+            // spec too — not merely that some constant with this value exists.
+            let expected = format!("ROP_{}", camel_to_screaming_snake(&spec_name[3..]));
+            assert_eq!(
+                name, &expected,
+                "0x{value:02X} is {spec_name} in the spec, so its constant must be {expected}"
+            );
             continue;
         }
         // A few ROPs are documented in their own section but marked Reserved
@@ -2411,4 +2428,18 @@ fn recipient_row_strings_truncate_at_an_embedded_nul() {
         with_nul, without,
         "the embedded NUL and everything after it are dropped"
     );
+}
+
+/// [MS-OXCDATA] §2.8.3.2 / §2.8.1.1: `RecipientProperties` is a PropertyRow,
+/// so a zero-column `RecipientRow` still ends with the StandardPropertyRow
+/// Flag byte (0x00) after `RecipientColumnCount`. Omitting it lets a client
+/// read the flag from the next row's bytes (past the declared row size).
+#[test]
+fn zero_column_recipient_row_carries_the_property_row_flag() {
+    let mut row = Vec::new();
+    super::encode_recipient_row("", "x@y", &mut row);
+    // Flags(2) · "x@y\0" UTF-16 (8) · RecipientColumnCount(2) · Flag(1) = 13.
+    assert_eq!(row.len(), 13, "row = flags + email + count + flag");
+    assert_eq!(&row[10..12], &0u16.to_le_bytes(), "RecipientColumnCount");
+    assert_eq!(row[12], 0x00, "StandardPropertyRow Flag follows the count");
 }

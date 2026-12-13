@@ -941,8 +941,9 @@ async fn handle_execute(req: MapiRequest, state: &MapiState) -> MapiResponse {
         // aggregate budget (8 MiB) exceeds what a u16 can express, so report
         // the maximum representable size: a conservative upper bound that can
         // never under-state the buffer the client needs. `RequestBuffers` is
-        // the unexecuted input suffix, truncated to the space still available
-        // in the output buffer; the client resends exactly those bytes
+        // the INTACT unexecuted input suffix: the chain reserved room for it
+        // up front (and rejected a body too large to continue intact), so it
+        // always fits here; the client resends exactly those bytes
         // ([MS-OXCROPS] §3.1.5.1.2).
         let remaining = cur.remaining();
         let available = MAX_EXECUTE_RESPONSE_BYTES
@@ -2330,7 +2331,25 @@ async fn rop_arm_rop_get_hierarchy_table(
                     return Ok(());
                 };
                 match run_search_folder(cfg, jc, username, pw, &folder_ids, search_flags).await {
-                    Ok(rows) => {
+                    Ok(None) => {
+                        // The search was STOPped before it ran against the
+                        // backend. Clear the in-progress flag but do NOT mark
+                        // the population complete, so GetSearchCriteria does
+                        // not report SEARCH_STATE_COMPLETE for a search that
+                        // never executed. Serve an empty table.
+                        finish_search_population(
+                            sessions,
+                            session_id,
+                            h4.input_handle_index,
+                            criteria_generation,
+                            folder_id,
+                            false,
+                        );
+                        let rows: Vec<crate::mapi::session::TableRow> = Vec::new();
+                        let total = 0;
+                        (rows, total, FolderKind::Mail, None)
+                    }
+                    Ok(Some(rows)) => {
                         // The search ran without holding a lock. A restart
                         // (`SetSearchCriteria` bumps the generation) or a STOP
                         // that landed meanwhile means these rows are no longer
@@ -11022,6 +11041,12 @@ fn adopt_static_search_snapshot(
 /// folder replaced at the same handle index) that landed after adoption bumped
 /// the generation and reset the flags, and a stale completion must NOT mark the
 /// restarted search populated (which would make a later STOP a silent no-op).
+///
+/// LIMITATION: a completed population does NOT emit an [MS-OXCNOTIF]
+/// `SearchCompleted` table notification; a client that registered a
+/// notification sink learns of completion by polling `RopGetSearchCriteria`
+/// (its state reaches `SEARCH_STATE_COMPLETE`) or by re-reading the contents
+/// table. The notification's wire shape is not implemented (see ROADMAP).
 fn finish_search_population(
     sessions: &crate::mapi::session::SessionManager,
     session_id: &uuid::Uuid,
@@ -12595,7 +12620,7 @@ async fn load_receive_folders(ctx: &RopContext<'_>) -> Result<(), RopErrorCode> 
     let rows = rows
         .into_iter()
         .filter(|(key, _, folder_id, _)| {
-            let current = is_current_folder_id_layout(*folder_id);
+            let current = crate::mapi::store::is_current_folder_id_layout(*folder_id);
             if !current {
                 tracing::warn!(
                     class = %key,
@@ -12642,15 +12667,6 @@ async fn persist_receive_folder(
     Ok(())
 }
 
-/// True when `folder_id` uses this build's ObjectId layout: `ReplicaId` in the
-/// low 16 bits, `GlobalCounter` in the six high bytes ([MS-OXCDATA]
-/// §2.2.1.3.1). A row persisted by a build that put the ReplicaId in the HIGH
-/// half names a folder this build can never resolve, so every reader treats it
-/// as absent.
-fn is_current_folder_id_layout(folder_id: u64) -> bool {
-    crate::mapi::store::replid_from_object_id(folder_id) == crate::mapi::store::REPLID
-}
-
 /// Seed one §3.2.3 default WITHOUT overwriting a registration that already
 /// exists. The defaults are applied to every mailbox on first use; an upsert
 /// would silently replace a client's own `SetReceiveFolder` (e.g. "" →
@@ -12687,21 +12703,36 @@ async fn seed_receive_folder(
             })?;
         // A pre-upgrade row cannot resolve, so it is not "present": overwrite
         // it with the seed instead of mirroring an id `RopOpenFolder` rejects.
-        if !is_current_folder_id_layout(stored_fid) {
+        // The replace is a CAS on the legacy FID: if a concurrent
+        // `SetReceiveFolder` already re-pointed the class to a valid folder,
+        // the CAS matches nothing and the WINNING row is adopted instead, so
+        // the seed never clobbers a newer explicit registration.
+        if !crate::mapi::store::is_current_folder_id_layout(stored_fid) {
             tracing::warn!(
                 class = %key,
                 "receive folder: replacing a row written with a foreign ObjectId layout"
             );
-            storage
-                .set_mapi_receive_folder(ctx.username, &key, class, folder_id, modified)
+            let winning = storage
+                .replace_mapi_receive_folder_if_unchanged(
+                    ctx.username,
+                    &key,
+                    class,
+                    stored_fid,
+                    folder_id,
+                    modified,
+                )
                 .await
                 .map_err(|e| {
                     tracing::warn!(error = %e, "receive folder: replace failed");
                     RopErrorCode::DiskError
                 })?;
-            ctx.sessions.with_session_mut(ctx.session_id, |s| {
-                s.set_receive_folder_if_unchanged(generation, ticket, class, folder_id, modified)
-            });
+            if let Some((explicit, fid, modi)) = winning {
+                ctx.sessions.with_session_mut(ctx.session_id, |s| {
+                    s.replace_legacy_receive_folder_if_unchanged(
+                        generation, ticket, &explicit, fid, modi,
+                    )
+                });
+            }
             return Ok(());
         }
         ctx.sessions.with_session_mut(ctx.session_id, |s| {
@@ -14381,7 +14412,7 @@ async fn rop_arm_rop_synchronization_get_transfer_state(
 fn build_transfer_state_stream(
     state: Option<&std::collections::BTreeMap<u32, Vec<u8>>>,
 ) -> (Vec<u8>, Vec<(usize, usize)>) {
-    let mut b = IcsStreamBuilder::new();
+    let mut b = IcsStreamBuilder::new().with_forbidden();
     b.push_marker(Marker::IncrSyncStateBegin);
     if let Some(state) = state {
         for (tag, value) in state {
@@ -15598,10 +15629,13 @@ async fn run_search_folder(
     password: &secrecy::SecretString,
     folder_ids: &[u64],
     search_flags: u32,
-) -> Result<Vec<crate::mapi::session::TableRow>, RopErrorCode> {
-    // `STOP_SEARCH` aborts the search: the folder has no results.
+) -> Result<Option<Vec<crate::mapi::session::TableRow>>, RopErrorCode> {
+    // `STOP_SEARCH` aborts the search before any backend work. `None` marks
+    // that distinct outcome: the caller must serve an empty table WITHOUT
+    // marking the population complete (a stopped search that never ran is not
+    // a successful search with zero matches). `Some(rows)` is a real search.
     if search_flags & SEARCH_FLAG_STOP != 0 {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let account_id = jc.get_account_id(username, password).await.map_err(|e| {
         tracing::warn!(error = %e, "JMAP account lookup for a MAPI search folder failed");
@@ -15638,7 +15672,7 @@ async fn run_search_folder(
         }
     }
     if scope.is_empty() && !root_requested {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
     if search_flags & SEARCH_FLAG_RECURSIVE != 0 {
         // The synthetic Root is not a JMAP mailbox. A recursive search scoped
@@ -15693,7 +15727,7 @@ async fn run_search_folder(
             }
         }
     }
-    Ok(rows)
+    Ok(Some(rows))
 }
 
 /// Drain every message row of one mailbox, converting each row's source to a

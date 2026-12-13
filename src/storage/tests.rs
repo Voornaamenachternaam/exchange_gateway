@@ -71,6 +71,55 @@ async fn mapi_receive_folders_round_trip_replace_and_scope() {
     );
 }
 
+/// A legacy-layout replace is a CAS on the stored FID: it replaces the row
+/// only while it still names the legacy FID, and ADOPTS (never clobbers) a
+/// concurrent `SetReceiveFolder` that already re-pointed the class.
+#[tokio::test]
+async fn replace_receive_folder_is_a_cas_and_never_clobbers_a_newer_row() {
+    let storage = mem_storage().await;
+    let legacy = 0x0000_0000_0000_0011u64; // low-half ReplicaId: foreign layout
+    storage
+        .set_mapi_receive_folder("u@example.com", "x", "X", legacy, 1)
+        .await
+        .expect("seed");
+
+    // CAS whose expected FID still matches replaces the row.
+    let won = storage
+        .replace_mapi_receive_folder_if_unchanged("u@example.com", "x", "X", legacy, 7, 2)
+        .await
+        .expect("cas")
+        .expect("row present");
+    assert_eq!(won, ("X".to_string(), 7, 2));
+    assert_eq!(
+        storage
+            .get_mapi_receive_folders("u@example.com")
+            .await
+            .expect("read"),
+        vec![("x".to_string(), "X".to_string(), 7, 2)]
+    );
+
+    // A stale CAS (the row no longer names `legacy`) must NOT overwrite; it
+    // returns the winning row so the caller adopts that instead.
+    let won = storage
+        .replace_mapi_receive_folder_if_unchanged("u@example.com", "x", "X", legacy, 9, 3)
+        .await
+        .expect("cas")
+        .expect("row present");
+    assert_eq!(
+        won,
+        ("X".to_string(), 7, 2),
+        "the newer row wins, not the stale seed"
+    );
+    assert_eq!(
+        storage
+            .get_mapi_receive_folders("u@example.com")
+            .await
+            .expect("read"),
+        vec![("x".to_string(), "X".to_string(), 7, 2)],
+        "storage is unchanged by the losing CAS"
+    );
+}
+
 /// Deleting a folder subtree must drop exactly the registrations that pointed
 /// into it, leaving other folders' rows and other owners untouched.
 #[tokio::test]

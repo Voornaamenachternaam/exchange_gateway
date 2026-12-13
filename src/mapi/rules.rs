@@ -339,6 +339,113 @@ pub fn strip_generated(script: &str) -> String {
     strip_rules_block(script)
 }
 
+/// True when `line` contains a `;` outside a quoted string and outside a `#`
+/// line comment (a Sieve statement ends at an unquoted semicolon).
+fn line_has_unquoted_semicolon(line: &str) -> bool {
+    let mut in_quote = false;
+    let mut escaped = false;
+    for c in line.chars() {
+        if in_quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_quote = false;
+            }
+        } else {
+            match c {
+                '"' => in_quote = true,
+                '#' => return false, // rest of the line is a comment
+                ';' => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// True when `chars[i..]` is the bare multi-line-string token `text:` (RFC
+/// 5228 §2.4.2): not inside a larger identifier and followed by whitespace or
+/// end of line.
+fn is_bare_text_colon(chars: &[char], i: usize) -> bool {
+    const TOKEN: &[char] = &['t', 'e', 'x', 't', ':'];
+    if chars.len() < i + TOKEN.len() || &chars[i..i + TOKEN.len()] != TOKEN {
+        return false;
+    }
+    if i > 0 && (chars[i - 1].is_alphanumeric() || chars[i - 1] == '_') {
+        return false;
+    }
+    match chars.get(i + TOKEN.len()) {
+        None => true,
+        Some(c) => c.is_whitespace(),
+    }
+}
+
+/// Advance the multi-line-string / block-comment lexical state across one
+/// preserved line, so a `require`-looking line inside either is not mistaken
+/// for a top-level declaration (and stripped from a vacation reply body).
+fn advance_sieve_lexical_state(
+    line: &str,
+    in_block_comment: &mut bool,
+    in_multiline_string: &mut bool,
+) {
+    if *in_multiline_string {
+        // A multi-line string ends at a line that is exactly "." (RFC 5228
+        // §2.4.2); a leading ".." is an unstuffed literal dot.
+        if line.trim_end() == "." {
+            *in_multiline_string = false;
+        }
+        return;
+    }
+    if *in_block_comment {
+        if line.contains("*/") {
+            *in_block_comment = false;
+        }
+        return;
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let mut in_quote = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '"' => in_quote = true,
+            '#' => return,
+            '/' if chars.get(i + 1) == Some(&'*') => {
+                // A block comment may open and close on the same line.
+                let rest: String = chars[i + 2..].iter().collect();
+                if let Some(close) = rest.find("*/") {
+                    i = i + 2 + close + 2;
+                    continue;
+                }
+                *in_block_comment = true;
+                return;
+            }
+            't' if is_bare_text_colon(&chars, i) => {
+                // `text:` opens a multi-line string whose body starts on the
+                // next line; the current line is the header.
+                *in_multiline_string = true;
+                return;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
 /// Split the top-level `require` statement(s) out of `script`, returning the
 /// remaining script text and the extension names those statements declared.
 /// RFC 5228 §3.2 requires every `require` to precede all executable commands,
@@ -350,7 +457,17 @@ fn take_require_extensions(script: &str) -> (String, Vec<String>) {
     let mut exts: Vec<String> = Vec::new();
     let mut in_require = false;
     let mut acc = String::new();
+    let mut saw_semicolon = false;
+    let mut in_block_comment = false;
+    let mut in_multiline_string = false;
     for line in script.lines() {
+        // A `require`-looking line inside a multi-line string or a block
+        // comment is DATA, not a declaration: preserve it verbatim.
+        if in_multiline_string || in_block_comment {
+            kept.push(line.to_string());
+            advance_sieve_lexical_state(line, &mut in_block_comment, &mut in_multiline_string);
+            continue;
+        }
         let trimmed = line.trim_start();
         let starts_require = !in_require
             && trimmed.starts_with("require")
@@ -362,7 +479,12 @@ fn take_require_extensions(script: &str) -> (String, Vec<String>) {
             in_require = true;
             acc.push_str(line);
             acc.push('\n');
-            if acc.contains(';') {
+            // Inspect only the NEW line for the terminator; the accumulated
+            // text was already scanned, so the walk stays linear in the input.
+            if line_has_unquoted_semicolon(line) {
+                saw_semicolon = true;
+            }
+            if saw_semicolon {
                 let mut rest = acc.as_str();
                 while let Some(start) = rest.find('"') {
                     let after = &rest[start + 1..];
@@ -371,11 +493,13 @@ fn take_require_extensions(script: &str) -> (String, Vec<String>) {
                     rest = &after[end + 1..];
                 }
                 in_require = false;
+                saw_semicolon = false;
                 acc.clear();
             }
             continue;
         }
         kept.push(line.to_string());
+        advance_sieve_lexical_state(line, &mut in_block_comment, &mut in_multiline_string);
     }
     // A `require` with no terminating `;` is malformed Sieve; keep the text
     // verbatim rather than silently deleting the user's words.
@@ -654,6 +778,13 @@ fn body_test(
 
 /// Sieve comparator clause matching MAPI's case sensitivity. An empty string
 /// means "use the default" (case-insensitive).
+///
+/// The default `i;ascii-casemap` folds only A-Z/a-z, while MAPI's
+/// `FL_IGNORECASE` may fold non-ASCII too. That is a CONSERVATIVE under-match:
+/// a message MAPI would match but Sieve does not is left in place (never
+/// discarded or mis-filed), so the divergence cannot cause data loss. A
+/// non-ASCII NEEDLE is refused outright (ST_ERROR) because there the
+/// direction is ambiguous.
 fn sieve_comparator(fl: FuzzyLevel) -> &'static str {
     let ignore = fl.high & (FuzzyLevel::FL_IGNORECASE | FuzzyLevel::FL_LOOSE) != 0;
     if ignore {
@@ -806,6 +937,15 @@ fn sieve_for_rule(
         return Err(rule.state | ST_ERROR);
     };
     let actions = decode_rule_actions(&rule.actions).map_err(|_| rule.state | ST_ERROR)?;
+    // A `body` test with the default `:text` transform matches EVERY text part
+    // of the message, not only the value MAPI reads as PR_BODY ([MS-OXORULE]
+    // body conditions). Pairing it with Delete (`discard`) could permanently
+    // discard a message whose PR_BODY does not match but a secondary text part
+    // does, so a discarding rule with a body condition is refused (ST_ERROR)
+    // rather than risk data loss; Classic Outlook still evaluates it locally.
+    if reqs.contains(&"body") && actions.iter().any(|a| matches!(a, RuleAction::Delete)) {
+        return Err(rule.state | ST_ERROR);
+    }
     let mut cmds: Vec<String> = Vec::new();
     for a in &actions {
         match a {

@@ -149,6 +149,18 @@ pub async fn logon_basic(
             }
         }
     }
+    // [MS-OXCSTOR] §2.2.1.1.1: `LogonFlags.Private` distinguishes a private
+    // mailbox logon from a public-folder logon. The gateway exposes no public
+    // folder store, and the success envelope below is the PRIVATE layout
+    // (§2.2.3.1.2). Echoing non-private flags while writing the private tail
+    // would make a client parsing the public layout (§2.2.3.1.3) misread the
+    // fields, so refuse an unsupported public logon up front.
+    if req.logon_flags.as_u8() & LOGON_FLAG_PRIVATE == 0 {
+        return LogonOutcome::Failure {
+            output_handle_index: req.output_handle_index,
+            error: RopErrorCode::AccessDenied,
+        };
+    }
     let Some(pw) = password else {
         return LogonOutcome::Failure {
             output_handle_index: req.output_handle_index,

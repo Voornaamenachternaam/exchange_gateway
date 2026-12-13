@@ -5623,6 +5623,70 @@ impl Storage {
         Ok(())
     }
 
+    /// Replace a receive-folder row ONLY if it still names `expected_folder_id`
+    /// (a compare-and-swap). `seed_receive_folder` uses this to overwrite a row
+    /// written with a foreign ObjectId layout: if a concurrent
+    /// `SetReceiveFolder` already re-pointed the class to a valid folder, the
+    /// CAS matches nothing and the WINNING row is returned instead, so the seed
+    /// never clobbers a newer explicit registration. Returns the row now
+    /// stored, or `None` if it was deleted concurrently.
+    pub async fn replace_mapi_receive_folder_if_unchanged(
+        &self,
+        owner: &str,
+        message_class: &str,
+        explicit_class: &str,
+        expected_folder_id: u64,
+        folder_id: u64,
+        modified: u64,
+    ) -> Result<Option<(String, u64, u64)>> {
+        let owner = normalize_owner(owner);
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        let updated = sqlx::query(
+            "UPDATE mapi_receive_folder \
+             SET explicit_class = ?3, folder_id = ?4, modified = ?5 \
+             WHERE owner = ?1 AND message_class = ?2 AND folder_id = ?6 \
+             RETURNING explicit_class, folder_id, modified",
+        )
+        .bind(&owner)
+        .bind(message_class)
+        .bind(explicit_class)
+        .bind(folder_id as i64)
+        .bind(modified as i64)
+        .bind(expected_folder_id as i64)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        if let Some(row) = updated {
+            return Ok(Some((
+                row.get::<String, _>("explicit_class"),
+                row.get::<i64, _>("folder_id") as u64,
+                row.get::<i64, _>("modified") as u64,
+            )));
+        }
+        // The CAS lost (a concurrent writer changed the row) or the row is
+        // gone: read the winner so the caller adopts it, never the stale seed.
+        let row = sqlx::query(
+            "SELECT explicit_class, folder_id, modified FROM mapi_receive_folder \
+             WHERE owner = ?1 AND message_class = ?2",
+        )
+        .bind(&owner)
+        .bind(message_class)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        Ok(row.map(|row| {
+            (
+                row.get::<String, _>("explicit_class"),
+                row.get::<i64, _>("folder_id") as u64,
+                row.get::<i64, _>("modified") as u64,
+            )
+        }))
+    }
+
     /// Insert one receive-folder registration ONLY when the class has none,
     /// returning the row that is now stored (the caller's, or a concurrent
     /// writer's). Seeding a §3.2.3 default must never overwrite a registration

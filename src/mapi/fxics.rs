@@ -397,6 +397,11 @@ pub struct IcsStreamBuilder {
     /// Recorded for the state stream so `RopFastTransferSourceGetBuffer` can
     /// choose a legal cut.
     forbidden: Vec<(usize, usize)>,
+    /// Whether to record `forbidden` split ranges. Only the STATE stream is
+    /// chunked with `legal_transfer_take`; a download stream never asks for
+    /// the ranges, so recording them for every message marker would waste
+    /// O(messages) memory. `with_forbidden` turns recording on.
+    record_forbidden: bool,
 }
 
 impl IcsStreamBuilder {
@@ -404,12 +409,21 @@ impl IcsStreamBuilder {
         Self {
             out: Vec::new(),
             forbidden: Vec::new(),
+            record_forbidden: false,
         }
+    }
+    /// Enable split-range recording so `finish_with_parts` returns them.
+    /// Required by the state-stream chunker; the download builder omits it.
+    pub fn with_forbidden(mut self) -> Self {
+        self.record_forbidden = true;
+        self
     }
     pub fn push_marker(&mut self, m: Marker) {
         let start = self.out.len();
         self.out.extend_from_slice(&m.value().to_le_bytes());
-        self.forbidden.push((start, start + 4));
+        if self.record_forbidden {
+            self.forbidden.push((start, start + 4));
+        }
     }
     /// Push a `propValue` element whose wire format (MS-OXCFXICS §2.2.4.1)
     /// is `<tag(4)> <value>` for fixed types and PtypBinary/PtypServerId,
@@ -440,7 +454,9 @@ impl IcsStreamBuilder {
     pub fn push_state_property(&mut self, tag: u32, bytes: &[u8]) {
         let tag_start = self.out.len();
         self.out.extend_from_slice(&tag.to_le_bytes());
-        self.forbidden.push((tag_start, tag_start + 4));
+        if self.record_forbidden {
+            self.forbidden.push((tag_start, tag_start + 4));
+        }
         // MetaTagIdsetGiven (0x40170003) is declared PtypInteger32 but its
         // value MUST be handled as PtypBinary ([MS-OXCFXICS] §2.2.1.1.1,
         // §3.3.5.13), so the wire carries a 4-byte length before the IDSET
@@ -452,15 +468,19 @@ impl IcsStreamBuilder {
             let len_start = self.out.len();
             let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
             self.out.extend_from_slice(&len.to_le_bytes());
-            self.forbidden.push((len_start, len_start + 4));
+            if self.record_forbidden {
+                self.forbidden.push((len_start, len_start + 4));
+            }
         } else {
             // A fixedSizeValue is indivisible ([MS-OXCFXICS] §2.2.4.1: a split
             // may fall between atoms or inside a varSizeValue, never inside a
             // fixedSizeValue). Without this a cut could land in the middle of,
             // say, a 4-byte Integer32 and desynchronise the checkpoint parse.
             let value_start = self.out.len();
-            self.forbidden
-                .push((value_start, value_start + bytes.len()));
+            if self.record_forbidden {
+                self.forbidden
+                    .push((value_start, value_start + bytes.len()));
+            }
         }
         self.out.extend_from_slice(bytes);
     }

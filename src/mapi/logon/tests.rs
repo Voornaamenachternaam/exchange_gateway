@@ -194,3 +194,35 @@ fn advertised_repl_id_matches_the_store_object_ids() {
     let mid = crate::mapi::store::message_id_from_jmap("m1");
     assert_eq!(crate::mapi::store::replid_from_object_id(mid), repl_id);
 }
+
+/// [MS-OXCSTOR] §2.2.1.1.1 / §2.2.3.1.3: a logon with `LogonFlags.Private`
+/// unset is a public-folder logon, which the gateway does not implement. The
+/// private success envelope (§2.2.3.1.2) must not be written under non-private
+/// flags, so the logon is refused and no session is created.
+#[tokio::test]
+async fn non_private_logon_is_refused_before_a_session_is_created() {
+    use crate::mapi::rops::{LogonFlags, OpenFlags, RopErrorCode, RopLogonRequest};
+    use crate::mapi::session::SessionManager;
+
+    let cfg = Config::test_with_mail_domain("example.com");
+    let auth = crate::auth::AuthVerifier::new(&cfg);
+    let sessions = SessionManager::new();
+    let req = RopLogonRequest {
+        logon_id: 1,
+        output_handle_index: 0,
+        logon_flags: LogonFlags(0), // Private bit unset => public-folder logon
+        open_flags: OpenFlags(0),
+        store_state: 0,
+        essdn: "/o=Org/cn=Recipients/cn=user".into(),
+    };
+    let outcome = super::logon_basic(&req, None, &cfg, &auth, &sessions, None).await;
+    match outcome {
+        crate::mapi::logon::LogonOutcome::Failure { error, .. } => {
+            assert_eq!(error, RopErrorCode::AccessDenied);
+        }
+        crate::mapi::logon::LogonOutcome::Success { .. } => {
+            panic!("a public-folder logon must be refused");
+        }
+    }
+    assert_eq!(sessions.len(), 0, "no session created for a refused logon");
+}

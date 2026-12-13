@@ -705,7 +705,19 @@ impl CaldavClient {
                 }
             ));
         }
-        read_body_bounded(resp, MAX_CALDAV_BODY_BYTES).await
+        let body = read_body_bounded(resp, MAX_CALDAV_BODY_BYTES).await?;
+        // The body must BE a DAV multistatus (RFC 4918 §13). A 207 with an
+        // empty or non-DAV body is NOT an authoritative empty inventory: the
+        // reconcile sweeps read an empty result as "every mirror row was
+        // deleted remotely" and tombstone the collection. A genuinely empty
+        // `<multistatus/>` still passes (it HAS the root).
+        if !body_has_multistatus_root(&body) {
+            return Err(anyhow!(
+                "calendar-query REPORT on {} returned a body that is not a DAV multistatus",
+                collection_href
+            ));
+        }
+        Ok(body)
     }
 
     /// The user's Tasks collection href (`/{cal}/{user}/Tasks/`).

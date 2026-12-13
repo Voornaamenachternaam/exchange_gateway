@@ -223,17 +223,24 @@ fn idset_given_state_property_is_length_prefixed_as_binary() {
 /// indivisible range so a chunker cannot cut the 4-byte value in half.
 #[test]
 fn fixed_size_state_value_is_recorded_as_indivisible() {
-    let mut b = IcsStreamBuilder::new();
+    let mut b = IcsStreamBuilder::new().with_forbidden();
     b.push_state_property(0x4000_0003, &[1, 2, 3, 4]);
     let (out, forbidden) = b.finish_with_parts(Marker::IncrSyncStateEnd);
     // propDef(4) then the 4-byte fixed value, then the 4-byte state marker.
     let value_start = 4;
     let value_end = value_start + 4;
     assert_eq!(&out[value_start..value_end], &[1, 2, 3, 4]);
-    assert!(
-        forbidden
-            .iter()
-            .any(|(s, e)| *s <= value_start && *e >= value_end),
-        "the fixed value range {value_start}..{value_end} must be indivisible, got {forbidden:?}"
-    );
+    // `legal_transfer_take` forbids a cut at `end` only when s < end < e, so
+    // the edges of an indivisible range stay legal. Assert per-offset, not
+    // merely that some range covers the value: a range spanning the whole
+    // stream would pass the loose check but block the legal edges.
+    let legal = |off: usize| !forbidden.iter().any(|(s, e)| *s < off && off < *e);
+    assert!(legal(value_start), "a cut before the fixed value is legal");
+    assert!(legal(value_end), "a cut after the fixed value is legal");
+    for off in (value_start + 1)..value_end {
+        assert!(
+            !legal(off),
+            "a cut inside the fixed value at {off} must be forbidden, got {forbidden:?}"
+        );
+    }
 }

@@ -397,8 +397,8 @@ fn relop_values_match_the_spec_table() {
     assert_eq!(RelOp::NE.to_u8(), 0x05);
 }
 
-/// The PropertyRestriction wire is `RestrictType(4) · RelOp · PropTag ·
-/// TaggedValue(PropTag · Value)` ([MS-OXCDATA] §2.12.3.5.2). The second tag
+/// The PropertyRestriction wire is `RestrictType(1 byte, value 0x04) · RelOp ·
+/// PropTag · TaggedValue(PropTag · Value)` ([MS-OXCDATA] §2.12.5.1). The second tag
 /// is mandatory: omitting it makes the client's next field parse as a tag.
 #[test]
 fn property_restriction_wire_carries_the_tagged_value_tag() {
