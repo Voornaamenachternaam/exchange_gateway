@@ -1068,6 +1068,24 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   snapshots + 2 jmap_calendar_deploy + 1 doc), clippy 0, fmt clean on
   rsvp.rs/message.rs/ews.rs/storage.rs (eas.rs pre-existing exception).
 
+- MAPI receive-folder writes are ONE statement each
+  (`INSERT … SELECT … WHERE (SELECT COUNT(*) …) < cap ON CONFLICT …`), so the
+  cap check and the write share a write lock: a deferred count-then-insert
+  made concurrent seeding fail with `SQLITE_BUSY_SNAPSHOT`. The upload-state
+  map is bounded by the `SyncState::VALID_TAGS` whitelist (the four
+  [MS-OXCFXICS] §2.2.1.1.1–§2.2.1.1.4 state properties), so even a
+  zero-length `Begin` (which inserts an EMPTY entry the byte budget cannot
+  see) can add at most four nodes.
+- MAPI LongTermID conversion is PURE ARITHMETIC, with no mapping table: an
+  ObjectId is `REPLID(16) · GlobalCounter(48)` ([MS-OXCDATA] §2.2.1.3.1) and a
+  LongTermId is `DatabaseGuid(16) · GlobalCounter(48) · Pad(2)`, so
+  `RopLongTermIdFromId` keeps the counter and swaps in the mailbox's replica
+  GUID, and `RopIdFromLongTermId` swaps in `store::REPLID`
+  ([MS-OXCSTOR] §3.2.5.8/§3.2.5.9). `object_id_from_parts` puts the ReplicaId
+  in the FIRST two wire bytes (little-endian) and the GlobalCounter big-endian
+  after it; `gid_from_object_id` reads from byte 2. There is no
+  `mapi_long_term_id` table (dropped in schema v19).
+
 - PR #2046 (`eas-folder-management-and-mailbox-scoped-email-sync`) review
   triage COMPLETE: 4 substantive findings, all concurred with and fixed
   (no comment replies). (A/§2-l) `render_pending_email_op` is now
@@ -1302,3 +1320,478 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   served / 10,001 refused, payload at the ceiling / one byte under, oversized
   field refused before build, pre-clone size accuracy, duplicate rows). Reused
   `parking_lot::Mutex`/`Bytes`; no new dependency.
+
+- ROADMAP P1 item 11 (MAPI feature completeness) — final ROP sweep, delivered.
+  A BINARY `ContentRestriction` compares bytes (`content_match` → linear-time
+  `memchr::memmem::find` `bytes_contains`): [MS-OXCDATA] §2.12.4.1 says `FuzzyLevelLow` "applies to
+  both binary and string properties", so FULLSTRING/PREFIX/SUBSTRING work on
+  `PtypBinary` cells; the high-word modifiers stay string-only. Pinned by
+  `content_restriction_matches_binary_values` +
+  `binary_substring_scan_handles_overlaps_and_misses`.
+  Post-HEAD audit (9e7a908) hardening: stream data is a shared
+  `Arc<parking_lot::RwLock<Vec<u8>>>` so `RopCloneStream` satisfies
+  [MS-OXCPRPT] §3.2.5.24 ("changes made to the stream in one Stream object MUST
+  be immediately visible in the other") with per-handle cursors; bookmark and
+  collapse-state row resolution go through the ACTIVE view
+  (`table_cursor_row_index`: raw rows when unrestricted, filtered rows when a
+  restriction is set) so a restricted table pins the visible message;
+  `RopGetReceiveFolder` seeds the §3.2.3 Inbox defaults BEFORE the parent-class
+  walk (after an exact-class hit), so `IPM.Note` cannot resolve to a client's
+  `""` registration; `Storage::reserve_replica_gids` is an upsert
+  (`ON CONFLICT … DO UPDATE`); the
+  receive-folder cap is enforced on the seeding path too.
+  `RopGetLocalReplicaIds` (0x7F) reserves a monotonic 6-byte GID range under the
+  user's `ReplGuid` (batch cap `MAX_GID_BATCH` → `NotEnoughMemory`) so repeated
+  calls never overlap; `RopSetLocalReplicaMidsetDeleted` (0x93) answers
+  `NoSupport` because §3.2.5.9.4.8 requires the server to add the ranges to a
+  deleted-item list the gateway does not maintain — acknowledging would be a
+  false success (the "client GIDs are never reused" guarantee holds
+  independently: ids are minted from JMAP);
+  `RopOptionsData` (0x6F) answers the spec's EMPTY options block
+  (`Reserved=0x01`, `OptionsInfoSize=0`, `HelpFileSize=0`) and consumes a
+  NUL-terminated `AddressType` (bounded at 256 bytes) + `WantWin32`;
+  `RopTellVersion` (0x86) consumes `Version(6)` and acks with the bare
+  6-byte envelope. `RopGet/SetMessageStatus` (0x1F/0x20) enforce
+  `ecNullObject` (new `RopErrorCode::NullObject` = 0x000004B9, a plain 32-bit
+  code, NOT an HRESULT) when the input handle is not a Folder
+  ([MS-OXCMSG] §3.2.5.8/§3.2.5.9); Set echoes the PRE-request flags
+  (§2.2.3.8.2). `PidTagMessageStatus` (§2.2.1.8 in this revision) has only
+  `msRemoteDownload`/`msInConflict`/`msRemoteDelete` — remote-store signals a
+  store-owning gateway holds at 0; read/unread is PR_MESSAGE_FLAGS, never this
+  ROP (the old comment claiming mask bit 0x0001 toggles `$seen` was wrong).
+  `RopSetMessageReadFlag` success now emits the §2.2.6.11.2
+  `LogonId`+`ClientData(24)` tail when `ReadStatusChanged != 0` (the tail is
+  tied to the flag, not to the store type) and stops at `ReturnValue` on
+  failure. Two spec-table conformance tests pin the inventory:
+  `mapi::rops::tests::rop_ids_match_the_spec_table` parses the vendored
+  [MS-OXCROPS] id table at test time (constant value + derived name both ways;
+  0x9D accepted via its §2.2.12.3 section although the table says Reserved) and
+  `every_client_rop_is_dispatched_by_its_own_nibble` asserts each dispatch arm
+  lives in the dispatcher for its own high nibble and every client-to-server
+  spec ROP is dispatched — it caught `RopOptionsData` initially wired into
+  nibble 7. `RopCopyToStream` (0x3A) carries
+  `ReadByteCount`/`WrittenByteCount` on every return except the
+  null-destination (`0x00000503`) buffer, which is `DestHandleIndex(4)` + two
+  zero counts — a six-byte envelope would leave the client reading the next
+  ROP as the counts. Suite: 1955 lib + 56 + 3 + 10 + 6 + 5 + 10 + 15 + 11 + 10
+  + 8 + 1 + 8 + 1 doc = 2099 green, clippy 0 (`-D warnings`, only the
+  pre-existing unused-`headers` manifest warning), never-crash lints 0,
+  rustfmt clean on all touched files.
+
+## Session notes — MAPI receive-folder durability + store-wide spooler locks (2026-12-11)
+- The receive-folder table is now MAILBOX state, not session state:
+  `mapi_receive_folder` (owner-scoped, case-folded class key, explicit class,
+  folder id, FILETIME) is written before the ROP is acknowledged and loaded
+  on every access, so a registration survives a reconnect AND a gateway
+  restart. The §3.2.3 defaults ("" / "IPM" / "Report.IPM" → Inbox, "IPC" →
+  Root) are seeded on demand; the table MUST carry all of them, so a failed
+  read or an unresolvable Inbox is `DiskError`, never an incomplete table.
+  `RopSetReceiveFolder` validates the class grammar (§2.2.1.2.1), refuses to
+  re-point `IPM`/`Report.IPM` (`AccessDenied`), refuses ""+zero FID
+  (`GenericError`), validates the FID against the mailbox's own folders
+  (`NotFound`), and treats a zero FID as the §3.2.5.3 row DELETE. Every table
+  row carries the three §2.2.1.4.2 values in order (`PidTagFolderId`,
+  `PidTagMessageClass` PtypString8, `PidTagLastModificationTime`) — a missing
+  third value makes the client read the next row's flag byte as the FILETIME.
+  A row persisted by a build whose ObjectId layout put the `ReplicaId` in the
+  HIGH half cannot resolve against this build's ids ([MS-OXCDATA] §2.2.1.3.1:
+  `ReplicaId(2 LE) · GlobalCounter(6 BE)`), so the refresh DROPS it (warn) and
+  the seed path REPLACES it with the §3.2.3 default — otherwise
+  `RopGetReceiveFolder` would answer an id `RopOpenFolder` rejects
+  (`is_current_folder_id_layout`, pinned by
+  `stale_object_id_layout_receive_folder_row_is_dropped_and_reseeded`).
+- `RopSpoolerLockMessage` (§3.3.5.6) is STORE-WIDE: `SessionManager` owns
+  `message_id → owning session`; another client's `lstLock` answers
+  `ecNotInQueue` (0x80040601, new `RopErrorCode::NotInQueue`), unlock/finished
+  release only for the owner, and a lock is dropped when its session is
+  removed (`Disconnect`) or swept for idleness.
+- Review hardening (PR #2119): success-only response tails are gated on
+  `ReturnValue == Success` in `RopOpenMessage`, `RopReloadCachedInformation`,
+  `RopCreateFolder` and `RopGetLocalReplicaIds` (an error buffer that appends
+  the tail makes the client read the next chained ROP as payload);
+  `RopGetLocalReplicaIds` allocates from a DURABLE per-mailbox counter
+  (`mapi_gid_counter`) in ONE `INSERT … ON CONFLICT(owner) DO UPDATE … RETURNING`
+  statement (no read-then-CAS: a deferred read upgraded a stale WAL snapshot
+  and surfaced `SQLITE_BUSY_SNAPSHOT` as `DiskError`), so neither a concurrent
+  reservation nor a gateway restart can re-issue a range the client already
+  holds; a storage-less deployment falls back to a process-local counter
+  seeded from a random 48-bit epoch (overlap then only PROBABILISTIC — an
+  absolute no-reuse guarantee needs the durable store, which production
+  always wires); the `RopReadRecipients` regression test now parses the one-byte
+  `RowCount` and each framed `ReadRecipientRow` (the old test locked in a
+  two-byte count); the no-replicate delete test asserts the JMAP patch the
+  delete actually issues on a SAVED message; the compose stub implements
+  `Email/set` `update` (echoing `updated`, per RFC 8621 §5.3) so property
+  deletes are exercised for real.
+- Suite: 1943 lib + 56 + 3 + 10 + 6 + 5 + 10 + 15 + 11 + 10 + 8 + 1 + 8 + 1
+  doc = 2087 green, clippy 0 (`-D warnings`, only the pre-existing
+  unused-`headers` manifest warning), never-crash lints 0, rustfmt clean on
+  all touched files, release build warning-free.
+
+## PR #2119 review triage — Execute budget + wire hardening (2026-12-12)
+- An Execute chain is bounded at `MAX_EXECUTE_RESPONSE_BYTES` (8 MiB).
+  `RopContext::budget` is checked BEFORE dispatching the next ROP and before
+  encoding a property response; an over-budget property ROP answers
+  `NotEnoughMemory`, and the chain-level stop uses the
+  `RopBufferTooSmall` tail (`RopId · SizeNeeded(2)`, [MS-OXCROPS]
+  §2.2.15.1.1). `SizeNeeded` is reported as the conservative upper bound
+  `u16::MAX` (the exact deferred output size is unknowable without executing
+  the deferred ROPs, and the 8 MiB budget exceeds a u16); `RequestBuffers` is
+  the INTACT unexecuted input suffix (the chain reserves it up front and rejects
+  a body too large to continue intact). The bound
+  is per-CHAIN plus per-chunked-ROP (see the accepted risk below): one
+  non-chunked table/state encoder can still exceed it in a single response.
+- Property ROP responses are bounded BEFORE allocation:
+  `PropertyValue::encoded_size` mirrors every encoder cap and
+  `estimated_property_response_bytes` sums the tagged values;
+  `RopGetPropertiesSpecific`/`All` refuse a response past the remaining
+  budget. `RopGetPropertiesAll`'s `PropertyValueCount` is the number of
+  values ACTUALLY encoded, not the requested tag count (a short cell vector
+  desynchronised the client).
+- `RopCopyToStream` refuses a same-handle copy (`src_idx == dest_idx`) with
+  `InvalidParameter` before either cursor moves: the source read advances the
+  same cursor the destination write would use, so the validated extent would
+  not be the written extent. Copies between distinct handles (including
+  clones with independent cursors) still work.
+- The chain-level budget stop is pinned by
+  `execute_chain_defers_the_unexecuted_suffix_at_the_budget`: `RopReadStream`
+  advances the stream cursor, so the test proves the deferred ROP did NOT run
+  (cursor == bytes served), that the tail carries exactly the unexecuted input
+  bytes, and that replaying them continues at the served offset.
+  `execute_chain_stops_at_the_aggregate_response_budget` parses the payload
+  RESPONSE BY RESPONSE (one response per chained ROP, each exactly consumed).
+- Accepted risk (documented, not silent): the aggregate bound stops the chain
+  before the next ROP and the chunked ROPs (`ReadStream`/`GetBuffer`/
+  `ReadRecipients`/`QueryRows`) and property ROPs clamp to the remaining
+  budget, but a SINGLE table/state encoder that is not chunked (hierarchy
+  rows, receive-folder table, transfer-state stream) can still encode more
+  than 8 MiB in one response — it is bounded by the user's own folder/mailbox
+  count, and fixing it needs per-encoder truncation semantics.
+- `RopSetSearchCriteria` treats a STOP-only request (empty `RestrictionData`
+  and `FolderIds` + the STOP flag) as a transition: with criteria already set
+  it returns `Success` without touching the flags or the retained snapshot, so
+  a completed dynamic population keeps its results ([MS-OXCFOLD] §3.2.5.4); a
+  STOP that accompanies new criteria still cancels that initial population.
+- `replace_receive_folders_if_unchanged` does NOT bump
+  `receive_folders_generation` on adoption (only a client mutation does);
+  ordering between concurrent refreshes and seed-adoptions is carried by a
+  monotonic START ticket (`begin_receive_folder_refresh` ->
+  `receive_folders_last_adopted_seq`): a read that STARTED earlier is refused
+  even when it finishes later, so completion order cannot decide which
+  snapshot wins. `set_receive_folder_if_unchanged` (the seed path) also adopts
+  WITHOUT bumping the generation, so an earlier seed cannot invalidate a
+  later-started refresh. A `SetReceiveFolder` mutation bumps the generation,
+  so an in-flight refresh cannot resurrect the previous folder id.
+- Restriction wire: `FuzzyLevel` is TWO 16-bit words (`FuzzyLevelLow`,
+  `FuzzyLevelHigh`) and `PropertyRestriction`/`ContentRestriction` carry a
+  `TaggedValue`; `RopGetSearchCriteria` honours `UseUnicode`
+  (`encode_in_encoding`).
+- `RopLongTermIdFromId` validates the ObjectId's REPLID (`store::REPLID` only;
+  zero/foreign → `NotFound`) before encoding; `RopIdFromLongTermId` validates
+  the GUID. Both directions are pure conversions with no mapping table.
+- Suite on `118271f`: 1992 lib + 56 + 3 + 10 + 6 + 5 + 10 + 15 + 11 + 10 + 8
+  + 1 + 8 + 1 doc = 2136 green; clippy `--all-targets -D warnings` 0,
+  never-crash lints 0, release warning-free, rustfmt clean. CI run 48992595850
+  green.
+- Post-`dba9262` doc/comment audit round: every claim in this section was
+  re-checked against the code. Corrected: the receive-folder refresh rule (a
+  monotonic START ticket, not "first completion wins"), the Execute budget
+  wording (a per-chain bound plus chunked-ROP clamps, with the non-chunked
+  single-encoder risk now in the accepted-risk list), the search-folder scope
+  mapping (unknown FID dropped; recursive Root expands to every top-level
+  mailbox), `SizeNeeded` (a conservative `u16::MAX` upper bound), and the stale
+  `gid_seed` zero-pattern assertion (the seed starts at the 2^47 client-half
+  base, never at 1). New regression test
+  `execute_chain_defers_the_unexecuted_suffix_at_the_budget` proves the
+  deferred ROP did not run and that the replayed suffix resumes at the served
+  offset. Suite: 2016 lib + 56 + 3 + 10 + 6 + 5 + 10 + 15 + 11 + 10 + 8 + 1
+  + 8 + 1 doc = 2160 green; clippy `--all-targets -D warnings` 0, never-crash
+  lints 0, release warning-free, rustfmt clean on touched files.
+- Post-`09a226b` review round: ROADMAP item 11 corrected where it disagreed
+  with the code — `TransportNewMail` answers `NoSupport` (it does not
+  acknowledge the hint), `ExpandRow`/`CollapseRow` answer
+  `NoSupport`/`NotFound` (not `Success` with zero rows), a session search
+  folder is `NotFound` for `SetReceiveFolder`, the `state` `propValue` DOES
+  carry a 4-byte length (§2.2.4.1.5 / §2.2.1.1.2 — `push_state_property`,
+  unlike a download `propValue`), and
+  `metadata_rops_answer_truthfully_and_stay_aligned` sends one probe per
+  `Execute`. A receive-folder row persisted under the pre-`object_id_from_parts`
+  layout is dropped and re-seeded (see the receive-folder bullet above). Suite:
+  2017 lib + 56 + 3 + 10 + 6 + 5 + 10 + 15 + 11 + 10 + 8 + 1 + 8 + 1 doc =
+  2161 green; clippy `--all-targets -D warnings` 0, never-crash lints 0,
+  release warning-free, rustfmt clean on touched files.
+- PR #2119 review round after `459e94e` (2026-12-13) — 8 findings concurred
+  and fixed, 2 refuted, plus the earlier round's hardening. Delivered:
+  (1) `SRestriction::encode_in_encoding` now returns the typed
+  `RestrictionEncodeError` (was `Result<(), ()>`, a `clippy::result_unit_err`
+  warning) so `RopGetSearchCriteria` can map the ASCII-representability refusal
+  to `InvalidParameter` without a unit error. (2) `take_dirty_stream_bytes`
+  no longer TAKES the shared `Arc` buffer: it snapshots the bytes and clears
+  `is_dirty` on EVERY handle sharing that `Arc`, so a `RopCloneStream` clone
+  keeps the committed bytes ([MS-OXCPRPT] §3.2.5.24) and is not re-committed;
+  the old `data.take()` detached one handle and emptied the shared buffer,
+  leaving the clone with stale data a later write would commit as if the
+  destination client authored it (`committing_a_dirty_stream_keeps_the_shared_buffer_for_clones`).
+  (3) `prepare_attachments` bounds the SUM of the prepared base64 payloads at
+  `max_body_bytes` (the HTTP request-body ceiling), not only each attachment
+  (`prepared_attachment_batch_is_bounded_by_the_request_budget`). (4) The
+  `GetProperties{All,Specific}` budget preflight and by-reference encoding of
+  repeated tags, (5) the `QueryRows` Execute-budget row clamp, (6) the
+  `row_id`-scoped calendar `PR_MID`/`PR_ENTRYID`, and (7) the linear-time
+  `bytes_contains` are the earlier round's work (see the ROADMAP item 11
+  "Review hardening" note). REFUTED with evidence: "search folders re-list and
+  re-read each folder" — `run_search_folder` lists mailboxes ONCE per criteria
+  generation and caches the match set in the per-session `SearchFolder`
+  handle's `snapshot` (re-opens reuse it), and "two clients share one search
+  folder so one client's STOP clears the other's results" — `Handle::SearchFolder`
+  lives in the per-session handle table, so it cannot be shared across
+  sessions. Gate: 2178 green (2034 lib + 56 + 3 + 10 + 6 + 5 + 10 + 15 + 11
+  + 10 + 8 + 1 + 8 + 1 doc), clippy `--all-targets -D warnings` 0, never-crash
+  lints 0, rustfmt clean on all touched files.
+- PR #2119 review round after `2b27a16` (2026-12-13) — every comment posted
+  after that commit (44 inline threads, including outside-diff findings) was
+  read against the source and deduplicated by root cause; 18 were concurred
+  and fixed (most already landed in `2b27a16`), 2 deferred with a documented
+  risk, 1 refuted, and the test-only hardening deferred with rationale.
+  Delivered this round: (1) an `Execute` chain now reserves the WHOLE
+  unexecuted input suffix up front and rejects a body too large to continue
+  intact with transport code 9 BEFORE any ROP runs (a mid-ROP truncation could
+  drop complete ROPs or end inside a write) —
+  `execute_rejects_a_body_too_large_to_continue_intact`; (2) CalDAV gained
+  `MAX_CALDAV_BODY_BYTES` + typed `CalDavBodyTooLarge`, and
+  `query_calendar_components` falls back to the etag-only inventory +
+  per-resource GETs when a `calendar-query` REPORT's aggregate `calendar-data`
+  overflows the cap, so a large Tasks/Notes collection reconciles instead of
+  failing forever (`caldav_body_too_large_is_a_typed_downcastable_error`,
+  `etag_only_multistatus_parses_without_calendar_data`); (3) `absolute_url`
+  refuses a href outside the configured base origin (scheme/host/port) BEFORE
+  attaching the user's Basic credentials, and `query_events`/
+  `report_calendar_query` route through it (`absolute_url_rejects_a_foreign_origin`
+  + the updated `resolve_resource_url_treats_leading_slash_href_as_absolute_path`);
+  (4) `RopDeleteFolder`/`RopHardDeleteMessagesAndSubfolders` prune every
+  receive-folder registration that pointed into the deleted subtree
+  (`Storage::delete_mapi_receive_folders_in`), so `RopGetReceiveFolder`
+  normally returns no destination `RopOpenFolder` cannot resolve
+  (`delete_mapi_receive_folders_in_drops_only_matching_targets`). RESIDUAL
+  (documented, not "never"): the prune is atomic per delete but NOT globally
+  retry-completable — if the mailbox destroy succeeds and the receive-folder
+  prune then fails, an identical `RopDeleteFolder` retry resolves the target as
+  `NotFound` BEFORE it reaches the prune, so the stale registration can survive
+  until a later folder delete or a reseed touches it. Also
+  strengthened `receive_folder_cap_refuses_one_past_the_limit` (the over-cap
+  READ is a typed `DiskError`) and `open_folder_resolves_a_client_search_folder_fid`
+  (two search folders, the requested one opened). DEFERRED (risk register):
+  spooler-lock queue membership (the gateway has no spooler queue to validate
+  against) and `GetOwningServers` ESSDN for a missing public FID (no
+  public-folder replicas). REFUTED: `SetMessageStatus` "should apply the
+  masked change" — §2.2.1.8 defines only remote-store bits, which a
+  store-owning gateway holds at 0. Gate: 2189 green (2045 lib + 56 + 3 + 10
+  + 6 + 5 + 10 + 15 + 11 + 10 + 8 + 1 + 8 + 1 doc), clippy `--all-targets
+  -D warnings` 0, never-crash lints 0, release build 0 warnings, rustfmt clean
+  on all touched files.
+
+## PR #2119 review triage — post-`2b27a16` round 2 (2026-12-13)
+- A categorized `RopSortTable` (`CategoryCount`/`ExpandedCount` != 0) is
+  rejected `NoSupport` BEFORE `bump_table_generation`/`sort_rows`, so a sort
+  the gateway cannot make expandable never reorders or dirties the table
+  (`sort_table_rejects_a_categorized_sort`).
+- `RopFastTransferSourceCopyMessages` rejects `MessageIdCount == 0` with
+  `InvalidParameter` ([MS-OXCFXICS] §2.2.3.1.1.3.1: "MUST be greater than
+  zero"); the old "empty = all messages in the view" was a spec violation and
+  is gone (`fast_transfer_source_copy_messages_rejects_an_empty_selection`;
+  the two existing tests now send a real MID).
+- `RopPublicFolderIsGhosted` answers `NotFound` on a NON-private (public
+  folder) logon — the FID is not in the (nonexistent) public container — and
+  `IsGhosted=0` only on a private logon (`metadata_rops_answer_truthfully_and_stay_aligned`).
+- `RecipientRow` strings truncate at an embedded NUL ([MS-OXCDATA] §2.8.3.2)
+  (`recipient_row_strings_truncate_at_an_embedded_nul`).
+- A MAPI `FL_IGNORECASE` predicate whose value is NON-ASCII becomes `ST_ERROR`
+  (Sieve's `i;ascii-casemap` folds only ASCII, so it would select a different
+  set); ASCII values still translate (`non_ascii_ignore_case_is_refused`).
+- Seed adoption (`set_receive_folder_if_unchanged`) no longer bumps
+  `receive_folders_generation`; the generation tracks CLIENT mutations only,
+  so an earlier seed cannot invalidate a later-started refresh
+  (`a_seed_adoption_does_not_invalidate_a_later_refresh`).
+- A stored GID counter BELOW the client half (bit 47 clear) is corruption: the
+  reservation is a storage error (not `Exhausted`) and the counter is left
+  untouched (`corrupt_gid_counter_below_the_client_half_is_refused`).
+- A Tasks/Notes reconcile targeted GET that FAILS (not 404) propagates, so a
+  partial reconcile is never acknowledged and the row is not deleted
+  (`reconcile_tasks_fails_closed_when_a_resource_get_fails`).
+- A discovery href rejected for a FOREIGN origin is still counted as SEEN (so
+  destructive reconciliation retains the folder) but never confirmed
+  (`rejected_foreign_href_is_seen_but_not_confirmed`).
+- A split `Email/get` retry whose `list` is missing/malformed is an error, not
+  an empty batch (`email_get_list_decode_fails_closed`; decode moved into
+  `decode_email_get_list`).
+- `RopQueryRows` whose FIRST row alone exceeds the remaining Execute budget is
+  `NotEnoughMemory` with the cursor UNCHANGED, never a truncated response that
+  drops the ROP-continuation suffix (`query_rows_rejects_a_first_row_larger_than_the_budget`).
+- `RopFastTransferSourceGetBuffer` reserves its FULL 15-byte fixed header, so a
+  15-byte budget yields a 15-byte header and zero data
+  (`get_buffer_reserves_its_full_fifteen_byte_header`).
+- Doc corrections: `SizeNeeded` is reported as `u16::MAX` (not a computed
+  saturated total) and `replace_receive_folders_if_unchanged` does NOT bump the
+  generation on adoption (AGENTS.md + ROADMAP item 11).
+- Refuted: GetBuffer header-does-not-fit (a 15-byte budget cannot fit any ROP;
+  the chain must stop), sorting-before-filtering (correct output; perf-only),
+  GetOwningServers-for-a-folder (single store), and the "silent deletion" framing
+  of the reconcile GET (the old `continue` retained the row; the fix upgrades it
+  to fail-closed propagation).
+
+## PR #2119 review triage — post-`2bd755c` round 2 (2026-12-13)
+CodeRabbit's 21 actionable comments on head `2bd755c` (1 review body, 0 new
+inline) audited; every finding triaged. Delivered:
+- **Sieve `require` scanner** (`rules.rs::take_require_extensions`): recognizes
+  declarations ONLY in top-level code — a single left-to-right pass tracks
+  multi-line `text:` strings, `/* */` block comments and `#` comments, so a
+  `require`-looking line inside a vacation reply or comment is preserved
+  verbatim and never merged into the top-level declaration (no per-line
+  `contains(';')` rescan). Tests: `require_inside_a_multiline_string_is_preserved`,
+  `require_inside_a_block_comment_is_preserved`.
+- **Delete + body condition is REFUSED** (`rules.rs`): Sieve's default `:text`
+  body test matches EVERY text part while MAPI's PR_BODY is one value, so a
+  `discard` translated from a body condition could drop a message MAPI keeps.
+  Such a rule is `ST_ERROR` (not rendered), and a `body` test still declares the
+  `body` extension. Tests: `delete_rule_with_body_condition_is_refused`,
+  `body_condition_requires_the_body_extension`. Case-insensitive Subject/body
+  predicates keep the `i;ascii-casemap` under-match, which is CONSERVATIVE (a
+  message MAPI would match but Sieve does not is left in place — never
+  discarded/mis-filed); a non-ASCII needle is refused. Documented in
+  `sieve_comparator`; accepted risk in the PR register.
+- **CalDAV multistatus root** (`caldav.rs::body_has_multistatus_root`): the
+  shared `report_calendar_query` now requires a real DAV `multistatus` root
+  after 207, so an empty/non-DAV body is a typed error, never an authoritative
+  empty inventory (a genuinely empty `<multistatus/>` still passes). Test:
+  `calendar_query_rejects_an_empty_207_body`.
+- **FastTransfer split-range recording** (`fxics.rs::IcsStreamBuilder`):
+  `forbidden` ranges are recorded ONLY when `with_forbidden()` is set (the state
+  builder that calls `finish_with_parts`); the download builder's `finish()`
+  path no longer accumulates O(messages) unused ranges. Test:
+  `fixed_size_state_value_is_recorded_as_indivisible`.
+- **ROP inventory hardening** (`rops/tests.rs::rop_ids_match_the_spec_table`):
+  rejects a duplicate RopId constant value and validates the constant NAME
+  against the spec for every value (0x9D kept as the documented exception).
+- **Logon / recipient-row wire** (prior-round fixes confirmed + tested):
+  `logon_basic` refuses a non-private logon BEFORE creating a session
+  (`AccessDenied`), and `encode_recipient_row` appends the StandardPropertyRow
+  Flag byte 0x00 after `RecipientColumnCount` even when it is zero
+  (`zero_column_recipient_row_carries_the_property_row_flag`). The added byte
+  makes `RecipientRowSize` (= `row.len()`) include it; the Execute-budget
+  compose test now tolerates the `RopBufferTooSmall` chain-stop tail its
+  slightly larger rows can reach (`parse_read_recipients_chain` parses the
+  0xFF tail; `execute_chain_stops_at_the_aggregate_response_budget`).
+- **Receive-folder seeding watermark** (`session.rs`): a single-row seed must
+  NOT advance the full-table refresh watermark `receive_folders_last_adopted_seq`
+  (doing so would reject a full snapshot that STARTED earlier and drop the
+  custom registrations it carried). Seeds now carry a SEPARATE per-class
+  `receive_folders_seed_seq`: a seed fills an absent class or replaces an
+  earlier SEED for the same class only when it started later, and never
+  overwrites a client registration or a full-refresh adoption. `set_receive_folder`
+  / `remove_receive_folder` clear the class's seed ownership; a full refresh
+  clears the whole seed map. Legacy-layout replacement
+  (`replace_legacy_receive_folder_if_unchanged`) follows the same rule and only
+  overwrites a legacy (unresolvable) row. Tests:
+  `a_later_seed_replaces_an_earlier_seed_but_not_a_client_row`,
+  `a_legacy_replacement_overwrites_a_legacy_row_but_not_a_valid_one`,
+  `a_seed_does_not_overwrite_a_refresh_that_started_later`,
+  `a_seed_adoption_does_not_invalidate_a_later_refresh`.
+- **Handler legacy-layout CAS** (prior round): `seed_receive_folder` uses the
+  CAS `replace_mapi_receive_folder_if_unchanged` and adopts the WINNING row when
+  a concurrent `SetReceiveFolder` already re-pointed the class
+  (`replace_receive_folder_is_a_cas_and_never_clobbers_a_newer_row`).
+- **Docs**: AGENTS.md/ROADMAP.md updated — `reserve_replica_gids` is an
+  `ON CONFLICT … DO UPDATE` upsert (test `concurrent_replica_gid_reservations_never_overlap`),
+  `bytes_contains` uses `memchr::memmem::find`, the Execute `RequestBuffers` is
+  the INTACT unexecuted suffix (or the body is rejected), and the receive-folder
+  refresh test is `an_older_started_receive_folder_refresh_never_overwrites_a_newer_one`.
+Accepted risks (documented, not silent): (a) a completed search population does
+NOT emit an [MS-OXCNOTIF] `SearchCompleted` (0x0080) table notification — clients
+poll `RopGetSearchCriteria`; (b) `query_events` (the EAS VEVENT path) fails
+closed with `CalDavBodyTooLarge` above the 64 MiB body ceiling rather than doing
+the etag-inventory + per-resource GET fallback the Tasks/Notes
+`query_calendar_components` path uses (rare; no data loss; tracked in ROADMAP);
+(c) the Sieve ASCII case-fold under-match above. ACCEPTED residual (not
+refuted): the folder-prune "multi-step not retryable" concern is real — a
+receive-folder prune is ONE atomic `DELETE … IN (…)` and the mailbox destroy is
+idempotent, BUT if the destroy succeeds and the prune then fails, an identical
+`RopDeleteFolder` retry resolves the target as `NotFound` before it reaches the
+prune, so the stale registration can linger until the next delete/reseed. It is
+bounded (affects only `RopGetReceiveFolder` for a now-deleted folder) and is
+tracked, not claimed retry-completable. Gate: 2067 lib + 56 + 3 + 10 + 6 + 5 +
+10 + 15 + 11 + 10 + 8 + 1 + 8 + 1 doc = 2211 green, clippy `--all-targets
+-D warnings` 0, never-crash lints 0, rustfmt clean on all touched files,
+release build warning-free.
+
+## PR #2119 review triage — post-`4fce91b` round (2026-12-13)
+- Audited all 37 inline findings CodeRabbit posted after `4fce91b` (review
+  `6321817371`), including outside-diff-range comments. Fixed 17, documented
+  the remainder in the PR risk register (heavy-lift or test-only, none a data
+  loss regression). No comment replies (resolve via code/push).
+- FIXED (production):
+  - `RopSortTable` rejects any flat `Order` > 0x01 (`0x04` maximum-category,
+    undefined) with `NoSupport` BEFORE `bump_table_generation`/`sort_rows`
+    (`sort_table_rejects_an_invalid_order_byte`).
+  - `RopGetPropertiesAll` selects the tag set by HANDLE KIND via the extracted
+    `properties_all_tags` (folder → `all_folder_tags`, attachment →
+    `all_attachment_tags`, else message), so a Folder handle exposes
+    `PR_DISPLAY_NAME`/`PR_CONTAINER_CLASS` (`get_properties_all_uses_the_folder_tag_set_for_a_folder_handle`).
+  - `RopGetSearchCriteria` reports `SEARCH_RUNNING` while the initial
+    population is in flight (`population_started && !populated`), distinct from
+    a STOPped/never-run search (0) and a completed one (`SEARCH_COMPLETE`).
+  - `DeleteProperties(NoReplicate)` no longer translates `PR_SUBJECT` into an
+    `Email/set {subject:""}` patch (immutable JMAP content, RFC 8621 §4.6);
+    it answers per-property `NoSupport` like the other immutable properties
+    (`delete_subject_is_no_support_and_issues_no_patch`); the shared delete
+    path is exercised through a MUTABLE keyword (`PR_IMPORTANCE`) in
+    `delete_properties_no_replicate_delegates_to_delete_properties`.
+  - `parse_calendar_multistatus` accepts a self-closing `<multistatus/>` as a
+    complete empty snapshot and rejects a `<response>` with a non-2xx
+    top-level `<status>` (a failed resource, RFC 4918 §14.24) — both previously
+    mis-reported (truncation error / silently dropped event).
+  - CalDAV discovery dedups confirmed collection hrefs by normalized path, so
+    a response that lists the same collection twice no longer charges the
+    row budget twice and trips `CalendarTableTooLarge`.
+  - Property/Content restrictions reject the `MV_INSTANCE` (0x2000) marker on
+    the value tag (two `0x2003` tags were "compatible" and slipped the 0x1000
+    guard) — `property_restriction_rejects_mv_instance_tag`.
+  - A Move rule with an inexact body condition is refused (ST_ERROR) like
+    Delete: `body :text` matches every text part, so `fileinto` could misfile
+    a message MAPI's PR_BODY would not match
+    (`move_rule_with_body_condition_is_refused`).
+  - Session receive-folder seed: an absent class is NOT inserted when the seed
+    STARTED before a full refresh that adopted the table without it (a newer
+    refresh's omission = deletion); a seed started after the refresh may fill
+    an absent default (`a_seed_does_not_resurrect_a_class_a_newer_refresh_omitted`).
+  - `replace_mapi_receive_folder_if_unchanged` drains the `RETURNING`
+    statement with `fetch_all` so a failed commit surfaces as a storage error
+    instead of being discarded after the first row.
+  - `rules.rs`: block-comment close scan advances a char cursor (no per-comment
+    String copy, k² → linear); `require` operands are extracted only from the
+    operand list (stop at the unquoted `;`, skip `#` comments) so a quoted word
+    in a comment is never a Sieve capability (`require_operands_ignore_a_trailing_comment`).
+- FIXED (test-only hardening): compose recipient row asserts the
+  `StandardPropertyRow` flag byte (one zero-column flag, no trailing bytes);
+  message-class length at 254 (pass) / 255 (fail); `0x9D` pinned to the exact
+  `(value, name)` pair in `rop_ids_match_the_spec_table` via
+  `SPEC_SECTION_ONLY_ROPS`; GID isolation tested by seeding two mailbox
+  counters to the SAME value and asserting one advance does not move the other.
+- DOCS: AGENTS.md receive-folder prune claim corrected — the prune is atomic
+  per delete but NOT globally retry-completable (a retry after a
+  destroy-then-prune-failure resolves `NotFound` before pruning; the stale
+  registration is bounded and cleared by the next delete/reseed).
+- DEFERRED (risk register, not silent): (1) pending-subject bound to handle
+  index not message generation; (2) `SaveChangesAttachment` counts the
+  retained stream + attachment snapshot toward the compose budget; (3)
+  `RopGetReceiveFolderTable` inside the Execute response budget; (4)
+  `CopyToStream` installing an empty buffer for an unfetched attachment; (5)
+  `RopOpenMessage` via a search-folder handle + advertised parent FID; (6)
+  jmap split replies leaving requested ids unaccounted for; (7) oversized
+  calendar reads recoverable before the global ceiling; (8) CalDAV GET body
+  ETag vs inventory ETag; (9) first-use IPC seeding vs concurrent delete; (10)
+  receive-folder registration vs folder-deletion ordering; (11) `GetBuffer`
+  retry signal when the next checkpoint atom cannot fit; (12) several
+  test-quality items (QueryRows exact-fit 235/234, clamped-page cursor,
+  nine-byte QueryRows header, two-property sync exact fit, RopRelease sentinel,
+  CopyMessages Folder-handle/messageList fixtures, seek-bookmark cursor move,
+  open-both-search-folders). Each is documented in the PR body risk register.

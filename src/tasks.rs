@@ -2271,6 +2271,19 @@ pub async fn reconcile_tasks(state: &AppState, username: &str, password: &str) -
 
     for item in items {
         seen_hrefs.insert(item.href.clone());
+        // Fast path: an object matched by href whose etag is unchanged needs
+        // no body GET. In the etag-only fallback the REPORT carries no
+        // `calendar-data`, so GETting every object would re-fetch the whole
+        // collection on every reconcile and blow the EAS time budget. Only a
+        // KNOWN etag may prove "unchanged"; a server that omits `getetag`
+        // (etag == None) still forces a GET.
+        if let Some(row) = by_href.get(&item.href)
+            && item.etag.is_some()
+            && row.etag.as_deref() == item.etag.as_deref()
+        {
+            seen_rows.insert(row.server_id.clone());
+            continue;
+        }
         let ics = match item.ics {
             Some(ics) => ics,
             None => match store
@@ -2280,10 +2293,10 @@ pub async fn reconcile_tasks(state: &AppState, username: &str, password: &str) -
             {
                 Ok(Some((ics, _))) => ics,
                 Ok(None) => continue,
-                Err(e) => {
-                    tracing::warn!(href = %item.href, error = %e, "Skipping unfetchable task");
-                    continue;
-                }
+                // FAIL CLOSED: a resource GET failure is not a successful
+                // reconciliation. Propagate so the caller serves the mirror
+                // instead of acknowledging a stale/partial result.
+                Err(e) => return Err(e),
             },
         };
         let uid = uid_of_ics("VTODO", &ics).unwrap_or_else(|| item.href.clone());
@@ -2452,6 +2465,15 @@ pub async fn reconcile_notes(state: &AppState, username: &str, password: &str) -
 
     for item in items {
         seen_hrefs.insert(item.href.clone());
+        // Fast path: an href-matched, unchanged-etag object needs no GET (see
+        // `reconcile_tasks`). A missing etag still forces a GET.
+        if let Some(row) = by_href.get(&item.href)
+            && item.etag.is_some()
+            && row.etag.as_deref() == item.etag.as_deref()
+        {
+            seen_rows.insert(row.server_id.clone());
+            continue;
+        }
         let ics = match item.ics {
             Some(ics) => ics,
             None => match store
@@ -2461,10 +2483,8 @@ pub async fn reconcile_notes(state: &AppState, username: &str, password: &str) -
             {
                 Ok(Some((ics, _))) => ics,
                 Ok(None) => continue,
-                Err(e) => {
-                    tracing::warn!(href = %item.href, error = %e, "Skipping unfetchable note");
-                    continue;
-                }
+                // FAIL CLOSED (see `reconcile_tasks`).
+                Err(e) => return Err(e),
             },
         };
         let uid = uid_of_ics("VJOURNAL", &ics).unwrap_or_else(|| item.href.clone());

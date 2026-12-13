@@ -391,14 +391,39 @@ fn is_known_marker_value(v: u32) -> bool {
 #[derive(Debug, Default)]
 pub struct IcsStreamBuilder {
     out: Vec<u8>,
+    /// Byte ranges that a buffer split MUST NOT fall strictly inside
+    /// ([MS-OXCFXICS] §2.2.4.1: a stream may be split between atoms or inside a
+    /// `varSizeValue`, never inside a marker/propDef/length/fixedSizeValue).
+    /// Recorded for the state stream so `RopFastTransferSourceGetBuffer` can
+    /// choose a legal cut.
+    forbidden: Vec<(usize, usize)>,
+    /// Whether to record `forbidden` split ranges. Only the STATE stream is
+    /// chunked with `legal_transfer_take`; a download stream never asks for
+    /// the ranges, so recording them for every message marker would waste
+    /// O(messages) memory. `with_forbidden` turns recording on.
+    record_forbidden: bool,
 }
 
 impl IcsStreamBuilder {
     pub fn new() -> Self {
-        Self { out: Vec::new() }
+        Self {
+            out: Vec::new(),
+            forbidden: Vec::new(),
+            record_forbidden: false,
+        }
+    }
+    /// Enable split-range recording so `finish_with_parts` returns them.
+    /// Required by the state-stream chunker; the download builder omits it.
+    pub fn with_forbidden(mut self) -> Self {
+        self.record_forbidden = true;
+        self
     }
     pub fn push_marker(&mut self, m: Marker) {
+        let start = self.out.len();
         self.out.extend_from_slice(&m.value().to_le_bytes());
+        if self.record_forbidden {
+            self.forbidden.push((start, start + 4));
+        }
     }
     /// Push a `propValue` element whose wire format (MS-OXCFXICS §2.2.4.1)
     /// is `<tag(4)> <value>` for fixed types and PtypBinary/PtypServerId,
@@ -421,10 +446,64 @@ impl IcsStreamBuilder {
         }
         self.out.extend_from_slice(bytes);
     }
+    /// Append a `state`-element `propValue` ([MS-OXCFXICS] §2.2.4.1.5). The
+    /// checkpoint example in §2.2.1.1.2 writes `propDef(4) · length(4 LE) ·
+    /// value` even for a Binary value (`MetaTagCnsetSeen`, `0x67960102`), so
+    /// every non-fixed type is length-prefixed here — unlike a download
+    /// `propValue`, whose Binary value carries no length lexeme.
+    pub fn push_state_property(&mut self, tag: u32, bytes: &[u8]) {
+        let tag_start = self.out.len();
+        self.out.extend_from_slice(&tag.to_le_bytes());
+        if self.record_forbidden {
+            self.forbidden.push((tag_start, tag_start + 4));
+        }
+        // MetaTagIdsetGiven (0x40170003) is declared PtypInteger32 but its
+        // value MUST be handled as PtypBinary ([MS-OXCFXICS] §2.2.1.1.1,
+        // §3.3.5.13), so the wire carries a 4-byte length before the IDSET
+        // bytes even though `fixed_size()` reports 4 (the §4 example at
+        // 14342-14348 shows `03 00 17 40  38 00 00 00  <56 bytes>`).
+        const META_TAG_IDSET_GIVEN: u32 = 0x4017_0003;
+        let pt = crate::mapi::data::PropertyType::from_u16((tag & 0xFFFF) as u16);
+        if tag == META_TAG_IDSET_GIVEN || pt.fixed_size().is_none() {
+            let len_start = self.out.len();
+            let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+            self.out.extend_from_slice(&len.to_le_bytes());
+            if self.record_forbidden {
+                self.forbidden.push((len_start, len_start + 4));
+            }
+        } else {
+            // A fixedSizeValue is indivisible ([MS-OXCFXICS] §2.2.4.1: a split
+            // may fall between atoms or inside a varSizeValue, never inside a
+            // fixedSizeValue). Without this a cut could land in the middle of,
+            // say, a 4-byte Integer32 and desynchronise the checkpoint parse.
+            let value_start = self.out.len();
+            if self.record_forbidden {
+                self.forbidden
+                    .push((value_start, value_start + bytes.len()));
+            }
+        }
+        self.out.extend_from_slice(bytes);
+    }
+
     /// Finalise the builder with `IncrSyncEnd` and return the buffer.
     pub fn finish(mut self) -> Vec<u8> {
         self.push_marker(Marker::IncrSyncEnd);
         self.out
+    }
+
+    /// Finalise with `marker` instead of `IncrSyncEnd` — a `state` element
+    /// closes with `IncrSyncStateEnd` and must NOT be followed by
+    /// `IncrSyncEnd`, which terminates a full download stream.
+    pub fn finish_with(mut self, marker: Marker) -> Vec<u8> {
+        self.push_marker(marker);
+        self.out
+    }
+
+    /// Finalise like [`Self::finish_with`] and also return the forbidden split
+    /// ranges, so a chunker can cut the stream only at a legal boundary.
+    pub fn finish_with_parts(mut self, marker: Marker) -> (Vec<u8>, Vec<(usize, usize)>) {
+        self.push_marker(marker);
+        (self.out, self.forbidden)
     }
 }
 

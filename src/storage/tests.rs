@@ -1,6 +1,6 @@
 use super::{
     Arc, CalendarDeliveryWrite, EmailSubmissionClaim, EwsPrimeCursor, FolderUpsertParams,
-    KEYWORD_BASELINE_QUERY_CHUNK, MeetingRsvpRecord, Row, Storage, TaskFields,
+    GidReserveError, KEYWORD_BASELINE_QUERY_CHUNK, MeetingRsvpRecord, Row, Storage, TaskFields,
     normalize_caldav_path,
 };
 
@@ -10,6 +10,420 @@ async fn mem_storage() -> Storage {
         .expect("in-memory storage");
     storage.init_schema().await.expect("schema init");
     storage
+}
+
+/// The receive-folder table ([MS-OXCSTOR] §2.2.1.4) round-trips a FID whose
+/// high bit is set — `folder_id_from_backend` is a 64-bit hash, so a FID can
+/// exceed `i64::MAX` and must survive the signed SQLite column unchanged — and
+/// re-registration replaces the row instead of duplicating it.
+#[tokio::test]
+async fn mapi_receive_folders_round_trip_replace_and_scope() {
+    let storage = mem_storage().await;
+    let fid = 0xF123_4567_89AB_CDEFu64;
+    storage
+        .set_mapi_receive_folder("u@example.com", "ipm.note", "IPM.Note", fid, 42)
+        .await
+        .expect("insert");
+    assert_eq!(
+        storage
+            .get_mapi_receive_folders("u@example.com")
+            .await
+            .expect("read"),
+        vec![("ipm.note".to_string(), "IPM.Note".to_string(), fid, 42)]
+    );
+
+    storage
+        .set_mapi_receive_folder("u@example.com", "ipm.note", "IPM.Note", 7, 99)
+        .await
+        .expect("replace");
+    storage
+        .set_mapi_receive_folder("other@example.com", "ipm.note", "IPM.Note", 8, 1)
+        .await
+        .expect("other owner");
+    assert_eq!(
+        storage
+            .get_mapi_receive_folders("u@example.com")
+            .await
+            .expect("read"),
+        vec![("ipm.note".to_string(), "IPM.Note".to_string(), 7, 99)],
+        "the case-folded key replaces the row, and the owner is scoped"
+    );
+
+    storage
+        .delete_mapi_receive_folder("u@example.com", "ipm.note")
+        .await
+        .expect("delete");
+    assert!(
+        storage
+            .get_mapi_receive_folders("u@example.com")
+            .await
+            .expect("read")
+            .is_empty()
+    );
+    assert_eq!(
+        storage
+            .get_mapi_receive_folders("other@example.com")
+            .await
+            .expect("read")
+            .len(),
+        1,
+        "another mailbox's row is untouched"
+    );
+}
+
+/// A legacy-layout replace is a CAS on the stored FID: it replaces the row
+/// only while it still names the legacy FID, and ADOPTS (never clobbers) a
+/// concurrent `SetReceiveFolder` that already re-pointed the class.
+#[tokio::test]
+async fn replace_receive_folder_is_a_cas_and_never_clobbers_a_newer_row() {
+    let storage = mem_storage().await;
+    let legacy = 0x0000_0000_0000_0011u64; // low-half ReplicaId: foreign layout
+    storage
+        .set_mapi_receive_folder("u@example.com", "x", "X", legacy, 1)
+        .await
+        .expect("seed");
+
+    // CAS whose expected FID still matches replaces the row.
+    let won = storage
+        .replace_mapi_receive_folder_if_unchanged("u@example.com", "x", "X", legacy, 7, 2)
+        .await
+        .expect("cas")
+        .expect("row present");
+    assert_eq!(won, ("X".to_string(), 7, 2));
+    assert_eq!(
+        storage
+            .get_mapi_receive_folders("u@example.com")
+            .await
+            .expect("read"),
+        vec![("x".to_string(), "X".to_string(), 7, 2)]
+    );
+
+    // A stale CAS (the row no longer names `legacy`) must NOT overwrite; it
+    // returns the winning row so the caller adopts that instead.
+    let won = storage
+        .replace_mapi_receive_folder_if_unchanged("u@example.com", "x", "X", legacy, 9, 3)
+        .await
+        .expect("cas")
+        .expect("row present");
+    assert_eq!(
+        won,
+        ("X".to_string(), 7, 2),
+        "the newer row wins, not the stale seed"
+    );
+    assert_eq!(
+        storage
+            .get_mapi_receive_folders("u@example.com")
+            .await
+            .expect("read"),
+        vec![("x".to_string(), "X".to_string(), 7, 2)],
+        "storage is unchanged by the losing CAS"
+    );
+}
+
+/// Deleting a folder subtree must drop exactly the registrations that pointed
+/// into it, leaving other folders' rows and other owners untouched.
+#[tokio::test]
+async fn delete_mapi_receive_folders_in_drops_only_matching_targets() {
+    let storage = mem_storage().await;
+    let deleted_a = 0x1111_2222_3333_4444u64;
+    let deleted_b = 0x5555_6666_7777_8888u64;
+    let kept = 0x9999_AAAA_BBBB_CCCCu64;
+    storage
+        .set_mapi_receive_folder("u@example.com", "ipm.note", "IPM.Note", deleted_a, 1)
+        .await
+        .expect("insert a");
+    storage
+        .set_mapi_receive_folder("u@example.com", "ipm.post", "IPM.Post", deleted_b, 2)
+        .await
+        .expect("insert b");
+    storage
+        .set_mapi_receive_folder("u@example.com", "ipm.task", "IPM.Task", kept, 3)
+        .await
+        .expect("insert kept");
+    storage
+        .set_mapi_receive_folder("other@example.com", "ipm.note", "IPM.Note", deleted_a, 4)
+        .await
+        .expect("insert other owner");
+
+    storage
+        .delete_mapi_receive_folders_in("u@example.com", &[deleted_a, deleted_b])
+        .await
+        .expect("prune subtree");
+
+    let remaining = storage
+        .get_mapi_receive_folders("u@example.com")
+        .await
+        .expect("read");
+    assert_eq!(
+        remaining,
+        vec![("ipm.task".to_string(), "IPM.Task".to_string(), kept, 3)],
+        "only the registrations pointing into the deleted subtree are removed"
+    );
+    assert_eq!(
+        storage
+            .get_mapi_receive_folders("other@example.com")
+            .await
+            .expect("read")
+            .len(),
+        1,
+        "another mailbox's registration is untouched"
+    );
+}
+
+/// The random first-reservation seed must always leave room for the batch:
+/// with `next_gid` unset, a seed near the top of the 48-bit space used to make
+/// `reserve_replica_gids` report exhaustion for a mailbox with full capacity.
+#[test]
+fn gid_seed_always_leaves_room_for_the_batch() {
+    let top = [0xFFu8; 16];
+    for batch in [1u64, 2, 3, 1_000, u64::from(u32::MAX)] {
+        let seed = super::gid_seed(&top, batch);
+        assert!(seed >= 1, "the counter must start at 1 or above");
+        assert!(
+            seed + batch <= 1u64 << 48,
+            "seed {seed} + batch {batch} must fit the 48-bit space"
+        );
+    }
+    // A zero byte pattern yields the client-half BASE, not 0: a seed of 0
+    // would be indistinguishable from "unset", and a reserved GID must never
+    // start below 2^47 (the store-derived ObjectId half).
+    assert_eq!(super::gid_seed(&[0u8; 16], 4), 1u64 << 47);
+}
+
+/// `RopGetLocalReplicaIds` ([MS-OXCROPS] §2.2.13.13): each reservation hands
+/// out a distinct, non-overlapping, 48-bit range, and the counter is durable
+/// across a fresh `Storage` handle on the same database.
+#[tokio::test]
+async fn replica_gid_reservations_never_overlap() {
+    let storage = mem_storage().await;
+    let first = storage
+        .reserve_replica_gids("u@example.com", 3)
+        .await
+        .expect("reserve");
+    let second = storage
+        .reserve_replica_gids("u@example.com", 3)
+        .await
+        .expect("reserve");
+    assert_eq!(second, first + 3, "ranges are contiguous and disjoint");
+    assert!(first < (1u64 << 48) && second + 2 < (1u64 << 48));
+    // The whole reservation lives in the CLIENT-GID half, which no
+    // store-derived ObjectId may enter.
+    assert!(
+        first >= (1u64 << 47),
+        "a reserved GID must start in the client half, got {first:#x}"
+    );
+    // The counter is PER MAILBOX: seed two mailbox counters to the SAME value,
+    // advance one, and assert the other's next start is unchanged. This proves
+    // isolation without depending on the distinct random seeds.
+    let base = (1i64 << 47) + 1000;
+    for owner in ["seed-a@example.com", "seed-b@example.com"] {
+        sqlx::query(
+            "INSERT INTO mapi_gid_counter (owner, next_gid) VALUES (?1, ?2) \
+             ON CONFLICT(owner) DO UPDATE SET next_gid = ?2",
+        )
+        .bind(owner)
+        .bind(base)
+        .execute(&*storage.pool)
+        .await
+        .expect("seed counter");
+    }
+    let a = storage
+        .reserve_replica_gids("seed-a@example.com", 1)
+        .await
+        .expect("reserve a");
+    let b = storage
+        .reserve_replica_gids("seed-b@example.com", 1)
+        .await
+        .expect("reserve b");
+    assert_eq!(
+        a, base as u64,
+        "mailbox a starts at its own seeded counter, not b's"
+    );
+    assert_eq!(
+        b, base as u64,
+        "mailbox b's counter is independent and unchanged by a's advance"
+    );
+}
+
+/// The counter is keyed by the NORMALIZED address (`ReplGuid` lowercases and
+/// trims), so two spellings of one mailbox share one counter instead of
+/// starting two independent random ranges that could overlap.
+#[tokio::test]
+async fn gid_counter_is_shared_across_case_variants_of_one_mailbox() {
+    let storage = mem_storage().await;
+    let first = storage
+        .reserve_replica_gids("Alice@Example.com", 2)
+        .await
+        .expect("reserve mixed case");
+    let second = storage
+        .reserve_replica_gids("  alice@example.com ", 2)
+        .await
+        .expect("reserve lower case");
+    assert_eq!(
+        second,
+        first + 2,
+        "both spellings must advance ONE counter (got {first} then {second})"
+    );
+}
+
+/// A concurrent GID burst must hand out DISJOINT ranges. The reservation is
+/// one `INSERT … ON CONFLICT DO UPDATE … RETURNING` statement, so no caller
+/// reads a counter that another caller has already advanced (the old
+/// read-then-CAS upgraded a stale snapshot and surfaced as `DiskError`).
+/// A file-backed pool is required: an in-memory pool is single-connection.
+#[tokio::test]
+async fn concurrent_replica_gid_reservations_never_overlap() {
+    let dir =
+        std::env::temp_dir().join(format!("gateway-storage-gid-race-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let url = format!("sqlite://{}?mode=rwc", dir.join("gateway.db").display());
+    let storage = std::sync::Arc::new(Storage::new(&url).await.expect("file storage"));
+    storage.init_schema().await.expect("schema init");
+
+    let mut tasks = Vec::new();
+    for _ in 0..24 {
+        let storage = std::sync::Arc::clone(&storage);
+        tasks.push(tokio::spawn(async move {
+            storage.reserve_replica_gids("u@example.com", 3).await
+        }));
+    }
+    let mut starts = Vec::new();
+    for task in tasks {
+        starts.push(task.await.expect("join").expect("reserve"));
+    }
+    starts.sort_unstable();
+    for pair in starts.windows(2) {
+        assert!(
+            pair[1] >= pair[0] + 3,
+            "ranges {}.. and {}.. overlap",
+            pair[0],
+            pair[1]
+        );
+    }
+    assert_eq!(starts.len(), 24);
+    drop(storage);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Concurrent default seeding must not lose a snapshot upgrade. The count and
+/// the write share one statement, so a file-backed WAL pool cannot answer
+/// `SQLITE_BUSY_SNAPSHOT` (the old deferred read-then-write did, which surfaced
+/// as a `DiskError` on an initial receive-folder request).
+#[tokio::test]
+async fn concurrent_receive_folder_seeding_never_fails() {
+    let dir = std::env::temp_dir().join(format!(
+        "gateway-storage-recv-race-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let url = format!("sqlite://{}?mode=rwc", dir.join("gateway.db").display());
+    let storage = std::sync::Arc::new(Storage::new(&url).await.expect("file storage"));
+    storage.init_schema().await.expect("schema init");
+
+    // Every task seeds a DIFFERENT class, so every one of them writes.
+    let mut tasks = Vec::new();
+    for i in 0..16u64 {
+        let storage = std::sync::Arc::clone(&storage);
+        tasks.push(tokio::spawn(async move {
+            storage
+                .insert_mapi_receive_folder_if_absent(
+                    "u@example.com",
+                    &format!("IPM.Seed{i}"),
+                    "",
+                    10 + i,
+                    100 + i,
+                )
+                .await
+        }));
+    }
+    for task in tasks {
+        let (_, folder_id, _) = task.await.expect("join").expect("seed");
+        assert!((10..26).contains(&folder_id));
+    }
+    // The same class seeded twice keeps ONE row.
+    let (a, _, _) = storage
+        .insert_mapi_receive_folder_if_absent("u@example.com", "IPM.Note", "", 7, 1)
+        .await
+        .expect("seed once");
+    let (b, _, _) = storage
+        .insert_mapi_receive_folder_if_absent("u@example.com", "IPM.Note", "", 9, 2)
+        .await
+        .expect("seed twice");
+    assert_eq!(a, b, "an existing row is served unchanged");
+    drop(storage);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The receive-folder table's cap ([MS-OXCSTOR] §2.2.1.4): exactly at the cap
+/// is accepted, one past it is a typed error — never a silent drop.
+#[tokio::test]
+async fn receive_folder_cap_refuses_one_past_the_limit() {
+    let storage = mem_storage().await;
+    for i in 0..super::MAX_RECEIVE_FOLDER_ROWS {
+        storage
+            .set_mapi_receive_folder("u@example.com", &format!("class.{i}"), "Class", 1, 1)
+            .await
+            .expect("at-cap insert");
+    }
+    // Re-registering an EXISTING class at the cap is still allowed.
+    storage
+        .set_mapi_receive_folder("u@example.com", "class.0", "Class", 2, 2)
+        .await
+        .expect("replace at the cap");
+    let over = storage
+        .set_mapi_receive_folder("u@example.com", "class.overflow", "Class", 1, 1)
+        .await;
+    assert!(over.is_err(), "one past the cap is refused");
+    assert_eq!(
+        storage
+            .get_mapi_receive_folders("u@example.com")
+            .await
+            .expect("read")
+            .len(),
+        super::MAX_RECEIVE_FOLDER_ROWS
+    );
+    // Insert-if-absent seeding is a no-op for an existing class and still
+    // respects the cap for a new one.
+    let (explicit, fid, _) = storage
+        .insert_mapi_receive_folder_if_absent("u@example.com", "class.0", "Seeded", 9, 9)
+        .await
+        .expect("existing row");
+    assert_eq!((explicit.as_str(), fid), ("Class", 2), "client value wins");
+    assert!(
+        storage
+            .insert_mapi_receive_folder_if_absent("u@example.com", "class.seed", "Seeded", 9, 9)
+            .await
+            .is_err(),
+        "seeding cannot bypass the cap"
+    );
+    // Even a table already over the cap (legacy data) must accept an UPDATE of
+    // an existing class: the cap only refuses a NEW row.
+    sqlx::query(
+        "INSERT INTO mapi_receive_folder \
+            (owner, message_class, explicit_class, folder_id, modified) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )
+    .bind("u@example.com")
+    .bind("legacy.extra")
+    .bind("Class")
+    .bind(1i64)
+    .bind(1i64)
+    .execute(storage.pool())
+    .await
+    .expect("legacy over-cap row");
+    // A READ of a table already over the cap is a typed error, not a silent
+    // truncation that would drop a registration.
+    assert!(
+        storage
+            .get_mapi_receive_folders("u@example.com")
+            .await
+            .is_err(),
+        "an over-cap table read fails closed"
+    );
+    storage
+        .set_mapi_receive_folder("u@example.com", "class.1", "Class", 3, 3)
+        .await
+        .expect("update at over-cap");
 }
 
 /// P2-1: `get_item_owner` filters on `server_id` ALONE, and the
@@ -22,7 +436,7 @@ async fn item_map_server_index_serves_get_item_owner_as_a_seek() {
     let storage = mem_storage().await;
     let plan = sqlx::query("EXPLAIN QUERY PLAN SELECT owner FROM item_map WHERE server_id = ?1")
         .bind("srv-1")
-        .fetch_all(storage.pool.as_ref())
+        .fetch_all(storage.pool())
         .await
         .expect("query plan")
         .iter()
@@ -1218,7 +1632,7 @@ async fn init_schema_migrates_pre_backend_task_note_columns() {
     // The href/uid indexes exist on both tables.
     for table in ["task_map", "note_map"] {
         let indexes: Vec<String> = sqlx::query(&format!("PRAGMA index_list({table})"))
-            .fetch_all(storage.pool.as_ref())
+            .fetch_all(storage.pool())
             .await
             .expect("index list")
             .iter()
@@ -1966,7 +2380,7 @@ async fn meeting_rsvp_sequence_column_migrates_in_place() {
     let storage = mem_storage().await;
     // Simulate the pre-column table shape.
     sqlx::query("DROP TABLE meeting_rsvp")
-        .execute(storage.pool.as_ref())
+        .execute(storage.pool())
         .await
         .expect("drop");
     sqlx::query(
@@ -1982,20 +2396,20 @@ async fn meeting_rsvp_sequence_column_migrates_in_place() {
                 UNIQUE(owner, uid, instance_key)
             )",
     )
-    .execute(storage.pool.as_ref())
+    .execute(storage.pool())
     .await
     .expect("legacy table");
 
     // A legacy row records a delivered RSVP with no sequence.
     sqlx::query("INSERT INTO meeting_rsvp (owner, uid, instance_key, decision, message_id) VALUES ('attendee@example.com', 'evt-9', '', 1, '<m@example.com>')")
-            .execute(storage.pool.as_ref())
+            .execute(storage.pool())
             .await
             .expect("legacy row");
 
     storage.init_schema().await.expect("migration");
 
     let columns = sqlx::query("PRAGMA table_info(meeting_rsvp)")
-        .fetch_all(storage.pool.as_ref())
+        .fetch_all(storage.pool())
         .await
         .expect("probe");
     assert!(
@@ -3177,7 +3591,7 @@ async fn get_email_keywords_batches_rows_chunks_and_fails_closed() {
     sqlx::query(
         "UPDATE email_keyword_baseline SET keywords_json = 'not json' WHERE email_id = 'a'",
     )
-    .execute(storage.pool.as_ref())
+    .execute(storage.pool())
     .await
     .unwrap();
     let err = storage
@@ -3449,4 +3863,53 @@ async fn rotate_contact_cleanup_does_not_revive_a_completed_record() {
             .is_empty(),
         "a row deleted by another sweep must not be re-inserted"
     );
+}
+
+/// A mailbox that has handed out its whole 48-bit space is a PERMANENT
+/// exhaustion, reported as the typed `GidReserveError::Exhausted` so the ROP
+/// answers `NotEnoughMemory` rather than a retryable `DiskError`.
+#[tokio::test]
+async fn exhausted_replica_gid_space_is_a_typed_error() {
+    let storage = mem_storage().await;
+    storage
+        .reserve_replica_gids("u@example.com", 1)
+        .await
+        .expect("seed the counter row");
+    sqlx::query("UPDATE mapi_gid_counter SET next_gid = ?1 WHERE owner = ?2")
+        .bind((1i64 << 48) - 1)
+        .bind("u@example.com")
+        .execute(storage.pool())
+        .await
+        .expect("force the counter to the top");
+    match storage.reserve_replica_gids("u@example.com", 10).await {
+        Err(GidReserveError::Exhausted) => {}
+        other => panic!("expected Exhausted, got {other:?}"),
+    }
+}
+
+/// A stored counter BELOW the client half (bit 47 clear) is corruption: it
+/// could alias a store-derived ObjectId, so the reservation is a storage
+/// error (NOT `Exhausted`) and the counter is left untouched.
+#[tokio::test]
+async fn corrupt_gid_counter_below_the_client_half_is_refused() {
+    let storage = mem_storage().await;
+    sqlx::query("INSERT INTO mapi_gid_counter (owner, next_gid) VALUES (?1, 0)")
+        .bind("u@example.com")
+        .execute(storage.pool())
+        .await
+        .expect("seed corrupt counter");
+    let err = storage
+        .reserve_replica_gids("u@example.com", 3)
+        .await
+        .expect_err("a sub-client-half counter must be refused");
+    assert!(
+        matches!(err, super::GidReserveError::Storage(_)),
+        "a corrupt counter is a storage error, not exhaustion"
+    );
+    let current: i64 = sqlx::query_scalar("SELECT next_gid FROM mapi_gid_counter WHERE owner = ?1")
+        .bind("u@example.com")
+        .fetch_one(storage.pool())
+        .await
+        .expect("read counter");
+    assert_eq!(current, 0, "the corrupt counter is left unchanged");
 }

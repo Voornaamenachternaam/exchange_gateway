@@ -34,6 +34,8 @@ struct StubRecord {
     imports: Vec<Value>,
     destroyed: Vec<String>,
     downloads: Vec<String>,
+    /// Each `Email/set` `update` patch, as `(id, patch)`.
+    updates: Vec<(String, Value)>,
 }
 
 struct StubCtl {
@@ -224,7 +226,19 @@ async fn stub_api(axum::Extension(ctl): axum::Extension<Arc<StubCtl>>, body: Str
                     })
                     .unwrap_or_default();
                 ctl.record.lock().await.destroyed.extend(ids.clone());
-                json!({"accountId": "a", "destroyed": ids})
+                // RFC 8621 §5.3: echo every patched id in `updated`, or the
+                // gateway (correctly) treats the write as unconfirmed.
+                let updates = args.get("update").and_then(Value::as_object).cloned();
+                let updated: serde_json::Map<String, Value> = match &updates {
+                    Some(map) => {
+                        let mut rec = ctl.record.lock().await;
+                        rec.updates
+                            .extend(map.iter().map(|(id, patch)| (id.clone(), patch.clone())));
+                        map.keys().map(|id| (id.clone(), Value::Null)).collect()
+                    }
+                    None => serde_json::Map::new(),
+                };
+                json!({"accountId": "a", "destroyed": ids, "updated": updated})
             }
             _ => json!({"accountId": "a"}),
         };
@@ -407,6 +421,13 @@ fn string8_prop(id: u16, text: &str) -> TaggedPropertyValue {
     TaggedPropertyValue {
         tag: PropertyTag::new(PropertyType::PTYP_STRING8, id),
         value: PropertyValue::String8(text.to_string()),
+    }
+}
+
+fn int32_prop(id: u16, value: i32) -> TaggedPropertyValue {
+    TaggedPropertyValue {
+        tag: PropertyTag::new(PropertyType::PTYP_INTEGER32, id),
+        value: PropertyValue::Integer32(value),
     }
 }
 
@@ -1777,7 +1798,7 @@ async fn write_stream_cannot_exceed_the_per_attachment_cap() {
         .sessions
         .with_session_mut(&sid, |s| {
             s.handle(ATTACH_STREAM).and_then(|h| match h {
-                Handle::Stream { data, .. } => data.as_ref().map(|d| d.len()),
+                Handle::Stream { data, .. } => data.as_ref().map(|d| d.read().len()),
                 _ => None,
             })
         })
@@ -1972,10 +1993,13 @@ async fn reopening_a_draft_restores_its_bcc_recipients() {
         crate::mapi::rops::RopErrorCode::Success,
         "RopReadRecipients"
     );
-    let row_count = u16::from_le_bytes([payload[6], payload[7]]);
-    assert_eq!(row_count, 1, "the stored Bcc row is restored");
-    let text = decode_utf16_text(&payload[8..]);
-    assert!(text.contains("secret@example.com"), "row text: {text:?}");
+    let rows = parse_read_recipients(&payload);
+    assert_eq!(rows.len(), 1, "the stored Bcc row is restored");
+    assert_eq!(
+        rows[0].2, "secret@example.com",
+        "the Bcc address is the restored row"
+    );
+    assert_eq!(rows[0].1, 3, "PidTagRecipientType is Bcc (3)");
 }
 
 /// The send envelope must contain the draft's Bcc recipients (they are absent
@@ -2194,4 +2218,637 @@ async fn malformed_rtf_body_stream_is_rejected_without_import() {
     let rec = record.lock().await;
     assert!(rec.uploads.is_empty(), "nothing may be imported");
     assert!(rec.imports.is_empty(), "nothing may be imported");
+}
+
+/// Parse a `RopReadRecipients` response ([MS-OXCROPS] §2.2.6.6.2) into
+/// `(RowId, RecipientType, email, name)` tuples. Asserts the one-byte
+/// `RowCount`, the per-row `RowId · RecipientType · CodePageId · Reserved ·
+/// RecipientRowSize` framing (§2.2.6.6.2.1), and that the row stream is
+/// consumed exactly — a two-byte count or unframed UTF-16 cannot pass.
+type RecipientPage = Vec<(u32, u8, String, String)>;
+
+fn parse_read_recipients(payload: &[u8]) -> RecipientPage {
+    assert_eq!(payload[0], 0x0F, "RopId");
+    let count = usize::from(payload[6]);
+    let mut pos = 7;
+    let mut rows = Vec::with_capacity(count);
+    for _ in 0..count {
+        let row_id = u32::from_le_bytes(payload[pos..pos + 4].try_into().expect("row id"));
+        pos += 4;
+        let recipient_type = payload[pos];
+        pos += 1;
+        let _code_page = u16::from_le_bytes(payload[pos..pos + 2].try_into().expect("cp"));
+        pos += 2;
+        let reserved = u16::from_le_bytes(payload[pos..pos + 2].try_into().expect("reserved"));
+        assert_eq!(reserved, 0, "Reserved MUST be 0");
+        pos += 2;
+        let size = usize::from(u16::from_le_bytes(
+            payload[pos..pos + 2].try_into().expect("row size"),
+        ));
+        pos += 2;
+        let row = &payload[pos..pos + size];
+        pos += size;
+        let flags = u16::from_le_bytes(row[0..2].try_into().expect("flags"));
+        assert_ne!(flags & 0x0200, 0, "the row is Unicode");
+        let mut idx = 2;
+        let email = take_utf16z(row, &mut idx);
+        let name = if flags & 0x0010 != 0 {
+            take_utf16z(row, &mut idx)
+        } else {
+            String::new()
+        };
+        assert_eq!(
+            u16::from_le_bytes(row[idx..idx + 2].try_into().expect("columns")),
+            0,
+            "RecipientColumnCount"
+        );
+        idx += 2;
+        // [MS-OXCDATA] §2.8.3.2/§2.8.1.1: a PropertyRow starts with a Flag byte
+        // even with zero columns. Require exactly the StandardPropertyRow flag
+        // and no trailing bytes, so an encoder that omits it (a shorter
+        // RecipientRowSize) fails this parse.
+        assert_eq!(
+            row.len() - idx,
+            1,
+            "a zero-column PropertyRow is the column count + one flag byte"
+        );
+        assert_eq!(row[idx], 0x00, "StandardPropertyRow flag");
+        rows.push((row_id, recipient_type, email, name));
+    }
+    assert_eq!(pos, payload.len(), "the row stream is consumed exactly");
+    rows
+}
+
+/// Parse a CHAIN of `RopReadRecipients` responses response by response. Each
+/// response must begin at a ROP boundary with its own RopId + handle, be
+/// exactly consumed (the single-response parser asserts that), and be either a
+/// `Success` page or the six-byte `ecBufferTooSmall` envelope.
+fn parse_read_recipients_chain(payload: &[u8]) -> (Vec<RecipientPage>, bool) {
+    let mut pages = Vec::new();
+    let mut pos = 0usize;
+    let mut tail_seen = false;
+    while pos < payload.len() {
+        let rest = payload.get(pos..).expect("response start");
+        if rest[0] == 0xFF {
+            // [MS-OXCROPS] §2.2.15.1.1: `RopId(0xFF) · SizeNeeded(2) ·
+            // RequestBuffers`. The aggregate budget stopped the chain; the
+            // suffix is the INTACT unexecuted input, so it must be a whole
+            // number of the 9-byte `ReadRecipients` requests.
+            assert!(rest.len() >= 3, "the tail has RopId + SizeNeeded");
+            let size_needed = u16::from_le_bytes(rest[1..3].try_into().expect("size needed"));
+            assert_eq!(size_needed, u16::MAX, "SizeNeeded is the saturated bound");
+            assert_eq!(
+                (rest.len() - 3) % 9,
+                0,
+                "the tail suffix holds whole ReadRecipients requests"
+            );
+            tail_seen = true;
+            break;
+        }
+        assert_eq!(
+            rest[0], 0x0F,
+            "each response starts with its RopId at {pos}"
+        );
+        assert_eq!(rest[1], MESSAGE_HANDLE, "the response echoes the handle");
+        let rv = u32::from_le_bytes(rest[2..6].try_into().expect("return value"));
+        if rv == crate::mapi::rops::RopErrorCode::BufferTooSmall.to_u32() {
+            // [MS-OXCROPS] §2.2.6.6.3: the failure envelope ends at
+            // `ReturnValue`, so exactly 6 bytes belong to this response.
+            pages.push(Vec::new());
+            pos += 6;
+            continue;
+        }
+        assert_eq!(rv, 0, "a page response is Success");
+        let count = usize::from(rest[6]);
+        let mut end = 7usize;
+        for _ in 0..count {
+            // RowId(4) · RecipientType(1) · CodePageId(2) · Reserved(2).
+            end += 9;
+            let size = usize::from(u16::from_le_bytes(
+                rest.get(end..end + 2)
+                    .expect("row size")
+                    .try_into()
+                    .expect("2 bytes"),
+            ));
+            end += 2 + size;
+        }
+        pages.push(parse_read_recipients(
+            rest.get(..end).expect("one response"),
+        ));
+        pos += end;
+    }
+    (pages, tail_seen)
+}
+
+fn take_utf16z(buf: &[u8], pos: &mut usize) -> String {
+    let mut units = Vec::new();
+    loop {
+        let u = u16::from_le_bytes(buf[*pos..*pos + 2].try_into().expect("unit"));
+        *pos += 2;
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    String::from_utf16_lossy(&units)
+}
+
+/// [MS-OXCROPS] §2.2.6.6.1: `RopReadRecipients`'s `RowId` is the FIRST row to
+/// return, not an index into the recipient vector. A client that assigns
+/// sparse RowIds must still get the right window (the old code skipped
+/// `RowId` entries and returned nothing), each row framed as a
+/// `ReadRecipientRow` carrying its own `RowId` and `RecipientType`.
+#[tokio::test]
+async fn read_recipients_starts_at_the_requested_row_id_not_an_index() {
+    let (base, _record) = spawn_stub(Vec::new(), None, Vec::new(), false).await;
+    let (state, sid) = compose_state(&base);
+    run(&state, &sid, create_message_body()).await;
+    let rows = vec![
+        recipient_row(5, 1, "Five", "five@example.com"),
+        recipient_row(9, 2, "Nine", "nine@example.com"),
+    ];
+    run(&state, &sid, modify_recipients_body(MESSAGE_HANDLE, &rows)).await;
+
+    let mut body = vec![0x0F, 0, MESSAGE_HANDLE];
+    body.extend_from_slice(&6u32.to_le_bytes());
+    body.extend_from_slice(&0u16.to_le_bytes());
+    let payload = run(&state, &sid, body).await;
+    assert_eq!(
+        return_value(&payload, 2),
+        crate::mapi::rops::RopErrorCode::Success
+    );
+    assert_eq!(
+        parse_read_recipients(&payload),
+        vec![(9, 2, "nine@example.com".to_string(), "Nine".to_string())],
+        "only RowId 9 is at or after 6, and its RowId/type are echoed"
+    );
+
+    // From RowId 0 both rows are returned, in RowId order.
+    let mut body = vec![0x0F, 0, MESSAGE_HANDLE];
+    body.extend_from_slice(&0u32.to_le_bytes());
+    body.extend_from_slice(&0u16.to_le_bytes());
+    let payload = run(&state, &sid, body).await;
+    assert_eq!(
+        parse_read_recipients(&payload),
+        vec![
+            (5, 1, "five@example.com".to_string(), "Five".to_string()),
+            (9, 2, "nine@example.com".to_string(), "Nine".to_string()),
+        ],
+        "rows come back in RowId order with their own types"
+    );
+}
+
+/// The response of ONE `RopReadRecipients` is byte-bounded, and the bound
+/// never splits a row: a compose with 255 recipients carrying 4,096-character
+/// names would otherwise produce a ~2 MB response that an Execute chain can
+/// repeat. The client pages with the next `RowId`.
+#[tokio::test]
+async fn read_recipients_response_is_byte_bounded_and_pageable() {
+    let (base, _record) = spawn_stub(Vec::new(), None, Vec::new(), false).await;
+    let (state, sid) = compose_state(&base);
+    run(&state, &sid, create_message_body()).await;
+    let long_name = "N".repeat(4096);
+    let rows: Vec<Vec<u8>> = (0..200u32)
+        .map(|i| recipient_row(i + 1, 1, &long_name, &format!("r{i}@example.com")))
+        .collect();
+    run(&state, &sid, modify_recipients_body(MESSAGE_HANDLE, &rows)).await;
+
+    let mut body = vec![0x0F, 0, MESSAGE_HANDLE];
+    body.extend_from_slice(&0u32.to_le_bytes());
+    body.extend_from_slice(&0u16.to_le_bytes());
+    let payload = run(&state, &sid, body).await;
+    assert_eq!(
+        return_value(&payload, 2),
+        crate::mapi::rops::RopErrorCode::Success
+    );
+    let page = parse_read_recipients(&payload);
+    assert!(!page.is_empty(), "at least one complete row fits");
+    assert!(
+        page.len() < 200,
+        "the byte bound must stop the page before every row is returned"
+    );
+    assert!(
+        payload.len() <= 256 * 1024 + 16,
+        "one response stays within the byte bound, got {}",
+        payload.len()
+    );
+
+    // Resume from the RowId after the last delivered row: the remainder is
+    // served, so nothing is unreachable.
+    let next = page.last().expect("a delivered row").0 + 1;
+    let mut body = vec![0x0F, 0, MESSAGE_HANDLE];
+    body.extend_from_slice(&next.to_le_bytes());
+    body.extend_from_slice(&0u16.to_le_bytes());
+    let payload = run(&state, &sid, body).await;
+    let rest = parse_read_recipients(&payload);
+    assert!(
+        !rest.is_empty(),
+        "the remainder is reachable from the next RowId"
+    );
+    assert_eq!(rest[0].0, next, "pagination resumes exactly at RowId");
+}
+
+/// A 512-ROP Execute chain of identical `ReadRecipients` requests must keep
+/// its TOTAL response near the aggregate budget instead of the ~130 MiB the
+/// per-ROP 256 KiB cap alone would allow. The mechanism is the per-ROP clamp
+/// (`ctx.budget` shrinks as the chain fills), so the later requests serve
+/// progressively shorter prefixes of the same row list and finally answer the
+/// six-byte `ecBufferTooSmall` envelope; the client pages by `RowId`.
+///
+/// The payload is parsed RESPONSE BY RESPONSE: every response must start at a
+/// ROP boundary with its own RopId/handle and be exactly consumed, the number
+/// of responses must equal the number of ROPs sent, and a corrupted response
+/// length cannot hide behind a suffix match.
+#[tokio::test]
+async fn execute_chain_stops_at_the_aggregate_response_budget() {
+    let (base, _record) = spawn_stub(Vec::new(), None, Vec::new(), false).await;
+    let (state, sid) = compose_state(&base);
+    run(&state, &sid, create_message_body()).await;
+    let long_name = "N".repeat(4096);
+    let rows: Vec<Vec<u8>> = (0..200u32)
+        .map(|i| recipient_row(i + 1, 1, &long_name, &format!("r{i}@example.com")))
+        .collect();
+    run(&state, &sid, modify_recipients_body(MESSAGE_HANDLE, &rows)).await;
+    // The response to ONE ReadRecipients; every ROP below requests the same
+    // rows, so each response has exactly this length.
+    let mut one = vec![0x0F, 0, MESSAGE_HANDLE];
+    one.extend_from_slice(&0u32.to_le_bytes());
+    one.extend_from_slice(&0u16.to_le_bytes());
+    let single = run(&state, &sid, one.clone()).await.len();
+    assert!(single > 0, "a single ReadRecipients returns rows");
+    // 512 ReadRecipients ROPs: each response is bounded at 256 KiB, so the
+    // chain would reach >100 MiB without the aggregate bound.
+    let mut body = Vec::new();
+    for _ in 0..512 {
+        body.extend_from_slice(&one);
+    }
+    let payload = run(&state, &sid, body.clone()).await;
+    assert!(
+        payload.len() <= 8 * 1024 * 1024 + single,
+        "the chain stays within the aggregate budget plus one response, got {}",
+        payload.len()
+    );
+    let (pages, tail_seen) = parse_read_recipients_chain(&payload);
+    assert!(
+        pages.len() <= 512,
+        "at most one response per ROP, got {}",
+        pages.len()
+    );
+    if tail_seen {
+        // The aggregate budget is a HARD bound: the chain stopped at it and
+        // returned the unexecuted remainder in a well-formed tail rather than
+        // overrun the buffer. The tail's exact shape is asserted by the parser
+        // and exhaustively by `execute_chain_defers_the_unexecuted_suffix_at_the_budget`.
+        assert!(
+            payload.contains(&0xFF),
+            "a stopped chain carries the 0xFF tail"
+        );
+    } else {
+        assert_eq!(
+            pages.len(),
+            512,
+            "every chained ReadRecipients answers exactly one response"
+        );
+    }
+    assert_eq!(
+        pages.first().map(Vec::len),
+        Some(parse_read_recipients(&run(&state, &sid, one.clone()).await).len()),
+        "the first response is a full page"
+    );
+    let full = pages[0].len();
+    assert!(full > 0, "a full page carries rows");
+    assert!(
+        pages
+            .iter()
+            .all(|p| p.len() <= full && p[..] == pages[0][..p.len()]),
+        "every response is a PREFIX of the same row list (the shrinking budget          serves fewer rows, never a split row)"
+    );
+    assert!(
+        pages.iter().any(Vec::is_empty),
+        "the budget clamp answered the tail of the chain with ecBufferTooSmall"
+    );
+    if !tail_seen {
+        assert!(
+            !payload.contains(&0xFF),
+            "a fully consumed chain carries no RopBufferTooSmall suffix"
+        );
+    }
+}
+
+/// A chain that fills the aggregate budget must STOP before the next ROP and
+/// answer `RopBufferTooSmall` carrying the unexecuted input suffix
+/// ([MS-OXCROPS] §3.2.4.3), never run that ROP and discard its reply.
+/// `RopReadStream` makes premature execution observable: every served chunk
+/// advances the stream cursor, so a deferred request leaves the cursor at
+/// exactly the bytes actually served, and replaying the suffix continues from
+/// there without a gap or a repeat.
+#[tokio::test]
+async fn execute_chain_defers_the_unexecuted_suffix_at_the_budget() {
+    let (base, _record) = spawn_stub(Vec::new(), None, Vec::new(), false).await;
+    let (state, sid) = compose_state(&base);
+    // A position-dependent filler proves the replay resumes at the exact
+    // offset: a re-read or a skipped chunk changes the first replayed byte.
+    let total = 20 * 1024 * 1024usize;
+    let filler: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            BODY_STREAM,
+            Handle::Stream {
+                source_handle_index: MESSAGE_HANDLE,
+                kind: FolderKind::Mail,
+                backend_id: String::new(),
+                mailbox_id: String::new(),
+                property_tag: crate::mapi::data::PropertyTag::new(
+                    PropertyType::PTYP_BINARY,
+                    store::PR_BODY,
+                ),
+                data: Some(Arc::new(parking_lot::RwLock::new(filler))),
+                known_len: Some(total as u64),
+                cursor: 0,
+                is_dirty: crate::mapi::session::new_dirty_flag(),
+                read_only: true,
+            },
+        );
+    });
+    // 200 identical ReadStream ROPs, 5 bytes each.
+    let one = [0x2Cu8, 0, BODY_STREAM, 0xFF, 0xFF];
+    let mut input = Vec::with_capacity(200 * one.len());
+    for _ in 0..200 {
+        input.extend_from_slice(&one);
+    }
+    let payload = run(&state, &sid, input.clone()).await;
+
+    // Walk the responses until the `RopBufferTooSmall` tail.
+    let mut pos = 0usize;
+    let mut responses = 0usize;
+    let mut served = 0usize;
+    let mut tail = None;
+    while pos < payload.len() {
+        let rest = payload.get(pos..).expect("response start");
+        if rest[0] == 0xFF {
+            let size_needed = usize::from(u16::from_le_bytes(
+                rest[1..3].try_into().expect("size needed"),
+            ));
+            tail = Some((size_needed, rest[3..].to_vec()));
+            break;
+        }
+        assert_eq!(rest[0], 0x2C, "each response is a RopReadStream");
+        assert_eq!(rest[1], BODY_STREAM, "the response echoes the handle");
+        assert_eq!(
+            u32::from_le_bytes(rest[2..6].try_into().expect("return value")),
+            0,
+            "a served chunk is Success"
+        );
+        let size = usize::from(u16::from_le_bytes(
+            rest[6..8].try_into().expect("data size"),
+        ));
+        served += size;
+        responses += 1;
+        pos += 8 + size;
+    }
+    let (size_needed, unexecuted) = tail.expect("the chain defers the tail");
+    assert!(
+        responses > 100,
+        "the budget really filled before deferring: {responses} responses"
+    );
+    let expected_unexecuted = input.get(responses * one.len()..).expect("suffix");
+    assert_eq!(
+        unexecuted, expected_unexecuted,
+        "the tail carries exactly the unexecuted input bytes"
+    );
+    // [MS-OXCROPS] §2.2.15.1.1: `SizeNeeded` is the required OUTPUT-buffer
+    // size, not a function of the unexecuted INPUT byte count. The exact
+    // deferred output size is unknowable without executing the deferred ROPs,
+    // and the 8 MiB aggregate budget exceeds what a u16 can express, so the
+    // gateway reports the maximum representable value (a safe upper bound).
+    assert_eq!(
+        size_needed,
+        usize::from(u16::MAX),
+        "SizeNeeded is the maximum representable output-buffer size"
+    );
+
+    // The deferred ROP did NOT run: the cursor is exactly the served bytes.
+    let cursor = state
+        .sessions
+        .with_session_mut(&sid, |s| {
+            s.handle(BODY_STREAM).and_then(|h| match h {
+                Handle::Stream { cursor, .. } => Some(*cursor),
+                _ => None,
+            })
+        })
+        .flatten()
+        .expect("the stream handle survives");
+    assert_eq!(
+        cursor, served as u64,
+        "a deferred request must not advance the stream"
+    );
+
+    // Replaying the suffix continues exactly where the chain stopped.
+    let replay = run(&state, &sid, unexecuted.clone()).await;
+    let mut replay_pos = 0usize;
+    let mut replayed = 0usize;
+    let mut first = None;
+    while replay_pos < replay.len() {
+        let rest = replay.get(replay_pos..).expect("replay response");
+        assert_eq!(rest[0], 0x2C);
+        let size = usize::from(u16::from_le_bytes(
+            rest[6..8].try_into().expect("data size"),
+        ));
+        let chunk = rest.get(8..8 + size).expect("chunk");
+        first.get_or_insert_with(|| chunk.first().copied());
+        replayed += size;
+        replay_pos += 8 + size;
+    }
+    assert_eq!(
+        first,
+        Some(Some((served % 251) as u8)),
+        "the replay resumes at the served offset, not before or after it"
+    );
+    let cursor = state
+        .sessions
+        .with_session_mut(&sid, |s| {
+            s.handle(BODY_STREAM).and_then(|h| match h {
+                Handle::Stream { cursor, .. } => Some(*cursor),
+                _ => None,
+            })
+        })
+        .flatten()
+        .expect("the stream handle survives");
+    assert_eq!(
+        cursor,
+        (served + replayed) as u64,
+        "the replayed suffix advances the cursor by exactly its bytes"
+    );
+}
+
+/// An Execute body larger than the response budget cannot be echoed back as a
+/// replay suffix, so it must be rejected BEFORE any ROP runs (transport code 9)
+/// rather than executed and truncated mid-chain.
+#[tokio::test]
+async fn execute_rejects_a_body_too_large_to_continue_intact() {
+    let (base, _record) = spawn_stub(Vec::new(), None, Vec::new(), false).await;
+    let (state, sid) = compose_state(&base);
+    // Create a real message handle, then prefix the oversized chain with a
+    // VALID RopRelease for it. If the rejection happened AFTER dispatching the
+    // first ROP (the regression this test guards), the release would run and
+    // the handle would vanish — so asserting it still exists proves the body
+    // is rejected BEFORE any ROP runs.
+    run(&state, &sid, create_message_body()).await;
+    let mut body = vec![0x01u8, 0x00, MESSAGE_HANDLE]; // RopRelease(logon, handle)
+    body.resize(
+        crate::mapi::handler::MAX_EXECUTE_RESPONSE_BYTES + 1024,
+        0x0F,
+    );
+    let resp = crate::mapi::handler::handle(execute_body(&sid, body), &state).await;
+    assert_eq!(
+        resp.code,
+        ResponseCode::TooLarge,
+        "an Execute body too large to continue intact is rejected up front"
+    );
+    let snap = state.sessions.get(&sid).expect("session");
+    assert!(
+        snap.handles.contains_key(&MESSAGE_HANDLE),
+        "the oversized body is rejected before any ROP runs, so the RopRelease never executed"
+    );
+}
+
+/// `RopSetPropertiesNoReplicate` (0x79) has the same grammar as
+/// `RopSetProperties` (§2.2.8.7.1 vs §2.2.8.6.1) and must APPLY the write, not
+/// answer `NoSupport`: the gateway is the only replica.
+#[tokio::test]
+async fn set_properties_no_replicate_stages_the_subject_like_set_properties() {
+    let (base, record) = spawn_stub(Vec::new(), None, Vec::new(), false).await;
+    let (state, sid) = compose_state(&base);
+    run(&state, &sid, create_message_body()).await;
+    let mut body = set_properties_body(
+        MESSAGE_HANDLE,
+        &[string_prop(store::PR_SUBJECT, "No replicate")],
+    );
+    body[0] = 0x79;
+    let payload = run(&state, &sid, body).await;
+    assert_eq!(
+        payload[0], 0x79,
+        "the response echoes the no-replicate RopId"
+    );
+    assert_eq!(
+        return_value(&payload, 2),
+        crate::mapi::rops::RopErrorCode::Success
+    );
+    run(&state, &sid, save_changes_message_body(MESSAGE_HANDLE)).await;
+    let rec = record.lock().await;
+    let mime = String::from_utf8_lossy(&rec.uploads[0]).into_owned();
+    assert!(mime.contains("Subject: No replicate"), "mime: {mime}");
+}
+
+/// `RopDeletePropertiesNoReplicate` (0x7A) has the same grammar as
+/// `RopDeleteProperties` (§2.2.8.8.1) and must DELEGATE to it — the gateway is
+/// the only replica, so "no replicate" is the ordinary delete. The assertion is
+/// the JMAP patch the delete actually issues on a SAVED message, so a
+/// success-only stub (or a response that merely echoes the request) cannot
+/// pass.
+#[tokio::test]
+async fn delete_properties_no_replicate_delegates_to_delete_properties() {
+    let (base, record) = spawn_stub(Vec::new(), None, Vec::new(), false).await;
+    let (state, sid) = compose_state(&base);
+    // A MUTABLE keyword property: PR_IMPORTANCE maps to `keywords/$important`,
+    // which `Email/set` can patch. (PR_SUBJECT is immutable JMAP content and is
+    // covered by `delete_subject_is_no_support_and_issues_no_patch` below.)
+    let delete_body = |rop: u8| {
+        let mut body = vec![rop, 0, MESSAGE_HANDLE];
+        body.extend_from_slice(&1u16.to_le_bytes());
+        PropertyTag::new(PropertyType::PTYP_INTEGER32, store::PR_IMPORTANCE).encode(&mut body);
+        body
+    };
+
+    for rop in [0x0B, 0x7A] {
+        run(&state, &sid, create_message_body()).await;
+        let importance = vec![int32_prop(store::PR_IMPORTANCE, 2)];
+        run(
+            &state,
+            &sid,
+            set_properties_body(MESSAGE_HANDLE, &importance),
+        )
+        .await;
+        run(&state, &sid, save_changes_message_body(MESSAGE_HANDLE)).await;
+
+        // Clear the recorded patches so the assertion below can only be
+        // satisfied by a patch THIS delete issued: the 0x0B iteration would
+        // otherwise leave its own `updates` entry for the 0x7A iteration.
+        record.lock().await.updates.clear();
+        let payload = run(&state, &sid, delete_body(rop)).await;
+        assert_eq!(payload[0], rop, "response echoes the request RopId");
+        assert_eq!(
+            return_value(&payload, 2),
+            crate::mapi::rops::RopErrorCode::Success,
+            "delete 0x{rop:02X} succeeds on a saved message"
+        );
+        let rec = record.lock().await;
+        assert_eq!(
+            rec.updates.len(),
+            1,
+            "delete 0x{rop:02X} issues exactly one Email/set patch"
+        );
+        let (id, patch) = rec.updates.last().expect("the delete issued Email/set");
+        assert_eq!(id, "mail-new");
+        assert_eq!(
+            patch.get("keywords/$important"),
+            Some(&Value::Null),
+            "delete 0x{rop:02X} clears the mutable importance keyword: {patch:?}"
+        );
+    }
+}
+
+/// PR_SUBJECT is immutable JMAP content (RFC 8621 §4.6): a Delete must NOT
+/// issue an `Email/set` `subject` patch (the backend rejects/discards it, a
+/// false success). The tag is reported as a per-property NO_SUPPORT instead.
+#[tokio::test]
+async fn delete_subject_is_no_support_and_issues_no_patch() {
+    let (base, record) = spawn_stub(Vec::new(), None, Vec::new(), false).await;
+    let (state, sid) = compose_state(&base);
+    run(&state, &sid, create_message_body()).await;
+    let subject = vec![string_prop(store::PR_SUBJECT, "Keep me")];
+    run(&state, &sid, set_properties_body(MESSAGE_HANDLE, &subject)).await;
+    run(&state, &sid, save_changes_message_body(MESSAGE_HANDLE)).await;
+    record.lock().await.updates.clear();
+    let mut body = vec![0x0Bu8, 0, MESSAGE_HANDLE];
+    body.extend_from_slice(&1u16.to_le_bytes());
+    PropertyTag::new(PropertyType::PTYP_STRING, store::PR_SUBJECT).encode(&mut body);
+    let payload = run(&state, &sid, body).await;
+    assert_eq!(
+        return_value(&payload, 2),
+        crate::mapi::rops::RopErrorCode::Success,
+        "the ROP itself succeeds; the subject tag is reported per-property"
+    );
+    assert!(
+        record.lock().await.updates.is_empty(),
+        "deleting an immutable PR_SUBJECT must not issue an Email/set patch"
+    );
+}
+
+/// [MS-OXCMSG] §2.2.3.6.2: `RowCount` MUST be less than 0xFF, so one
+/// `RopReadRecipients` response carries at most 254 rows; the client pages on
+/// the next `RowId`. The table may legitimately hold more.
+#[tokio::test]
+async fn read_recipients_caps_the_page_at_254_rows() {
+    let (state, sid) = compose_state("http://127.0.0.1:1");
+    run(&state, &sid, create_message_body()).await;
+    let rows: Vec<Vec<u8>> = (1..=300u32)
+        .map(|i| recipient_row(i, 1, "", &format!("u{i}@example.com")))
+        .collect();
+    run(&state, &sid, modify_recipients_body(MESSAGE_HANDLE, &rows)).await;
+    let payload = run(
+        &state,
+        &sid,
+        vec![0x0F, 0, MESSAGE_HANDLE, 0, 0, 0, 0, 0, 0],
+    )
+    .await;
+    assert_eq!(payload.first().copied(), Some(0x0F));
+    assert_eq!(
+        return_value(&payload, 2),
+        crate::mapi::rops::RopErrorCode::Success
+    );
+    assert_eq!(
+        payload[6], 254,
+        "one page never exceeds the 0xFF wire limit"
+    );
 }

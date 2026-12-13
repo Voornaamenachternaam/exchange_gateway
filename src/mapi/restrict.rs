@@ -77,29 +77,25 @@ impl RestrictionType {
     }
 }
 
-/// Relational operator (`relop`, MS-OXCDATA §2.12.3.3) used by
-/// `ContentRestriction` and `PropertyRestriction`. The wire discriminant
-/// occupies the high nibble / is packed per the spec; this newtype preserves
-/// the byte value verbatim.
+/// Relational operator (`relop`, [MS-OXCDATA] §2.12.3.3 / §2.12.3.7.1) used
+/// by `ContentRestriction`, `PropertyRestriction` and `SizeRestriction`. The
+/// wire values are `LT=0x00, LE=0x01, GT=0x02, GE=0x03, EQ=0x04, NE=0x05`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RelOp(pub u8);
 
 impl RelOp {
-    /// Greater-than-or-equal (0).
-    pub const GE: Self = Self(0);
-    /// Greater-than (1).
-    pub const GT: Self = Self(1);
-    /// Equal (2).
-    pub const EQ: Self = Self(2);
-    /// Not-equal (3).
-    pub const NE: Self = Self(3);
-    /// Less-than-or-equal (4).
-    pub const LE: Self = Self(4);
-    /// Less-than (5).
-    pub const LT: Self = Self(5);
-    /// The flags-bits mask stored in the low nibble of the packed byte is
-    /// the relational-operator nibble plus reserved bits. We keep the raw
-    /// value for completeness.
+    /// Less-than (`RELOP_LT`, 0x00).
+    pub const LT: Self = Self(0);
+    /// Less-than-or-equal (`RELOP_LE`, 0x01).
+    pub const LE: Self = Self(1);
+    /// Greater-than (`RELOP_GT`, 0x02).
+    pub const GT: Self = Self(2);
+    /// Greater-than-or-equal (`RELOP_GE`, 0x03).
+    pub const GE: Self = Self(3);
+    /// Equal (`RELOP_EQ`, 0x04).
+    pub const EQ: Self = Self(4);
+    /// Not-equal (`RELOP_NE`, 0x05).
+    pub const NE: Self = Self(5);
     pub const fn from_u8(v: u8) -> Self {
         Self(v)
     }
@@ -145,25 +141,59 @@ impl SizeRelOp {
     }
 }
 
-/// A content-match mode (`FuzzyLevel`, MS-OXCDATA §2.12.3.4.1). The gateway
-/// preserves the two-byte flags verbatim (the spec defines FL_* match modes
-/// and the ignore-case/ignore-space bins in the low byte).
+/// A content-match mode (`FuzzyLevel`, [MS-OXCDATA] §2.12.3.4.1). The wire
+/// carries TWO 16-bit words: `FuzzyLevelLow` selects the match precision
+/// (full-string / substring / prefix) and `FuzzyLevelHigh` carries the
+/// ignore-case / ignore-nonspace / loose bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FuzzyLevel(pub u16);
+pub struct FuzzyLevel {
+    /// `FuzzyLevelLow`: `FL_FULLSTRING` (0), `FL_SUBSTRING` (1) or
+    /// `FL_PREFIX` (2).
+    pub low: u16,
+    /// `FuzzyLevelHigh`: a bitwise OR of `FL_IGNORECASE` (0x0001),
+    /// `FL_IGNORENONSPACE` (0x0002) and `FL_LOOSE` (0x0004).
+    pub high: u16,
+}
 
 impl FuzzyLevel {
     /// Full-string match (no flag bits).
     pub const FL_FULLSTRING: u16 = 0x0000;
-    /// Substring match (low word bit 0x0001).
+    /// Substring match (FuzzyLevelLow bit 0x0001).
     pub const FL_SUBSTRING: u16 = 0x0001;
-    /// Prefix match (0x0002).
+    /// Prefix match (FuzzyLevelLow bit 0x0002).
     pub const FL_PREFIX: u16 = 0x0002;
+    /// Ignore case (FuzzyLevelHigh bit 0x0001).
+    pub const FL_IGNORECASE: u16 = 0x0001;
+    /// Ignore nonspacing characters (FuzzyLevelHigh bit 0x0002).
+    pub const FL_IGNORENONSPACE: u16 = 0x0002;
+    /// Loose match (FuzzyLevelHigh bit 0x0004).
+    pub const FL_LOOSE: u16 = 0x0004;
+
+    /// Build a level from the LOW word alone (the HIGH word is zero).
     pub const fn from_u16(v: u16) -> Self {
-        Self(v)
+        Self { low: v, high: 0 }
     }
+    /// Build a level from the two wire words.
+    pub const fn from_wire(low: u16, high: u16) -> Self {
+        Self { low, high }
+    }
+    /// The LOW word (match precision).
     pub const fn to_u16(self) -> u16 {
-        self.0
+        self.low
     }
+    /// Both wire words, in order.
+    pub const fn to_wire(self) -> (u16, u16) {
+        (self.low, self.high)
+    }
+}
+
+/// Why an `SRestriction` could not be re-encoded in a requested string encoding
+/// ([MS-OXCROPS] §2.2.4.5.1 `UseUnicode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestrictionEncodeError {
+    /// A Unicode predicate value is not pure ASCII, so `UseUnicode = 0`
+    /// (`PtypString8`/ASCII) cannot represent it without changing it.
+    NotAsciiRepresentable,
 }
 
 /// An `SRestriction` tree (MS-OXCDATA §2.12.3). The discriminant `rt`
@@ -183,9 +213,11 @@ pub enum SRestriction {
     /// `cRes(2 LE)` reserved as `1`, then one child `SRestriction`.
     Not(Box<SRestriction>),
     /// `resContent` (§2.12.3.4): content match. Wire: `RestrictionType(1)=0x03`,
-    /// `FuzzyLevel(2 LE)`, `PropertyTagContent(4)` (the tag to match against),
-    /// `PropertyTagProperty(4)` reserved, then the typed `PropertyValue`
-    /// (propValue) decoded against `PropertyTagContent`.
+    /// `FuzzyLevelLow(2 LE)`, `FuzzyLevelHigh(2 LE)`, `PropertyTagContent(4)`
+    /// (the tag to match against), `PropertyTagProperty(4)` (the TaggedValue's
+    /// own tag; its id is ignored and its type MUST match the content tag),
+    /// then the typed `PropertyValue` (propValue) decoded against the
+    /// TaggedValue's tag.
     Content {
         fuzzy_level: FuzzyLevel,
         content_tag: PropertyTag,
@@ -193,8 +225,9 @@ pub enum SRestriction {
         value: PropertyValue,
     },
     /// `resProperty` (§2.12.3.5): relational compare against a constant.
-    /// Wire: `RestrictionType(1)=0x04`, `RelOp(1)`, `PropertyTag(4)` then
-    /// the typed `PropertyValue` decoded against `PropertyTag`.
+    /// Wire: `RestrictionType(1)=0x04`, `RelOp(1)`, `PropertyTag(4)`, then a
+    /// `TaggedValue` — its own `PropertyTag(4)` (id ignored, type MUST match)
+    /// followed by the typed `PropertyValue`.
     Property {
         relop: RelOp,
         tag: PropertyTag,
@@ -300,6 +333,40 @@ pub fn restriction_referenced_tags(r: &SRestriction) -> Vec<PropertyTag> {
     out
 }
 
+/// `MultivalueFlag`: set in a property type when the property is an array
+/// ([MS-OXCDATA] §2.11.1). A restriction's outer tag may be multivalue while
+/// its TaggedValue carries the scalar base type (§2.12.5.1).
+const MV_FLAG: u16 = 0x1000;
+/// [MS-OXCDATA] §2.12.5.1 forbids the `MV_INSTANCE` (0x2000) marker on either
+/// tag of a Property/Content restriction; it is NOT covered by `MV_FLAG`.
+const MV_INSTANCE: u16 = 0x2000;
+
+fn scalar_base_tag(tag: crate::mapi::data::PropertyTag) -> crate::mapi::data::PropertyTag {
+    let raw = tag.property_type.to_u16();
+    if raw & MV_FLAG != 0 {
+        crate::mapi::data::PropertyTag::new(
+            crate::mapi::data::PropertyType::from_u16(raw & !MV_FLAG),
+            tag.property_id,
+        )
+    } else {
+        tag
+    }
+}
+
+/// §2.12.5.1: only the TYPE portion of the TaggedValue's tag is used (its
+/// property id is ignored), and the two types MUST be equal after masking off
+/// the MultivalueFlag. A mismatched pair made the decoder read the value with
+/// the wrong width, so it is refused instead of producing a garbage value.
+fn tagged_value_compatible(
+    outer: crate::mapi::data::PropertyTag,
+    inner: crate::mapi::data::PropertyTag,
+) -> bool {
+    let masked = |tag: crate::mapi::data::PropertyTag| {
+        crate::mapi::data::PropertyType::from_u16(tag.property_type.to_u16() & !MV_FLAG)
+    };
+    masked(outer) == masked(inner)
+}
+
 impl SRestriction {
     /// Decode an `SRestriction` tree from the cursor, enforcing the recursion
     /// budget so a deeply-nested attacker tree fails closed.
@@ -331,10 +398,31 @@ impl SRestriction {
                 Self::Not(Box::new(child))
             }
             RestrictionType::Content => {
-                let fuzzy_level = FuzzyLevel::from_u16(cur.take_u16_le()?);
+                let low = cur.take_u16_le()?;
+                let high = cur.take_u16_le()?;
+                // [MS-OXCDATA] §2.12.4.1: `FuzzyLevelLow` is exactly
+                // FL_FULLSTRING (0), FL_SUBSTRING (1) or FL_PREFIX (2). Any
+                // other value is undefined; falling through to FULLSTRING
+                // would silently select a different set than the client
+                // asked for, so reject it at decode time.
+                if low > FuzzyLevel::FL_PREFIX {
+                    return Err(DecodeError::InvalidValue);
+                }
+                let fuzzy_level = FuzzyLevel::from_wire(low, high);
                 let content_tag = PropertyTag::decode(cur)?;
                 let property_tag = PropertyTag::decode(cur)?;
-                let value = PropertyValue::decode_row(cur, &content_tag)?;
+                if !tagged_value_compatible(content_tag, property_tag) {
+                    return Err(DecodeError::InvalidValue);
+                }
+                // [MS-OXCDATA] §2.12.4.1: a multi-valued TaggedValue is not a
+                // supported operand (the wire would carry an array count where
+                // the scalar value begins).
+                if property_tag.property_type.to_u16() & (MV_FLAG | MV_INSTANCE) != 0 {
+                    return Err(DecodeError::InvalidValue);
+                }
+                // [MS-OXCDATA] §2.12.3.4.1: the value is typed by the
+                // TaggedValue's OWN tag; the outer tag names the column.
+                let value = PropertyValue::decode_row(cur, &property_tag)?;
                 Self::Content {
                     fuzzy_level,
                     content_tag,
@@ -345,7 +433,22 @@ impl SRestriction {
             RestrictionType::Property => {
                 let relop = RelOp::from_u8(cur.take_u8()?);
                 let tag = PropertyTag::decode(cur)?;
-                let value = PropertyValue::decode_row(cur, &tag)?;
+                // The TaggedValue carries its own PropertyTag; only its TYPE
+                // is used and it must match the outer type with the
+                // MultivalueFlag masked off (§2.12.5.1).
+                let tagged_tag = PropertyTag::decode(cur)?;
+                if !tagged_value_compatible(tag, tagged_tag) {
+                    return Err(DecodeError::InvalidValue);
+                }
+                // [MS-OXCDATA] §2.12.5.1: a multi-valued TaggedValue is NOT a
+                // supported operand. Only a multi-valued PropTag compared to a
+                // SINGLE-valued constant is supported; accepting the array
+                // form made the encoder write a scalar tag in front of the
+                // array count, which the client then read as the value.
+                if tagged_tag.property_type.to_u16() & (MV_FLAG | MV_INSTANCE) != 0 {
+                    return Err(DecodeError::InvalidValue);
+                }
+                let value = PropertyValue::decode_row(cur, &tagged_tag)?;
                 Self::Property { relop, tag, value }
             }
             RestrictionType::CompareProperties => {
@@ -439,7 +542,9 @@ impl SRestriction {
                 value,
             } => {
                 out.push(RestrictionType::Content.to_u8());
-                out.extend_from_slice(&fuzzy_level.to_u16().to_le_bytes());
+                let (low, high) = fuzzy_level.to_wire();
+                out.extend_from_slice(&low.to_le_bytes());
+                out.extend_from_slice(&high.to_le_bytes());
                 content_tag.encode(out);
                 property_tag.encode(out);
                 value.encode(out);
@@ -448,6 +553,10 @@ impl SRestriction {
                 out.push(RestrictionType::Property.to_u8());
                 out.push(relop.to_u8());
                 tag.encode(out);
+                // §2.12.3.5: the TaggedValue repeats the property id with the
+                // SCALAR type. Writing the outer multivalue tag here made the
+                // client read an array count where the value begins.
+                scalar_base_tag(*tag).encode(out);
                 value.encode(out);
             }
             Self::CompareProperties {
@@ -506,6 +615,147 @@ impl SRestriction {
                 out.extend_from_slice(&0u32.to_le_bytes()); // properties count
                 out.extend_from_slice(&count.to_le_bytes());
             }
+        }
+    }
+
+    /// Re-encode the tree in the string encoding the client asked for
+    /// ([MS-OXCROPS] §2.2.4.5.1 `UseUnicode`): `true` selects `PtypString`
+    /// (UTF-16), `false` selects `PtypString8` (ASCII). A restriction parsed
+    /// from the opposite encoding is rewritten tag-for-tag and value-for-value
+    /// so the returned `RestrictionData` matches the flag instead of echoing
+    /// the bytes the client happened to send in `RopSetSearchCriteria`.
+    pub fn encode_in_encoding(
+        &self,
+        out: &mut Vec<u8>,
+        unicode: bool,
+    ) -> Result<(), RestrictionEncodeError> {
+        // [MS-OXCROPS] §2.2.4.5.1: `UseUnicode = 0` asks for ASCII strings. A
+        // Unicode predicate that is not pure ASCII cannot be represented
+        // without changing it, so refuse rather than emit invalid ASCII.
+        if !unicode && !self.is_ascii_representable() {
+            return Err(RestrictionEncodeError::NotAsciiRepresentable);
+        }
+        self.with_string_encoding(unicode).encode(out);
+        Ok(())
+    }
+
+    /// True when every Unicode string value in the tree is pure ASCII, so the
+    /// `UseUnicode = 0` (PtypString8/ASCII) response can represent it.
+    fn is_ascii_representable(&self) -> bool {
+        match self {
+            Self::And(cs) | Self::Or(cs) => cs.iter().all(Self::is_ascii_representable),
+            Self::Not(c) => c.is_ascii_representable(),
+            Self::Content { value, .. } | Self::Property { value, .. } => match value {
+                // Both string carriers must be pure ASCII: a `String8` value
+                // the client sent can itself hold non-ASCII bytes, which a
+                // PtypString8 (ASCII) response cannot represent.
+                PropertyValue::String(s) | PropertyValue::String8(s) => s.is_ascii(),
+                _ => true,
+            },
+            Self::SubRestriction { child, .. } => child.is_ascii_representable(),
+            Self::Comment { children } => children.iter().all(Self::is_ascii_representable),
+            _ => true,
+        }
+    }
+
+    fn with_string_encoding(&self, unicode: bool) -> Self {
+        use crate::mapi::data::PropertyType as T;
+        let tag = |t: crate::mapi::data::PropertyTag| {
+            let raw = t.property_type.to_u16();
+            let base = raw & !MV_FLAG;
+            let is_string = base == T::PTYP_STRING.to_u16() || base == T::PTYP_STRING8.to_u16();
+            if is_string {
+                // Preserve the multivalue flag: converting only the scalar form
+                // left an outer 0x101E beside a Unicode inner value, a type
+                // mismatch (§2.12.4.1).
+                let converted = if unicode {
+                    T::PTYP_STRING.to_u16()
+                } else {
+                    T::PTYP_STRING8.to_u16()
+                };
+                crate::mapi::data::PropertyTag::new(
+                    crate::mapi::data::PropertyType::from_u16(converted | (raw & MV_FLAG)),
+                    t.property_id,
+                )
+            } else {
+                t
+            }
+        };
+        let value = |v: &PropertyValue| match v {
+            PropertyValue::String(s) if !unicode => PropertyValue::String8(s.clone()),
+            PropertyValue::String8(s) if unicode => PropertyValue::String(s.clone()),
+            other => other.clone(),
+        };
+        match self {
+            Self::And(cs) => {
+                Self::And(cs.iter().map(|c| c.with_string_encoding(unicode)).collect())
+            }
+            Self::Or(cs) => Self::Or(cs.iter().map(|c| c.with_string_encoding(unicode)).collect()),
+            Self::Not(c) => Self::Not(Box::new(c.with_string_encoding(unicode))),
+            Self::Content {
+                fuzzy_level,
+                content_tag,
+                property_tag,
+                value: v,
+            } => Self::Content {
+                fuzzy_level: *fuzzy_level,
+                content_tag: tag(*content_tag),
+                property_tag: tag(*property_tag),
+                value: value(v),
+            },
+            Self::Property {
+                relop,
+                tag: t,
+                value: v,
+            } => Self::Property {
+                relop: *relop,
+                tag: tag(*t),
+                value: value(v),
+            },
+            Self::CompareProperties {
+                relop,
+                tag_a,
+                tag_b,
+            } => Self::CompareProperties {
+                relop: *relop,
+                tag_a: tag(*tag_a),
+                tag_b: tag(*tag_b),
+            },
+            Self::BitMask {
+                rel_op,
+                tag: t,
+                mask,
+            } => Self::BitMask {
+                rel_op: *rel_op,
+                tag: tag(*t),
+                mask: *mask,
+            },
+            Self::Size {
+                relop,
+                tag: t,
+                size,
+            } => Self::Size {
+                relop: *relop,
+                tag: tag(*t),
+                size: *size,
+            },
+            Self::Exist { tag: t } => Self::Exist { tag: tag(*t) },
+            Self::SubRestriction {
+                sub_object,
+                tag: t,
+                child,
+            } => Self::SubRestriction {
+                sub_object: *sub_object,
+                tag: tag(*t),
+                child: Box::new(child.with_string_encoding(unicode)),
+            },
+            Self::Comment { children } => Self::Comment {
+                children: children
+                    .iter()
+                    .map(|c| c.with_string_encoding(unicode))
+                    .collect(),
+            },
+            Self::Count { count } => Self::Count { count: *count },
         }
     }
 }
@@ -669,15 +919,28 @@ impl PropertyTag {
     }
 }
 
-/// FL_* flag bit that selects case-insensitive matching. The MAPI 4-byte
-/// FuzzyLevel uses 0x00020000, but MS-OXCDATA sec 2.12.3.4 serialises
-/// FuzzyLevel as a 2-byte word; the ignore-case hint occupies bit 0x2000
-/// of that 2-byte form. We honour only that bit so the matcher stays
-/// width-correct against the wire.
-const FL_IGNORECASE: u16 = 0x2000;
+/// `FuzzyLevelHigh` bit that requests a case-insensitive comparison
+/// ([MS-OXCDATA] §2.12.3.4.1). It lives in the HIGH word, not the low one.
+const FL_IGNORECASE: u16 = FuzzyLevel::FL_IGNORECASE;
+const FL_IGNORENONSPACE: u16 = FuzzyLevel::FL_IGNORENONSPACE;
+const FL_LOOSE: u16 = FuzzyLevel::FL_LOOSE;
 
 fn fuzzy_ignore_case(fl: FuzzyLevel) -> bool {
-    fl.to_u16() & FL_IGNORECASE != 0
+    // FL_LOOSE implies case-insensitivity ([MS-OXCDATA] §2.12.4.1).
+    fl.high & (FL_IGNORECASE | FL_LOOSE) != 0
+}
+
+pub(crate) fn fuzzy_ignore_nonspace(fl: FuzzyLevel) -> bool {
+    fl.high & (FL_IGNORENONSPACE | FL_LOOSE) != 0
+}
+
+/// Decompose and drop combining marks so an accented letter matches its base
+/// letter under FL_IGNORENONSPACE/FL_LOOSE.
+fn fold_nonspace(s: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    s.nfd()
+        .filter(|c| !unicode_normalization::char::is_combining_mark(*c))
+        .collect()
 }
 
 fn fuzzy_substring(fl: FuzzyLevel) -> bool {
@@ -695,17 +958,17 @@ fn compare_relop(relop: RelOp, lhs: &PropertyValue, rhs: &PropertyValue) -> bool
     // mismatch between lhs and rhs ⇒ not comparable ⇒ false.
     let ord = scalar_ord(lhs, rhs);
     match relop.to_u8() {
-        0 => ord.is_some_and(|o| o.is_ge()),
-        1 => ord.is_some_and(|o| o.is_gt()),
-        2 => ord.is_some_and(|o| o.is_eq()),
+        0 => ord.is_some_and(|o| o.is_lt()),
+        1 => ord.is_some_and(|o| o.is_le()),
+        2 => ord.is_some_and(|o| o.is_gt()),
+        3 => ord.is_some_and(|o| o.is_ge()),
+        4 => ord.is_some_and(|o| o.is_eq()),
         // NE must be fail-closed: a non-comparable pair (mismatched scalar
         // families or unordered NaN) does NOT match, even though the values
         // differ. The earlier `is_none_or` form returned true for every
         // incomparable pair, which over-inclusive-filtered (a PtypBoolean NE
         // a PtypInteger32 would match every row).
-        3 => ord.is_some_and(|o| !o.is_eq()),
-        4 => ord.is_some_and(|o| o.is_le()),
-        5 => ord.is_some_and(|o| o.is_lt()),
+        5 => ord.is_some_and(|o| !o.is_eq()),
         _ => false,
     }
 }
@@ -775,8 +1038,12 @@ fn scalar_ord_impl(lhs: &PropertyValue, rhs: &PropertyValue) -> Option<ScalarOrd
         (V::Integer64(a), V::Integer16(b)) => a.cmp(&i64::from(*b)),
         (V::Integer32(a), V::Integer64(b)) => i64::from(*a).cmp(b),
         (V::Integer64(a), V::Integer32(b)) => a.cmp(&i64::from(*b)),
-        // String vs String8: compare as str.
-        (V::String(a), V::String8(b)) | (V::String8(b), V::String(a)) => a.as_str().cmp(b.as_str()),
+        // String vs String8: compare as str, LEFT to RIGHT. A single
+        // combined pattern bound the operands differently per alternative,
+        // so the String8-on-the-left case compared rhs to lhs and reversed
+        // LT/LE/GT/GE (EQ was unaffected).
+        (V::String(a), V::String8(b)) => a.as_str().cmp(b.as_str()),
+        (V::String8(a), V::String(b)) => a.as_str().cmp(b.as_str()),
         _ => return None,
     };
     Some(match ord {
@@ -788,6 +1055,18 @@ fn scalar_ord_impl(lhs: &PropertyValue, rhs: &PropertyValue) -> Option<ScalarOrd
 
 fn content_match(fl: &FuzzyLevel, lhs: &PropertyValue, rhs: &PropertyValue) -> bool {
     use PropertyValue as V;
+    // [MS-OXCDATA] §2.12.4.1: `FuzzyLevelLow` (FULLSTRING/SUBSTRING/PREFIX)
+    // applies to BINARY properties too — only the high-word modifiers are
+    // string-only. Byte equality/prefix/substring, no case folding.
+    if let (V::Binary(a), V::Binary(b)) = (lhs, rhs) {
+        if fuzzy_substring(*fl) {
+            return bytes_contains(a, b);
+        }
+        if fuzzy_prefix(*fl) {
+            return a.starts_with(b);
+        }
+        return a == b;
+    }
     let (lh, rh) = match (lhs, rhs) {
         (V::String(a), V::String(b)) => (a.clone(), b.clone()),
         (V::String8(a), V::String8(b)) => (a.clone(), b.clone()),
@@ -796,6 +1075,11 @@ fn content_match(fl: &FuzzyLevel, lhs: &PropertyValue, rhs: &PropertyValue) -> b
         _ => return false,
     };
     let ignore = fuzzy_ignore_case(*fl);
+    let (lh, rh) = if fuzzy_ignore_nonspace(*fl) {
+        (fold_nonspace(&lh), fold_nonspace(&rh))
+    } else {
+        (lh, rh)
+    };
     if fuzzy_substring(*fl) {
         return str_contains(&lh, &rh, ignore);
     }
@@ -834,6 +1118,21 @@ fn str_starts_with(haystack: &str, needle: &str, ignore: bool) -> bool {
     } else {
         haystack.starts_with(needle)
     }
+}
+
+/// Byte-substring test for a BINARY `ContentRestriction`
+/// ([MS-OXCDATA] §2.12.4.1). Uses a linear-time substring search so a large
+/// needle against a large cell cannot be driven quadratic.
+fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    // A linear-time (Two-Way) substring search. The previous Horspool scan
+    // compared the whole needle at every offset whose LAST byte matched, which
+    // an attacker-chosen calendar UID (all `a`, needle `a…ab`) can arrange to
+    // be O(haystack * needle) per row. `memmem` bounds it to O(haystack +
+    // needle) and allocates nothing.
+    memchr::memmem::find(haystack, needle).is_some()
 }
 
 fn bitmask_match(rel_op: BitMaskRelOp, lhs: &PropertyValue, mask: u32) -> bool {
@@ -881,18 +1180,18 @@ fn size_match(relop: &SizeRelOp, lhs: &PropertyValue, size: u32) -> bool {
     let Some(v) = property_wire_size(lhs) else {
         return false;
     };
-    // The byte-relop discriminant reuses the RelOp encoding (0..5 == GE/GT/...).
+    // The byte-relop discriminant is the RelOp encoding from §2.12.3.3:
+    // 0=LT, 1=LE, 2=GT, 3=GE, 4=EQ, 5=NE.
     // resSize compares the property's serialized WIRE size, not its scalar
     // value, so `Size EQ 4` matches every PtypInteger32 regardless of the
-    // integer it holds (MS-OXDATA 2.12.3.7). We honour the relational
-    // interpretation Outlook actually issues (>= size).
+    // integer it holds (MS-OXDATA 2.12.3.7).
     match relop.to_u8() {
-        0 => v >= u64::from(size), // GE
-        1 => v > u64::from(size),  // GT
-        2 => v == u64::from(size), // EQ
-        3 => v != u64::from(size), // NE
-        4 => v <= u64::from(size), // LE
-        5 => v < u64::from(size),  // LT
+        0 => v < u64::from(size),  // LT
+        1 => v <= u64::from(size), // LE
+        2 => v > u64::from(size),  // GT
+        3 => v >= u64::from(size), // GE
+        4 => v == u64::from(size), // EQ
+        5 => v != u64::from(size), // NE
         _ => false,
     }
 }
