@@ -2561,14 +2561,15 @@ async fn execute_chain_defers_the_unexecuted_suffix_at_the_budget() {
         unexecuted, expected_unexecuted,
         "the tail carries exactly the unexecuted input bytes"
     );
-    // [MS-OXCROPS] §2.2.15.1.1: `SizeNeeded` is the saturated total the client
-    // would need for the whole chain (already-written output plus the
-    // unexecuted input), NOT the suffix length.
-    let needed = u16::try_from(pos.saturating_add(expected_unexecuted.len())).unwrap_or(u16::MAX);
+    // [MS-OXCROPS] §2.2.15.1.1: `SizeNeeded` is the required OUTPUT-buffer
+    // size, not a function of the unexecuted INPUT byte count. The exact
+    // deferred output size is unknowable without executing the deferred ROPs,
+    // and the 8 MiB aggregate budget exceeds what a u16 can express, so the
+    // gateway reports the maximum representable value (a safe upper bound).
     assert_eq!(
         size_needed,
-        usize::from(needed),
-        "SizeNeeded is the saturated total response size"
+        usize::from(u16::MAX),
+        "SizeNeeded is the maximum representable output-buffer size"
     );
 
     // The deferred ROP did NOT run: the cursor is exactly the served bytes.

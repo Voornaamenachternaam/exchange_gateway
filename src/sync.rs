@@ -414,9 +414,24 @@ fn prepare_attachments(
     state: &AppState,
     adds: Vec<ParsedEasAttachmentAdd>,
 ) -> Result<Vec<PreparedAttachment>> {
-    adds.into_iter()
-        .map(|att| state.attachment_manager.prepare_eas_attachment(att))
-        .collect()
+    // The prepared batch holds every base64 payload in memory until the event
+    // PUT, so bound the SUM (not just each attachment): the request body is
+    // capped at `max_body_bytes`, and the aggregate must not exceed it. Without
+    // this a batch of many small attachments could still hold more than one
+    // attachment's worth of bytes.
+    let budget = state.cfg.max_body_bytes;
+    let mut total = 0usize;
+    let mut prepared = Vec::with_capacity(adds.len());
+    for att in adds {
+        total = total.saturating_add(att.content_base64.len());
+        if total > budget {
+            return Err(anyhow!(
+                "prepared attachment batch ({total} bytes) exceeds the request budget ({budget})"
+            ));
+        }
+        prepared.push(state.attachment_manager.prepare_eas_attachment(att)?);
+    }
+    Ok(prepared)
 }
 
 /// Delete the attachments a Change removed. `delete_attachment` is idempotent

@@ -146,6 +146,26 @@ fn body_filter_prefix_escapes_glob_metacharacters() {
     assert!(expr.contains(r"a\\*b\\?c*"), "{expr}");
 }
 
+/// `FuzzyLevelLow` is only defined for 0/1/2 ([MS-OXCDATA] §2.12.4.1). A value
+/// like 3 has both the substring and prefix bits set; rendering it as a
+/// prefix/substring filter would fire on mail MAPI does not select, so the
+/// rule must become ST_ERROR instead.
+#[test]
+fn undefined_fuzzy_precision_becomes_st_error() {
+    for tag in [0x0037u16, 0x1000u16] {
+        let r = crate::mapi::restrict::SRestriction::Content {
+            fuzzy_level: FuzzyLevel::from_u16(0x0003),
+            content_tag: PropertyTag::new(PropertyType::PTYP_STRING, tag),
+            property_tag: PropertyTag::new(PropertyType::PTYP_STRING, tag),
+            value: PropertyValue::String("needle".into()),
+        };
+        assert!(
+            super::sieve_test(&r, &mut Vec::new()).is_none(),
+            "undefined FuzzyLevelLow=3 must not render (tag {tag:#06x})"
+        );
+    }
+}
+
 /// A `body` test without `require "body"` makes the backend reject the WHOLE
 /// script (RFC 5228 §3.2), so every rule would stop running — including the
 /// ones with no body condition. The rendered script must declare it.

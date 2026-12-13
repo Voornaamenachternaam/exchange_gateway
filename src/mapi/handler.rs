@@ -922,17 +922,24 @@ async fn handle_execute(req: MapiRequest, state: &MapiState) -> MapiResponse {
 
     if budget_exhausted {
         // [MS-OXCROPS] §2.2.15.1.1: `RopId(0xFF) · SizeNeeded(2) ·
-        // RequestBuffers`. `RequestBuffers` is the unexecuted input suffix,
-        // truncated to the space still available in the output buffer; the
-        // client resends exactly those bytes ([MS-OXCROPS] §3.1.5.1.2).
+        // RequestBuffers`. `SizeNeeded` is "the size required for the ROP
+        // OUTPUT buffer", so it must not be derived from the unexecuted INPUT
+        // byte count (a small request can produce a large response). The exact
+        // deferred output size is unknowable without executing the deferred
+        // ROPs (which would apply their side effects), and the gateway's own
+        // aggregate budget (8 MiB) exceeds what a u16 can express, so report
+        // the maximum representable size: a conservative upper bound that can
+        // never under-state the buffer the client needs. `RequestBuffers` is
+        // the unexecuted input suffix, truncated to the space still available
+        // in the output buffer; the client resends exactly those bytes
+        // ([MS-OXCROPS] §3.1.5.1.2).
         let remaining = cur.remaining();
         let available = MAX_EXECUTE_RESPONSE_BYTES
             .saturating_sub(out_body.len())
             .saturating_sub(3);
         let take = available.min(remaining);
         let suffix = cur.span(cur.pos(), cur.pos() + take);
-        let size_needed =
-            u16::try_from(out_body.len().saturating_add(remaining)).unwrap_or(u16::MAX);
+        let size_needed = u16::MAX;
         out_body.push(0xFF);
         out_body.extend_from_slice(&size_needed.to_le_bytes());
         out_body.extend_from_slice(suffix);
@@ -1708,6 +1715,7 @@ async fn dispatch_rop_nibble_5(
         RopId::ROP_QUERY_NAMED_PROPERTIES => {
             rop_arm_rop_query_named_properties(rop_id, cur, out, ctx).await
         }
+        RopId::ROP_PROGRESS => rop_arm_rop_progress(rop_id, cur, out, ctx).await,
         _ => rop_arm_unknown(rop_id, cur, out, ctx).await,
     }
 }
@@ -2547,6 +2555,7 @@ async fn rop_arm_rop_get_hierarchy_table(
                     parent_handle: h4.input_handle_index as i16,
                     parent_backend_id: parent_backend.clone(),
                     is_hierarchy: rop_id == RopId::ROP_GET_HIERARCHY_TABLE,
+                    is_contents: rop_id == RopId::ROP_GET_CONTENTS_TABLE,
                     column_set: Vec::new(),
                     rows,
                     window_start: 0,
@@ -2656,7 +2665,7 @@ fn materialise_table_row(
         let num = u32::try_from(r.row_id).unwrap_or(0);
         r.cells = store::contact_photo_to_cells(cp, num, cs);
     } else if let Some(c) = src.downcast_ref::<crate::calendar::CalendarItem>() {
-        r.cells = crate::mapi::converters::calendar_to_cells(c, cs, mailbox_id);
+        r.cells = crate::mapi::converters::calendar_to_cells(c, cs, mailbox_id, r.row_id);
     } else if let Some(rr) = src.downcast_ref::<RuleRowSource>() {
         r.cells = crate::mapi::rules::rule_to_cells(&rr.rule, cs);
     } else if let Some(pm) = src.downcast_ref::<PermissionRowSource>() {
@@ -2859,18 +2868,23 @@ async fn rop_arm_rop_query_rows(
                         .min(usize::try_from(remaining).unwrap_or(usize::MAX))
                         .min(rows.len().saturating_sub(rel));
                     // `RowCount` is a MAXIMUM, so stop early when this ROP has
-                    // spent the Execute budget. The first row is always
-                    // encoded, so a row larger than the whole budget still
-                    // makes progress instead of looping forever.
+                    // spent the Execute budget. Each row is encoded into a
+                    // SCRATCH buffer first and only appended when it fits, so a
+                    // row that would spill past the budget is deferred to the
+                    // next Execute instead of overshooting. The FIRST row is
+                    // always appended, so a row larger than the whole budget
+                    // still makes progress instead of looping forever.
                     let row_budget = budget.saturating_sub(QUERY_ROWS_HEADER_ALLOWANCE);
                     let mut served = 0usize;
                     for r in rows.iter_mut().skip(rel).take(want) {
                         materialise_table_row(r, cs, pk, mailbox_id);
-                        encode_table_row(&mut buf, r, cs);
-                        served += 1;
-                        if buf.len() >= row_budget {
+                        let mut scratch = Vec::new();
+                        encode_table_row(&mut scratch, r, cs);
+                        if served > 0 && buf.len().saturating_add(scratch.len()) > row_budget {
                             break;
                         }
+                        buf.extend_from_slice(&scratch);
+                        served += 1;
                     }
                     let next = cursor.saturating_add(served);
                     if advance {
@@ -2890,11 +2904,13 @@ async fn rop_arm_rop_query_rows(
                     for &ix in filtered.iter().skip(*cursor).take(want) {
                         let r = &mut rows[ix];
                         materialise_table_row(r, cs, pk, mailbox_id);
-                        encode_table_row(&mut buf, r, cs);
-                        served += 1;
-                        if buf.len() >= row_budget {
+                        let mut scratch = Vec::new();
+                        encode_table_row(&mut scratch, r, cs);
+                        if served > 0 && buf.len().saturating_add(scratch.len()) > row_budget {
                             break;
                         }
+                        buf.extend_from_slice(&scratch);
+                        served += 1;
                     }
                     let next = cursor.saturating_add(served);
                     if advance {
@@ -2996,39 +3012,30 @@ async fn rop_arm_rop_get_status(
 /// response buffer"; a nonzero limit replaces every value whose ENCODED size
 /// exceeds it with `PtypErrorCode`/`NotEnoughMemory` so the client sees a
 /// typed error instead of a value it did not ask to receive in full.
-fn apply_property_size_limit(cells: &mut [crate::mapi::data::PropertyValue], limit: u16) {
+fn apply_property_size_limit(
+    cells: &mut [crate::mapi::data::PropertyValue],
+    tags: &[crate::mapi::data::PropertyTag],
+    limit: u16,
+) {
     if limit == 0 {
         return;
     }
     let limit = usize::from(limit);
-    for cell in cells.iter_mut() {
-        if cell.encoded_size() > limit {
+    for (i, cell) in cells.iter_mut().enumerate() {
+        // A `Null` cell is NOT zero bytes on the wire: the encoder writes the
+        // tag's typed default (a PtypGuid becomes a 16-byte zero GUID), so the
+        // per-property limit must be charged that size, not `encoded_size`'s
+        // zero. A GUID value therefore stays valid at a limit of 16.
+        let size = if matches!(cell, crate::mapi::data::PropertyValue::Null) {
+            tags.get(i).map(typed_null_encoded_size).unwrap_or(0)
+        } else {
+            cell.encoded_size()
+        };
+        if size > limit {
             *cell =
                 crate::mapi::data::PropertyValue::ErrorCode(RopErrorCode::NotEnoughMemory.to_u32());
         }
     }
-}
-
-/// Upper bound on the bytes a property ROP will append for `cells`, so one
-/// response cannot allocate past the remaining Execute budget
-/// ([MS-OXCROPS] §2.2.15.1). `per_value_overhead` is the fixed framing each
-/// value carries (the type prefix and, for a flagged row, the tag).
-fn estimated_property_response_bytes(
-    cells: &[crate::mapi::data::PropertyValue],
-    tags: &[crate::mapi::data::PropertyTag],
-    per_value_overhead: usize,
-) -> usize {
-    cells.iter().enumerate().fold(0usize, |acc, (i, cell)| {
-        let size = match (cell, tags.get(i)) {
-            // A `Null` cell is NOT zero bytes on the wire: the encoder
-            // materialises the tag's typed default (a PtypGuid becomes a
-            // 16-byte zero GUID), so charging 0 let a 4,096-tag request build
-            // a response far past the budget the preflight believed.
-            (crate::mapi::data::PropertyValue::Null, Some(tag)) => typed_null_encoded_size(tag),
-            _ => cell.encoded_size(),
-        };
-        acc.saturating_add(per_value_overhead).saturating_add(size)
-    })
 }
 
 /// Encoded size of the typed default `encode_typed_null` writes for `tag`.
@@ -3046,47 +3053,73 @@ fn typed_null_encoded_size(tag: &crate::mapi::data::PropertyTag) -> usize {
     crate::mapi::store::typed_null_for_tag(tag).encoded_size()
 }
 
-/// Materialise `tags` while bounding the allocation by the remaining Execute
-/// budget. Repeated tags are converted ONCE and only expanded to the requested
-/// order after the full response is known to fit, so a request that repeats a
-/// large body cannot clone it thousands of times before the guard runs.
+/// Materialise `tags` as DISTINCT values (one per unique tag) plus a
+/// request-order map into them. The caller encodes each requested occurrence
+/// BY REFERENCE, so a request that repeats a large body a thousand times does
+/// not clone it a thousand times: the value is materialised once and the wire
+/// bytes are bounded by [`BoundedProperties::wire_bytes`] before any encoding.
+struct BoundedProperties {
+    distinct: Vec<crate::mapi::data::PropertyValue>,
+    distinct_tags: Vec<crate::mapi::data::PropertyTag>,
+    /// For each requested tag, the index into `distinct`.
+    positions: Vec<usize>,
+    row_id: u64,
+}
+
+impl BoundedProperties {
+    /// The materialised value for requested tag `i`, if any.
+    fn cell(&self, i: usize) -> Option<&crate::mapi::data::PropertyValue> {
+        self.positions.get(i).and_then(|p| self.distinct.get(*p))
+    }
+
+    fn requested_len(&self) -> usize {
+        self.positions.len()
+    }
+
+    /// Total wire size of the response, charging every requested occurrence
+    /// (a repeated tag costs its size once per occurrence, even though it is
+    /// materialised once).
+    fn wire_bytes(&self, per_value_overhead: usize) -> usize {
+        (0..self.positions.len()).fold(0usize, |acc, i| {
+            let size = match self.cell(i) {
+                Some(crate::mapi::data::PropertyValue::Null) => self
+                    .positions
+                    .get(i)
+                    .and_then(|p| self.distinct_tags.get(*p))
+                    .map(typed_null_encoded_size)
+                    .unwrap_or(0),
+                Some(cell) => cell.encoded_size(),
+                None => 0,
+            };
+            acc.saturating_add(per_value_overhead).saturating_add(size)
+        })
+    }
+}
+
 async fn materialize_properties_bounded(
     ctx: &RopContext<'_>,
     input_handle_index: u8,
     tags: &[crate::mapi::data::PropertyTag],
-    per_value_overhead: usize,
-) -> Result<(Vec<crate::mapi::data::PropertyValue>, u64), RopErrorCode> {
-    let mut distinct: Vec<crate::mapi::data::PropertyTag> = Vec::new();
+) -> Result<BoundedProperties, RopErrorCode> {
+    let mut distinct_tags: Vec<crate::mapi::data::PropertyTag> = Vec::new();
     let mut positions: Vec<usize> = Vec::with_capacity(tags.len());
     for tag in tags {
-        match distinct.iter().position(|t| t == tag) {
+        match distinct_tags.iter().position(|t| t == tag) {
             Some(pos) => positions.push(pos),
             None => {
-                positions.push(distinct.len());
-                distinct.push(*tag);
+                positions.push(distinct_tags.len());
+                distinct_tags.push(*tag);
             }
         }
     }
-    let (distinct_cells, row_id) =
-        materialize_handle_properties(ctx, input_handle_index, &distinct).await?;
-    let total = positions.iter().fold(0usize, |acc, pos| {
-        let size = match distinct_cells.get(*pos) {
-            Some(crate::mapi::data::PropertyValue::Null) => {
-                distinct.get(*pos).map(typed_null_encoded_size).unwrap_or(0)
-            }
-            Some(cell) => cell.encoded_size(),
-            None => 0,
-        };
-        acc.saturating_add(per_value_overhead).saturating_add(size)
-    });
-    if total > ctx.budget {
-        return Err(RopErrorCode::NotEnoughMemory);
-    }
-    let cells = positions
-        .iter()
-        .filter_map(|pos| distinct_cells.get(*pos).cloned())
-        .collect();
-    Ok((cells, row_id))
+    let (distinct, row_id) =
+        materialize_handle_properties(ctx, input_handle_index, &distinct_tags).await?;
+    Ok(BoundedProperties {
+        distinct,
+        distinct_tags,
+        positions,
+        row_id,
+    })
 }
 
 async fn rop_arm_rop_get_properties_specific(
@@ -3099,9 +3132,8 @@ async fn rop_arm_rop_get_properties_specific(
         let _logon = cur.take_u8()?;
         let input_handle_index = cur.take_u8()?;
         let req = RopGetPropertiesSpecificRequest::decode(cur)?;
-        let (mut cells, row_id) =
-            match materialize_properties_bounded(ctx, input_handle_index, &req.property_tags, 6)
-                .await
+        let mut bp =
+            match materialize_properties_bounded(ctx, input_handle_index, &req.property_tags).await
             {
                 Ok(v) => v,
                 Err(code) => {
@@ -3117,9 +3149,10 @@ async fn rop_arm_rop_get_properties_specific(
         // [MS-OXCPRPT] §2.2.3.1: a `PtypUnspecified` STRING property is
         // encoded Unicode only when `WantUnicode` is nonzero; otherwise it
         // is MBCS (`PtypString8`). The flagged-row type prefix then
-        // carries whichever form was chosen.
+        // carries whichever form was chosen. Applied to the DISTINCT values
+        // (duplicates share one materialised value).
         if req.want_unicode == 0 {
-            for (tag, cell) in req.property_tags.iter().zip(cells.iter_mut()) {
+            for (tag, cell) in bp.distinct_tags.iter().zip(bp.distinct.iter_mut()) {
                 if tag.property_type == crate::mapi::data::PropertyType::PTYP_UNSPECIFIED
                     && let crate::mapi::data::PropertyValue::String(v) = cell
                 {
@@ -3130,25 +3163,24 @@ async fn rop_arm_rop_get_properties_specific(
         // [MS-OXCPRPT] §2.2.2.2/§2.2.3.2: a value larger than the request's
         // `PropertySizeLimit` (when nonzero) MUST be returned as a
         // `PtypErrorCode` of `NotEnoughMemory`, never as the oversized bytes.
-        // The flagged-row encoding carries the substituted type, so the client
-        // still decodes the row.
-        apply_property_size_limit(&mut cells, req.property_size_limit);
+        // Applied BEFORE the budget preflight so a request that repeats a
+        // large value with a small limit is charged the substituted (tiny)
+        // size, not the original.
+        apply_property_size_limit(&mut bp.distinct, &bp.distinct_tags, req.property_size_limit);
         let row = crate::mapi::session::TableRow {
-            row_id,
+            row_id: bp.row_id,
             cells: Vec::new(),
             source: None,
         };
         let mut buf = Vec::new();
-        // store::email_to_cells / mailbox_to_cells emit exactly one value
-        // per requested tag (typed Null for unknown/unsupported columns),
-        // so zip covers the whole column set without need for backfill.
-        let flagged = row_needs_flagged(&cells, &req.property_tags);
+        let flagged = row_needs_flagged(&bp.distinct, &req.property_tags);
         // A single property ROP can otherwise build a response larger than the
         // whole Execute budget (e.g. 4,096 tags each naming a large body).
         // Refuse it as a typed error BEFORE allocating, rather than letting
-        // the chain overshoot the bound.
+        // the chain overshoot the bound. The values are encoded by reference
+        // (below), so a repeated tag is never cloned.
         let overhead = if flagged { 6 } else { 2 };
-        if estimated_property_response_bytes(&cells, &req.property_tags, overhead) > ctx.budget {
+        if bp.wire_bytes(overhead) > ctx.budget {
             RopErrorResponse {
                 rop_id,
                 output_handle_index: input_handle_index,
@@ -3157,7 +3189,8 @@ async fn rop_arm_rop_get_properties_specific(
             .encode(out);
             return Ok(());
         }
-        for (tag, cell) in req.property_tags.iter().zip(cells.iter()) {
+        for (i, tag) in req.property_tags.iter().enumerate() {
+            let Some(cell) = bp.cell(i) else { continue };
             if flagged {
                 encode_flagged_cell(&mut buf, tag, cell, &row);
             } else {
@@ -3210,23 +3243,22 @@ async fn rop_arm_rop_get_properties_all(
                 }
             })
             .unwrap_or_default();
-        let (mut cells, row_id) =
-            match materialize_properties_bounded(ctx, input_handle_index, &tags, 4).await {
-                Ok(v) => v,
-                Err(code) => {
-                    RopErrorResponse {
-                        rop_id,
-                        output_handle_index: input_handle_index,
-                        return_value: code,
-                    }
-                    .encode(out);
-                    return Ok(());
+        let mut bp = match materialize_properties_bounded(ctx, input_handle_index, &tags).await {
+            Ok(v) => v,
+            Err(code) => {
+                RopErrorResponse {
+                    rop_id,
+                    output_handle_index: input_handle_index,
+                    return_value: code,
                 }
-            };
-        apply_property_size_limit(&mut cells, req.property_size_limit);
+                .encode(out);
+                return Ok(());
+            }
+        };
+        apply_property_size_limit(&mut bp.distinct, &bp.distinct_tags, req.property_size_limit);
         // Each tagged value carries its own 4-byte tag; bound the whole
         // response against the Execute budget before allocating.
-        if estimated_property_response_bytes(&cells, &tags, 4) > ctx.budget {
+        if bp.wire_bytes(4) > ctx.budget {
             RopErrorResponse {
                 rop_id,
                 output_handle_index: input_handle_index,
@@ -3236,16 +3268,18 @@ async fn rop_arm_rop_get_properties_all(
             return Ok(());
         }
         let row = crate::mapi::session::TableRow {
-            row_id,
+            row_id: bp.row_id,
             cells: Vec::new(),
             source: None,
         };
         let mut buf = Vec::new();
         // The count MUST match the number of tagged values actually encoded
         // or the client reads the next ROP as the missing values.
-        let count = u16::try_from(cells.len().min(tags.len())).unwrap_or(u16::MAX);
-        for (tag, cell) in tags.iter().zip(cells) {
-            encode_tagged_property_value_row(&mut buf, tag, cell, &row);
+        let count = u16::try_from(bp.requested_len().min(tags.len())).unwrap_or(u16::MAX);
+        for (i, tag) in tags.iter().enumerate() {
+            if let Some(cell) = bp.cell(i) {
+                encode_tagged_property_value_row(&mut buf, tag, cell.clone(), &row);
+            }
         }
         crate::mapi::rops::RopGetPropertiesAllSuccess {
             input_handle_index,
@@ -3341,6 +3375,7 @@ async fn rop_arm_rop_get_attachment_table(
                         parent_handle: req.input_handle_index as i16,
                         parent_backend_id: email_id.clone(),
                         is_hierarchy: false,
+                        is_contents: false,
                         column_set: Vec::new(),
                         rows,
                         window_start: 0,
@@ -3397,6 +3432,7 @@ async fn rop_arm_rop_get_attachment_table(
                         parent_handle: req.input_handle_index as i16,
                         parent_backend_id: email_id.clone(),
                         is_hierarchy: false,
+                        is_contents: false,
                         column_set: Vec::new(),
                         rows,
                         window_start: 0,
@@ -3430,6 +3466,7 @@ async fn rop_arm_rop_get_attachment_table(
                         parent_handle: req.input_handle_index as i16,
                         parent_backend_id: String::new(),
                         is_hierarchy: false,
+                        is_contents: false,
                         column_set: Vec::new(),
                         rows: Vec::new(),
                         window_start: 0,
@@ -3535,6 +3572,7 @@ async fn rop_arm_rop_get_attachment_table(
                     parent_handle: req.input_handle_index as i16,
                     parent_backend_id: email_id.clone(),
                     is_hierarchy: false,
+                    is_contents: false,
                     column_set: Vec::new(),
                     rows,
                     window_start: 0,
@@ -5864,27 +5902,48 @@ fn take_dirty_stream_bytes(
 ) -> Option<(Vec<u8>, crate::mapi::data::PropertyTag)> {
     ctx.sessions
         .with_session_mut(ctx.session_id, |s| {
-            s.handles.values_mut().find_map(|h| match h {
-                Handle::Stream {
+            // Find the first dirty stream matching the request and snapshot its
+            // SHARED buffer without taking it: a `RopCloneStream` clone points
+            // at the same `Arc`, and [MS-OXCPRPT] §3.2.5.24 requires the bytes
+            // stay visible in every Stream object. Emptying the buffer here
+            // would leave a clone holding stale/empty data that a later write
+            // would commit as if the destination client authored it.
+            let mut found: Option<(usize, Vec<u8>, crate::mapi::data::PropertyTag)> = None;
+            for h in s.handles.values() {
+                if let Handle::Stream {
                     source_handle_index,
                     property_tag,
                     is_dirty,
                     read_only,
                     data,
                     ..
-                } if *is_dirty
+                } = h
+                    && *is_dirty
                     && !*read_only
                     && *source_handle_index == source
-                    && want(property_tag) =>
+                    && want(property_tag)
+                    && let Some(cell) = data.as_ref()
+                {
+                    found = Some((
+                        std::sync::Arc::as_ptr(cell) as usize,
+                        cell.read().clone(),
+                        *property_tag,
+                    ));
+                    break;
+                }
+            }
+            let (key, bytes, tag) = found?;
+            // Clear `is_dirty` on EVERY handle that shares this buffer, so the
+            // clone is not committed a second time, and leave the bytes in place
+            // so both handles keep seeing the committed content.
+            for h in s.handles.values_mut() {
+                if let Handle::Stream { is_dirty, data, .. } = h
+                    && data.as_ref().map(|d| std::sync::Arc::as_ptr(d) as usize) == Some(key)
                 {
                     *is_dirty = false;
-                    // Empties the SHARED buffer, so a clone sees the same
-                    // post-commit state instead of stale bytes.
-                    data.take()
-                        .map(|cell| (std::mem::take(&mut *cell.write()), *property_tag))
                 }
-                _ => None,
-            })
+            }
+            Some((bytes, tag))
         })
         .flatten()
 }
@@ -10958,19 +11017,23 @@ async fn rop_arm_rop_get_search_criteria(
                     restriction,
                     folder_ids,
                     search_flags,
+                    populated,
                     ..
                 } => {
                     // [MS-OXCROPS] §2.2.4.5.1: `UseUnicode` selects whether the
                     // returned restriction uses PtypString or PtypString8
                     // strings. Re-encode the PARSED tree in that encoding
                     // rather than echoing the bytes the client happened to
-                    // send in SetSearchCriteria.
+                    // send in SetSearchCriteria. `Some(None)` means a Unicode
+                    // predicate cannot be represented as ASCII.
                     let data = if req.include_restriction != 0 {
                         let mut encoded = Vec::new();
-                        restriction.encode_in_encoding(&mut encoded, req.use_unicode != 0);
-                        encoded
+                        match restriction.encode_in_encoding(&mut encoded, req.use_unicode != 0) {
+                            Ok(()) => Some(encoded),
+                            Err(_) => None,
+                        }
                     } else {
-                        Vec::new()
+                        Some(Vec::new())
                     };
                     let ids = if req.include_folders != 0 {
                         folder_ids.clone()
@@ -10979,24 +11042,36 @@ async fn rop_arm_rop_get_search_criteria(
                     };
                     // The response SearchFlags describe the STATE of the
                     // completed search (§2.2.1.5.2), not the request bits.
-                    let mut state = SEARCH_STATE_COMPLETE;
+                    // SEARCH_COMPLETE is only truthful once the population
+                    // actually ran: a search that was STOPped (or never
+                    // opened) before its first population is NOT complete, and
+                    // must not be reported as an empty completed result.
+                    let mut state = if *populated { SEARCH_STATE_COMPLETE } else { 0 };
                     if *search_flags & SEARCH_FLAG_RECURSIVE != 0 {
                         state |= SEARCH_STATE_RECURSIVE;
                     }
                     if *search_flags & SEARCH_FLAG_STATIC != 0 {
                         state |= SEARCH_STATE_STATIC;
                     }
-                    Some((data, ids, state))
+                    Some(data.map(|data| (data, ids, state)))
                 }
                 _ => None,
             })
             .flatten();
         match result {
+            // A `UseUnicode = 0` request for a non-ASCII predicate cannot be
+            // answered in the ASCII encoding without changing it.
+            Some(None) => RopErrorResponse {
+                rop_id,
+                output_handle_index: req.input_handle_index,
+                return_value: RopErrorCode::InvalidParameter,
+            }
+            .encode(out),
             // The response length fields are 16-bit. A restriction that
             // re-encodes past that (e.g. 17,000 ASCII chars promoted to UTF-16)
             // would advertise 65,535 bytes while writing the whole packet, so
             // the client would read the remainder as the next fields.
-            Some((restriction_data, folder_ids, _search_flags))
+            Some(Some((restriction_data, folder_ids, _search_flags)))
                 if restriction_data.len() > usize::from(u16::MAX)
                     || folder_ids.len() > usize::from(u16::MAX) =>
             {
@@ -11007,15 +11082,17 @@ async fn rop_arm_rop_get_search_criteria(
                 }
                 .encode(out);
             }
-            Some((restriction_data, folder_ids, search_flags)) => RopGetSearchCriteriaSuccess {
-                input_handle_index: req.input_handle_index,
-                return_value: RopErrorCode::Success,
-                restriction_data,
-                logon_id: req.logon_id,
-                folder_ids,
-                search_flags,
+            Some(Some((restriction_data, folder_ids, search_flags))) => {
+                RopGetSearchCriteriaSuccess {
+                    input_handle_index: req.input_handle_index,
+                    return_value: RopErrorCode::Success,
+                    restriction_data,
+                    logon_id: req.logon_id,
+                    folder_ids,
+                    search_flags,
+                }
+                .encode(out)
             }
-            .encode(out),
             None => RopErrorResponse {
                 rop_id,
                 output_handle_index: req.input_handle_index,
@@ -11137,6 +11214,7 @@ async fn rop_arm_rop_get_rules_table(
                     parent_handle: req.input_handle_index as i16,
                     parent_backend_id: parent_backend,
                     is_hierarchy: false,
+                    is_contents: false,
                     column_set: Vec::new(),
                     rows,
                     window_start: 0,
@@ -11231,6 +11309,7 @@ async fn rop_arm_rop_get_permissions_table(
                     parent_handle: req.input_handle_index as i16,
                     parent_backend_id: parent_backend,
                     is_hierarchy: false,
+                    is_contents: false,
                     column_set: Vec::new(),
                     rows,
                     window_start: 0,
@@ -11764,6 +11843,25 @@ async fn rop_arm_rop_set_collapse_state(
         // handle so `RopGetCollapseState` can echo it back, and return a
         // bookmark for the row the state preserves (§2.2.2.20).
         let req = RopSetCollapseStateRequest::decode(cur)?;
+        // [MS-OXCTABL] §3.2.5.20: a collapse state is only valid on a CONTENTS
+        // table; every other table (hierarchy, attachment, rules, permissions)
+        // is ecNotSupported. The request body is already consumed, so the
+        // following ROPs stay aligned.
+        let contents = sessions
+            .with_handle(session_id, req.input_handle_index, |h| match h {
+                Handle::Table { is_contents, .. } => Some(*is_contents),
+                _ => None,
+            })
+            .unwrap_or(None);
+        if contents == Some(false) {
+            RopErrorResponse {
+                rop_id,
+                output_handle_index: req.input_handle_index,
+                return_value: RopErrorCode::NoSupport,
+            }
+            .encode(out);
+            return Ok(());
+        }
         // A blob that claims this gateway's version but fails to decode is
         // malformed, not a foreign state: refuse it instead of storing bytes a
         // later Get would reinterpret.
@@ -13222,6 +13320,24 @@ async fn rop_arm_rop_get_collapse_state(
         let (_, idx) = decode_header3(cur)?;
         let row_id = cur.take_u64_le()?;
         let row_instance_number = cur.take_u32_le()?;
+        // [MS-OXCTABL] §3.2.5.19: only a CONTENTS table supports a collapse
+        // state; any other table (hierarchy, attachment, rules, permissions)
+        // is ecNotSupported. A non-table handle keeps the NotFound path below.
+        let contents = sessions
+            .with_handle(session_id, idx, |h| match h {
+                Handle::Table { is_contents, .. } => Some(*is_contents),
+                _ => None,
+            })
+            .unwrap_or(None);
+        if contents == Some(false) {
+            RopErrorResponse {
+                rop_id,
+                output_handle_index: idx,
+                return_value: RopErrorCode::NoSupport,
+            }
+            .encode(out);
+            return Ok(());
+        }
         let stored = sessions
             .with_session_mut(session_id, |s| match s.handle_mut(idx) {
                 Some(Handle::Table { collapse_state, .. }) => {
@@ -13477,7 +13593,15 @@ fn gid_allocator_seed() -> u64 {
     let bytes = uuid::Uuid::new_v4().into_bytes();
     let mut raw = [0u8; 8];
     raw[..6].copy_from_slice(&bytes[..6]);
-    let seed = (u64::from_le_bytes(raw) % GID_SPACE).max(1);
+    // Seed in the CLIENT-GID half (bit 47 set), the same policy the durable
+    // allocator uses (`storage::gid_seed`). Store-derived ObjectIds keep bit 47
+    // clear, so a process-local reservation can never name an existing
+    // folder/message. Leave the top half of the upper range free for growth so
+    // any realistic batch still fits below `GID_SPACE`. This does NOT make ids
+    // unique across process restarts — only the durable counter does that.
+    let half = 1u64 << 47;
+    let span = (half / 2).max(1);
+    let seed = half + (u64::from_le_bytes(raw) % span);
     match NEXT_GID.compare_exchange(0, seed, Ordering::Relaxed, Ordering::Relaxed) {
         Ok(_) => seed,
         Err(existing) => existing,
@@ -13529,6 +13653,29 @@ async fn rop_arm_rop_tell_version(
             rop_id: RopId::ROP_TELL_VERSION,
             output_handle_index: req.input_handle_index,
             return_value: RopErrorCode::Success,
+        }
+        .encode(out);
+    }
+    Ok(())
+}
+
+/// `RopProgress` (§2.2.8.13): the gateway performs every operation
+/// synchronously, so there is no asynchronous task whose progress could be
+/// reported or cancelled. The request body (`LogonId · InputHandleIndex ·
+/// WantCancel`) is still decoded so the following ROPs in the chain stay
+/// aligned, and a typed `NoSupport` is returned.
+async fn rop_arm_rop_progress(
+    _rop_id: RopId,
+    cur: &mut Buf<'_>,
+    out: &mut Vec<u8>,
+    _ctx: &RopContext<'_>,
+) -> RopOutcome {
+    {
+        let req = crate::mapi::rops::RopProgressRequest::decode(cur)?;
+        RopErrorResponse {
+            rop_id: RopId::ROP_PROGRESS,
+            output_handle_index: req.input_handle_index,
+            return_value: RopErrorCode::NoSupport,
         }
         .encode(out);
     }
@@ -14975,6 +15122,7 @@ async fn materialize_handle_properties(
                             c,
                             tags,
                             store::CALENDAR_BACKEND_ID,
+                            r.row_id,
                         ))
                     } else {
                         None
@@ -16001,7 +16149,7 @@ async fn try_fetch_calendar_rows(
         let raw = caldav
             .query_events(href, &start, &end, username, password.expose_secret())
             .await?;
-        for row in parse_calendar_multistatus(&raw, href) {
+        for row in parse_calendar_multistatus(&raw, href)? {
             if seen.insert(row.row_id) {
                 rows.push(row);
                 if rows.len() > ceiling {
@@ -16608,7 +16756,7 @@ fn synth_folder_row(backend_id: &str, name: &str, role: &str) -> crate::mapi::se
 fn parse_calendar_multistatus(
     xml: &str,
     collection_href: &str,
-) -> Vec<crate::mapi::session::TableRow> {
+) -> anyhow::Result<Vec<crate::mapi::session::TableRow>> {
     use quick_xml::Reader;
     use quick_xml::events::Event;
     let mut reader = Reader::from_str(xml);
@@ -16618,6 +16766,7 @@ fn parse_calendar_multistatus(
     let mut caldata_buf = String::new();
     let mut rows = Vec::new();
     let mut seen_rows = std::collections::HashSet::new();
+    let mut saw_root_end = false;
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) if e.name().local_name().as_ref() == "calendar-data" => {
@@ -16653,10 +16802,17 @@ fn parse_calendar_multistatus(
                     });
                 }
             }
+            Ok(Event::End(e)) if e.name().local_name().as_ref() == "multistatus" => {
+                saw_root_end = true;
+            }
             Ok(Event::Eof) => break,
             Err(e) => {
-                tracing::warn!("mapi calendar contents: multistatus parse error: {}", e);
-                break;
+                // A malformed REPORT body is an OUTAGE, not "no events": returning
+                // the rows accumulated so far would present a truncated calendar
+                // as complete. The caller fails closed.
+                return Err(anyhow::anyhow!(
+                    "mapi calendar contents: multistatus parse error: {e}"
+                ));
             }
             _ => {}
         }
@@ -16666,7 +16822,14 @@ fn parse_calendar_multistatus(
         // `src/caldav.rs`).
         buf.clear();
     }
-    rows
+    if !saw_root_end {
+        // A truncated body (a 207 with no closing `</multistatus>`) parses
+        // without a quick-xml error but is not a complete snapshot.
+        return Err(anyhow::anyhow!(
+            "mapi calendar contents: truncated multistatus (no closing </multistatus>)"
+        ));
+    }
+    Ok(rows)
 }
 
 /// Map a folder backend id back to a FolderKind using the live session
@@ -16926,7 +17089,7 @@ fn matcher_cells(
                 let num = u32::try_from(row.row_id).unwrap_or(0);
                 store::contact_photo_to_cells(cp, num, column_set)
             } else if let Some(c) = src.downcast_ref::<crate::calendar::CalendarItem>() {
-                crate::mapi::converters::calendar_to_cells(c, column_set, mailbox_id)
+                crate::mapi::converters::calendar_to_cells(c, column_set, mailbox_id, row.row_id)
             } else if let Some(rr) = src.downcast_ref::<RuleRowSource>() {
                 crate::mapi::rules::rule_to_cells(&rr.rule, column_set)
             } else if let Some(pm) = src.downcast_ref::<PermissionRowSource>() {

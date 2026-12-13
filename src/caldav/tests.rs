@@ -569,3 +569,33 @@ fn test_multistatus_delete_confirmed_matrix() {
     assert!(!multistatus_delete_confirmed("<D:multistatus"));
     assert!(!multistatus_delete_confirmed(""));
 }
+
+/// An error page LARGER than the preview cap must still yield its first bytes
+/// for the log: `read_body_bounded` would fail on it (empty preview), while
+/// `read_body_prefix` keeps the prefix and discards the rest.
+#[tokio::test]
+async fn oversized_error_page_yields_a_prefix_preview() {
+    use axum::routing::any;
+
+    let body: String = "x".repeat(10_000);
+    let handler = move || {
+        let body = body.clone();
+        async move {
+            axum::response::Response::builder()
+                .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+                .body(axum::body::Body::from(body))
+                .unwrap()
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = axum::Router::new().fallback(any(handler));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let resp = reqwest::get(format!("http://127.0.0.1:{port}/")).await.unwrap();
+    let preview = super::read_body_prefix(resp, 64).await;
+    assert_eq!(preview.len(), 64, "the preview is capped, not empty");
+    assert!(preview.chars().all(|c| c == 'x'));
+}

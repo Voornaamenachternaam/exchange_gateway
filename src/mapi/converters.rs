@@ -75,15 +75,21 @@ pub fn calendar_to_cells(
     item: &CalendarItem,
     column_set: &[PropertyTag],
     mailbox_id: &str,
+    row_id: u64,
 ) -> Vec<PropertyValue> {
     let mut out = Vec::with_capacity(column_set.len());
     for tag in column_set {
-        out.push(calendar_cell_for(item, tag, mailbox_id));
+        out.push(calendar_cell_for(item, tag, mailbox_id, row_id));
     }
     out
 }
 
-fn calendar_cell_for(item: &CalendarItem, tag: &PropertyTag, mailbox_id: &str) -> PropertyValue {
+fn calendar_cell_for(
+    item: &CalendarItem,
+    tag: &PropertyTag,
+    mailbox_id: &str,
+    row_id: u64,
+) -> PropertyValue {
     use PropertyType as T;
     let id = tag.property_id;
     let want = tag.property_type;
@@ -183,17 +189,20 @@ fn calendar_cell_for(item: &CalendarItem, tag: &PropertyTag, mailbox_id: &str) -
         }
         PR_CHANGE_KEY => PropertyValue::Binary(or_null!(change_key(item), T::PTYP_BINARY)),
         // Entry id of the appointment row (re-uses the calendar folder backend
-        // id as the parent folder id) — lets Outlook re-open the item.
+        // id as the parent folder id) — lets Outlook re-open the item. The id
+        // is derived from the table ROW id (the collection-scoped hash), not
+        // the bare UID, so two calendars holding the same UID stay distinct and
+        // the id the client opens with resolves back to this row.
         store::PR_ENTRYID => {
             if ttype_matches(want, T::PTYP_BINARY) {
-                PropertyValue::Binary(store::message_entry_id_for(&item.uid, mailbox_id))
+                PropertyValue::Binary(store::message_entry_id_for_mid(row_id, mailbox_id))
             } else {
                 PropertyValue::Null
             }
         }
         store::PR_MID => {
             if ttype_matches(want, T::PTYP_INTEGER64) {
-                PropertyValue::Integer64(store::message_id_from_jmap(&item.uid) as i64)
+                PropertyValue::Integer64(row_id as i64)
             } else {
                 PropertyValue::Null
             }

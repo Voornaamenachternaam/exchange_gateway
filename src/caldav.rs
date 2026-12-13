@@ -136,6 +136,34 @@ async fn read_body_bounded(mut resp: reqwest::Response, limit: usize) -> anyhow:
         .map_err(|e| anyhow::anyhow!("CalDAV response body is not valid UTF-8: {e}"))
 }
 
+/// Read up to `limit` bytes of a response body for an error/log preview,
+/// stopping as soon as the prefix is complete. Unlike [`read_body_bounded`], a
+/// body LARGER than `limit` is not an error: the first `limit` bytes are kept
+/// and the rest discarded, so an oversized error page still yields its
+/// explanation instead of an empty string. This is only for diagnostics — a
+/// successful response body still goes through the hard `read_body_bounded`
+/// ceiling.
+async fn read_body_prefix(mut resp: reqwest::Response, limit: usize) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let remaining = limit.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if chunk.len() >= remaining {
+                    buf.extend_from_slice(&chunk[..remaining]);
+                    break;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 impl CaldavClient {
     pub fn new(cfg: &Config) -> Result<Self> {
         let client = reqwest::Client::builder()
@@ -320,9 +348,7 @@ impl CaldavClient {
 
         let status = resp.status();
         if !status.is_success() && status != reqwest::StatusCode::MULTI_STATUS {
-            let body_preview = read_body_bounded(resp, CALDAV_ERROR_PREVIEW_BYTES)
-                .await
-                .unwrap_or_default();
+            let body_preview = read_body_prefix(resp, CALDAV_ERROR_PREVIEW_BYTES).await;
             tracing::error!(
                 "caldav: PROPFIND on {} returned status {}: {}",
                 home_url,
@@ -495,9 +521,7 @@ impl CaldavClient {
             // was NOT created. Reporting success would map a nonexistent
             // collection into `folder_map`.
             207 => {
-                let body_preview = read_body_bounded(resp, CALDAV_ERROR_PREVIEW_BYTES)
-                    .await
-                    .unwrap_or_default();
+                let body_preview = read_body_prefix(resp, CALDAV_ERROR_PREVIEW_BYTES).await;
                 Err(anyhow!(
                     "MKCALENDAR {} returned 207 Multi-Status (creation rejected): {}",
                     url,
@@ -511,9 +535,7 @@ impl CaldavClient {
             // 301/302 redirects: resolve like a browser would be wrong; treat
             // as an error unless the later query succeeds.
             _ => {
-                let body_preview = read_body_bounded(resp, CALDAV_ERROR_PREVIEW_BYTES)
-                    .await
-                    .unwrap_or_default();
+                let body_preview = read_body_prefix(resp, CALDAV_ERROR_PREVIEW_BYTES).await;
                 Err(anyhow!(
                     "MKCALENDAR {} returned {}: {}",
                     url,
@@ -617,9 +639,7 @@ impl CaldavClient {
         // as an empty inventory, which reconcile misread as "every mirror row
         // was deleted remotely" and tombstone the whole collection.
         if status != reqwest::StatusCode::MULTI_STATUS {
-            let body_preview = read_body_bounded(resp, CALDAV_ERROR_PREVIEW_BYTES)
-                .await
-                .unwrap_or_default();
+            let body_preview = read_body_prefix(resp, CALDAV_ERROR_PREVIEW_BYTES).await;
             return Err(anyhow!(
                 "calendar-query REPORT on {} returned {} (expected 207 Multi-Status): {}",
                 collection_href,
@@ -743,9 +763,7 @@ impl CaldavClient {
         }
         if !resp.status().is_success() {
             let status = resp.status();
-            let body_preview = read_body_bounded(resp, CALDAV_ERROR_PREVIEW_BYTES)
-                .await
-                .unwrap_or_default();
+            let body_preview = read_body_prefix(resp, CALDAV_ERROR_PREVIEW_BYTES).await;
             return Err(anyhow!(
                 "GET {} returned {}: {}",
                 url,
@@ -807,9 +825,7 @@ impl CaldavClient {
         }
         let status = resp.status();
         if !status.is_success() && status != reqwest::StatusCode::MULTI_STATUS {
-            let body_preview = read_body_bounded(resp, CALDAV_ERROR_PREVIEW_BYTES)
-                .await
-                .unwrap_or_default();
+            let body_preview = read_body_prefix(resp, CALDAV_ERROR_PREVIEW_BYTES).await;
             return Err(anyhow!(
                 "PROPFIND {} returned {}: {}",
                 url,
@@ -871,9 +887,7 @@ impl CaldavClient {
         }
         if !resp.status().is_success() {
             let status = resp.status();
-            let body_preview = read_body_bounded(resp, CALDAV_ERROR_PREVIEW_BYTES)
-                .await
-                .unwrap_or_default();
+            let body_preview = read_body_prefix(resp, CALDAV_ERROR_PREVIEW_BYTES).await;
             return Err(anyhow!(
                 "DELETE {} returned {}: {}",
                 url,
@@ -962,9 +976,7 @@ impl CaldavClient {
         // NOT a snapshot: returning its body would parse as "no events" and the
         // caller's deletion sweep would tombstone every event it holds.
         if status != reqwest::StatusCode::MULTI_STATUS {
-            let body_preview = read_body_bounded(resp, CALDAV_ERROR_PREVIEW_BYTES)
-                .await
-                .unwrap_or_default();
+            let body_preview = read_body_prefix(resp, CALDAV_ERROR_PREVIEW_BYTES).await;
             tracing::error!(
                 "caldav: REPORT on {} returned status {}: {}",
                 collection_href,
@@ -1097,9 +1109,7 @@ impl CaldavClient {
         let status = resp.status();
 
         if !status.is_success() {
-            let body_preview = read_body_bounded(resp, CALDAV_ERROR_PREVIEW_BYTES)
-                .await
-                .unwrap_or_default();
+            let body_preview = read_body_prefix(resp, CALDAV_ERROR_PREVIEW_BYTES).await;
             return Err(anyhow!("CalDAV MOVE failed: {} - {}", status, body_preview));
         }
 

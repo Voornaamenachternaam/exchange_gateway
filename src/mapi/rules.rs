@@ -471,12 +471,17 @@ fn sieve_test(r: &SRestriction, reqs: &mut Vec<&'static str>) -> Option<String> 
             // restriction needs the octet comparator or it over-matches.
             let cmp = sieve_comparator(*fuzzy_level);
             let fl = fuzzy_level.low;
-            let expr = if fl & FuzzyLevel::FL_PREFIX != 0 {
+            // `FuzzyLevelLow` is exactly one of FULLSTRING (0), SUBSTRING (1)
+            // or PREFIX (2) ([MS-OXCDATA] §2.12.4.1). Any other value (for
+            // example 3) is undefined; rendering it as a prefix/substring
+            // filter would fire on mail MAPI does not select, so it becomes
+            // ST_ERROR instead.
+            let expr = if fl == FuzzyLevel::FL_PREFIX {
                 format!(
                     "header :matches{cmp} \"{header}\" \"{}\"",
                     sieve_glob_literal(&needle)
                 )
-            } else if fl & FuzzyLevel::FL_SUBSTRING != 0 || fl & 0x0000_0003 == 0x0000_0003 {
+            } else if fl == FuzzyLevel::FL_SUBSTRING {
                 format!(
                     "header :contains{cmp} \"{header}\" \"{}\"",
                     sieve_quote(&needle)
@@ -548,12 +553,14 @@ fn body_test(
     // message whose body merely mentioned the phrase.
     let cmp = sieve_comparator(fl);
     let low = fl.low;
-    if low & FuzzyLevel::FL_PREFIX != 0 {
+    // Only FULLSTRING/SUBSTRING/PREFIX are defined ([MS-OXCDATA] §2.12.4.1);
+    // any other value becomes ST_ERROR rather than a broader body filter.
+    if low == FuzzyLevel::FL_PREFIX {
         Some(format!(
             "body :matches{cmp} \"{}\"",
             sieve_glob_literal(&needle)
         ))
-    } else if low & FuzzyLevel::FL_SUBSTRING != 0 || low & 0x0000_0003 == 0x0000_0003 {
+    } else if low == FuzzyLevel::FL_SUBSTRING {
         Some(format!("body :contains{cmp} \"{}\"", sieve_quote(&needle)))
     } else if low == FuzzyLevel::FL_FULLSTRING {
         Some(format!("body :is{cmp} \"{}\"", sieve_quote(&needle)))

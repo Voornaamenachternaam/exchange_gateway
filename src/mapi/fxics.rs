@@ -453,17 +453,18 @@ impl IcsStreamBuilder {
             let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
             self.out.extend_from_slice(&len.to_le_bytes());
             self.forbidden.push((len_start, len_start + 4));
+        } else {
+            // A fixedSizeValue is indivisible ([MS-OXCFXICS] §2.2.4.1: a split
+            // may fall between atoms or inside a varSizeValue, never inside a
+            // fixedSizeValue). Without this a cut could land in the middle of,
+            // say, a 4-byte Integer32 and desynchronise the checkpoint parse.
+            let value_start = self.out.len();
+            self.forbidden
+                .push((value_start, value_start + bytes.len()));
         }
         self.out.extend_from_slice(bytes);
     }
 
-    /// Append already-encoded `propValue` bytes verbatim (no tag/length
-    /// framing). Used to relay a client-supplied `propList` back inside a
-    /// `state` element ([MS-OXCFXICS] §2.2.4.1.5); the caller bounds the
-    /// length.
-    pub fn push_raw(&mut self, bytes: &[u8]) {
-        self.out.extend_from_slice(bytes);
-    }
     /// Finalise the builder with `IncrSyncEnd` and return the buffer.
     pub fn finish(mut self) -> Vec<u8> {
         self.push_marker(Marker::IncrSyncEnd);

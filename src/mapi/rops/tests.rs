@@ -2210,7 +2210,6 @@ const HANDLER_SOURCE: &str = include_str!("../handler.rs");
 const SERVER_TO_CLIENT_ROPS: &[&str] = &[
     "ROP_NOTIFY",
     "ROP_PENDING",
-    "ROP_PROGRESS",
     "ROP_BACKOFF",
     "ROP_BUFFER_TOO_SMALL",
     "ROP_LOGON",

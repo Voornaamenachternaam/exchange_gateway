@@ -83,6 +83,15 @@ fn gid_seed(bytes: &[u8; 16], batch: u64) -> u64 {
     half + (u64::from_le_bytes(raw) % span)
 }
 
+/// Normalize a mailbox owner key exactly as the replica-GUID derivation does
+/// (`logon::mailbox_identity` lowercases and trims), so every owner-scoped
+/// table addresses one mailbox regardless of the local-part case a client
+/// authenticated with. The receive-folder and replica-GID tables must agree,
+/// or a registration made under `Alice` is invisible to a later `alice`.
+fn normalize_owner(owner: &str) -> String {
+    owner.trim().to_ascii_lowercase()
+}
+
 impl Storage {
     pub fn pool(&self) -> &SqlPool {
         &self.pool
@@ -5523,6 +5532,11 @@ impl Storage {
         &self,
         owner: &str,
     ) -> Result<Vec<(String, String, u64, u64)>> {
+        // Address the same mailbox regardless of the local-part case a client
+        // authenticated with (the replica-GUID derivation already normalizes;
+        // the receive-folder table must agree or a `Alice` registration is
+        // invisible to a later `alice` logon).
+        let owner = normalize_owner(owner);
         // A client may register an arbitrary number of message classes, so the
         // table is read with a cap: `LIMIT cap+1` distinguishes "exactly at the
         // cap" from "over it", and an over-cap table is a typed error rather
@@ -5531,7 +5545,7 @@ impl Storage {
             "SELECT message_class, explicit_class, folder_id, modified \
              FROM mapi_receive_folder WHERE owner = ?1 ORDER BY message_class LIMIT ?2",
         )
-        .bind(owner)
+        .bind(&owner)
         .bind(i64::try_from(MAX_RECEIVE_FOLDER_ROWS + 1).unwrap_or(i64::MAX))
         .fetch_all(self.pool.as_ref())
         .await
@@ -5567,6 +5581,7 @@ impl Storage {
         folder_id: u64,
         modified: u64,
     ) -> Result<()> {
+        let owner = normalize_owner(owner);
         let mut conn = self
             .pool
             .acquire()
@@ -5590,7 +5605,7 @@ impl Storage {
                 folder_id = excluded.folder_id, \
                 modified = excluded.modified",
         )
-        .bind(owner)
+        .bind(&owner)
         .bind(message_class)
         .bind(explicit_class)
         .bind(folder_id as i64)
@@ -5621,6 +5636,7 @@ impl Storage {
         folder_id: u64,
         modified: u64,
     ) -> Result<(String, u64, u64)> {
+        let owner = normalize_owner(owner);
         let mut conn = self
             .pool
             .acquire()
@@ -5638,7 +5654,7 @@ impl Storage {
                     WHERE owner = ?1 AND message_class <> ?2) < ?6 \
              ON CONFLICT(owner, message_class) DO NOTHING",
         )
-        .bind(owner)
+        .bind(&owner)
         .bind(message_class)
         .bind(explicit_class)
         .bind(folder_id as i64)
@@ -5651,7 +5667,7 @@ impl Storage {
             "SELECT explicit_class, folder_id, modified FROM mapi_receive_folder \
              WHERE owner = ?1 AND message_class = ?2",
         )
-        .bind(owner)
+        .bind(&owner)
         .bind(message_class)
         .fetch_optional(&mut *conn)
         .await
@@ -5668,7 +5684,7 @@ impl Storage {
                 // one and both are retryable).
                 let count: i64 =
                     sqlx::query_scalar("SELECT COUNT(*) FROM mapi_receive_folder WHERE owner = ?1")
-                        .bind(owner)
+                        .bind(&owner)
                         .fetch_one(&mut *conn)
                         .await
                         .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
@@ -5687,8 +5703,9 @@ impl Storage {
     /// Delete one receive-folder registration (`RopSetReceiveFolder` with a
     /// zero FolderId, [MS-OXCSTOR] §3.2.5.3).
     pub async fn delete_mapi_receive_folder(&self, owner: &str, message_class: &str) -> Result<()> {
+        let owner = normalize_owner(owner);
         sqlx::query("DELETE FROM mapi_receive_folder WHERE owner = ?1 AND message_class = ?2")
-            .bind(owner)
+            .bind(&owner)
             .bind(message_class)
             .execute(self.pool.as_ref())
             .await
@@ -5713,7 +5730,7 @@ impl Storage {
         owner: &str,
         count: u32,
     ) -> std::result::Result<u64, GidReserveError> {
-        let owner = owner.trim().to_ascii_lowercase();
+        let owner = normalize_owner(owner);
         let batch = u64::from(count.max(1));
         // A first reservation starts at a random value in the CLIENT-GID half
         // so a GID from a previous gateway life is never handed out again; a
@@ -5731,7 +5748,7 @@ impl Storage {
         // read snapshot (SQLITE_BUSY_SNAPSHOT). The `WHERE` refuses the
         // advance past the 48-bit space: no row is updated and `RETURNING`
         // yields nothing, which is the exhausted-space signal.
-        let start: Option<i64> = sqlx::query_scalar(
+        let rows: Vec<i64> = sqlx::query_scalar(
             "INSERT INTO mapi_gid_counter (owner, next_gid) VALUES (?1, ?2) \
              ON CONFLICT(owner) DO UPDATE SET next_gid = next_gid + ?3 \
              WHERE next_gid + ?3 <= ?4 \
@@ -5741,10 +5758,15 @@ impl Storage {
         .bind(first_end as i64)
         .bind(batch as i64)
         .bind(1i64 << 48)
-        .fetch_optional(&mut *conn)
+        // `fetch_all` drains the single-row `RETURNING` statement to completion
+        // before returning, so a failed commit/reset (e.g. SQLITE_IOERR while
+        // the WAL grows) surfaces as a storage error instead of being discarded
+        // after the first row — `fetch_optional` would leave the commit error
+        // unobserved and answer a range that was never durably reserved.
+        .fetch_all(&mut *conn)
         .await
         .map_err(|e| GidReserveError::Storage(GatewayError::Storage(format!("DB error: {}", e))))?;
-        let start = start.ok_or(GidReserveError::Exhausted)?;
+        let start = rows.into_iter().next().ok_or(GidReserveError::Exhausted)?;
         u64::try_from(start).map_err(|_| {
             GidReserveError::Storage(GatewayError::Storage("negative GID counter".to_string()))
         })

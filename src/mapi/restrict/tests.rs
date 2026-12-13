@@ -615,13 +615,13 @@ fn encode_in_encoding_rewrites_string_tags_and_values() {
     };
 
     let mut unicode = Vec::new();
-    r.encode_in_encoding(&mut unicode, true);
+    r.encode_in_encoding(&mut unicode, true).expect("encode");
     // RestrictionType(1) RelOp(1) Tag(4): the tag starts at index 2.
     assert_eq!(&unicode[2..6], &[0x1F, 0x00, 0x37, 0x00]);
     assert_eq!(unicode.last().copied(), Some(0));
 
     let mut ascii = Vec::new();
-    r.encode_in_encoding(&mut ascii, false);
+    r.encode_in_encoding(&mut ascii, false).expect("encode");
     // RestrictionType(1) RelOp(1) Tag(4): the tag type is PtypString8 (0x1E).
     assert_eq!(&ascii[2..6], &[0x1E, 0x00, 0x37, 0x00]);
     // The TaggedValue repeats the tag with the same PtypString8 type.
@@ -634,22 +634,40 @@ fn encode_in_encoding_rewrites_string_tags_and_values() {
     let mut cur = Buf::new(&ascii);
     let decoded = SRestriction::decode(&mut cur).expect("ascii restriction");
     let mut back = Vec::new();
-    decoded.encode_in_encoding(&mut back, true);
+    decoded.encode_in_encoding(&mut back, true).expect("encode");
     assert_eq!(back, unicode);
 }
 
+/// [MS-OXCROPS] §2.2.4.5.1: `UseUnicode = 0` requires ASCII strings. A
+/// Unicode predicate that is not ASCII cannot be represented, so the
+/// re-encoder must refuse it instead of emitting UTF-8 bytes labelled as ASCII.
+#[test]
+fn encode_in_encoding_rejects_non_ascii_when_ascii_is_requested() {
+    let r = SRestriction::Property {
+        relop: RelOp::EQ,
+        tag: tag(0x0037, 0x001F),
+        value: PropertyValue::String("caf\u{e9}".to_string()),
+    };
+    let mut out = Vec::new();
+    assert!(r.encode_in_encoding(&mut out, false).is_err());
+    assert!(out.is_empty(), "nothing is emitted on refusal");
+    // The Unicode form still round-trips.
+    let mut unicode = Vec::new();
+    assert!(r.encode_in_encoding(&mut unicode, true).is_ok());
+}
+
 /// [MS-OXCDATA] §2.12.5.1: only the TaggedValue tag's TYPE is used, and it
-/// MUST equal the outer type with the MultivalueFlag masked off. An Integer32
-/// outer tag beside a String8 TaggedValue used to be accepted, then
-/// re-encoded as Integer32 + Integer32 + string bytes.
+/// MUST equal the outer type with the MultivalueFlag masked off. A PtypString
+/// (0x001F) outer tag beside a PtypString8 (0x001E) TaggedValue used to be
+/// accepted, then re-encoded as PtypString + PtypString + string bytes.
 #[test]
 fn property_restriction_rejects_a_mismatched_tagged_value() {
     let mut buf = vec![
         0x04, // resProperty
         0x04, // RelOp = EQ
     ];
-    tag(0x0037, 0x001F).encode(&mut buf); // outer PtypInteger32
-    tag(0x0037, 0x001E).encode(&mut buf); // inner PtypString8
+    tag(0x0037, 0x001F).encode(&mut buf); // outer PtypString (0x001F)
+    tag(0x0037, 0x001E).encode(&mut buf); // inner PtypString8 (0x001E)
     let mut cur = Buf::new(&buf);
     assert_eq!(
         SRestriction::decode(&mut cur),
@@ -658,7 +676,7 @@ fn property_restriction_rejects_a_mismatched_tagged_value() {
 }
 
 /// A multivalue outer tag (0x1003) with the scalar base as its TaggedValue
-/// (0x001F) is legal; the encoder must write the SCALAR tag, not repeat the
+/// (0x0003) is legal; the encoder must write the SCALAR tag, not repeat the
 /// multivalue one (which made the client read an array count as the value).
 #[test]
 fn multivalue_property_encodes_the_scalar_tagged_value_tag() {
@@ -675,6 +693,24 @@ fn multivalue_property_encodes_the_scalar_tagged_value_tag() {
     assert_eq!(SRestriction::decode(&mut cur), Ok(r));
 }
 
+/// [MS-OXCDATA] §2.12.5.1: a MULTI-VALUED TaggedValue is not a supported
+/// operand. Accepting it left the array count where the scalar value begins, so
+/// the client read the count as the value and never consumed the elements.
+#[test]
+fn property_restriction_rejects_a_multivalued_tagged_value() {
+    let mut buf = vec![
+        0x04, // resProperty
+        0x04, // RelOp = EQ
+    ];
+    tag(0x0037, 0x1003).encode(&mut buf); // outer PtypInteger32 | MV
+    tag(0x0037, 0x1003).encode(&mut buf); // inner multivalue (unsupported)
+    let mut cur = Buf::new(&buf);
+    assert_eq!(
+        SRestriction::decode(&mut cur),
+        Err(DecodeError::InvalidValue)
+    );
+}
+
 /// `encode_in_encoding` must convert a MULTIVALUE string tag too, preserving
 /// the 0x1000 flag; converting only the scalar form left an 0x101E outer tag
 /// beside a Unicode value.
@@ -687,7 +723,7 @@ fn multivalue_string_tag_switches_encoding_without_dropping_the_flag() {
         value: PropertyValue::String8("foo".to_string()),
     };
     let mut buf = Vec::new();
-    r.encode_in_encoding(&mut buf, true);
+    r.encode_in_encoding(&mut buf, true).expect("encode");
     let mut cur = Buf::new(&buf);
     let got = SRestriction::decode(&mut cur).expect("decode");
     match got {

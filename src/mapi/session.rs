@@ -395,6 +395,12 @@ pub enum Handle {
         /// ([MS-OXCTABL] §3.2.5.17/§3.2.5.18: a hierarchy table is
         /// `ecNotSupported`).
         is_hierarchy: bool,
+        /// True for a `RopGetContentsTable` result. `RopGetCollapseState`/
+        /// `RopSetCollapseState` are only valid on a CONTENTS table
+        /// ([MS-OXCTABL] §3.2.5.19/§3.2.5.20: any other table is
+        /// `ecNotSupported`). Attachment, rules and permissions tables are
+        /// `false` as well.
+        is_contents: bool,
         /// Materialised rows: each row carries its 64-bit MAPI row id (a
         /// folder id / message id / contact href-hash) and the pre-resolved
         /// property values for the current column set, ready to serialise on
@@ -965,15 +971,20 @@ impl Session {
     }
 
     /// Replace the working set with the rows loaded from storage. Returns
-    /// `false` (adopting nothing) when a mutation landed since `generation`
-    /// was captured — the in-memory map is then NEWER than the snapshot — or
-    /// when a refresh that STARTED LATER has already been adopted.
+    /// `false` (adopting nothing) when a LOCAL mutation landed since
+    /// `generation` was captured — the in-memory map is then NEWER than the
+    /// snapshot — or when a refresh that STARTED LATER has already been
+    /// adopted.
     ///
-    /// A successful replacement BUMPS the generation and records the ticket, so
-    /// an older-started read can never overwrite a newer one regardless of the
-    /// completion order: if the later-started refresh finishes first, the
-    /// earlier one is refused by the ticket; if the earlier one finishes first,
-    /// the later one still adopts because its ticket is larger.
+    /// Ordering is carried by the START ticket alone, never by the mutation
+    /// generation: a successful replacement records the ticket but does NOT
+    /// bump the generation. Bumping it on adoption would make the FIRST
+    /// finisher invalidate a later-STARTED refresh that read newer data. With
+    /// the ticket as the only ordering signal: if the later-started refresh
+    /// finishes first, the earlier one is refused by `ticket <=
+    /// last_adopted_seq`; if the earlier one finishes first, the later one
+    /// still adopts because its ticket is larger. A local write (which bumps
+    /// the generation) still invalidates every in-flight refresh.
     pub fn replace_receive_folders_if_unchanged(
         &mut self,
         generation: u64,
@@ -998,7 +1009,6 @@ impl Session {
                 )
             })
             .collect();
-        self.receive_folders_generation = self.receive_folders_generation.wrapping_add(1);
         self.receive_folders_last_adopted_seq = ticket;
         true
     }

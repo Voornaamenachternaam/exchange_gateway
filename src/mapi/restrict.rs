@@ -187,6 +187,15 @@ impl FuzzyLevel {
     }
 }
 
+/// Why an `SRestriction` could not be re-encoded in a requested string encoding
+/// ([MS-OXCROPS] §2.2.4.5.1 `UseUnicode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestrictionEncodeError {
+    /// A Unicode predicate value is not pure ASCII, so `UseUnicode = 0`
+    /// (`PtypString8`/ASCII) cannot represent it without changing it.
+    NotAsciiRepresentable,
+}
+
 /// An `SRestriction` tree (MS-OXCDATA §2.12.3). The discriminant `rt`
 /// selects the arm; the matching payload carries the typed fields. Variable
 /// arms hold an owned `Vec<SRestriction>` for the child list (AND/OR), a
@@ -394,6 +403,12 @@ impl SRestriction {
                 if !tagged_value_compatible(content_tag, property_tag) {
                     return Err(DecodeError::InvalidValue);
                 }
+                // [MS-OXCDATA] §2.12.4.1: a multi-valued TaggedValue is not a
+                // supported operand (the wire would carry an array count where
+                // the scalar value begins).
+                if property_tag.property_type.to_u16() & MV_FLAG != 0 {
+                    return Err(DecodeError::InvalidValue);
+                }
                 // [MS-OXCDATA] §2.12.3.4.1: the value is typed by the
                 // TaggedValue's OWN tag; the outer tag names the column.
                 let value = PropertyValue::decode_row(cur, &property_tag)?;
@@ -412,6 +427,14 @@ impl SRestriction {
                 // MultivalueFlag masked off (§2.12.5.1).
                 let tagged_tag = PropertyTag::decode(cur)?;
                 if !tagged_value_compatible(tag, tagged_tag) {
+                    return Err(DecodeError::InvalidValue);
+                }
+                // [MS-OXCDATA] §2.12.5.1: a multi-valued TaggedValue is NOT a
+                // supported operand. Only a multi-valued PropTag compared to a
+                // SINGLE-valued constant is supported; accepting the array
+                // form made the encoder write a scalar tag in front of the
+                // array count, which the client then read as the value.
+                if tagged_tag.property_type.to_u16() & MV_FLAG != 0 {
                     return Err(DecodeError::InvalidValue);
                 }
                 let value = PropertyValue::decode_row(cur, &tagged_tag)?;
@@ -590,8 +613,35 @@ impl SRestriction {
     /// from the opposite encoding is rewritten tag-for-tag and value-for-value
     /// so the returned `RestrictionData` matches the flag instead of echoing
     /// the bytes the client happened to send in `RopSetSearchCriteria`.
-    pub fn encode_in_encoding(&self, out: &mut Vec<u8>, unicode: bool) {
+    pub fn encode_in_encoding(
+        &self,
+        out: &mut Vec<u8>,
+        unicode: bool,
+    ) -> Result<(), RestrictionEncodeError> {
+        // [MS-OXCROPS] §2.2.4.5.1: `UseUnicode = 0` asks for ASCII strings. A
+        // Unicode predicate that is not pure ASCII cannot be represented
+        // without changing it, so refuse rather than emit invalid ASCII.
+        if !unicode && !self.is_ascii_representable() {
+            return Err(RestrictionEncodeError::NotAsciiRepresentable);
+        }
         self.with_string_encoding(unicode).encode(out);
+        Ok(())
+    }
+
+    /// True when every Unicode string value in the tree is pure ASCII, so the
+    /// `UseUnicode = 0` (PtypString8/ASCII) response can represent it.
+    fn is_ascii_representable(&self) -> bool {
+        match self {
+            Self::And(cs) | Self::Or(cs) => cs.iter().all(Self::is_ascii_representable),
+            Self::Not(c) => c.is_ascii_representable(),
+            Self::Content { value, .. } | Self::Property { value, .. } => match value {
+                PropertyValue::String(s) => s.is_ascii(),
+                _ => true,
+            },
+            Self::SubRestriction { child, .. } => child.is_ascii_representable(),
+            Self::Comment { children } => children.iter().all(Self::is_ascii_representable),
+            _ => true,
+        }
     }
 
     fn with_string_encoding(&self, unicode: bool) -> Self {
@@ -1053,31 +1103,18 @@ fn str_starts_with(haystack: &str, needle: &str, ignore: bool) -> bool {
 }
 
 /// Byte-substring test for a BINARY `ContentRestriction`
-/// ([MS-OXCDATA] §2.12.4.1). Boyer–Moore–Horspool, so a large needle against
-/// a large cell stays linear on average instead of the naive `windows` scan.
+/// ([MS-OXCDATA] §2.12.4.1). Uses a linear-time substring search so a large
+/// needle against a large cell cannot be driven quadratic.
 fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() {
         return true;
     }
-    if needle.len() > haystack.len() {
-        return false;
-    }
-    let m = needle.len();
-    let mut skip = [m; 256];
-    for (i, b) in needle[..m - 1].iter().enumerate() {
-        skip[usize::from(*b)] = m - 1 - i;
-    }
-    let last = m - 1;
-    let mut i = 0;
-    while i + m <= haystack.len() {
-        if haystack[i + last] == needle[last] && haystack[i..i + m] == *needle {
-            return true;
-        }
-        // Every index in `skip` is at least 1 (entries come from positions
-        // below `last`, and the default is `m`), so the scan always advances.
-        i += skip[usize::from(haystack[i + last])];
-    }
-    false
+    // A linear-time (Two-Way) substring search. The previous Horspool scan
+    // compared the whole needle at every offset whose LAST byte matched, which
+    // an attacker-chosen calendar UID (all `a`, needle `a…ab`) can arrange to
+    // be O(haystack * needle) per row. `memmem` bounds it to O(haystack +
+    // needle) and allocates nothing.
+    memchr::memmem::find(haystack, needle).is_some()
 }
 
 fn bitmask_match(rel_op: BitMaskRelOp, lhs: &PropertyValue, mask: u32) -> bool {

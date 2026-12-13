@@ -217,3 +217,23 @@ fn idset_given_state_property_is_length_prefixed_as_binary() {
     out.truncate(out.len() - 4);
     assert_eq!(&out[..8], &[0x03, 0x00, 0x00, 0x40, 1, 2, 3, 4]);
 }
+
+/// [MS-OXCFXICS] §2.2.4.1: a split may fall inside a varSizeValue but never
+/// inside a fixedSizeValue. A fixed Int32 value must be recorded as an
+/// indivisible range so a chunker cannot cut the 4-byte value in half.
+#[test]
+fn fixed_size_state_value_is_recorded_as_indivisible() {
+    let mut b = IcsStreamBuilder::new();
+    b.push_state_property(0x4000_0003, &[1, 2, 3, 4]);
+    let (out, forbidden) = b.finish_with_parts(Marker::IncrSyncStateEnd);
+    // propDef(4) then the 4-byte fixed value, then the 4-byte state marker.
+    let value_start = 4;
+    let value_end = value_start + 4;
+    assert_eq!(&out[value_start..value_end], &[1, 2, 3, 4]);
+    assert!(
+        forbidden
+            .iter()
+            .any(|(s, e)| *s <= value_start && *e >= value_end),
+        "the fixed value range {value_start}..{value_end} must be indivisible, got {forbidden:?}"
+    );
+}

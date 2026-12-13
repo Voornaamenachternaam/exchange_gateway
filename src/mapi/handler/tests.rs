@@ -1061,6 +1061,99 @@ async fn get_properties_specific_refuses_a_response_past_the_execute_budget() {
     );
 }
 
+/// Regression: the Execute-budget preflight charges EVERY requested
+/// occurrence of a repeated tag, even though the value is materialised once
+/// and encoded by reference. A guard that charged only the distinct values
+/// would accept a response that is far past the budget.
+#[tokio::test]
+async fn get_properties_specific_charges_every_repeated_tag_occurrence() {
+    let (state, sid) = state_with_session();
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            3,
+            crate::mapi::session::Handle::Message {
+                backend_id: String::new(),
+                mailbox_id: String::new(),
+                kind: crate::mapi::session::FolderKind::Mail,
+                is_new: false,
+            },
+        );
+    });
+    const REPEATS: usize = 100;
+    // One PtypString tag repeated REPEATS times. Each occurrence materialises
+    // a typed NULL (2 bytes) behind a 2-byte standard-row prefix, so the
+    // response needs REPEATS * 4 bytes; the value itself is materialised once.
+    let mut body = vec![0x07u8, 0, 3];
+    body.extend_from_slice(&0u16.to_le_bytes()); // PropertySizeLimit
+    body.extend_from_slice(&0u16.to_le_bytes()); // WantUnicode
+    body.extend_from_slice(&u16::try_from(REPEATS).expect("count").to_le_bytes());
+    for _ in 0..REPEATS {
+        body.extend_from_slice(&0x001Fu16.to_le_bytes()); // PR_DISPLAY_NAME
+        body.extend_from_slice(&0x001Au16.to_le_bytes()); // PT_STRING
+    }
+    let required = REPEATS * 4;
+
+    let run = |budget: usize| {
+        let state = &state;
+        let sid = &sid;
+        let body = body.clone();
+        async move {
+            let mut cur = crate::mapi::rops::Buf::new(&body);
+            cur.take_u8().ok();
+            let mut out = Vec::new();
+            let snap = state.sessions.get(sid).expect("session");
+            let pw = secrecy::SecretString::from("pw");
+            execute_one_rop(
+                crate::mapi::rops::RopId::ROP_GET_PROPERTIES_SPECIFIC,
+                &mut cur,
+                &mut out,
+                &RopContext {
+                    session_id: sid,
+                    sessions: &state.sessions,
+                    snap: &snap,
+                    jmap: None,
+                    caldav: None,
+                    carddav: None,
+                    cfg: &Config::test_with_mail_domain("example.com"),
+                    username: "u@example.com",
+                    password: Some(&pw),
+                    logon_id: 0,
+                    budget,
+                    subscription_manager: None,
+                    push_registry: &std::sync::Arc::new(
+                        crate::jmap_push::PushMonitorRegistry::new(),
+                    ),
+                    storage: None,
+                },
+            )
+            .await
+            .expect("dispatch");
+            out
+        }
+    };
+
+    // One byte short of the required wire size is refused.
+    let out = run(required - 1).await;
+    assert_eq!(
+        crate::mapi::rops::RopErrorCode::from_u32(u32::from_le_bytes([
+            out[2], out[3], out[4], out[5]
+        ])),
+        crate::mapi::rops::RopErrorCode::NotEnoughMemory,
+        "a response one byte past the budget is refused"
+    );
+    // Exactly at the required size it succeeds and encodes every occurrence.
+    let out = run(required).await;
+    assert_eq!(
+        crate::mapi::rops::RopErrorCode::from_u32(u32::from_le_bytes([
+            out[2], out[3], out[4], out[5]
+        ])),
+        crate::mapi::rops::RopErrorCode::Success,
+        "the guard must accept a response that exactly fits"
+    );
+    // 6-byte ROP header + 1 row-flag byte + REPEATS * 2-byte typed NULLs.
+    assert_eq!(out.len(), 6 + 1 + REPEATS * 2);
+}
+
 /// Regression: a SECOND `SetColumns` on the same table must still
 /// materialise real cells. The handler used to CONSUME the row's backend
 /// `source` on the first QueryRows, so after a column-set change every row
@@ -1090,6 +1183,7 @@ async fn set_columns_after_query_rows_rematerialises_from_retained_source() {
             5,
             crate::mapi::session::Handle::Table {
                 is_hierarchy: false,
+                is_contents: true,
                 kind: crate::mapi::session::FolderKind::Mail,
                 parent_handle: -1,
                 parent_backend_id: "I".into(),
@@ -1286,13 +1380,13 @@ fn property_size_limit_is_inclusive_at_the_boundary() {
     let exact = PropertyValue::String("x".repeat(49));
     assert_eq!(exact.encoded_size(), 100);
     let mut at = vec![exact.clone()];
-    super::apply_property_size_limit(&mut at, 100);
+    super::apply_property_size_limit(&mut at, &[], 100);
     assert!(
         matches!(at[0], PropertyValue::String(_)),
         "at the limit: kept"
     );
     let mut over = vec![exact];
-    super::apply_property_size_limit(&mut over, 99);
+    super::apply_property_size_limit(&mut over, &[], 99);
     assert!(
         matches!(over[0], PropertyValue::ErrorCode(_)),
         "one byte over: replaced"
@@ -1310,13 +1404,34 @@ fn property_size_limit_substitutes_oversized_values_with_error_codes() {
         PropertyValue::Integer32(7),
         PropertyValue::Binary(vec![0u8; 40]),
     ];
-    super::apply_property_size_limit(&mut cells, 16);
+    super::apply_property_size_limit(&mut cells, &[], 16);
     assert!(matches!(cells[0], PropertyValue::ErrorCode(0x8007_000E)));
     assert!(matches!(cells[1], PropertyValue::Integer32(7)));
     assert!(matches!(cells[2], PropertyValue::ErrorCode(0x8007_000E)));
     let mut unbounded = vec![PropertyValue::String("x".repeat(100))];
-    super::apply_property_size_limit(&mut unbounded, 0);
+    super::apply_property_size_limit(&mut unbounded, &[], 0);
     assert!(matches!(unbounded[0], PropertyValue::String(_)));
+}
+
+/// [MS-OXCPRPT] §2.2.2.2: a typed default the encoder emits must also respect
+/// `PropertySizeLimit`. A `Null` GUID cell encodes as a 16-byte zero GUID, so
+/// a limit of 8 must substitute it, while 16 keeps it.
+#[test]
+fn property_size_limit_charges_the_typed_default_of_a_null_cell() {
+    use crate::mapi::data::{PropertyTag, PropertyType, PropertyValue};
+    let tag = PropertyTag::new(PropertyType::PTYP_GUID, 0x1234);
+    let mut at = vec![PropertyValue::Null];
+    super::apply_property_size_limit(&mut at, &[tag], 16);
+    assert!(
+        matches!(at[0], PropertyValue::Null),
+        "a 16-byte GUID fits a limit of 16"
+    );
+    let mut over = vec![PropertyValue::Null];
+    super::apply_property_size_limit(&mut over, &[tag], 8);
+    assert!(
+        matches!(over[0], PropertyValue::ErrorCode(0x8007_000E)),
+        "an 8-byte limit must substitute the 16-byte typed default"
+    );
 }
 
 /// A single `RopQueryRows` must not blow the aggregate Execute budget: it
@@ -1339,6 +1454,7 @@ async fn query_rows_clamps_its_rows_to_the_execute_budget() {
             5,
             crate::mapi::session::Handle::Table {
                 is_hierarchy: false,
+                is_contents: true,
                 kind: crate::mapi::session::FolderKind::Mail,
                 parent_handle: -1,
                 parent_backend_id: "I".into(),
@@ -1369,6 +1485,7 @@ async fn query_rows_clamps_its_rows_to_the_execute_budget() {
     state.sessions.with_session_mut(&sid, |s| {
         if let Some(crate::mapi::session::Handle::Table {
             is_hierarchy: false,
+            is_contents: true,
             cursor,
             ..
         }) = s.handle_mut(5)
@@ -1385,9 +1502,13 @@ async fn query_rows_clamps_its_rows_to_the_execute_budget() {
         (1..10).contains(&served),
         "a 300-byte budget serves some, not all, rows: {served}"
     );
+    // A row is appended only when it FITS the remaining budget, so the
+    // response never overshoots the budget (the old append-then-check served
+    // a row that spilled past it). The first row is the only permitted
+    // overshoot, and here it fits comfortably.
     assert!(
-        out.len() < 300 + 210,
-        "the response is bounded by the budget plus one row, got {}",
+        out.len() <= 300,
+        "the response must not exceed the budget, got {}",
         out.len()
     );
 }
@@ -1427,6 +1548,7 @@ async fn query_rows_materialises_email_subject_and_mid() {
             5,
             crate::mapi::session::Handle::Table {
                 is_hierarchy: false,
+                is_contents: true,
                 kind: crate::mapi::session::FolderKind::Mail,
                 parent_handle: -1,
                 parent_backend_id: "I".into(),
@@ -2860,6 +2982,7 @@ async fn metadata_rops_answer_truthfully_and_stay_aligned() {
             2,
             Handle::Table {
                 is_hierarchy: false,
+                is_contents: true,
                 kind: FolderKind::Mail,
                 parent_handle: 1,
                 parent_backend_id: "I".into(),
@@ -3274,6 +3397,7 @@ async fn open_stream_on_non_message_handle_is_no_support() {
             1,
             Handle::Table {
                 is_hierarchy: false,
+                is_contents: true,
                 kind: FolderKind::Mail,
                 parent_handle: -1,
                 parent_backend_id: "I".into(),
@@ -3481,6 +3605,7 @@ fn install_mail_table_with_subject(state: &MapiState, sid: &uuid::Uuid, idx: u8)
             idx,
             crate::mapi::session::Handle::Table {
                 is_hierarchy: false,
+                is_contents: true,
                 kind: FolderKind::Mail,
                 parent_handle: -1,
                 parent_backend_id: "I".into(),
@@ -3532,6 +3657,8 @@ async fn fast_transfer_source_copy_messages_then_get_buffer() {
     let gb = vec![0x4E, 0, 6, 0xFF, 0xFF, 0];
     let out = dispatch(&state, &sid, &gb).await;
     assert_eq!(out[0], 0x4E);
+    assert_eq!(out[1], 6, "the input handle index is echoed");
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
     // TransferStatus is a 2-byte LE field after the 4-byte ReturnValue.
     let status = u16::from_le_bytes([out[6], out[7]]);
     assert_eq!(status, 3, "expected Done in one shot");
@@ -4074,6 +4201,7 @@ async fn restrict_and_query_position_filter_table() {
             7,
             crate::mapi::session::Handle::Table {
                 is_hierarchy: false,
+                is_contents: true,
                 kind: FolderKind::Mail,
                 parent_handle: -1,
                 parent_backend_id: "I".into(),
@@ -4293,6 +4421,7 @@ async fn bookmark_on_a_restricted_table_pins_the_visible_row() {
             7,
             crate::mapi::session::Handle::Table {
                 is_hierarchy: false,
+                is_contents: true,
                 kind: FolderKind::Mail,
                 parent_handle: -1,
                 parent_backend_id: "I".into(),
@@ -4352,6 +4481,7 @@ async fn bookmark_on_a_restricted_table_pins_the_visible_row() {
         .with_handle(&sid, 7, |h| match h {
             crate::mapi::session::Handle::Table {
                 is_hierarchy: false,
+                is_contents: true,
                 cursor,
                 ..
             } => Some(*cursor),
@@ -4385,6 +4515,7 @@ async fn seek_row_advances_and_clamps_cursor() {
             8,
             crate::mapi::session::Handle::Table {
                 is_hierarchy: false,
+                is_contents: true,
                 kind: FolderKind::Mail,
                 parent_handle: -1,
                 parent_backend_id: "I".into(),
@@ -4472,6 +4603,7 @@ async fn sort_table_reorders_rows_descending() {
             9,
             crate::mapi::session::Handle::Table {
                 is_hierarchy: false,
+                is_contents: true,
                 kind: FolderKind::Mail,
                 parent_handle: -1,
                 parent_backend_id: "I".into(),
@@ -4597,7 +4729,7 @@ fn parse_calendar_multistatus_yields_calendar_item_rows() {
              </D:response></D:multistatus>",
         ics
     );
-    let rows = parse_calendar_multistatus(&xml, "https://dav/cal/u/Cal/");
+    let rows = parse_calendar_multistatus(&xml, "https://dav/cal/u/Cal/").expect("parse");
     assert_eq!(rows.len(), 1);
     let src = rows[0].source.as_ref().expect("row carries CalendarItem");
     let item = src
@@ -4625,21 +4757,34 @@ fn calendar_rows_identify_the_collection_so_a_shared_uid_stays_distinct() {
              </D:response></D:multistatus>",
         ics
     );
-    let a = parse_calendar_multistatus(&xml, "https://dav/cal/u/A/");
-    let b = parse_calendar_multistatus(&xml, "https://dav/cal/u/B/");
+    let a = parse_calendar_multistatus(&xml, "https://dav/cal/u/A/").expect("parse A");
+    let b = parse_calendar_multistatus(&xml, "https://dav/cal/u/B/").expect("parse B");
     assert_eq!(a.len(), 1);
     assert_eq!(b.len(), 1);
     assert_ne!(a[0].row_id, b[0].row_id);
 }
 
-/// An empty / malformed multistatus yields zero rows (fail-closed, no panic).
+/// A malformed or truncated multistatus is an OUTAGE, not an empty calendar:
+/// returning zero rows would present a partial snapshot as complete.
 #[test]
-fn parse_calendar_multistatus_empty_yields_no_rows() {
-    assert!(parse_calendar_multistatus("", "https://dav/cal/u/Cal/").is_empty());
+fn parse_calendar_multistatus_fails_closed_on_malformed_or_truncated_bodies() {
+    // Not XML at all.
+    assert!(parse_calendar_multistatus("", "https://dav/cal/u/Cal/").is_err());
     assert!(
         parse_calendar_multistatus("<?xml version=\"1.0\"?><x/>", "https://dav/cal/u/Cal/")
+            .is_err()
+    );
+    // A well-formed multistatus with no events is a successful empty read.
+    let empty = "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\"></D:multistatus>";
+    assert!(
+        parse_calendar_multistatus(empty, "https://dav/cal/u/Cal/")
+            .expect("empty multistatus")
             .is_empty()
     );
+    // A body cut off before `</multistatus>` parses without an error but is
+    // not a complete snapshot.
+    let truncated = "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\"><D:response>";
+    assert!(parse_calendar_multistatus(truncated, "https://dav/cal/u/Cal/").is_err());
 }
 
 // ---- RopDeleteFolder DeleteFolderFlags ([MS-OXCFOLD] §2.2.1.3) ---------
@@ -7909,6 +8054,7 @@ async fn attachment_table_of_an_unsaved_message_is_empty_not_no_support() {
             s.handle(5),
             Some(crate::mapi::session::Handle::Table {
                 is_hierarchy: false,
+                is_contents: false,
                 total: 0,
                 ..
             })
@@ -8343,6 +8489,7 @@ async fn restrict_drains_paged_table_and_fails_closed() {
         .with_handle(&sid, 5, |h| match h {
             crate::mapi::session::Handle::Table {
                 is_hierarchy: false,
+                is_contents: true,
                 total,
                 ..
             } => *total,
@@ -8576,6 +8723,7 @@ fn install_empty_table(state: &MapiState, sid: &uuid::Uuid, idx: u8) {
             idx,
             Handle::Table {
                 is_hierarchy: false,
+                is_contents: true,
                 kind: FolderKind::Mail,
                 parent_handle: 3,
                 parent_backend_id: "mbx".into(),
@@ -8781,6 +8929,88 @@ async fn clone_stream_writes_are_visible_in_both_handles() {
         cloned.expect("clone").1,
         1,
         "only the clone's cursor advanced"
+    );
+}
+
+/// A stream commit must NOT destroy the SHARED buffer: a `RopCloneStream`
+/// clone points at the same `Arc`, and [MS-OXCPRPT] §3.2.5.24 requires the
+/// bytes stay visible in both objects. The old commit emptied the buffer and
+/// detached one handle, so a clone kept stale data a later write would commit
+/// as if the destination client authored it.
+#[tokio::test]
+async fn committing_a_dirty_stream_keeps_the_shared_buffer_for_clones() {
+    let (state, sid) = state_with_session();
+    let shared = std::sync::Arc::new(parking_lot::RwLock::new(b"abc".to_vec()));
+    let tag = crate::mapi::data::PropertyTag::new(
+        crate::mapi::data::PropertyType::PTYP_STRING8,
+        crate::mapi::store::PR_BODY,
+    );
+    state.sessions.with_session_mut(&sid, |s| {
+        for idx in [5u8, 6u8] {
+            s.set_handle(
+                idx,
+                crate::mapi::session::Handle::Stream {
+                    source_handle_index: 4,
+                    kind: crate::mapi::session::FolderKind::Mail,
+                    backend_id: "m1".into(),
+                    mailbox_id: "drafts".into(),
+                    property_tag: tag,
+                    data: Some(shared.clone()),
+                    known_len: None,
+                    cursor: 3,
+                    is_dirty: true,
+                    read_only: false,
+                },
+            );
+        }
+    });
+    let snap = state.sessions.get(&sid).expect("session");
+    let ctx = RopContext {
+        session_id: &sid,
+        sessions: &state.sessions,
+        snap: &snap,
+        jmap: None,
+        caldav: None,
+        carddav: None,
+        cfg: &Config::test_with_mail_domain("example.com"),
+        username: "u@example.com",
+        password: None,
+        logon_id: 0,
+        budget: 1 << 20,
+        subscription_manager: None,
+        push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
+        storage: None,
+    };
+    let (bytes, got) =
+        super::take_dirty_stream_bytes(&ctx, 4, |t| t.property_id == crate::mapi::store::PR_BODY)
+            .expect("a dirty stream commits");
+    assert_eq!(bytes, b"abc".to_vec());
+    assert_eq!(got.property_id, crate::mapi::store::PR_BODY);
+    let (d5, dirty5, d6, dirty6) = state
+        .sessions
+        .with_session_mut(&sid, |s| {
+            let get = |i| match s.handle(i) {
+                Some(crate::mapi::session::Handle::Stream { data, is_dirty, .. }) => {
+                    (data.as_ref().map(|d| d.read().clone()), *is_dirty)
+                }
+                _ => (None, false),
+            };
+            let a = get(5);
+            let b = get(6);
+            (a.0, a.1, b.0, b.1)
+        })
+        .expect("session");
+    assert_eq!(d5, Some(b"abc".to_vec()), "the source keeps its bytes");
+    assert_eq!(
+        d6,
+        Some(b"abc".to_vec()),
+        "the clone still sees the same bytes"
+    );
+    assert!(!dirty5 && !dirty6, "neither handle is re-committed");
+    // A second commit finds nothing dirty, so the clone is not re-committed.
+    assert!(
+        super::take_dirty_stream_bytes(&ctx, 4, |t| t.property_id == crate::mapi::store::PR_BODY)
+            .is_none()
     );
 }
 
@@ -9468,6 +9698,22 @@ fn gid_batch_fits_stays_inside_the_48_bit_space() {
     );
 }
 
+/// The process-local (storage-less) allocator must seed in the CLIENT-GID half
+/// (bit 47 set), like the durable allocator, so a reservation can never collide
+/// with a store-derived ObjectId (which keeps bit 47 clear).
+#[test]
+fn process_local_gid_seed_is_in_the_upper_half() {
+    let seed = super::gid_allocator_seed();
+    assert!(
+        ((1u64 << 47)..(1u64 << 48)).contains(&seed),
+        "seed {seed:#x} must lie in the client-GID half"
+    );
+    assert!(
+        super::gid_batch_fits(seed, super::MAX_GID_BATCH),
+        "the seed must leave room for a maximum batch"
+    );
+}
+
 #[tokio::test]
 async fn synchronization_collector_round_trips_uploaded_state() {
     let (state, sid) = state_with_session();
@@ -9672,6 +9918,20 @@ async fn search_folder_criteria_persist_and_drive_the_contents_table() {
             .expect("folder id"),
     );
     assert_eq!(fid, store::folder_id_from_backend("mbx"));
+
+    // A STOPped search that never populated must NOT be reported COMPLETE:
+    // otherwise the client sees "completed, zero results" instead of "not run".
+    let flags_off = fcount_off + 2 + fcount * 8;
+    let search_state = u32::from_le_bytes(
+        out[flags_off..flags_off + 4]
+            .try_into()
+            .expect("search flags"),
+    );
+    assert_eq!(
+        search_state & super::SEARCH_STATE_COMPLETE,
+        0,
+        "an unpopulated, stopped search is not complete"
+    );
 
     // Open the contents table: STOP short-circuits to an empty success.
     let jc = crate::jmap::JmapClient::new("http://127.0.0.1:1").expect("client");
@@ -9977,6 +10237,24 @@ async fn tell_version_consumes_its_body_and_keeps_the_chain_aligned() {
     assert_eq!(rop_rv(&probe), RopErrorCode::Success);
     assert_eq!(probe.len(), 6, "bare envelope");
     assert_eq!(sentinel[0], 0x01, "sentinel follows (chain aligned)");
+}
+
+/// `RopProgress` (§2.2.8.13.1) is a CLIENT request (`LogonId ·
+/// InputHandleIndex · WantCancel`). The gateway has no asynchronous task to
+/// report on, so it answers `NoSupport`, but it MUST still consume the body
+/// or the next ROP is decoded from the `WantCancel` byte.
+#[tokio::test]
+async fn progress_consumes_its_body_and_keeps_the_chain_aligned() {
+    let (state, sid) = table_test_state("http://127.0.0.1:1", 0, 0);
+    // LogonId · InputHandleIndex(3) · WantCancel(1).
+    let body = [0x00, 0x03, 0x01];
+    let (probe, sentinel) = chained_rop_and_sentinel(&state, &sid, 0x50, &body).await;
+    assert_eq!(probe[0], 0x50, "the progress ROP answered");
+    assert_eq!(rop_rv(&probe), RopErrorCode::NoSupport);
+    assert_eq!(
+        sentinel[0], 0x01,
+        "the sentinel must follow: WantCancel was consumed"
+    );
 }
 
 /// [MS-OXCROPS] §2.2.6.11.1: the request carries ClientData(24) when the logon
@@ -10311,6 +10589,7 @@ async fn collapse_and_expand_row_report_a_nonexistent_category() {
             8,
             crate::mapi::session::Handle::Table {
                 is_hierarchy: false,
+                is_contents: true,
                 kind: FolderKind::Mail,
                 parent_handle: -1,
                 parent_backend_id: "I".into(),
@@ -10427,6 +10706,7 @@ fn table_for_test(is_hierarchy: bool, row_ids: &[u64], cursor: u64) -> Handle {
         parent_handle: -1,
         parent_backend_id: "mbx".into(),
         is_hierarchy,
+        is_contents: !is_hierarchy,
         column_set: Vec::new(),
         rows: row_ids
             .iter()
@@ -10521,6 +10801,45 @@ async fn set_collapse_state_moves_the_cursor_to_the_preserved_row() {
         30,
         "the bookmark names the preserved row"
     );
+}
+
+/// [MS-OXCTABL] §3.2.5.19/§3.2.5.20: a collapse state is only valid on a
+/// CONTENTS table. A hierarchy table must answer `ecNotSupported`, not store
+/// a state or move its cursor.
+#[tokio::test]
+async fn collapse_state_is_rejected_on_a_non_contents_table() {
+    let (state, sid) = state_with_session();
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(5, table_for_test(true, &[10, 20], 0))
+    });
+    // SetCollapseState.
+    let st = [1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut set = vec![0x6C, 0, 5];
+    set.extend_from_slice(&u16::try_from(st.len()).unwrap_or(0).to_le_bytes());
+    set.extend_from_slice(&st);
+    let out = dispatch(&state, &sid, &set).await;
+    assert_eq!(
+        rop_rv(&out),
+        RopErrorCode::NoSupport,
+        "SetCollapseState on a hierarchy table is ecNotSupported"
+    );
+    // GetCollapseState: RowId(8) + RowInstanceNumber(4).
+    let get = [0x6B, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let out = dispatch(&state, &sid, &get).await;
+    assert_eq!(
+        rop_rv(&out),
+        RopErrorCode::NoSupport,
+        "GetCollapseState on a hierarchy table is ecNotSupported"
+    );
+    let cursor = state
+        .sessions
+        .with_session_mut(&sid, |s| match s.handle_mut(5) {
+            Some(Handle::Table { cursor, .. }) => Some(*cursor),
+            _ => None,
+        })
+        .flatten()
+        .expect("cursor");
+    assert_eq!(cursor, 0, "a rejected state must not move the cursor");
 }
 
 /// A declared payload length shorter than the bytes that follow must be

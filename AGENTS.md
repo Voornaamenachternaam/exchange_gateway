@@ -1514,3 +1514,31 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   2017 lib + 56 + 3 + 10 + 6 + 5 + 10 + 15 + 11 + 10 + 8 + 1 + 8 + 1 doc =
   2161 green; clippy `--all-targets -D warnings` 0, never-crash lints 0,
   release warning-free, rustfmt clean on touched files.
+- PR #2119 review round after `459e94e` (2026-12-13) — 8 findings concurred
+  and fixed, 2 refuted, plus the earlier round's hardening. Delivered:
+  (1) `SRestriction::encode_in_encoding` now returns the typed
+  `RestrictionEncodeError` (was `Result<(), ()>`, a `clippy::result_unit_err`
+  warning) so `RopGetSearchCriteria` can map the ASCII-representability refusal
+  to `InvalidParameter` without a unit error. (2) `take_dirty_stream_bytes`
+  no longer TAKES the shared `Arc` buffer: it snapshots the bytes and clears
+  `is_dirty` on EVERY handle sharing that `Arc`, so a `RopCloneStream` clone
+  keeps the committed bytes ([MS-OXCPRPT] §3.2.5.24) and is not re-committed;
+  the old `data.take()` detached one handle and emptied the shared buffer,
+  leaving the clone with stale data a later write would commit as if the
+  destination client authored it (`committing_a_dirty_stream_keeps_the_shared_buffer_for_clones`).
+  (3) `prepare_attachments` bounds the SUM of the prepared base64 payloads at
+  `max_body_bytes` (the HTTP request-body ceiling), not only each attachment
+  (`prepared_attachment_batch_is_bounded_by_the_request_budget`). (4) The
+  `GetProperties{All,Specific}` budget preflight and by-reference encoding of
+  repeated tags, (5) the `QueryRows` Execute-budget row clamp, (6) the
+  `row_id`-scoped calendar `PR_MID`/`PR_ENTRYID`, and (7) the linear-time
+  `bytes_contains` are the earlier round's work (see the ROADMAP item 11
+  "Review hardening" note). REFUTED with evidence: "search folders re-list and
+  re-read each folder" — `run_search_folder` lists mailboxes ONCE per criteria
+  generation and caches the match set in the per-session `SearchFolder`
+  handle's `snapshot` (re-opens reuse it), and "two clients share one search
+  folder so one client's STOP clears the other's results" — `Handle::SearchFolder`
+  lives in the per-session handle table, so it cannot be shared across
+  sessions. Gate: 2178 green (2034 lib + 56 + 3 + 10 + 6 + 5 + 10 + 15 + 11
+  + 10 + 8 + 1 + 8 + 1 doc), clippy `--all-targets -D warnings` 0, never-crash
+  lints 0, rustfmt clean on all touched files.

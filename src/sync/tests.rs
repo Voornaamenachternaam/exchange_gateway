@@ -3672,3 +3672,45 @@ fn render_client_mutation_responses_echoes_added_attachments() {
         "an attachment-less Add must not carry ApplicationData: {xml}"
     );
 }
+
+/// The prepared attachment batch holds every base64 payload until the event
+/// PUT, so its aggregate size must be bounded (not only each attachment). A
+/// batch whose base64 total exceeds the request-body ceiling is rejected before
+/// any event is written.
+#[tokio::test]
+async fn prepared_attachment_batch_is_bounded_by_the_request_budget() {
+    use crate::attachment::ParsedEasAttachmentAdd;
+    let storage = crate::storage::Storage::new("sqlite::memory:")
+        .await
+        .expect("in-memory storage");
+    storage.init_schema().await.expect("schema init");
+    let cfg = crate::config::Config {
+        jmap_base: "http://127.0.0.1:1".to_string(),
+        caldav_base: "http://127.0.0.1:1".to_string(),
+        email_enabled: true,
+        prefer_jmap_calendar: true,
+        mail_domain: "example.com".to_string(),
+        hmac_secret: SecretString::from("a".repeat(32)),
+        max_body_bytes: 100,
+        ..Default::default()
+    };
+    let state = Arc::new(AppState::new(cfg, Arc::new(storage)));
+    let add = |n: usize| ParsedEasAttachmentAdd {
+        display_name: "f.txt".into(),
+        method: 1,
+        estimated_data_size: 0,
+        content_type: "text/plain".into(),
+        content_id: None,
+        content_location: None,
+        client_id: None,
+        is_inline: false,
+        content_base64: "A".repeat(n),
+    };
+    // Two 60-byte payloads sum to 120 > the 100-byte budget.
+    match super::prepare_attachments(&state, vec![add(60), add(60)]) {
+        Ok(_) => panic!("an over-budget batch must be rejected"),
+        Err(e) => assert!(e.to_string().contains("budget"), "unexpected error: {e}"),
+    }
+    // A single 60-byte payload fits.
+    assert!(super::prepare_attachments(&state, vec![add(60)]).is_ok());
+}

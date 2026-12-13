@@ -3694,7 +3694,6 @@ impl JmapClient {
             return Ok(Vec::new());
         }
         let session = self.get_session(username, password).await?;
-        let api_url = &session.api_url;
 
         let props = properties.unwrap_or_else(|| json!(Self::MAIL_PROPERTIES));
 
@@ -3707,51 +3706,104 @@ impl JmapClient {
         let max = session_max_objects_in_get(&session);
 
         let mut emails = Vec::with_capacity(ids.len());
-        for chunk in chunk_ids(ids, max) {
-            let mut arguments = json!({
-                "accountId": account_id,
-                "ids": chunk,
-                "properties": props,
-                "bodyProperties": ["partId", "blobId", "size", "type", "charset", "value"],
-            });
-            if fetch_bodies {
-                // RFC 8621 §4.4.1: without these arguments the server returns
-                // no body values at all — delta Sync and ItemOperations, which
-                // fetch through this method rather than query_emails, would
-                // render empty bodies. Both flags mirror query_emails so
-                // Type 1 (plain) and Type 2 (HTML) bodies resolve natively.
-                arguments["fetchTextBodyValues"] = json!(true);
-                arguments["fetchHTMLBodyValues"] = json!(true);
-            }
-            let method_calls = vec![("Email/get", arguments, "g0")];
-
-            let response = self
-                .api_call(
-                    api_url,
-                    &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
-                    method_calls,
+        // A batch can ALSO exceed the gateway's response-body ceiling even
+        // when it respects `maxObjectsInGet`: a page of large bodies (100
+        // messages × 700 KiB text) is >64 MiB. A `requestTooLarge`-style
+        // failure must not fail the whole delta, so an oversized batch is
+        // split in half and retried; a single id that still exceeds the
+        // ceiling is a genuine oversize message and propagates.
+        let mut stack: Vec<Vec<String>> = chunk_ids(ids, max)
+            .into_iter()
+            .map(|chunk| chunk.to_vec())
+            .collect();
+        stack.reverse();
+        while let Some(batch) = stack.pop() {
+            match self
+                .get_emails_batch(
+                    &session,
+                    account_id,
+                    &batch,
+                    &props,
+                    fetch_bodies,
                     username,
                     password,
                 )
-                .await?;
-
-            let mut found = false;
-            for (method, data, _) in response.method_responses {
-                if method == "Email/get" {
-                    found = true;
-                    let list: Vec<JmapEmail> = data
-                        .get("list")
-                        .and_then(|v| serde_json::from_value(v.clone()).ok())
-                        .unwrap_or_default();
-                    emails.extend(list);
+                .await
+            {
+                Ok(list) => emails.extend(list),
+                Err(e)
+                    if e.downcast_ref::<ApiResponseTooLarge>().is_some() && batch.len() > 1 =>
+                {
+                    let mut left = batch;
+                    let right = left.split_off(left.len() / 2);
+                    stack.push(right);
+                    stack.push(left);
                 }
-            }
-            if !found {
-                return Err(anyhow!("Unexpected JMAP response structure for Email/get"));
+                Err(e) => return Err(e),
             }
         }
 
         Ok(emails)
+    }
+
+    /// One `Email/get` batch (already sized to `maxObjectsInGet`), returning
+    /// the decoded list. Split out so [`Self::get_emails`] can retry an
+    /// oversized batch in smaller pieces.
+    #[allow(clippy::too_many_arguments)]
+    async fn get_emails_batch(
+        &self,
+        session: &JmapSession,
+        account_id: &str,
+        chunk: &[String],
+        props: &Value,
+        fetch_bodies: bool,
+        username: &str,
+        password: &SecretString,
+    ) -> Result<Vec<JmapEmail>> {
+        let api_url = &session.api_url;
+        let mut arguments = json!({
+            "accountId": account_id,
+            "ids": chunk,
+            "properties": props,
+            "bodyProperties": ["partId", "blobId", "size", "type", "charset", "value"],
+        });
+        if fetch_bodies {
+            // RFC 8621 §4.4.1: without these arguments the server returns
+            // no body values at all — delta Sync and ItemOperations, which
+            // fetch through this method rather than query_emails, would
+            // render empty bodies. Both flags mirror query_emails so
+            // Type 1 (plain) and Type 2 (HTML) bodies resolve natively.
+            arguments["fetchTextBodyValues"] = json!(true);
+            arguments["fetchHTMLBodyValues"] = json!(true);
+        }
+        let method_calls = vec![("Email/get", arguments, "g0")];
+
+        let response = self
+            .api_call(
+                api_url,
+                &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+                method_calls,
+                username,
+                password,
+            )
+            .await?;
+
+        let mut found = false;
+        let mut list = Vec::new();
+        for (method, data, _) in response.method_responses {
+            if method == "Email/get" {
+                found = true;
+                let mut decoded: Vec<JmapEmail> = data
+                    .get("list")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                list.append(&mut decoded);
+            }
+        }
+        if !found {
+            return Err(anyhow!("Unexpected JMAP response structure for Email/get"));
+        }
+        Ok(list)
     }
 
     /// Get a single email by ID. `fetch_bodies` selects the RFC 8621 §4.4.1

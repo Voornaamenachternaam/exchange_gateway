@@ -154,6 +154,31 @@ impl RopTellVersionRequest {
     }
 }
 
+/// `RopProgress` request ([MS-OXCROPS] §2.2.8.13.1):
+///   `LogonId · InputHandleIndex · WantCancel`.
+///
+/// This is a CLIENT-to-server request (the server also sends it as a
+/// notification), so it must be decoded to keep the Execute chain aligned.
+/// The gateway runs every operation synchronously (there is never an
+/// asynchronous task to report progress on or cancel), so the request is
+/// consumed and answered with a typed `NoSupport`.
+pub struct RopProgressRequest {
+    pub logon_id: u8,
+    pub input_handle_index: u8,
+    pub want_cancel: bool,
+}
+impl RopProgressRequest {
+    pub fn decode(cur: &mut Buf<'_>) -> Result<Self, DecodeError> {
+        let (logon_id, input_handle_index) = decode_header3(cur)?;
+        let want_cancel = cur.take_u8()? != 0;
+        Ok(Self {
+            logon_id,
+            input_handle_index,
+            want_cancel,
+        })
+    }
+}
+
 /// `RopGetLocalReplicaIds` success response ([MS-OXCROPS] §2.2.13.13.2,
 /// [MS-OXCFXICS] §2.2.3.2.4.7.2):
 ///   `RopId · InputHandleIndex · ReturnValue(4 LE) · ReplGuid(16) ·
@@ -5752,6 +5777,7 @@ pub fn decode_every_rop_body(data: &[u8]) {
     decode!(RopGetPerUserLongTermIdsRequest, decode);
     decode!(RopOptionsDataRequest, decode);
     decode!(RopTellVersionRequest, decode);
+    decode!(RopProgressRequest, decode);
     decode!(RopGetPropertiesAllRequest, decode);
     decode!(RopGetPropertiesSpecificRequest, decode);
     decode!(RopGetPropertyIdsFromNamesRequest, decode);
