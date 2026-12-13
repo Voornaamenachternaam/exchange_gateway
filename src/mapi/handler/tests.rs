@@ -4847,6 +4847,31 @@ fn parse_calendar_multistatus_ignores_an_unrelated_failed_propstat() {
     assert_eq!(rows.len(), 1);
 }
 
+/// A self-closing `<multistatus/>` is a valid EMPTY multistatus (RFC 4918
+/// §13), not a truncated body.
+#[test]
+fn parse_calendar_multistatus_accepts_a_self_closing_empty_multistatus() {
+    let xml = "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\"/>";
+    let rows = parse_calendar_multistatus(xml, "https://dav/cal/u/Cal/", usize::MAX)
+        .expect("a self-closing multistatus is a complete empty snapshot");
+    assert!(rows.is_empty());
+}
+
+/// A `<response>` carrying a top-level `<status>` (instead of a `<propstat>`)
+/// is a FAILED resource (RFC 4918 §14.24): the event could not be read, so the
+/// snapshot is incomplete and must be a typed error.
+#[test]
+fn parse_calendar_multistatus_rejects_a_failed_resource_response() {
+    let xml = "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\">\
+               <D:response><D:href>/dav/cal/u/a.ics</D:href>\
+               <D:status>HTTP/1.1 404 Not Found</D:status></D:response>\
+               </D:multistatus>";
+    assert!(
+        parse_calendar_multistatus(xml, "https://dav/cal/u/Cal/", usize::MAX).is_err(),
+        "a failed resource response must fail closed, not drop the event silently"
+    );
+}
+
 // ---- RopDeleteFolder DeleteFolderFlags ([MS-OXCFOLD] §2.2.1.3) ---------
 
 #[derive(Clone)]
@@ -10212,6 +10237,16 @@ fn valid_message_class_enforces_the_spec_shape() {
     assert!(!valid_message_class("bad."));
     assert!(!valid_message_class("a..b"));
     assert!(!valid_message_class("bad\tclass"));
+    // Length limit is EXCLUSIVE of 255 ([MS-OXCMSG] §2.2.1.1): 254 bytes pass,
+    // 255 fail. A printable class has no periods so only the length decides.
+    assert!(
+        valid_message_class(&"A".repeat(254)),
+        "a 254-byte message class is within the limit"
+    );
+    assert!(
+        !valid_message_class(&"A".repeat(255)),
+        "a 255-byte message class exceeds the limit"
+    );
 }
 
 #[tokio::test]
@@ -11139,6 +11174,96 @@ async fn sort_table_rejects_a_categorized_sort() {
         })
         .collect();
     assert_eq!(vals, vec![1, 5, 3]);
+}
+
+/// A flat `RopSortTable` may only use `Order` 0x00 (ascending) or 0x01
+/// (descending) ([MS-OXCDATA] §2.13.1). 0x04 (maximum-category) and undefined
+/// values are rejected BEFORE the table is touched, never treated as ascending.
+#[tokio::test]
+async fn sort_table_rejects_an_invalid_order_byte() {
+    let (state, sid) = state_with_session();
+    let tag = crate::mapi::data::PropertyTag::new(
+        crate::mapi::data::PropertyType::PTYP_INTEGER32,
+        0x0017, // PR_IMPORTANCE
+    );
+    let cs = vec![tag];
+    let mk_row = |i: i32| crate::mapi::session::TableRow {
+        row_id: i as u64,
+        cells: vec![crate::mapi::data::PropertyValue::Integer32(i)],
+        source: None,
+    };
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            9,
+            crate::mapi::session::Handle::Table {
+                is_hierarchy: false,
+                is_contents: true,
+                kind: FolderKind::Mail,
+                parent_handle: -1,
+                parent_backend_id: "I".into(),
+                column_set: cs.clone(),
+                rows: vec![mk_row(1), mk_row(5), mk_row(3)],
+                window_start: 0,
+                page_source: None,
+                cursor: 0,
+                total: 3,
+                restriction: crate::mapi::restrict::SRestriction::default(),
+                sort_orders: Vec::new(),
+                next_bookmark: 0,
+                collapse_state: Vec::new(),
+            },
+        );
+    });
+    // SortTable: RopId(0x13) · LogonId(0) · InHandle(9) · SortTableFlags(0) ·
+    // SortOrderCount(1) · CategoryCount(0) · ExpandedCount(0) · SortOrder.
+    let mut body = vec![0x13, 0, 9, 0, 1, 0, 0, 0, 0, 0];
+    let mut tagb = Vec::new();
+    tag.encode(&mut tagb);
+    body.extend_from_slice(&tagb);
+    body.push(0x04); // maximum-category: invalid for a flat sort
+    let out = dispatch(&state, &sid, &body).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::NoSupport);
+    // The table keeps its original order (a rejected sort reorders nothing).
+    let qr = dispatch(&state, &sid, &[0x15, 0, 9, 0, 0, 3, 0]).await;
+    let vals: Vec<i32> = (0..3)
+        .map(|i| {
+            let base = 9 + i * 5;
+            i32::from_le_bytes([qr[base + 1], qr[base + 2], qr[base + 3], qr[base + 4]])
+        })
+        .collect();
+    assert_eq!(vals, vec![1, 5, 3]);
+}
+
+/// `RopGetPropertiesAll` must pick the tag set by HANDLE KIND: a Folder handle
+/// gets the folder columns (`PR_DISPLAY_NAME`/`PR_CONTAINER_CLASS`), which the
+/// message set omits. A handle-agnostic message set silently drops the folder
+/// name Outlook shows.
+#[test]
+fn get_properties_all_uses_the_folder_tag_set_for_a_folder_handle() {
+    let folder = crate::mapi::session::Handle::Folder {
+        backend_id: "mbx".into(),
+        kind: FolderKind::Mail,
+    };
+    let ids: Vec<u16> = super::properties_all_tags(&folder)
+        .iter()
+        .map(|t| t.property_id)
+        .collect();
+    assert!(ids.contains(&0x3001), "a folder exposes PR_DISPLAY_NAME");
+    assert!(ids.contains(&0x3613), "a folder exposes PR_CONTAINER_CLASS");
+    let message = crate::mapi::session::Handle::Message {
+        backend_id: "m".into(),
+        mailbox_id: "mbx".into(),
+        kind: FolderKind::Mail,
+        is_new: false,
+    };
+    let msg_ids: Vec<u16> = super::properties_all_tags(&message)
+        .iter()
+        .map(|t| t.property_id)
+        .collect();
+    assert!(
+        !msg_ids.contains(&0x3613),
+        "the message set must not carry PR_CONTAINER_CLASS"
+    );
 }
 
 /// [MS-OXCFXICS] §2.2.3.1.1.3.1: `MessageIdCount` MUST be > 0. An empty

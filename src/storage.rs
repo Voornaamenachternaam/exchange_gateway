@@ -5645,6 +5645,11 @@ impl Storage {
             .acquire()
             .await
             .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        // `fetch_all` drains the single-row `RETURNING` statement to completion
+        // before returning, so a failed commit/reset surfaces as a storage error
+        // instead of being discarded after the first row (`fetch_optional`
+        // would leave the commit error unobserved and answer a replacement the
+        // CAS never durably wrote).
         let updated = sqlx::query(
             "UPDATE mapi_receive_folder \
              SET explicit_class = ?3, folder_id = ?4, modified = ?5 \
@@ -5657,10 +5662,10 @@ impl Storage {
         .bind(folder_id as i64)
         .bind(modified as i64)
         .bind(expected_folder_id as i64)
-        .fetch_optional(&mut *conn)
+        .fetch_all(&mut *conn)
         .await
         .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
-        if let Some(row) = updated {
+        if let Some(row) = updated.into_iter().next() {
             return Ok(Some((
                 row.get::<String, _>("explicit_class"),
                 row.get::<i64, _>("folder_id") as u64,

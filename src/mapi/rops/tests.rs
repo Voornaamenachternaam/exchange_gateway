@@ -2210,6 +2210,12 @@ fn rop_tell_version_request_decodes_three_u16s() {
 // ---------------------------------------------------------------------------
 
 const MS_OXCROPS_SPEC: &str = include_str!("../../../exchange_protocols/[MS-OXCROPS].txt");
+
+/// ROPs documented in their own [MS-OXCROPS] section but marked Reserved in the
+/// id table. Validated by EXACT (value, constant name) so a wrong hex value or
+/// a renamed constant cannot slip through the section-name-only fallback.
+const SPEC_SECTION_ONLY_ROPS: &[(u8, &str)] =
+    &[(0x9D, "ROP_FAST_TRANSFER_DESTINATION_PUT_BUFFER_EXTENDED")];
 const ROP_SOURCE: &str = include_str!("../rops.rs");
 const HANDLER_SOURCE: &str = include_str!("../handler.rs");
 
@@ -2357,27 +2363,14 @@ fn rop_ids_match_the_spec_table() {
         }
         // A few ROPs are documented in their own section but marked Reserved
         // in the id table (e.g. 0x9D RopFastTransferDestinationPutBuffer
-        // Extended, §2.2.12.3). Accept those only when the spec names them.
-        let spec_name = format!(
-            "Rop{}",
-            name.trim_start_matches("ROP_")
-                .split('_')
-                .map(|part| {
-                    let mut chars = part.chars();
-                    match chars.next() {
-                        Some(first) => {
-                            first.to_ascii_uppercase().to_string()
-                                + &chars.as_str().to_ascii_lowercase()
-                        }
-                        None => String::new(),
-                    }
-                })
-                .collect::<String>()
-        );
-        assert!(
-            MS_OXCROPS_SPEC.contains(&spec_name),
-            "{name} (0x{value:02X}) is neither a spec ROP nor a documented section"
-        );
+        // Extended, §2.2.12.3). Accept ONLY the exact (value, name) pair so a
+        // wrong hex value or a renamed constant cannot pass here.
+        let Some((_, expected)) = SPEC_SECTION_ONLY_ROPS.iter().find(|(v, _)| v == value) else {
+            panic!(
+                "{name} (0x{value:02X}) is neither a spec ROP nor a documented section-only ROP"
+            );
+        };
+        assert_eq!(name, expected, "0x{value:02X} is the documented {expected}");
     }
 }
 

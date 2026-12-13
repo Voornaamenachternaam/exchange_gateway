@@ -1623,12 +1623,12 @@ pub fn delete_tags_to_patch(tags: &[crate::mapi::data::PropertyTag]) -> Property
     for (idx, tag) in tags.iter().enumerate() {
         let index = u16::try_from(idx).unwrap_or(u16::MAX);
         match tag.property_id {
-            PR_SUBJECT => {
-                out.patch.insert(
-                    "subject".to_string(),
-                    serde_json::Value::String(String::new()),
-                );
-            }
+            // JMAP `Email` content is immutable (RFC 8621 §4.6 has no patch
+            // for the subject); an `Email/set` `subject` update is rejected or
+            // discarded, so clearing PR_SUBJECT through the shared patch is a
+            // false success. Report it NO_SUPPORT like the other immutable
+            // properties — a draft clear goes through the compose stage instead.
+            PR_SUBJECT => out.problem(index, *tag, ERR_NO_SUPPORT),
             PR_IMPORTANCE => out.set_keyword(false, "$important"),
             PR_FLAG_STATUS => out.set_keyword(false, "$flagged"),
             PR_BODY | PR_BODY_HTML => out.problem(index, *tag, ERR_NO_SUPPORT),

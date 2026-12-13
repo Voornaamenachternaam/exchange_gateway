@@ -212,11 +212,37 @@ async fn replica_gid_reservations_never_overlap() {
         first >= (1u64 << 47),
         "a reserved GID must start in the client half, got {first:#x}"
     );
-    let other = storage
-        .reserve_replica_gids("v@example.com", 1)
+    // The counter is PER MAILBOX: seed two mailbox counters to the SAME value,
+    // advance one, and assert the other's next start is unchanged. This proves
+    // isolation without depending on the distinct random seeds.
+    let base = (1i64 << 47) + 1000;
+    for owner in ["seed-a@example.com", "seed-b@example.com"] {
+        sqlx::query(
+            "INSERT INTO mapi_gid_counter (owner, next_gid) VALUES (?1, ?2) \
+             ON CONFLICT(owner) DO UPDATE SET next_gid = ?2",
+        )
+        .bind(owner)
+        .bind(base)
+        .execute(&*storage.pool)
         .await
-        .expect("reserve other mailbox");
-    assert!(!(first..second + 3).contains(&other) || other == 0);
+        .expect("seed counter");
+    }
+    let a = storage
+        .reserve_replica_gids("seed-a@example.com", 1)
+        .await
+        .expect("reserve a");
+    let b = storage
+        .reserve_replica_gids("seed-b@example.com", 1)
+        .await
+        .expect("reserve b");
+    assert_eq!(
+        a, base as u64,
+        "mailbox a starts at its own seeded counter, not b's"
+    );
+    assert_eq!(
+        b, base as u64,
+        "mailbox b's counter is independent and unchanged by a's advance"
+    );
 }
 
 /// The counter is keyed by the NORMALIZED address (`ReplGuid` lowercases and

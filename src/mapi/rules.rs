@@ -425,10 +425,21 @@ fn advance_sieve_lexical_state(
             '"' => in_quote = true,
             '#' => return,
             '/' if chars.get(i + 1) == Some(&'*') => {
-                // A block comment may open and close on the same line.
-                let rest: String = chars[i + 2..].iter().collect();
-                if let Some(close) = rest.find("*/") {
-                    i = i + 2 + close + 2;
+                // A block comment may open and close on the same line. Search
+                // the char slice for the closing `*/` (no per-comment String
+                // copy, and char indices stay consistent).
+                let mut j = i + 2;
+                let mut closed = false;
+                while j + 1 < chars.len() {
+                    if chars[j] == '*' && chars[j + 1] == '/' {
+                        j += 2;
+                        closed = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                if closed {
+                    i = j;
                     continue;
                 }
                 *in_block_comment = true;
@@ -452,6 +463,49 @@ fn advance_sieve_lexical_state(
 /// so `render_script` re-emits ONE merged `require` at the very top; a base
 /// script that already declared extensions (e.g. the OOF `vacation` script)
 /// keeps them instead of losing them.
+/// Collect the quoted string operands of a `require` statement, stopping at the
+/// terminating unquoted `;` and ignoring `#` comments, so a quoted word in a
+/// trailing comment is never mistaken for a Sieve capability.
+fn require_operands(acc: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = acc.chars().peekable();
+    let mut cur = String::new();
+    let mut in_quote = false;
+    let mut escaped = false;
+    while let Some(c) = chars.next() {
+        if in_quote {
+            if escaped {
+                cur.push(c);
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_quote = false;
+                out.push(std::mem::take(&mut cur));
+            } else {
+                cur.push(c);
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_quote = true;
+                cur.clear();
+            }
+            '#' => {
+                for n in chars.by_ref() {
+                    if n == '\n' {
+                        break;
+                    }
+                }
+            }
+            ';' => break,
+            _ => {}
+        }
+    }
+    out
+}
+
 fn take_require_extensions(script: &str) -> (String, Vec<String>) {
     let mut kept: Vec<String> = Vec::new();
     let mut exts: Vec<String> = Vec::new();
@@ -485,13 +539,7 @@ fn take_require_extensions(script: &str) -> (String, Vec<String>) {
                 saw_semicolon = true;
             }
             if saw_semicolon {
-                let mut rest = acc.as_str();
-                while let Some(start) = rest.find('"') {
-                    let after = &rest[start + 1..];
-                    let Some(end) = after.find('"') else { break };
-                    exts.push(after[..end].to_string());
-                    rest = &after[end + 1..];
-                }
+                exts.extend(require_operands(&acc));
                 in_require = false;
                 saw_semicolon = false;
                 acc.clear();
@@ -941,9 +989,14 @@ fn sieve_for_rule(
     // of the message, not only the value MAPI reads as PR_BODY ([MS-OXORULE]
     // body conditions). Pairing it with Delete (`discard`) could permanently
     // discard a message whose PR_BODY does not match but a secondary text part
-    // does, so a discarding rule with a body condition is refused (ST_ERROR)
-    // rather than risk data loss; Classic Outlook still evaluates it locally.
-    if reqs.contains(&"body") && actions.iter().any(|a| matches!(a, RuleAction::Delete)) {
+    // does; pairing it with Move (`fileinto`) files such a message into a
+    // folder MAPI would have left it out of. Both are refused (ST_ERROR) rather
+    // than risk data loss / misfiling; Classic Outlook still evaluates locally.
+    if reqs.contains(&"body")
+        && actions
+            .iter()
+            .any(|a| matches!(a, RuleAction::Delete | RuleAction::Move { .. }))
+    {
         return Err(rule.state | ST_ERROR);
     }
     let mut cmds: Vec<String> = Vec::new();

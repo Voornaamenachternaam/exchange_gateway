@@ -3292,6 +3292,18 @@ async fn rop_arm_rop_get_properties_specific(
     Ok(())
 }
 
+/// The tag set `RopGetPropertiesAll` returns for a handle: an attachment gets
+/// the attachment columns (so `PR_ATTACH_*` render), a FOLDER gets the folder
+/// columns (`PR_DISPLAY_NAME`/`PR_CONTAINER_CLASS`, which the message set
+/// omits), and every other handle gets the message columns.
+fn properties_all_tags(h: &crate::mapi::session::Handle) -> Vec<crate::mapi::data::PropertyTag> {
+    match h {
+        crate::mapi::session::Handle::Attachment { .. } => store::all_attachment_tags(),
+        crate::mapi::session::Handle::Folder { .. } => store::all_folder_tags(),
+        _ => store::all_message_tags(),
+    }
+}
+
 async fn rop_arm_rop_get_properties_all(
     rop_id: RopId,
     cur: &mut Buf<'_>,
@@ -3318,13 +3330,7 @@ async fn rop_arm_rop_get_properties_all(
         // PR_ATTACHMENT_CONTACTPHOTO flag Outlook needs to render a
         // contact picture.
         let tags = sessions
-            .with_handle(session_id, input_handle_index, |h| {
-                if matches!(h, crate::mapi::session::Handle::Attachment { .. }) {
-                    store::all_attachment_tags()
-                } else {
-                    store::all_message_tags()
-                }
-            })
+            .with_handle(session_id, input_handle_index, properties_all_tags)
             .unwrap_or_default();
         let mut bp = match materialize_properties_bounded(ctx, input_handle_index, &tags).await {
             Ok(v) => v,
@@ -7639,6 +7645,19 @@ async fn rop_arm_rop_sort_table(
             .encode(out);
             return Ok(());
         }
+        // [MS-OXCDATA] §2.13.1: a flat sort's `Order` is only 0x00 (ascending)
+        // or 0x01 (descending); 0x04 is maximum-category (a categorized sort the
+        // gateway does not build) and any other value is undefined. Reject it
+        // BEFORE touching the table rather than treating it as ascending.
+        if req.sort_orders.iter().any(|so| so.order > 0x01) {
+            RopErrorResponse {
+                rop_id: RopId::ROP_SORT_TABLE,
+                output_handle_index: input_handle_index,
+                return_value: RopErrorCode::NoSupport,
+            }
+            .encode(out);
+            return Ok(());
+        }
         // Sorting orders the WHOLE row set; materialise a lazily paged table
         // first. A failure is a typed error, never a partially sorted view.
         bump_table_generation(ctx, input_handle_index);
@@ -11205,6 +11224,7 @@ async fn rop_arm_rop_get_search_criteria(
                     restriction,
                     folder_ids,
                     search_flags,
+                    population_started,
                     populated,
                     ..
                 } => {
@@ -11235,6 +11255,13 @@ async fn rop_arm_rop_get_search_criteria(
                     // opened) before its first population is NOT complete, and
                     // must not be reported as an empty completed result.
                     let mut state = if *populated { SEARCH_STATE_COMPLETE } else { 0 };
+                    // [MS-OXCFOLD] §2.2.1.5.2: SEARCH_RUNNING means the initial
+                    // population is in progress — distinct from a STOPped /
+                    // never-run search (state 0) and from a completed one
+                    // (SEARCH_COMPLETE, even with zero matches).
+                    if *population_started && !*populated {
+                        state |= SEARCH_STATE_RUNNING;
+                    }
                     if *search_flags & SEARCH_FLAG_RECURSIVE != 0 {
                         state |= SEARCH_STATE_RECURSIVE;
                     }
@@ -14242,6 +14269,8 @@ const SEARCH_FLAG_RECURSIVE: u32 = 0x0000_0004;
 const SEARCH_FLAG_STATIC: u32 = 0x0004_0000;
 /// Response bit: the search results are complete.
 const SEARCH_STATE_COMPLETE: u32 = 0x0000_1000;
+/// [MS-OXCFOLD] §2.2.1.5.2: the initial population is still running.
+const SEARCH_STATE_RUNNING: u32 = 0x0000_0001;
 /// Response bit: the search covers descendants.
 const SEARCH_STATE_RECURSIVE: u32 = 0x0000_0004;
 /// Response bit: the search is static.
@@ -16395,7 +16424,15 @@ async fn try_fetch_calendar_rows(
     let ceiling = cfg.mapi_max_contents_rows.max(1);
     let mut rows = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    // A repeated collection URL would re-REPORT the same events; the second
+    // pass would then see a shrunken `remaining` and could answer
+    // `CalendarTableTooLarge` for events already counted. Query each
+    // collection once.
+    let mut queried_hrefs = std::collections::HashSet::new();
     for href in &collections {
+        if !queried_hrefs.insert(href.as_str()) {
+            continue;
+        }
         let raw = caldav
             .query_events(href, &start, &end, username, password.expose_secret())
             .await?;
@@ -17087,7 +17124,19 @@ fn parse_calendar_multistatus(
             }
             Ok(Event::End(e)) if e.name().local_name().as_ref() == "status" => {
                 in_status = false;
-                propstat_status = parse_dav_status_code(&status_buf);
+                let code = parse_dav_status_code(&status_buf);
+                if in_propstat {
+                    propstat_status = code;
+                } else if code.is_some_and(|c| !(200..300).contains(&c)) {
+                    // RFC 4918 §14.24: a `<response>` may carry a top-level
+                    // `<status>` instead of a `<propstat>` when the resource
+                    // itself failed (e.g. 404/403). Silently dropping it would
+                    // present a partial calendar as complete.
+                    return Err(anyhow::anyhow!(
+                        "mapi calendar contents: resource response failed with status {}",
+                        code.unwrap_or(0)
+                    ));
+                }
             }
             Ok(Event::End(e)) if e.name().local_name().as_ref() == "calendar-data" => {
                 in_calendar_data = false;
@@ -17127,6 +17176,11 @@ fn parse_calendar_multistatus(
                 in_propstat = false;
                 propstat_had_caldata = false;
                 propstat_status = None;
+            }
+            // A self-closing `<multistatus/>` (a valid empty multistatus per
+            // RFC 4918 §13) is a complete empty snapshot, not a truncated body.
+            Ok(Event::Empty(e)) if e.name().local_name().as_ref() == "multistatus" => {
+                saw_root_end = true;
             }
             Ok(Event::End(e)) if e.name().local_name().as_ref() == "multistatus" => {
                 saw_root_end = true;

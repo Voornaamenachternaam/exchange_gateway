@@ -596,7 +596,7 @@ fn set_values_named_property_reports_no_support() {
 }
 
 #[test]
-fn delete_tags_subject_clears_importance_and_flag() {
+fn delete_tags_subject_is_no_support_but_mutable_keywords_clear() {
     let tags = [
         ttag(PR_SUBJECT, crate::mapi::data::PropertyType::PTYP_STRING),
         ttag(
@@ -609,7 +609,9 @@ fn delete_tags_subject_clears_importance_and_flag() {
         ),
     ];
     let patch = delete_tags_to_patch(&tags);
-    assert_eq!(patch.patch.get("subject"), Some(&serde_json::json!("")));
+    // PR_SUBJECT is immutable JMAP content: never an `Email/set` `subject`
+    // patch, which the backend rejects or discards (a false success).
+    assert_eq!(patch.patch.get("subject"), None);
     assert_eq!(
         patch.patch.get("keywords/$important"),
         Some(&serde_json::Value::Null)
@@ -618,7 +620,9 @@ fn delete_tags_subject_clears_importance_and_flag() {
         patch.patch.get("keywords/$flagged"),
         Some(&serde_json::Value::Null)
     );
-    assert!(patch.problems.is_empty());
+    assert_eq!(patch.problems.len(), 1);
+    assert_eq!(patch.problems[0].tag.property_id, PR_SUBJECT);
+    assert_eq!(patch.problems[0].error_code, 0x8004_0102);
 }
 
 #[test]

@@ -1578,6 +1578,7 @@ fn parse_calendar_collection_hrefs(xml_body: &str, home_url: &str) -> (Vec<Strin
         .unwrap_or_else(|| home_url.trim_end_matches('/').to_string());
 
     let mut confirmed: Vec<String> = Vec::new();
+    let mut confirmed_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut all_seen: Vec<String> = Vec::new();
 
     for r in multistatus.responses {
@@ -1627,7 +1628,10 @@ fn parse_calendar_collection_hrefs(xml_body: &str, home_url: &str) -> (Vec<Strin
                 && ps.prop.resourcetype.calendar.is_some()
                 && ps.prop.resourcetype.collection.is_some()
         });
-        if is_calendar {
+        // A discovery response may list the SAME normalized collection twice;
+        // pushing it twice makes the caller charge the row budget twice (the
+        // second parse sees a zero-row allowance and reports "too large").
+        if is_calendar && confirmed_paths.insert(path) {
             confirmed.push(href);
         }
     }

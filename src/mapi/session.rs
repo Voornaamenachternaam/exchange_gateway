@@ -1069,6 +1069,15 @@ impl Session {
             return false;
         }
         let key = message_class.to_ascii_lowercase();
+        // A full refresh that STARTED LATER already adopted the table WITHOUT
+        // this class (its row was deleted), so a seed that started EARLIER must
+        // not resurrect it. A seed started AFTER the refresh (ticket >=
+        // last_adopted_seq) may still fill an absent default.
+        if !self.receive_folders.contains_key(&key)
+            && ticket < self.receive_folders_last_adopted_seq
+        {
+            return false;
+        }
         // A row present but not seed-owned came from a client registration or
         // a full refresh; it is authoritative and a seed must not overwrite it.
         if self.receive_folders.contains_key(&key)
@@ -1114,14 +1123,24 @@ impl Session {
             return false;
         }
         let key = message_class.to_ascii_lowercase();
-        if let Some(existing) = self.receive_folders.get(&key) {
-            if crate::mapi::store::is_current_folder_id_layout(existing.folder_id) {
-                return false;
+        match self.receive_folders.get(&key) {
+            Some(existing) => {
+                if crate::mapi::store::is_current_folder_id_layout(existing.folder_id) {
+                    return false;
+                }
+                if let Some(&prev) = self.receive_folders_seed_seq.get(&key)
+                    && ticket <= prev
+                {
+                    return false;
+                }
             }
-            if let Some(&prev) = self.receive_folders_seed_seq.get(&key)
-                && ticket <= prev
-            {
-                return false;
+            None => {
+                // Absent because a LATER-STARTED full refresh adopted the table
+                // without it (the legacy row was dropped): a stale replacement
+                // must not resurrect it; a fresh seed re-adds the default.
+                if ticket < self.receive_folders_last_adopted_seq {
+                    return false;
+                }
             }
         }
         self.receive_folders.insert(

@@ -337,6 +337,9 @@ pub fn restriction_referenced_tags(r: &SRestriction) -> Vec<PropertyTag> {
 /// ([MS-OXCDATA] §2.11.1). A restriction's outer tag may be multivalue while
 /// its TaggedValue carries the scalar base type (§2.12.5.1).
 const MV_FLAG: u16 = 0x1000;
+/// [MS-OXCDATA] §2.12.5.1 forbids the `MV_INSTANCE` (0x2000) marker on either
+/// tag of a Property/Content restriction; it is NOT covered by `MV_FLAG`.
+const MV_INSTANCE: u16 = 0x2000;
 
 fn scalar_base_tag(tag: crate::mapi::data::PropertyTag) -> crate::mapi::data::PropertyTag {
     let raw = tag.property_type.to_u16();
@@ -414,7 +417,7 @@ impl SRestriction {
                 // [MS-OXCDATA] §2.12.4.1: a multi-valued TaggedValue is not a
                 // supported operand (the wire would carry an array count where
                 // the scalar value begins).
-                if property_tag.property_type.to_u16() & MV_FLAG != 0 {
+                if property_tag.property_type.to_u16() & (MV_FLAG | MV_INSTANCE) != 0 {
                     return Err(DecodeError::InvalidValue);
                 }
                 // [MS-OXCDATA] §2.12.3.4.1: the value is typed by the
@@ -442,7 +445,7 @@ impl SRestriction {
                 // SINGLE-valued constant is supported; accepting the array
                 // form made the encoder write a scalar tag in front of the
                 // array count, which the client then read as the value.
-                if tagged_tag.property_type.to_u16() & MV_FLAG != 0 {
+                if tagged_tag.property_type.to_u16() & (MV_FLAG | MV_INSTANCE) != 0 {
                     return Err(DecodeError::InvalidValue);
                 }
                 let value = PropertyValue::decode_row(cur, &tagged_tag)?;

@@ -1570,9 +1570,14 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   + the updated `resolve_resource_url_treats_leading_slash_href_as_absolute_path`);
   (4) `RopDeleteFolder`/`RopHardDeleteMessagesAndSubfolders` prune every
   receive-folder registration that pointed into the deleted subtree
-  (`Storage::delete_mapi_receive_folders_in`), so `RopGetReceiveFolder` never
-  returns a destination `RopOpenFolder` cannot resolve
-  (`delete_mapi_receive_folders_in_drops_only_matching_targets`). Also
+  (`Storage::delete_mapi_receive_folders_in`), so `RopGetReceiveFolder`
+  normally returns no destination `RopOpenFolder` cannot resolve
+  (`delete_mapi_receive_folders_in_drops_only_matching_targets`). RESIDUAL
+  (documented, not "never"): the prune is atomic per delete but NOT globally
+  retry-completable — if the mailbox destroy succeeds and the receive-folder
+  prune then fails, an identical `RopDeleteFolder` retry resolves the target as
+  `NotFound` BEFORE it reaches the prune, so the stale registration can survive
+  until a later folder delete or a reseed touches it. Also
   strengthened `receive_folder_cap_refuses_one_past_the_limit` (the over-cap
   READ is a typed `DiskError`) and `open_folder_resolves_a_client_search_folder_fid`
   (two search folders, the requested one opened). DEFERRED (risk register):
@@ -1706,10 +1711,87 @@ poll `RopGetSearchCriteria`; (b) `query_events` (the EAS VEVENT path) fails
 closed with `CalDavBodyTooLarge` above the 64 MiB body ceiling rather than doing
 the etag-inventory + per-resource GET fallback the Tasks/Notes
 `query_calendar_components` path uses (rare; no data loss; tracked in ROADMAP);
-(c) the Sieve ASCII case-fold under-match above. REFUTED: the folder-prune
-"multi-step not retryable" finding — `delete_mapi_receive_folders_in` is ONE
-atomic `DELETE … IN (…)`, the mailbox destroy is idempotent, and a failure is a
-retryable `DiskError`. Gate: 2067 lib + 56 + 3 + 10 + 6 + 5 + 10 + 15 + 11 + 10
-+ 8 + 1 + 8 + 1 doc = 2211 green, clippy `--all-targets -D warnings` 0,
-never-crash lints 0, rustfmt clean on all touched files, release build
-warning-free.
+(c) the Sieve ASCII case-fold under-match above. ACCEPTED residual (not
+refuted): the folder-prune "multi-step not retryable" concern is real — a
+receive-folder prune is ONE atomic `DELETE … IN (…)` and the mailbox destroy is
+idempotent, BUT if the destroy succeeds and the prune then fails, an identical
+`RopDeleteFolder` retry resolves the target as `NotFound` before it reaches the
+prune, so the stale registration can linger until the next delete/reseed. It is
+bounded (affects only `RopGetReceiveFolder` for a now-deleted folder) and is
+tracked, not claimed retry-completable. Gate: 2067 lib + 56 + 3 + 10 + 6 + 5 +
+10 + 15 + 11 + 10 + 8 + 1 + 8 + 1 doc = 2211 green, clippy `--all-targets
+-D warnings` 0, never-crash lints 0, rustfmt clean on all touched files,
+release build warning-free.
+
+## PR #2119 review triage — post-`4fce91b` round (2026-12-13)
+- Audited all 37 inline findings CodeRabbit posted after `4fce91b` (review
+  `6321817371`), including outside-diff-range comments. Fixed 17, documented
+  the remainder in the PR risk register (heavy-lift or test-only, none a data
+  loss regression). No comment replies (resolve via code/push).
+- FIXED (production):
+  - `RopSortTable` rejects any flat `Order` > 0x01 (`0x04` maximum-category,
+    undefined) with `NoSupport` BEFORE `bump_table_generation`/`sort_rows`
+    (`sort_table_rejects_an_invalid_order_byte`).
+  - `RopGetPropertiesAll` selects the tag set by HANDLE KIND via the extracted
+    `properties_all_tags` (folder → `all_folder_tags`, attachment →
+    `all_attachment_tags`, else message), so a Folder handle exposes
+    `PR_DISPLAY_NAME`/`PR_CONTAINER_CLASS` (`get_properties_all_uses_the_folder_tag_set_for_a_folder_handle`).
+  - `RopGetSearchCriteria` reports `SEARCH_RUNNING` while the initial
+    population is in flight (`population_started && !populated`), distinct from
+    a STOPped/never-run search (0) and a completed one (`SEARCH_COMPLETE`).
+  - `DeleteProperties(NoReplicate)` no longer translates `PR_SUBJECT` into an
+    `Email/set {subject:""}` patch (immutable JMAP content, RFC 8621 §4.6);
+    it answers per-property `NoSupport` like the other immutable properties
+    (`delete_subject_is_no_support_and_issues_no_patch`); the shared delete
+    path is exercised through a MUTABLE keyword (`PR_IMPORTANCE`) in
+    `delete_properties_no_replicate_delegates_to_delete_properties`.
+  - `parse_calendar_multistatus` accepts a self-closing `<multistatus/>` as a
+    complete empty snapshot and rejects a `<response>` with a non-2xx
+    top-level `<status>` (a failed resource, RFC 4918 §14.24) — both previously
+    mis-reported (truncation error / silently dropped event).
+  - CalDAV discovery dedups confirmed collection hrefs by normalized path, so
+    a response that lists the same collection twice no longer charges the
+    row budget twice and trips `CalendarTableTooLarge`.
+  - Property/Content restrictions reject the `MV_INSTANCE` (0x2000) marker on
+    the value tag (two `0x2003` tags were "compatible" and slipped the 0x1000
+    guard) — `property_restriction_rejects_mv_instance_tag`.
+  - A Move rule with an inexact body condition is refused (ST_ERROR) like
+    Delete: `body :text` matches every text part, so `fileinto` could misfile
+    a message MAPI's PR_BODY would not match
+    (`move_rule_with_body_condition_is_refused`).
+  - Session receive-folder seed: an absent class is NOT inserted when the seed
+    STARTED before a full refresh that adopted the table without it (a newer
+    refresh's omission = deletion); a seed started after the refresh may fill
+    an absent default (`a_seed_does_not_resurrect_a_class_a_newer_refresh_omitted`).
+  - `replace_mapi_receive_folder_if_unchanged` drains the `RETURNING`
+    statement with `fetch_all` so a failed commit surfaces as a storage error
+    instead of being discarded after the first row.
+  - `rules.rs`: block-comment close scan advances a char cursor (no per-comment
+    String copy, k² → linear); `require` operands are extracted only from the
+    operand list (stop at the unquoted `;`, skip `#` comments) so a quoted word
+    in a comment is never a Sieve capability (`require_operands_ignore_a_trailing_comment`).
+- FIXED (test-only hardening): compose recipient row asserts the
+  `StandardPropertyRow` flag byte (one zero-column flag, no trailing bytes);
+  message-class length at 254 (pass) / 255 (fail); `0x9D` pinned to the exact
+  `(value, name)` pair in `rop_ids_match_the_spec_table` via
+  `SPEC_SECTION_ONLY_ROPS`; GID isolation tested by seeding two mailbox
+  counters to the SAME value and asserting one advance does not move the other.
+- DOCS: AGENTS.md receive-folder prune claim corrected — the prune is atomic
+  per delete but NOT globally retry-completable (a retry after a
+  destroy-then-prune-failure resolves `NotFound` before pruning; the stale
+  registration is bounded and cleared by the next delete/reseed).
+- DEFERRED (risk register, not silent): (1) pending-subject bound to handle
+  index not message generation; (2) `SaveChangesAttachment` counts the
+  retained stream + attachment snapshot toward the compose budget; (3)
+  `RopGetReceiveFolderTable` inside the Execute response budget; (4)
+  `CopyToStream` installing an empty buffer for an unfetched attachment; (5)
+  `RopOpenMessage` via a search-folder handle + advertised parent FID; (6)
+  jmap split replies leaving requested ids unaccounted for; (7) oversized
+  calendar reads recoverable before the global ceiling; (8) CalDAV GET body
+  ETag vs inventory ETag; (9) first-use IPC seeding vs concurrent delete; (10)
+  receive-folder registration vs folder-deletion ordering; (11) `GetBuffer`
+  retry signal when the next checkpoint atom cannot fit; (12) several
+  test-quality items (QueryRows exact-fit 235/234, clamped-page cursor,
+  nine-byte QueryRows header, two-property sync exact fit, RopRelease sentinel,
+  CopyMessages Folder-handle/messageList fixtures, seek-bookmark cursor move,
+  open-both-search-folders). Each is documented in the PR body risk register.

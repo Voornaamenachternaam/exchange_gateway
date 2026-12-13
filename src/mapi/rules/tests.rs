@@ -171,7 +171,21 @@ fn undefined_fuzzy_precision_becomes_st_error() {
 /// ones with no body condition. The rendered script must declare it.
 #[test]
 fn body_condition_requires_the_body_extension() {
-    let mut rule = sample_rule(); // Move action (fileinto)
+    let mut rule = sample_rule();
+    // MarkAsRead (not Move): a body condition paired with Move is refused (see
+    // `move_rule_with_body_condition_is_refused`), so render the body test with
+    // an action that does not discard or misfile.
+    rule.actions = {
+        let mut a = Vec::new();
+        a.extend_from_slice(&1u16.to_le_bytes());
+        let mut block = Vec::new();
+        block.push(0x0B); // OP_MARK_AS_READ
+        block.extend_from_slice(&0u32.to_le_bytes()); // flavor
+        block.extend_from_slice(&0u32.to_le_bytes()); // flags
+        a.extend_from_slice(&u16::try_from(block.len()).unwrap().to_le_bytes());
+        a.extend_from_slice(&block);
+        a
+    };
     rule.condition = {
         let rst = crate::mapi::restrict::SRestriction::Content {
             fuzzy_level: FuzzyLevel::from_u16(FuzzyLevel::FL_FULLSTRING),
@@ -243,9 +257,53 @@ fn delete_rule_with_body_condition_is_refused() {
     );
 }
 
+/// A Move rule with an inexact body condition would `fileinto` a message whose
+/// PR_BODY does not match (a secondary text part matched), so it is refused
+/// (ST_ERROR) rather than misfiling mail MAPI would leave in place.
+#[test]
+fn move_rule_with_body_condition_is_refused() {
+    let mut rule = sample_rule(); // Move action (fileinto)
+    rule.condition = {
+        let rst = crate::mapi::restrict::SRestriction::Content {
+            fuzzy_level: FuzzyLevel::from_u16(FuzzyLevel::FL_FULLSTRING),
+            content_tag: PropertyTag::new(PropertyType::PTYP_STRING, 0x1000),
+            property_tag: PropertyTag::new(PropertyType::PTYP_STRING, 0x1000),
+            value: PropertyValue::String("needle".into()),
+        };
+        let mut c = Vec::new();
+        rst.encode(&mut c);
+        c
+    };
+    let (script, rules) = render_script("", &[rule], &|_| Some("Archive".to_string()));
+    assert_eq!(rules.len(), 1);
+    assert_ne!(
+        rules[0].state & ST_ERROR,
+        0,
+        "a Move rule with a body condition is not server-executable"
+    );
+    assert!(
+        !script.contains("fileinto"),
+        "must not render a fileinto:\n{script}"
+    );
+}
+
 /// A `require`-looking line inside a multi-line string is vacation reply DATA,
 /// not a top-level declaration: stripping it would corrupt the reply body, and
 /// the real top-level `require` must still be extracted.
+/// A quoted word in a trailing `#` comment on a `require` line is DATA, not a
+/// Sieve capability: only the operand list is extracted.
+#[test]
+fn require_operands_ignore_a_trailing_comment() {
+    let base = "require [\"body\"]; # \"vacation\" is just a comment\nkeep;\n";
+    let (kept, exts) = super::take_require_extensions(base);
+    assert_eq!(
+        exts,
+        vec!["body".to_string()],
+        "only the operand list counts"
+    );
+    assert!(kept.contains("keep;"), "the base command survives: {kept}");
+}
+
 #[test]
 fn require_inside_a_multiline_string_is_preserved() {
     let base = "require [\"vacation\"];\nvacation text:\nA note:\nrequire [\"body\"];\n.\n";

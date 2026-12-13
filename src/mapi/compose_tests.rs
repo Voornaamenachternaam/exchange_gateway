@@ -424,6 +424,13 @@ fn string8_prop(id: u16, text: &str) -> TaggedPropertyValue {
     }
 }
 
+fn int32_prop(id: u16, value: i32) -> TaggedPropertyValue {
+    TaggedPropertyValue {
+        tag: PropertyTag::new(PropertyType::PTYP_INTEGER32, id),
+        value: PropertyValue::Integer32(value),
+    }
+}
+
 fn open_stream_body(input: u8, output: u8, id: u16, kind: PropertyType) -> Vec<u8> {
     let mut body = vec![0x2B, 0, input, output];
     PropertyTag::new(kind, id).encode(&mut body);
@@ -2255,6 +2262,17 @@ fn parse_read_recipients(payload: &[u8]) -> RecipientPage {
             0,
             "RecipientColumnCount"
         );
+        idx += 2;
+        // [MS-OXCDATA] §2.8.3.2/§2.8.1.1: a PropertyRow starts with a Flag byte
+        // even with zero columns. Require exactly the StandardPropertyRow flag
+        // and no trailing bytes, so an encoder that omits it (a shorter
+        // RecipientRowSize) fails this parse.
+        assert_eq!(
+            row.len() - idx,
+            1,
+            "a zero-column PropertyRow is the column count + one flag byte"
+        );
+        assert_eq!(row[idx], 0x00, "StandardPropertyRow flag");
         rows.push((row_id, recipient_type, email, name));
     }
     assert_eq!(pos, payload.len(), "the row stream is consumed exactly");
@@ -2732,17 +2750,25 @@ async fn set_properties_no_replicate_stages_the_subject_like_set_properties() {
 async fn delete_properties_no_replicate_delegates_to_delete_properties() {
     let (base, record) = spawn_stub(Vec::new(), None, Vec::new(), false).await;
     let (state, sid) = compose_state(&base);
+    // A MUTABLE keyword property: PR_IMPORTANCE maps to `keywords/$important`,
+    // which `Email/set` can patch. (PR_SUBJECT is immutable JMAP content and is
+    // covered by `delete_subject_is_no_support_and_issues_no_patch` below.)
     let delete_body = |rop: u8| {
         let mut body = vec![rop, 0, MESSAGE_HANDLE];
         body.extend_from_slice(&1u16.to_le_bytes());
-        PropertyTag::new(PropertyType::PTYP_STRING, store::PR_SUBJECT).encode(&mut body);
+        PropertyTag::new(PropertyType::PTYP_INTEGER32, store::PR_IMPORTANCE).encode(&mut body);
         body
     };
 
     for rop in [0x0B, 0x7A] {
         run(&state, &sid, create_message_body()).await;
-        let subject = vec![string_prop(store::PR_SUBJECT, "Delete me")];
-        run(&state, &sid, set_properties_body(MESSAGE_HANDLE, &subject)).await;
+        let importance = vec![int32_prop(store::PR_IMPORTANCE, 2)];
+        run(
+            &state,
+            &sid,
+            set_properties_body(MESSAGE_HANDLE, &importance),
+        )
+        .await;
         run(&state, &sid, save_changes_message_body(MESSAGE_HANDLE)).await;
 
         // Clear the recorded patches so the assertion below can only be
@@ -2765,11 +2791,38 @@ async fn delete_properties_no_replicate_delegates_to_delete_properties() {
         let (id, patch) = rec.updates.last().expect("the delete issued Email/set");
         assert_eq!(id, "mail-new");
         assert_eq!(
-            patch.get("subject").and_then(Value::as_str),
-            Some(""),
-            "delete 0x{rop:02X} clears the subject on the backend: {patch:?}"
+            patch.get("keywords/$important"),
+            Some(&Value::Null),
+            "delete 0x{rop:02X} clears the mutable importance keyword: {patch:?}"
         );
     }
+}
+
+/// PR_SUBJECT is immutable JMAP content (RFC 8621 §4.6): a Delete must NOT
+/// issue an `Email/set` `subject` patch (the backend rejects/discards it, a
+/// false success). The tag is reported as a per-property NO_SUPPORT instead.
+#[tokio::test]
+async fn delete_subject_is_no_support_and_issues_no_patch() {
+    let (base, record) = spawn_stub(Vec::new(), None, Vec::new(), false).await;
+    let (state, sid) = compose_state(&base);
+    run(&state, &sid, create_message_body()).await;
+    let subject = vec![string_prop(store::PR_SUBJECT, "Keep me")];
+    run(&state, &sid, set_properties_body(MESSAGE_HANDLE, &subject)).await;
+    run(&state, &sid, save_changes_message_body(MESSAGE_HANDLE)).await;
+    record.lock().await.updates.clear();
+    let mut body = vec![0x0Bu8, 0, MESSAGE_HANDLE];
+    body.extend_from_slice(&1u16.to_le_bytes());
+    PropertyTag::new(PropertyType::PTYP_STRING, store::PR_SUBJECT).encode(&mut body);
+    let payload = run(&state, &sid, body).await;
+    assert_eq!(
+        return_value(&payload, 2),
+        crate::mapi::rops::RopErrorCode::Success,
+        "the ROP itself succeeds; the subject tag is reported per-property"
+    );
+    assert!(
+        record.lock().await.updates.is_empty(),
+        "deleting an immutable PR_SUBJECT must not issue an Email/set patch"
+    );
 }
 
 /// [MS-OXCMSG] §2.2.3.6.2: `RowCount` MUST be less than 0xFF, so one

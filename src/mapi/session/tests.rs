@@ -921,6 +921,65 @@ fn a_seed_does_not_overwrite_a_refresh_that_started_later() {
     );
 }
 
+/// A seed that STARTED before a full refresh which adopted the table WITHOUT
+/// its class (the row was deleted) must not resurrect it. A seed started AFTER
+/// the refresh may still fill the absent default.
+#[test]
+fn a_seed_does_not_resurrect_a_class_a_newer_refresh_omitted() {
+    let mgr = SessionManager::new();
+    let id = mgr.create(principal("u@example.com"));
+    let generation = mgr
+        .with_session_mut(&id, |s| s.receive_folders_generation())
+        .expect("session");
+    let seed_ticket = mgr
+        .with_session_mut(&id, |s| s.begin_receive_folder_refresh())
+        .expect("session");
+    let refresh_ticket = mgr
+        .with_session_mut(&id, |s| s.begin_receive_folder_refresh())
+        .expect("session");
+    assert!(refresh_ticket > seed_ticket);
+    // The later refresh adopts an EMPTY table: "IPC" was deleted.
+    assert!(
+        mgr.with_session_mut(&id, |s| {
+            s.replace_receive_folders_if_unchanged(
+                generation,
+                refresh_ticket,
+                Vec::<(String, String, u64, u64)>::new(),
+            )
+        })
+        .expect("session")
+    );
+    assert!(
+        !mgr.with_session_mut(&id, |s| {
+            s.set_receive_folder_if_unchanged(generation, seed_ticket, "IPC", 111, 1)
+        })
+        .expect("session"),
+        "a stale seed must not resurrect a class the newer refresh omitted"
+    );
+    assert!(
+        mgr.with_session_mut(&id, |s| s.receive_folder_exact("IPC"))
+            .flatten()
+            .is_none()
+    );
+    // A seed that STARTED AFTER the refresh fills the absent default.
+    let fresh_ticket = mgr
+        .with_session_mut(&id, |s| s.begin_receive_folder_refresh())
+        .expect("session");
+    assert!(
+        mgr.with_session_mut(&id, |s| {
+            s.set_receive_folder_if_unchanged(generation, fresh_ticket, "IPC", 111, 1)
+        })
+        .expect("session"),
+        "a seed started after the refresh fills an absent default"
+    );
+    assert_eq!(
+        mgr.with_session_mut(&id, |s| s.receive_folder_exact("IPC"))
+            .flatten()
+            .map(|(f, _)| f),
+        Some(111)
+    );
+}
+
 /// Adopting a seed must NOT bump the mutation generation: otherwise an
 /// earlier seed would invalidate a LATER-STARTED refresh that read newer
 /// storage data. The generation tracks CLIENT mutations only.

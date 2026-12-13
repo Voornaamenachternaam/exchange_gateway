@@ -790,3 +790,30 @@ fn property_restriction_lt_keeps_the_row_on_the_left_for_string8() {
     );
     assert!(lt(PropertyValue::String("a".into()), "b"), "String a < b");
 }
+
+/// [MS-OXCDATA] §2.12.5.1 forbids the `MV_INSTANCE` (0x2000) marker on either
+/// tag of a Property restriction. Two `0x2003` tags (base Integer32) are
+/// otherwise "compatible" (the compat check masks only the 0x1000 MV_FLAG), so
+/// the 0x2000 guard must reject them explicitly rather than let the value
+/// decoder consume an array as an Opaque scalar.
+#[test]
+fn property_restriction_rejects_mv_instance_tag() {
+    let mut buf = Vec::new();
+    buf.push(0x04); // RestrictionType::Property
+    buf.push(0x04); // RelOp::EQ
+    // outer tag: type 0x2003 (Integer32 | MV_INSTANCE), id 0x0037
+    buf.extend_from_slice(&0x2003u16.to_le_bytes());
+    buf.extend_from_slice(&0x0037u16.to_le_bytes());
+    // inner (TaggedValue) tag: type 0x2003, id 0x0037
+    buf.extend_from_slice(&0x2003u16.to_le_bytes());
+    buf.extend_from_slice(&0x0037u16.to_le_bytes());
+    buf.extend_from_slice(&4i32.to_le_bytes());
+    let mut cur = Buf::new(&buf);
+    assert!(
+        matches!(
+            SRestriction::decode(&mut cur),
+            Err(DecodeError::InvalidValue)
+        ),
+        "an MV_INSTANCE (0x2000) tag must be a decode error"
+    );
+}
