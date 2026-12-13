@@ -11363,3 +11363,37 @@ async fn get_buffer_reserves_its_full_fifteen_byte_header() {
         "no transfer buffer may be returned past the budget"
     );
 }
+
+/// [MS-OXCFOLD] §2.2.1.5.2: `RopGetSearchCriteria` reports the STATE of the
+/// search. A never-run / STOPped search is state 0; an initial population that
+/// is in flight is `SEARCH_RUNNING` (NOT `SEARCH_COMPLETE`); a completed
+/// population is `SEARCH_COMPLETE` (even with zero matches) and never RUNNING.
+#[test]
+fn search_state_reports_running_while_population_is_in_flight() {
+    assert_eq!(super::search_state_flags(false, false, 0), 0);
+    let running = super::search_state_flags(false, true, 0);
+    assert_eq!(
+        running & super::SEARCH_STATE_RUNNING,
+        super::SEARCH_STATE_RUNNING
+    );
+    assert_eq!(running & super::SEARCH_STATE_COMPLETE, 0);
+    let done = super::search_state_flags(true, false, 0);
+    assert_eq!(
+        done & super::SEARCH_STATE_COMPLETE,
+        super::SEARCH_STATE_COMPLETE
+    );
+    assert_eq!(done & super::SEARCH_STATE_RUNNING, 0);
+    let echoed = super::search_state_flags(
+        true,
+        false,
+        super::SEARCH_FLAG_RECURSIVE | super::SEARCH_FLAG_STATIC,
+    );
+    assert_eq!(
+        echoed & super::SEARCH_STATE_RECURSIVE,
+        super::SEARCH_STATE_RECURSIVE
+    );
+    assert_eq!(
+        echoed & super::SEARCH_STATE_STATIC,
+        super::SEARCH_STATE_STATIC
+    );
+}

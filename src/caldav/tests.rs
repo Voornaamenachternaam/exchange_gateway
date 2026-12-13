@@ -776,3 +776,35 @@ fn rejected_foreign_href_is_seen_but_not_confirmed() {
         "but it stays SEEN so reconciliation retains the folder"
     );
 }
+
+/// A discovery response can list the SAME normalized collection more than
+/// once. Charging it twice makes the caller's row budget see the collection a
+/// second time with a zero allowance (spurious `CalendarTableTooLarge`), so
+/// the confirmed list is deduplicated by normalized path.
+#[test]
+fn calendar_discovery_dedups_a_repeated_collection() {
+    let body = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:response>
+    <D:href>/dav/cal/user/cal/</D:href>
+    <D:propstat>
+      <D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype></D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/dav/cal/user/cal/</D:href>
+    <D:propstat>
+      <D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype></D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>"#;
+    let (confirmed, _) =
+        parse_calendar_collection_hrefs(body, "https://dav.example.com/dav/cal/user/");
+    assert_eq!(
+        confirmed,
+        vec!["https://dav.example.com/dav/cal/user/cal/".to_string()],
+        "a repeated collection is confirmed once"
+    );
+}

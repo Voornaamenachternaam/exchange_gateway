@@ -11254,20 +11254,7 @@ async fn rop_arm_rop_get_search_criteria(
                     // actually ran: a search that was STOPped (or never
                     // opened) before its first population is NOT complete, and
                     // must not be reported as an empty completed result.
-                    let mut state = if *populated { SEARCH_STATE_COMPLETE } else { 0 };
-                    // [MS-OXCFOLD] §2.2.1.5.2: SEARCH_RUNNING means the initial
-                    // population is in progress — distinct from a STOPped /
-                    // never-run search (state 0) and from a completed one
-                    // (SEARCH_COMPLETE, even with zero matches).
-                    if *population_started && !*populated {
-                        state |= SEARCH_STATE_RUNNING;
-                    }
-                    if *search_flags & SEARCH_FLAG_RECURSIVE != 0 {
-                        state |= SEARCH_STATE_RECURSIVE;
-                    }
-                    if *search_flags & SEARCH_FLAG_STATIC != 0 {
-                        state |= SEARCH_STATE_STATIC;
-                    }
+                    let state = search_state_flags(*populated, *population_started, *search_flags);
                     Some(data.map(|data| (data, ids, state)))
                 }
                 _ => None,
@@ -17037,6 +17024,25 @@ fn synth_folder_row(backend_id: &str, name: &str, role: &str) -> crate::mapi::se
 
 /// Extract the numeric status code from a WebDAV `<status>` line such as
 /// `HTTP/1.1 404 Not Found` (or a bare `404`).
+/// The `SearchFlags` a `RopGetSearchCriteria` response reports, describing the
+/// STATE of the search ([MS-OXCFOLD] §2.2.1.5.2), not the request bits:
+/// `SEARCH_COMPLETE` only once the population ran; `SEARCH_RUNNING` while the
+/// initial population is in flight (distinct from a STOPped / never-run search,
+/// state 0). The recursive/static request bits are echoed through.
+fn search_state_flags(populated: bool, population_started: bool, search_flags: u32) -> u32 {
+    let mut state = if populated { SEARCH_STATE_COMPLETE } else { 0 };
+    if population_started && !populated {
+        state |= SEARCH_STATE_RUNNING;
+    }
+    if search_flags & SEARCH_FLAG_RECURSIVE != 0 {
+        state |= SEARCH_STATE_RECURSIVE;
+    }
+    if search_flags & SEARCH_FLAG_STATIC != 0 {
+        state |= SEARCH_STATE_STATIC;
+    }
+    state
+}
+
 fn parse_dav_status_code(status_line: &str) -> Option<u16> {
     let mut tokens = status_line.split_whitespace();
     let first = tokens.next()?;
