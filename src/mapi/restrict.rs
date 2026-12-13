@@ -635,7 +635,10 @@ impl SRestriction {
             Self::And(cs) | Self::Or(cs) => cs.iter().all(Self::is_ascii_representable),
             Self::Not(c) => c.is_ascii_representable(),
             Self::Content { value, .. } | Self::Property { value, .. } => match value {
-                PropertyValue::String(s) => s.is_ascii(),
+                // Both string carriers must be pure ASCII: a `String8` value
+                // the client sent can itself hold non-ASCII bytes, which a
+                // PtypString8 (ASCII) response cannot represent.
+                PropertyValue::String(s) | PropertyValue::String8(s) => s.is_ascii(),
                 _ => true,
             },
             Self::SubRestriction { child, .. } => child.is_ascii_representable(),
@@ -916,7 +919,7 @@ fn fuzzy_ignore_case(fl: FuzzyLevel) -> bool {
     fl.high & (FL_IGNORECASE | FL_LOOSE) != 0
 }
 
-fn fuzzy_ignore_nonspace(fl: FuzzyLevel) -> bool {
+pub(crate) fn fuzzy_ignore_nonspace(fl: FuzzyLevel) -> bool {
     fl.high & (FL_IGNORENONSPACE | FL_LOOSE) != 0
 }
 

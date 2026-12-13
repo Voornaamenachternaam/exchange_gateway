@@ -5713,6 +5713,37 @@ impl Storage {
         Ok(())
     }
 
+    /// Delete every receive-folder registration whose target is one of
+    /// `folder_ids` (the deleted folder subtree). A registration pointing at a
+    /// folder that no longer exists would otherwise be returned by
+    /// `RopGetReceiveFolder` as a destination `RopOpenFolder` can never resolve.
+    pub async fn delete_mapi_receive_folders_in(
+        &self,
+        owner: &str,
+        folder_ids: &[u64],
+    ) -> Result<()> {
+        if folder_ids.is_empty() {
+            return Ok(());
+        }
+        let owner = normalize_owner(owner);
+        let placeholders = (2..2 + folder_ids.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "DELETE FROM mapi_receive_folder WHERE owner = ?1 AND folder_id IN ({placeholders})"
+        );
+        let mut query = sqlx::query(&sql).bind(&owner);
+        for id in folder_ids {
+            query = query.bind(*id as i64);
+        }
+        query
+            .execute(self.pool.as_ref())
+            .await
+            .map_err(|e| GatewayError::Storage(format!("DB error: {}", e)))?;
+        Ok(())
+    }
+
     /// Reserve `count` GIDs from the mailbox's durable counter
     /// ([MS-OXCROPS] §2.2.13.13), returning the first one. The counter lives in
     /// the CLIENT-GID half of the 48-bit space (bit 47 set) while every

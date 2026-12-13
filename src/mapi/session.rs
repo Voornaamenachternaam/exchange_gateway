@@ -361,11 +361,13 @@ pub enum Handle {
         known_len: Option<u64>,
         /// Absolute byte position the next ReadStream continues from.
         cursor: u64,
-        /// True once `RopWriteStream`/`RopSetStreamSize` mutated `data`. Writes
-        /// are staged in-memory only; the JMAP persist happens via a separate
-        /// write-back bridge not yet wired, so SaveChanges reports `NoSupport`
-        /// rather than faking a commit of dropped bytes.
-        is_dirty: bool,
+        /// Shared "mutated by `RopWriteStream`/`RopSetStreamSize`" flag. Shared
+        /// (not per-handle) so a `RopCloneStream` clone and its source agree on
+        /// whether the shared bytes carry uncommitted edits. Writes are staged
+        /// in-memory only; the JMAP persist happens via a separate write-back
+        /// bridge not yet wired, so SaveChanges reports `NoSupport` rather than
+        /// faking a commit of dropped bytes.
+        is_dirty: DirtyFlag,
         /// Whether `data` was populated from an attachment blob download (the
         /// OpenStream arm records this so a `Set/Write` on an attachment stream
         /// is rejected as read-only until CreateAttachment lands).
@@ -896,6 +898,19 @@ pub struct Session {
 /// All access happens under the session lock, so the lock is never contended.
 pub type StreamBytes = std::sync::Arc<parking_lot::RwLock<Vec<u8>>>;
 
+/// Shared "has uncommitted edits" flag for a `Handle::Stream`. It lives in an
+/// `Arc` shared by a stream and every `RopCloneStream` clone, so a write
+/// through one handle marks the shared bytes dirty for ALL of them
+/// ([MS-OXCPRPT] §3.2.5.24). A per-handle bool let a clone drop the only dirty
+/// flag when its sibling was released, and `SaveChanges` then skipped the
+/// edited bytes.
+pub type DirtyFlag = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
+/// A fresh, clean shared dirty flag.
+pub fn new_dirty_flag() -> DirtyFlag {
+    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
+}
+
 /// One row of the mailbox's receive-folder table ([MS-OXCSTOR] §2.2.1.4.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceiveFolderRow {
@@ -1014,18 +1029,25 @@ impl Session {
     }
 
     /// Adopt a seeded row only while no mutation landed since `generation` was
-    /// captured. A concurrent `SetReceiveFolder` is NEWER, so its value must
-    /// win over the insert-if-absent result read before it.
+    /// captured AND no refresh/seed that STARTED LATER has already been
+    /// adopted. A concurrent `SetReceiveFolder` is NEWER, so its value must
+    /// win over the insert-if-absent result read before it; likewise a refresh
+    /// that started after this seed but adopted a newer registration must not
+    /// be overwritten by the seed's stale insert result.
     pub fn set_receive_folder_if_unchanged(
         &mut self,
         generation: u64,
+        ticket: u64,
         message_class: &str,
         folder_id: u64,
         modified: u64,
     ) -> bool {
-        if generation != self.receive_folders_generation {
+        if generation != self.receive_folders_generation
+            || ticket <= self.receive_folders_last_adopted_seq
+        {
             return false;
         }
+        self.receive_folders_last_adopted_seq = ticket;
         self.set_receive_folder(message_class, folder_id, modified);
         true
     }

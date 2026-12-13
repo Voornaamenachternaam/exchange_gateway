@@ -2096,6 +2096,25 @@ impl std::error::Error for ApiResponseTooLarge {}
 /// sent. 64 MiB is far above any page the gateway requests.
 pub const MAX_API_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
+/// Classify an oversized response body. For a submission (where a 2xx may have
+/// been applied) an oversized body is an UNKNOWN outcome, not a plain read
+/// failure: returning `ApiResponseTooLarge` would let the caller treat the send
+/// as never-applied and retry it (a duplicate). Keep `ApiResponseTooLarge` for
+/// ordinary reads.
+fn oversized_response_error(
+    size: usize,
+    limit: usize,
+    unconfirmed_on_transport: bool,
+) -> anyhow::Error {
+    if unconfirmed_on_transport {
+        anyhow::Error::new(SubmissionUnconfirmed(format!(
+            "JMAP response body exceeded {limit} bytes ({size} bytes) after a submission (the batch may have been applied)"
+        )))
+    } else {
+        anyhow::Error::new(ApiResponseTooLarge { size, limit })
+    }
+}
+
 /// Read a response body with a hard ceiling, incrementally.
 async fn read_body_bounded(
     mut resp: reqwest::Response,
@@ -2105,10 +2124,11 @@ async fn read_body_bounded(
     if let Some(len) = resp.content_length()
         && len > limit as u64
     {
-        return Err(anyhow::Error::new(ApiResponseTooLarge {
-            size: usize::try_from(len).unwrap_or(usize::MAX),
+        return Err(oversized_response_error(
+            usize::try_from(len).unwrap_or(usize::MAX),
             limit,
-        }));
+            unconfirmed_on_transport,
+        ));
     }
     let mut body: Vec<u8> = Vec::with_capacity(
         resp.content_length()
@@ -2126,10 +2146,11 @@ async fn read_body_bounded(
         }
     })? {
         if body.len().saturating_add(chunk.len()) > limit {
-            return Err(anyhow::Error::new(ApiResponseTooLarge {
-                size: body.len().saturating_add(chunk.len()),
+            return Err(oversized_response_error(
+                body.len().saturating_add(chunk.len()),
                 limit,
-            }));
+                unconfirmed_on_transport,
+            ));
         }
         body.extend_from_slice(&chunk);
     }
@@ -3731,9 +3752,7 @@ impl JmapClient {
                 .await
             {
                 Ok(list) => emails.extend(list),
-                Err(e)
-                    if e.downcast_ref::<ApiResponseTooLarge>().is_some() && batch.len() > 1 =>
-                {
+                Err(e) if e.downcast_ref::<ApiResponseTooLarge>().is_some() && batch.len() > 1 => {
                     let mut left = batch;
                     let right = left.split_off(left.len() / 2);
                     stack.push(right);

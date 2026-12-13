@@ -265,14 +265,27 @@ fn resolve_resource_url_treats_leading_slash_href_as_absolute_path() {
         .expect("resolve");
     assert_eq!(joined, "http://dav.example.com/dav/cal/u/Tasks/x.ics");
 
-    // An absolute URL passes through unchanged.
+    // An absolute URL on a FOREIGN origin is refused before any credential is
+    // attached — discovery may hand one back, but the user's Basic credentials
+    // must never leave the configured origin.
+    assert!(
+        client
+            .resolve_resource_url(
+                "/dav/cal/u/Tasks/",
+                Some("http://other.example.com/cal/y.ics"),
+            )
+            .is_err(),
+        "a foreign-origin absolute href must be refused"
+    );
+
+    // A SAME-origin absolute URL passes through unchanged.
     let absolute = client
         .resolve_resource_url(
             "/dav/cal/u/Tasks/",
-            Some("http://other.example.com/cal/y.ics"),
+            Some("http://dav.example.com/cal/y.ics"),
         )
         .expect("resolve");
-    assert_eq!(absolute, "http://other.example.com/cal/y.ics");
+    assert_eq!(absolute, "http://dav.example.com/cal/y.ics");
 }
 
 async fn spawn_propfind_stub(status: axum::http::StatusCode) -> String {
@@ -594,8 +607,78 @@ async fn oversized_error_page_yields_a_prefix_preview() {
         axum::serve(listener, app).await.unwrap();
     });
 
-    let resp = reqwest::get(format!("http://127.0.0.1:{port}/")).await.unwrap();
+    let resp = reqwest::get(format!("http://127.0.0.1:{port}/"))
+        .await
+        .unwrap();
     let preview = super::read_body_prefix(resp, 64).await;
     assert_eq!(preview.len(), 64, "the preview is capped, not empty");
     assert!(preview.chars().all(|c| c == 'x'));
+}
+
+/// The oversize error is a TYPED marker so `query_calendar_components` can
+/// distinguish "this response is too big" from other failures and fall back to
+/// the etag-only inventory instead of failing the collection.
+#[test]
+fn caldav_body_too_large_is_a_typed_downcastable_error() {
+    let err = anyhow::Error::new(super::CalDavBodyTooLarge { limit: 32 });
+    assert!(
+        err.downcast_ref::<super::CalDavBodyTooLarge>().is_some(),
+        "the oversize error must be identifiable by type"
+    );
+    assert!(err.to_string().contains("32-byte ceiling"));
+}
+
+/// The etag-only inventory the fallback relies on parses to items with no
+/// `calendar-data`, so the caller GETs each resource under the per-resource
+/// ceiling.
+#[test]
+fn etag_only_multistatus_parses_without_calendar_data() {
+    let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>/dav/cal/u/Tasks/a.ics</D:href>
+    <D:propstat>
+      <D:prop><D:getetag>"e1"</D:getetag></D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>"#;
+    let items = super::parse_calendar_query_items(xml, "https://dav/cal/u/Tasks/")
+        .expect("etag-only multistatus parses");
+    assert_eq!(items.len(), 1);
+    assert!(items[0].ics.is_none(), "no calendar-data is present");
+    assert!(items[0].etag.is_some(), "the etag is retained");
+}
+
+/// Every CalDAV request attaches the user's Basic credentials, so an href
+/// outside the configured origin must be refused before it is requested.
+#[test]
+fn absolute_url_rejects_a_foreign_origin() {
+    let client = super::CaldavClient::new_from_base("https://dav.example.com/dav/cal").unwrap();
+    assert!(
+        client
+            .absolute_url("https://evil.example.com/dav/cal/u/x.ics")
+            .is_err(),
+        "an absolute href on another host must be refused"
+    );
+    assert!(
+        client
+            .absolute_url("https://dav.example.com:444/dav/cal/u/x.ics")
+            .is_err(),
+        "a different port is a different origin"
+    );
+    assert!(
+        client
+            .absolute_url("https://dav.example.com/dav/cal/u/x.ics")
+            .is_ok(),
+        "a same-origin absolute href is accepted"
+    );
+    assert!(
+        client.absolute_url("/dav/cal/u/x.ics").is_ok(),
+        "a same-origin absolute path is accepted"
+    );
+    assert!(
+        client.absolute_url("x.ics").is_ok(),
+        "a relative reference resolves within the base"
+    );
 }

@@ -120,15 +120,35 @@ pub const MAX_CALDAV_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// Largest error-page preview retained for a log/error message.
 const CALDAV_ERROR_PREVIEW_BYTES: usize = 4 * 1024;
 
+/// A response body exceeded [`MAX_CALDAV_BODY_BYTES`]. Typed so a caller can
+/// distinguish "this one response is too big" from other failures — e.g. a
+/// `calendar-query` REPORT whose AGGREGATE `calendar-data` overflows the
+/// ceiling can fall back to an etag-only inventory + per-resource GETs instead
+/// of failing the whole collection.
+#[derive(Debug)]
+pub struct CalDavBodyTooLarge {
+    /// The ceiling that was exceeded.
+    pub limit: usize,
+}
+
+impl std::fmt::Display for CalDavBodyTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "CalDAV response body exceeds the {}-byte ceiling",
+            self.limit
+        )
+    }
+}
+impl std::error::Error for CalDavBodyTooLarge {}
+
 /// Read a response body with a hard byte ceiling, failing closed before the
 /// buffer can grow past `limit`.
 async fn read_body_bounded(mut resp: reqwest::Response, limit: usize) -> anyhow::Result<String> {
     let mut buf: Vec<u8> = Vec::new();
     while let Some(chunk) = resp.chunk().await? {
         if buf.len().saturating_add(chunk.len()) > limit {
-            return Err(anyhow::anyhow!(
-                "CalDAV response body exceeds the {limit}-byte ceiling"
-            ));
+            return Err(anyhow::Error::new(CalDavBodyTooLarge { limit }));
         }
         buf.extend_from_slice(&chunk);
     }
@@ -575,8 +595,38 @@ impl CaldavClient {
   </C:filter>
 </C:calendar-query>"#
         );
-        self.report_calendar_query(collection_href, &report, username, password)
+        match self
+            .report_calendar_query(collection_href, &report, username, password)
             .await
+        {
+            Ok(body) => Ok(body),
+            Err(e) if e.downcast_ref::<CalDavBodyTooLarge>().is_some() => {
+                // A collection whose AGGREGATE calendar-data overflows the body
+                // ceiling cannot be read in one REPORT. Fall back to the small
+                // etag-only inventory; the caller then GETs each resource under
+                // the same ceiling, so a large collection still reconciles
+                // instead of failing on every retry.
+                tracing::warn!(
+                    collection = %collection_href,
+                    "calendar-query calendar-data exceeds the body ceiling; \
+                     falling back to etag-only inventory + per-resource GETs"
+                );
+                let etag_report = format!(
+                    r#"<?xml version="1.0" encoding="utf-8" ?>
+<C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:prop><D:getetag/></D:prop>
+  <C:filter>
+    <C:comp-filter name="VCALENDAR">
+      <C:comp-filter name="{component}"/>
+    </C:comp-filter>
+  </C:filter>
+</C:calendar-query>"#
+                );
+                self.report_calendar_query(collection_href, &etag_report, username, password)
+                    .await
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// The etag-only twin of [`Self::query_calendar_components`]: the REPORT
@@ -618,9 +668,13 @@ impl CaldavClient {
         username: &str,
         password: &str,
     ) -> Result<String> {
+        // Defence in depth: never attach the user's Basic credentials to a
+        // collection outside the configured CalDAV origin, even if a stored
+        // href slipped past discovery validation.
+        let url = self.absolute_url(collection_href)?;
         let resp = self
             .client
-            .request(reqwest::Method::from_bytes(b"REPORT")?, collection_href)
+            .request(reqwest::Method::from_bytes(b"REPORT")?, &url)
             .basic_auth(username, Some(password))
             .header("Content-Type", "application/xml; charset=utf-8")
             .header("Depth", "1")
@@ -949,9 +1003,12 @@ impl CaldavClient {
             end = end
         );
 
+        // Resolve against the configured base and refuse a collection outside
+        // that origin BEFORE attaching the user's Basic credentials.
+        let url = self.absolute_url(collection_href)?;
         let resp = match self
             .client
-            .request(reqwest::Method::from_bytes(b"REPORT")?, collection_href)
+            .request(reqwest::Method::from_bytes(b"REPORT")?, &url)
             .basic_auth(username, Some(password))
             .header("Content-Type", "application/xml; charset=utf-8")
             .header("Depth", "1")
@@ -1302,11 +1359,23 @@ impl CaldavClient {
     }
 
     pub(crate) fn absolute_url(&self, href: &str) -> Result<String> {
-        if href.starts_with("http://") || href.starts_with("https://") {
-            return Ok(href.to_string());
-        }
         let base = reqwest::Url::parse(&self.base)?;
-        Ok(base.join(href)?.to_string())
+        let target = if href.starts_with("http://") || href.starts_with("https://") {
+            reqwest::Url::parse(href)?
+        } else {
+            base.join(href)?
+        };
+        // Every CalDAV request attaches the user's Basic credentials, and
+        // discovery may hand back an ABSOLUTE href. Never adopt a collection or
+        // resource outside the configured base origin (scheme/host/port).
+        if !same_caldav_origin(&base, &target) {
+            return Err(anyhow!(
+                "CalDAV href {} is outside the configured origin {}",
+                target,
+                base
+            ));
+        }
+        Ok(target.to_string())
     }
 
     fn resolve_resource_url(
@@ -1452,6 +1521,19 @@ impl Propstat {
     }
 }
 
+/// Whether `href` shares `base`'s origin (scheme, host, effective port).
+///
+/// Discovery may return an ABSOLUTE href (`https://elsewhere/…`), and
+/// `Url::join` would adopt it verbatim. Every CalDAV request attaches the
+/// user's Basic credentials, so a collection href outside the configured base
+/// origin must never be adopted or requested. Relative references and absolute
+/// references that resolve within the base origin are accepted.
+fn same_caldav_origin(base: &reqwest::Url, href: &reqwest::Url) -> bool {
+    base.scheme() == href.scheme()
+        && base.host_str() == href.host_str()
+        && base.port_or_known_default() == href.port_or_known_default()
+}
+
 /// Returns `(confirmed_calendars, all_seen_hrefs)`.
 ///
 /// `confirmed_calendars` are hrefs with authoritative evidence they are
@@ -1487,11 +1569,25 @@ fn parse_calendar_collection_hrefs(xml_body: &str, home_url: &str) -> (Vec<Strin
     let mut all_seen: Vec<String> = Vec::new();
 
     for r in multistatus.responses {
-        let href = home_url_parsed
-            .as_ref()
-            .and_then(|u| u.join(&r.href).ok())
-            .map(|u| u.to_string())
-            .unwrap_or(r.href);
+        // Resolve the reference against the home URL and REJECT anything that
+        // escapes the configured origin: an absolute `https://elsewhere/…`
+        // href from a compromised discovery response must not be adopted (a
+        // later request would attach the user's credentials to it).
+        let resolved = match home_url_parsed.as_ref() {
+            Some(base) => match base.join(&r.href) {
+                Ok(u) if same_caldav_origin(base, &u) => Some(u),
+                Ok(_) => {
+                    tracing::warn!(
+                        href = %r.href,
+                        "caldav: discovery href outside the configured origin ignored"
+                    );
+                    continue;
+                }
+                Err(_) => None,
+            },
+            None => None,
+        };
+        let href = resolved.map(|u| u.to_string()).unwrap_or(r.href);
 
         let path = reqwest::Url::parse(&href)
             .ok()

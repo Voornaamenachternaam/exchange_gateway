@@ -333,8 +333,8 @@ impl RopReadRecipientsRequest {
     }
 }
 
-/// `RopReadRecipients` success response (MS-OXCROPS §2.2.9.9.2):
-///   `RopId(0x0F) · InputHandleIndex · ReturnValue(4 LE) · RowCount(2 LE)
+/// `RopReadRecipients` success response ([MS-OXCROPS] §2.2.6.6.2):
+///   `RopId(0x0F) · InputHandleIndex · ReturnValue(4 LE) · RowCount(1)
 ///    · [RecipientRows]`.
 #[derive(Debug, Clone)]
 pub struct RopReadRecipientsSuccess {
@@ -416,8 +416,8 @@ impl RopReloadCachedInformationSuccess {
 /// consumed the `RopId`, the frame is the trailing
 /// `LogonId · InputHandleIndex · OutputHandleIndex` of the `RopHeader4`
 /// followed by:
-///   `FolderType(1) · UseUnicodeStrings(1) · Reserved(1) · DisplayName ·
-///    Comment`.
+///   `FolderType(1) · UseUnicodeStrings(1) · OpenExisting(1) · Reserved(1) ·
+///    DisplayName · Comment`.
 /// `DisplayName`/`Comment` are NUL-terminated: UTF-16LE (2-byte NUL) when
 /// `UseUnicodeStrings != 0`, multibyte (1-byte NUL) otherwise.
 #[derive(Debug, Clone)]
@@ -426,6 +426,9 @@ pub struct RopCreateFolderRequest {
     pub input_handle_index: u8,
     pub output_handle_index: u8,
     pub folder_type: u8,
+    /// [MS-OXCROPS] §2.2.4.3.1 `OpenExisting`: nonzero asks to open a folder
+    /// whose name already exists instead of failing.
+    pub open_existing: u8,
     pub display_name: String,
     pub comment: String,
 }
@@ -436,6 +439,12 @@ impl RopCreateFolderRequest {
         let output_handle_index = buf.take_u8()?;
         let folder_type = buf.take_u8()?;
         let use_unicode = buf.take_u8()?;
+        // `OpenExisting` and `Reserved` are DISTINCT one-byte fields
+        // ([MS-OXCROPS] §2.2.4.3.1). Reading only one of them consumed
+        // `OpenExisting` as the reserved byte and then treated the real
+        // `Reserved` (always 0x00) as the display-name terminator, so the name
+        // parsed empty and the real name landed in the comment.
+        let open_existing = buf.take_u8()?;
         let _reserved = buf.take_u8()?;
         // Read exactly the two NUL-terminated strings and stop there so the
         // shared cursor stays aligned for any ROP chained after this one
@@ -455,6 +464,7 @@ impl RopCreateFolderRequest {
             input_handle_index,
             output_handle_index,
             folder_type,
+            open_existing,
             display_name,
             comment,
         })
@@ -3848,13 +3858,18 @@ impl RopRestrictResponse {
     }
 }
 
-/// `RopSortTable` request (0x13, MS-OXCROPS §2.2.5.2.1). Body after LogonId +
-/// InputHandleIndex: `SortFlags(1) · SortOrder`. `SortFlags` bit 0x01 =
-/// `SORT_FLAG_AS_FOLDER`.
+/// `RopSortTable` request (0x13, [MS-OXCROPS] §2.2.5.2.1). Body after LogonId
+/// + InputHandleIndex: `SortTableFlags(1) · SortOrderCount(2) ·
+/// CategoryCount(2) · ExpandedCount(2) · SortOrders`. `SortTableFlags` bit
+///   0x01 = `SORT_FLAG_AS_FOLDER`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RopSortTableRequest {
     pub input_handle_index: u8,
     pub sort_flags: u8,
+    /// `CategoryCount`: number of category SortOrder entries.
+    pub category_count: u16,
+    /// `ExpandedCount`: number of expanded categories.
+    pub expanded_count: u16,
     pub sort_orders: Vec<SortOrder>,
 }
 
@@ -3862,6 +3877,11 @@ impl RopSortTableRequest {
     pub fn decode(cur: &mut Buf<'_>) -> Result<Self, DecodeError> {
         let sort_flags = cur.take_u8()?;
         let count = usize::from(cur.take_u16_le()?);
+        // `CategoryCount` and `ExpandedCount` sit between the count and the
+        // SortOrder array. Skipping them made the parser read CategoryCount as
+        // the first SortOrder's property type.
+        let category_count = cur.take_u16_le()?;
+        let expanded_count = cur.take_u16_le()?;
         let mut sort_orders = Vec::with_capacity(count.min(64));
         for _ in 0..count {
             sort_orders.push(SortOrder::decode(cur)?);
@@ -3869,6 +3889,8 @@ impl RopSortTableRequest {
         Ok(Self {
             input_handle_index: 0,
             sort_flags,
+            category_count,
+            expanded_count,
             sort_orders,
         })
     }
@@ -4172,22 +4194,21 @@ impl RopResetTableResponse {
     }
 }
 
-/// A single `SortOrderItem` (MS-OXCDATA §2.12.1). Per the USPSerializer
-/// `sortItem`: a `SortFlags(1)` byte (the low nibble is the ascending/
-/// descending flag, 0x01 = descending) followed by a `PropertyTag(4)`.
-/// The high nibble may carry additional flags (case-sensitivity, collating
-/// sequence); we preserve the byte verbatim and lift it into the comparator.
+/// `SortOrder` ([MS-OXCDATA] §2.13.1): `PropertyTag(4) · Order(1)`. `Order`
+/// is 0x00 ascending, 0x01 descending, 0x04 maximum-category; the property
+/// comes FIRST, then the direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SortOrder {
-    pub sort_flags: u8,
     pub tag: PropertyTag,
+    /// Sort direction (`Order`), after the property tag.
+    pub order: u8,
 }
 
 impl SortOrder {
     pub fn decode(cur: &mut Buf<'_>) -> Result<Self, DecodeError> {
-        let sort_flags = cur.take_u8()?;
         let tag = PropertyTag::decode(cur)?;
-        Ok(Self { sort_flags, tag })
+        let order = cur.take_u8()?;
+        Ok(Self { tag, order })
     }
 }
 
@@ -4208,32 +4229,41 @@ impl SortOrder {
 // LogonId + InputHandleIndex (+ OutputHandleIndex where the ROP yields a
 // handle) before calling `*::decode`.
 
-/// `RopFastTransferSourceCopyMessages` request (0x4B, MS-OXCFXICS §3.1.1.1).
+/// `RopFastTransferSourceCopyMessages` request (0x4B, [MS-OXCROPS] §2.2.12.6.1).
 /// Body after LogonId + InputHandleIndex + OutputHandleIndex:
-/// `Flags(1) · MessageIdCount(2 LE) · MessageIds (MessageIdCount × 8-byte
-/// long-term ids)`. The gateway ignores the per-message long-term ids (it
-/// serves the folder's contents as an incremental sync stream keyed by the
-/// folder handle) and uses the flags only to decide full vs. partial copy.
+/// `MessageIdCount(2 LE) · MessageIds (MessageIdCount × 8-byte long-term ids) ·
+/// CopyFlags(1) · SendOptions(1)`. The gateway ignores the per-message
+/// long-term ids (it serves the folder's contents as an incremental sync
+/// stream keyed by the folder handle) and the flags only decide full vs.
+/// partial copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RopFastTransferSourceCopyMessagesRequest {
     pub input_handle_index: u8,
     pub output_handle_index: u8,
-    pub flags: u8,
+    /// `CopyFlags` ([MS-OXCFXICS] §2.2.3.1.1.3.1), the field AFTER the ids.
+    pub copy_flags: u8,
+    /// `SendOptions` ([MS-OXCFXICS] §2.2.3.1.1.1.1), the last field.
+    pub send_options: u8,
     pub message_ids: Vec<u64>,
 }
 
 impl RopFastTransferSourceCopyMessagesRequest {
     pub fn decode(cur: &mut Buf<'_>) -> Result<Self, DecodeError> {
-        let flags = cur.take_u8()?;
+        // [MS-OXCROPS] §2.2.12.6.1: count and ids come FIRST, then CopyFlags
+        // and SendOptions. The previous order read `CopyFlags` as the count's
+        // low byte, desynchronising every following field.
         let count = usize::from(cur.take_u16_le()?);
         let mut message_ids = Vec::with_capacity(count.min(2048));
         for _ in 0..count {
             message_ids.push(cur.take_u64_le()?);
         }
+        let copy_flags = cur.take_u8()?;
+        let send_options = cur.take_u8()?;
         Ok(Self {
             input_handle_index: 0,
             output_handle_index: 0,
-            flags,
+            copy_flags,
+            send_options,
             message_ids,
         })
     }
@@ -4388,17 +4418,22 @@ impl RopFastTransferSourceGetBufferSuccess {
         out.push(RopId::ROP_FAST_TRANSFER_SOURCE_GET_BUFFER.to_u8());
         out.push(self.input_handle_index);
         out.extend_from_slice(&self.return_value.to_u32().to_le_bytes());
-        // MS-OXCFXICS: a non-Success `ReturnValue` carries NO body fields —
-        // clients parse the rest only when ReturnValue == success (0). Emit
-        // the header and stop so the FastTransfer stream cannot be
-        // mis-parsed after an error ROP.
-        if self.return_value != RopErrorCode::Success {
-            return;
-        }
+        // [MS-OXCROPS] §2.2.12.4.2: `TransferStatus`, `InProgressCount`,
+        // `TotalStepCount`, `Reserved` and `TransferBufferSize` are FIXED
+        // fields present for every ReturnValue — only `TransferBuffer` (absent
+        // when ReturnValue == 0x00000480) and `BackoffTime` are conditional.
+        // Emitting a 6-byte envelope on an error made a standalone response
+        // parse short and desynchronised the next ROP.
         out.extend_from_slice(&self.transfer_status.to_le_bytes());
         out.extend_from_slice(&self.in_progress_count.to_le_bytes());
         out.extend_from_slice(&self.total_step_count.to_le_bytes());
         out.push(0u8); // Reserved (MUST be 0x00 on send)
+        if self.return_value != RopErrorCode::Success {
+            // An error carries no transfer bytes; report a zero-length buffer
+            // so the fixed fields stay intact.
+            out.extend_from_slice(&0u16.to_le_bytes());
+            return;
+        }
         out.extend_from_slice(&self.transfer_buffer_size.to_le_bytes());
         out.extend_from_slice(&self.data);
     }

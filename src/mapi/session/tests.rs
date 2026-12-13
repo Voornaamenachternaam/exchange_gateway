@@ -873,3 +873,50 @@ fn an_older_started_receive_folder_refresh_never_overwrites_a_newer_one() {
         .flatten();
     assert_eq!(row.map(|(fid, _)| fid), Some(22));
 }
+
+/// A seed that captured its generation BEFORE its insert-if-absent read must
+/// not overwrite a refresh that STARTED later and already adopted a newer
+/// registration (the generation is unchanged by adoption, so only the START
+/// ticket can order them).
+#[test]
+fn a_seed_does_not_overwrite_a_refresh_that_started_later() {
+    let mgr = SessionManager::new();
+    let id = mgr.create(principal("u@example.com"));
+    let generation = mgr
+        .with_session_mut(&id, |s| s.receive_folders_generation())
+        .expect("session");
+    let seed_ticket = mgr
+        .with_session_mut(&id, |s| s.begin_receive_folder_refresh())
+        .expect("session");
+    // A refresh starts LATER (higher ticket) and adopts a newer registration.
+    let refresh_ticket = mgr
+        .with_session_mut(&id, |s| s.begin_receive_folder_refresh())
+        .expect("session");
+    assert!(refresh_ticket > seed_ticket);
+    assert!(
+        mgr.with_session_mut(&id, |s| {
+            s.replace_receive_folders_if_unchanged(
+                generation,
+                refresh_ticket,
+                vec![("ipm".to_string(), "IPM".to_string(), 222, 1)],
+            )
+        })
+        .expect("session")
+    );
+    // The stale seed now tries to adopt its older insert-if-absent value.
+    assert!(
+        !mgr.with_session_mut(&id, |s| {
+            s.set_receive_folder_if_unchanged(generation, seed_ticket, "IPM", 111, 1)
+        })
+        .expect("session"),
+        "a seed that started before the adopted refresh must be refused"
+    );
+    let row = mgr
+        .with_session_mut(&id, |s| s.receive_folder_exact("IPM"))
+        .flatten();
+    assert_eq!(
+        row.map(|(fid, _)| fid),
+        Some(222),
+        "the later-started refresh's value survives the stale seed"
+    );
+}

@@ -339,17 +339,64 @@ pub fn strip_generated(script: &str) -> String {
     strip_rules_block(script)
 }
 
-/// Render the full script: existing non-rule content + the freshly
-/// generated rules section. `resolve_folder` maps a MAPI folder id (the
-/// 64-bit hash derived from the backend mailbox id) back to the JMAP
-/// mailbox id used by Sieve `fileinto`. The returned rule list carries the
-/// re-derived `ST_ERROR` bits so the caller can persist them.
+/// Split the top-level `require` statement(s) out of `script`, returning the
+/// remaining script text and the extension names those statements declared.
+/// RFC 5228 §3.2 requires every `require` to precede all executable commands,
+/// so `render_script` re-emits ONE merged `require` at the very top; a base
+/// script that already declared extensions (e.g. the OOF `vacation` script)
+/// keeps them instead of losing them.
+fn take_require_extensions(script: &str) -> (String, Vec<String>) {
+    let mut kept: Vec<String> = Vec::new();
+    let mut exts: Vec<String> = Vec::new();
+    let mut in_require = false;
+    let mut acc = String::new();
+    for line in script.lines() {
+        let trimmed = line.trim_start();
+        let starts_require = !in_require
+            && trimmed.starts_with("require")
+            && trimmed[7..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace() || c == '[' || c == '"');
+        if in_require || starts_require {
+            in_require = true;
+            acc.push_str(line);
+            acc.push('\n');
+            if acc.contains(';') {
+                let mut rest = acc.as_str();
+                while let Some(start) = rest.find('"') {
+                    let after = &rest[start + 1..];
+                    let Some(end) = after.find('"') else { break };
+                    exts.push(after[..end].to_string());
+                    rest = &after[end + 1..];
+                }
+                in_require = false;
+                acc.clear();
+            }
+            continue;
+        }
+        kept.push(line.to_string());
+    }
+    // A `require` with no terminating `;` is malformed Sieve; keep the text
+    // verbatim rather than silently deleting the user's words.
+    if !acc.is_empty() {
+        kept.push(acc.trim_end_matches('\n').to_string());
+    }
+    (kept.join("\n"), exts)
+}
+
+/// Render the full script: existing non-rule content + the freshly generated
+/// rules section. `resolve_folder` maps a MAPI folder id (the 64-bit hash
+/// derived from the backend mailbox id) back to the JMAP mailbox id used by
+/// Sieve `fileinto`. The returned rule list carries the re-derived `ST_ERROR`
+/// bits so the caller can persist them.
 pub fn render_script(
     existing_script: &str,
     rules: &[StoredRule],
     resolve_folder: &dyn Fn(u64) -> Option<String>,
 ) -> (String, Vec<StoredRule>) {
     let base = strip_rules_block(existing_script);
+    let (base, base_requires) = take_require_extensions(&base);
     // Sort by sequence ascending (§2.2.1.3.1.2: evaluation order).
     let mut ordered: Vec<StoredRule> = rules.to_vec();
     ordered.sort_by_key(|r| r.sequence);
@@ -376,11 +423,26 @@ pub fn render_script(
         rendered_rules.push(r);
     }
 
-    let mut out = base;
+    // Merge the gateway's required extensions with the base script's own and
+    // emit ONE `require` at the very top: RFC 5228 §3.2 requires every
+    // `require` to precede all executable commands, and the base script may
+    // already contain commands (e.g. a `vacation` action).
+    let mut all_requires: Vec<String> = base_requires;
+    all_requires.extend(requires.into_iter().map(str::to_string));
+    all_requires.sort();
+    all_requires.dedup();
+
+    let mut out = String::new();
+    if !all_requires.is_empty() {
+        let quoted: Vec<String> = all_requires.iter().map(|c| format!("\"{c}\"")).collect();
+        let _ = writeln!(out, "require [{}];", quoted.join(","));
+    }
+    let base = base.trim_end_matches('\n');
+    if !base.is_empty() {
+        out.push_str(base);
+        out.push('\n');
+    }
     if !rendered_rules.is_empty() {
-        if !out.is_empty() {
-            out.push('\n');
-        }
         out.push_str(BLOCK_BEGIN);
         out.push('\n');
         for line in rules_to_block(&rendered_rules) {
@@ -389,12 +451,6 @@ pub fn render_script(
         }
         out.push_str(BLOCK_GENERATED);
         out.push('\n');
-        if !requires.is_empty() {
-            requires.sort_unstable();
-            requires.dedup();
-            let quoted: Vec<String> = requires.iter().map(|c| format!("\"{c}\"")).collect();
-            let _ = writeln!(out, "require [{}];", quoted.join(","));
-        }
         for line in &body {
             out.push_str(line);
             out.push('\n');
@@ -466,6 +522,13 @@ fn sieve_test(r: &SRestriction, reqs: &mut Vec<&'static str>) -> Option<String> 
                 PropertyValue::String(s) | PropertyValue::String8(s) => s.clone(),
                 _ => return None,
             };
+            // FL_IGNORENONSPACE/FL_LOOSE fold combining marks (`café` matches
+            // `cafe`). No Sieve comparator does that, so an octet/casemap test
+            // would silently select a DIFFERENT set than MAPI; mark the rule
+            // ST_ERROR instead of clearing it as if translated faithfully.
+            if crate::mapi::restrict::fuzzy_ignore_nonspace(*fuzzy_level) {
+                return None;
+            }
             // MAPI is case-SENSITIVE unless FL_IGNORECASE/FL_LOOSE is set;
             // Sieve's default comparator folds ASCII case, so a case-sensitive
             // restriction needs the octet comparator or it over-matches.
@@ -541,6 +604,11 @@ fn body_test(
     value: &PropertyValue,
     reqs: &mut Vec<&'static str>,
 ) -> Option<String> {
+    // FL_IGNORENONSPACE/FL_LOOSE fold combining marks; no Sieve comparator
+    // reproduces that, so the rule cannot be translated faithfully.
+    if crate::mapi::restrict::fuzzy_ignore_nonspace(fl) {
+        return None;
+    }
     // The `body` extension is required for ANY `body` test (RFC 5228 §3.2);
     // omitting it makes the backend reject the whole script.
     reqs.push("body");

@@ -2229,7 +2229,7 @@ async fn execute_rop_save_changes_message_dirty_body_stream_is_staged() {
                 ))),
                 known_len: None,
                 cursor: 8,
-                is_dirty: true,
+                is_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 read_only: false,
             },
         );
@@ -2721,7 +2721,7 @@ fn install_stream(
                 data: Some(std::sync::Arc::new(parking_lot::RwLock::new(bytes))),
                 known_len: None,
                 cursor,
-                is_dirty: false,
+                is_dirty: crate::mapi::session::new_dirty_flag(),
                 read_only,
             },
         );
@@ -3059,19 +3059,13 @@ async fn metadata_rops_answer_truthfully_and_stay_aligned() {
     let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x6D, &[0x00, 0x01]).await;
     assert_eq!(rop_rv(&probe), RopErrorCode::NotFound);
     assert_eq!(probe.len(), 6);
-    // RopGetOwningServers (0x42): one cheap server (the gateway host).
+    // RopGetOwningServers (0x42): no public-folder store, so a public FID is
+    // NotFound rather than a fabricated owner ([MS-OXCSTOR] §3.2.5.6).
     let mut body = vec![0x00, 0x01];
     body.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
     let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x42, &body).await;
-    assert_eq!(rop_rv(&probe), RopErrorCode::Success);
-    assert_eq!(
-        u16::from_le_bytes(probe[6..8].try_into().expect("servers")),
-        1
-    );
-    assert_eq!(
-        u16::from_le_bytes(probe[8..10].try_into().expect("cheap")),
-        1
-    );
+    assert_eq!(rop_rv(&probe), RopErrorCode::NotFound);
+    assert_eq!(probe.len(), 6, "typed error, no server tail");
     // RopPublicFolderIsGhosted (0x45): IsGhosted = 0, no server tail.
     let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x45, &body).await;
     assert_eq!(rop_rv(&probe), RopErrorCode::Success);
@@ -3630,8 +3624,9 @@ async fn fast_transfer_source_copy_messages_then_get_buffer() {
     install_mail_table_with_subject(&state, &sid, 5);
 
     // RopFastTransferSourceCopyMessages: RopId(0x4B) ┬Ę LogonId(0) ┬Ę
-    // InHandle(5) ┬Ę OutHandle(6) ┬Ę Flags(0) ┬Ę MessageIdCount(2 LE=0).
-    let copy_body: Vec<u8> = vec![0x4B, 0, 5, 6, 0, 0, 0];
+    // InHandle(5) ┬Ę OutHandle(6) ┬Ę MessageIdCount(2 LE=0) ┬Ę CopyFlags(0)
+    // ┬Ę SendOptions(0).
+    let copy_body: Vec<u8> = vec![0x4B, 0, 5, 6, 0, 0, 0, 0];
     let out = dispatch(&state, &sid, &copy_body).await;
     assert_eq!(out[0], 0x4B);
     assert_eq!(out[1], 6); // OutputHandleIndex
@@ -3684,7 +3679,7 @@ async fn fast_transfer_source_copy_messages_then_get_buffer() {
 async fn get_buffer_honours_a_zero_maximum_without_consuming_data() {
     let (state, sid) = state_with_session();
     install_mail_table_with_subject(&state, &sid, 5);
-    let copy_body: Vec<u8> = vec![0x4B, 0, 5, 6, 0, 0, 0];
+    let copy_body: Vec<u8> = vec![0x4B, 0, 5, 6, 0, 0, 0, 0];
     let out = dispatch(&state, &sid, &copy_body).await;
     assert_eq!(rop_rv(&out), RopErrorCode::Success);
     let (before_len, before_cursor) =
@@ -3740,7 +3735,7 @@ async fn get_buffer_honours_a_zero_maximum_without_consuming_data() {
 #[tokio::test]
 async fn static_search_snapshot_is_not_adopted_after_a_criteria_restart() {
     let (state, sid) = state_with_session();
-    let mut create = vec![0x1C, 0, 3, 7, 2, 0, 0];
+    let mut create = vec![0x1C, 0, 3, 7, 2, 0, 0, 0];
     create.extend_from_slice(b"Search\0");
     create.push(0);
     assert_eq!(
@@ -4621,12 +4616,14 @@ async fn sort_table_reorders_rows_descending() {
         );
     });
 
-    // SortTable: RopId(0x13) ┬Ę LogonId(0) ┬Ę InHandle(9) ┬Ę SortFlags(0) ┬Ę
-    // SortCount(2 LE=1) ┬Ę SortOrder[0]: SortFlags(0x01=desc) ┬Ę Tag.
-    let mut body = vec![0x13, 0, 9, 0, 1, 0, 0x01];
+    // SortTable: RopId(0x13) ┬Ę LogonId(0) ┬Ę InHandle(9) ┬Ę
+    // SortTableFlags(0) ┬Ę SortOrderCount(2 LE=1) ┬Ę CategoryCount(0) ┬Ę
+    // ExpandedCount(0) ┬Ę SortOrder[0]: Tag(4) ┬Ę Order(0x01=desc).
+    let mut body = vec![0x13, 0, 9, 0, 1, 0, 0, 0, 0, 0];
     let mut tagb = Vec::new();
     tag.encode(&mut tagb);
     body.extend_from_slice(&tagb);
+    body.push(0x01);
     let out = dispatch(&state, &sid, &body).await;
     let rv = u32::from_le_bytes([out[2], out[3], out[4], out[5]]);
     assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::Success);
@@ -4729,7 +4726,8 @@ fn parse_calendar_multistatus_yields_calendar_item_rows() {
              </D:response></D:multistatus>",
         ics
     );
-    let rows = parse_calendar_multistatus(&xml, "https://dav/cal/u/Cal/").expect("parse");
+    let rows =
+        parse_calendar_multistatus(&xml, "https://dav/cal/u/Cal/", usize::MAX).expect("parse");
     assert_eq!(rows.len(), 1);
     let src = rows[0].source.as_ref().expect("row carries CalendarItem");
     let item = src
@@ -4757,8 +4755,8 @@ fn calendar_rows_identify_the_collection_so_a_shared_uid_stays_distinct() {
              </D:response></D:multistatus>",
         ics
     );
-    let a = parse_calendar_multistatus(&xml, "https://dav/cal/u/A/").expect("parse A");
-    let b = parse_calendar_multistatus(&xml, "https://dav/cal/u/B/").expect("parse B");
+    let a = parse_calendar_multistatus(&xml, "https://dav/cal/u/A/", usize::MAX).expect("parse A");
+    let b = parse_calendar_multistatus(&xml, "https://dav/cal/u/B/", usize::MAX).expect("parse B");
     assert_eq!(a.len(), 1);
     assert_eq!(b.len(), 1);
     assert_ne!(a[0].row_id, b[0].row_id);
@@ -4769,22 +4767,67 @@ fn calendar_rows_identify_the_collection_so_a_shared_uid_stays_distinct() {
 #[test]
 fn parse_calendar_multistatus_fails_closed_on_malformed_or_truncated_bodies() {
     // Not XML at all.
-    assert!(parse_calendar_multistatus("", "https://dav/cal/u/Cal/").is_err());
+    assert!(parse_calendar_multistatus("", "https://dav/cal/u/Cal/", usize::MAX).is_err());
     assert!(
-        parse_calendar_multistatus("<?xml version=\"1.0\"?><x/>", "https://dav/cal/u/Cal/")
-            .is_err()
+        parse_calendar_multistatus(
+            "<?xml version=\"1.0\"?><x/>",
+            "https://dav/cal/u/Cal/",
+            usize::MAX
+        )
+        .is_err()
     );
     // A well-formed multistatus with no events is a successful empty read.
     let empty = "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\"></D:multistatus>";
     assert!(
-        parse_calendar_multistatus(empty, "https://dav/cal/u/Cal/")
+        parse_calendar_multistatus(empty, "https://dav/cal/u/Cal/", usize::MAX)
             .expect("empty multistatus")
             .is_empty()
     );
     // A body cut off before `</multistatus>` parses without an error but is
     // not a complete snapshot.
     let truncated = "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\"><D:response>";
-    assert!(parse_calendar_multistatus(truncated, "https://dav/cal/u/Cal/").is_err());
+    assert!(parse_calendar_multistatus(truncated, "https://dav/cal/u/Cal/", usize::MAX).is_err());
+}
+
+/// A 207 whose `calendar-data` propstat FAILED for one resource must be a
+/// typed error, not a partial calendar: returning only the readable events
+/// would present an incomplete snapshot as complete.
+#[test]
+fn parse_calendar_multistatus_rejects_a_failed_calendar_data_propstat() {
+    let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:ok@example\r\nSUMMARY:Ok\r\nDTSTART:20260101T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let xml = format!(
+        "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\
+         <D:response><D:href>/dav/cal/u/a.ics</D:href>\
+         <D:propstat><D:prop><C:calendar-data>{ics}</C:calendar-data></D:prop>\
+         <D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>\
+         <D:response><D:href>/dav/cal/u/b.ics</D:href>\
+         <D:propstat><D:prop><C:calendar-data/></D:prop>\
+         <D:status>HTTP/1.1 403 Forbidden</D:status></D:propstat></D:response>\
+         </D:multistatus>"
+    );
+    assert!(
+        parse_calendar_multistatus(&xml, "https://dav/cal/u/Cal/", usize::MAX).is_err(),
+        "a failed calendar-data propstat must fail closed"
+    );
+}
+
+/// An UNRELATED optional property failing in its own propstat must NOT reject
+/// the event: only a failed `calendar-data` does.
+#[test]
+fn parse_calendar_multistatus_ignores_an_unrelated_failed_propstat() {
+    let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:ok@example\r\nSUMMARY:Ok\r\nDTSTART:20260101T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let xml = format!(
+        "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\
+         <D:response><D:href>/dav/cal/u/a.ics</D:href>\
+         <D:propstat><D:prop><D:getetag/></D:prop>\
+         <D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>\
+         <D:propstat><D:prop><C:calendar-data>{ics}</C:calendar-data></D:prop>\
+         <D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>\
+         </D:multistatus>"
+    );
+    let rows = parse_calendar_multistatus(&xml, "https://dav/cal/u/Cal/", usize::MAX)
+        .expect("an unrelated property failure does not reject the event");
+    assert_eq!(rows.len(), 1);
 }
 
 // ---- RopDeleteFolder DeleteFolderFlags ([MS-OXCFOLD] §2.2.1.3) ---------
@@ -8824,7 +8867,10 @@ async fn write_and_commit_stream_writes_bytes_into_the_stream() {
     let (data, dirty) = state
         .sessions
         .with_session_mut(&sid, |s| match s.handle(5) {
-            Some(Handle::Stream { data, is_dirty, .. }) => Some((data.clone(), *is_dirty)),
+            Some(Handle::Stream { data, is_dirty, .. }) => Some((
+                data.clone(),
+                is_dirty.load(std::sync::atomic::Ordering::SeqCst),
+            )),
             _ => None,
         })
         .flatten()
@@ -8958,7 +9004,7 @@ async fn committing_a_dirty_stream_keeps_the_shared_buffer_for_clones() {
                     data: Some(shared.clone()),
                     known_len: None,
                     cursor: 3,
-                    is_dirty: true,
+                    is_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
                     read_only: false,
                 },
             );
@@ -8990,9 +9036,10 @@ async fn committing_a_dirty_stream_keeps_the_shared_buffer_for_clones() {
         .sessions
         .with_session_mut(&sid, |s| {
             let get = |i| match s.handle(i) {
-                Some(crate::mapi::session::Handle::Stream { data, is_dirty, .. }) => {
-                    (data.as_ref().map(|d| d.read().clone()), *is_dirty)
-                }
+                Some(crate::mapi::session::Handle::Stream { data, is_dirty, .. }) => (
+                    data.as_ref().map(|d| d.read().clone()),
+                    is_dirty.load(std::sync::atomic::Ordering::SeqCst),
+                ),
                 _ => (None, false),
             };
             let a = get(5);
@@ -9012,6 +9059,75 @@ async fn committing_a_dirty_stream_keeps_the_shared_buffer_for_clones() {
         super::take_dirty_stream_bytes(&ctx, 4, |t| t.property_id == crate::mapi::store::PR_BODY)
             .is_none()
     );
+}
+
+/// A write through the ORIGINAL handle marks the SHARED dirty flag, so a clone
+/// that outlives the original (the original is released) still commits the
+/// edited bytes. A per-handle dirty bool lost the edit: the clone stayed clean
+/// and `SaveChanges` skipped the bytes.
+#[tokio::test]
+async fn clone_shares_dirty_state_so_a_released_source_does_not_lose_the_edit() {
+    let (state, sid) = state_with_session();
+    let tag = crate::mapi::data::PropertyTag::new(
+        crate::mapi::data::PropertyType::PTYP_STRING8,
+        crate::mapi::store::PR_BODY,
+    );
+    let shared = std::sync::Arc::new(parking_lot::RwLock::new(b"orig".to_vec()));
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            5,
+            crate::mapi::session::Handle::Stream {
+                source_handle_index: 4,
+                kind: crate::mapi::session::FolderKind::Mail,
+                backend_id: "m1".into(),
+                mailbox_id: "drafts".into(),
+                property_tag: tag,
+                data: Some(shared.clone()),
+                known_len: None,
+                cursor: 0,
+                is_dirty: crate::mapi::session::new_dirty_flag(),
+                read_only: false,
+            },
+        );
+    });
+    // CloneStream 5 -> 6 shares the data cell AND the dirty flag.
+    let out = dispatch(&state, &sid, &[0x3B, 0, 5, 6]).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    // Write one byte through the ORIGINAL (5).
+    let (code, written) = super::stage_stream_write(
+        &state.sessions,
+        &sid,
+        &Config::test_with_mail_domain("example.com"),
+        5,
+        b"X",
+    );
+    assert_eq!(code, RopErrorCode::Success);
+    assert_eq!(written, 1);
+    // Release the original: the clone (6) is the only surviving handle.
+    state.sessions.with_session_mut(&sid, |s| {
+        s.free_handle(5);
+    });
+    let snap = state.sessions.get(&sid).expect("session");
+    let ctx = RopContext {
+        session_id: &sid,
+        sessions: &state.sessions,
+        snap: &snap,
+        jmap: None,
+        caldav: None,
+        carddav: None,
+        cfg: &Config::test_with_mail_domain("example.com"),
+        username: "u@example.com",
+        password: None,
+        logon_id: 0,
+        budget: 1 << 20,
+        subscription_manager: None,
+        push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
+        storage: None,
+    };
+    let (bytes, _tag) =
+        super::take_dirty_stream_bytes(&ctx, 4, |t| t.property_id == crate::mapi::store::PR_BODY)
+            .expect("the clone still carries the edit through the shared dirty flag");
+    assert_eq!(&bytes[..1], b"X", "the clone commits the edited bytes");
 }
 
 #[tokio::test]
@@ -9323,7 +9439,7 @@ async fn set_receive_folder_rejects_a_session_scoped_search_folder() {
     let (state, sid, storage) =
         receive_folder_state(vec![("mbx-archive", None), ("mbx-inbox", Some("inbox"))]).await;
     // RopCreateFolder with FolderType=2 (search) allocates a search FID.
-    let mut create = vec![0x1C, 0, 3, 7, 2, 0, 0];
+    let mut create = vec![0x1C, 0, 3, 7, 2, 0, 0, 0];
     create.extend_from_slice(b"Search\0");
     create.push(0);
     assert_eq!(
@@ -9875,7 +9991,7 @@ async fn run_search_folder_fails_closed_when_the_backend_is_unreachable() {
 async fn search_folder_criteria_persist_and_drive_the_contents_table() {
     let (state, sid) = state_with_session();
     // Create a search folder at handle 7 (parent = mail folder 3).
-    let mut create = vec![0x1C, 0, 3, 7, 2, 0, 0];
+    let mut create = vec![0x1C, 0, 3, 7, 2, 0, 0, 0];
     create.extend_from_slice(b"Search\0");
     create.push(0);
     let out = dispatch(&state, &sid, &create).await;
@@ -9948,7 +10064,7 @@ async fn search_folder_criteria_persist_and_drive_the_contents_table() {
 #[tokio::test]
 async fn search_folder_without_criteria_opens_empty() {
     let (state, sid) = state_with_session();
-    let mut create = vec![0x1C, 0, 3, 7, 2, 0, 0];
+    let mut create = vec![0x1C, 0, 3, 7, 2, 0, 0, 0];
     create.extend_from_slice(b"Search\0");
     create.push(0);
     assert_eq!(
@@ -9967,7 +10083,7 @@ async fn search_folder_without_criteria_opens_empty() {
 #[tokio::test]
 async fn set_search_criteria_first_call_requires_data() {
     let (state, sid) = state_with_session();
-    let mut create = vec![0x1C, 0, 3, 7, 2, 0, 0];
+    let mut create = vec![0x1C, 0, 3, 7, 2, 0, 0, 0];
     create.extend_from_slice(b"Search\0");
     create.push(0);
     assert_eq!(
@@ -10414,7 +10530,7 @@ async fn deleting_the_ipc_receive_folder_is_not_resurrected() {
 #[tokio::test]
 async fn stop_after_completed_search_preserves_the_snapshot() {
     let (state, sid) = state_with_session();
-    let mut create = vec![0x1C, 0, 3, 7, 2, 0, 0];
+    let mut create = vec![0x1C, 0, 3, 7, 2, 0, 0, 0];
     create.extend_from_slice(b"Search\0");
     create.push(0);
     assert_eq!(
@@ -10475,7 +10591,7 @@ async fn stop_after_completed_search_preserves_the_snapshot() {
 #[tokio::test]
 async fn static_search_adoption_is_first_wins() {
     let (state, sid) = state_with_session();
-    let mut create = vec![0x1C, 0, 3, 7, 2, 0, 0];
+    let mut create = vec![0x1C, 0, 3, 7, 2, 0, 0, 0];
     create.extend_from_slice(b"Search\0");
     create.push(0);
     assert_eq!(
@@ -10859,7 +10975,7 @@ fn collapse_state_rejects_a_short_declared_payload_length() {
 #[tokio::test]
 async fn open_folder_resolves_a_client_search_folder_fid() {
     let (state, sid) = state_with_session();
-    let mut create = vec![0x1C, 0, 3, 7, 2, 0, 0];
+    let mut create = vec![0x1C, 0, 3, 7, 2, 0, 0, 0];
     create.extend_from_slice(b"Search\0");
     create.push(0);
     assert_eq!(
@@ -10874,18 +10990,41 @@ async fn open_folder_resolves_a_client_search_folder_fid() {
         })
         .flatten()
         .expect("fid");
+    // A SECOND search folder proves the open resolves the REQUESTED fid rather
+    // than the first search folder it happens to find.
+    let mut create2 = vec![0x1C, 0, 3, 6, 2, 0, 0, 0];
+    create2.extend_from_slice(b"Other\0");
+    create2.push(0);
+    assert_eq!(
+        rop_rv(&dispatch(&state, &sid, &create2).await),
+        RopErrorCode::Success
+    );
+    let fid2 = state
+        .sessions
+        .with_session_mut(&sid, |s| match s.handle_mut(6) {
+            Some(Handle::SearchFolder { folder_id, .. }) => Some(*folder_id),
+            _ => None,
+        })
+        .flatten()
+        .expect("second fid");
+    assert_ne!(fid, fid2, "the two search folders have distinct fids");
     let mut open = vec![0x02, 0, 0, 8];
-    open.extend_from_slice(&fid.to_le_bytes());
+    open.extend_from_slice(&fid2.to_le_bytes());
     open.push(0);
     assert_eq!(
         rop_rv(&dispatch(&state, &sid, &open).await),
         RopErrorCode::Success
     );
-    let is_search = state
+    let opened = state
         .sessions
-        .with_session_mut(&sid, |s| {
-            matches!(s.handle_mut(8), Some(Handle::SearchFolder { .. }))
+        .with_session_mut(&sid, |s| match s.handle_mut(8) {
+            Some(Handle::SearchFolder { folder_id, .. }) => Some(*folder_id),
+            _ => None,
         })
-        .unwrap_or(false);
-    assert!(is_search, "the opened handle must be the search folder");
+        .flatten();
+    assert_eq!(
+        opened,
+        Some(fid2),
+        "the opened handle must be the REQUESTED search folder, not the first one"
+    );
 }

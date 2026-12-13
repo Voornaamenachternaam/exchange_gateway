@@ -206,6 +206,79 @@ fn body_condition_requires_the_body_extension() {
     assert!(script.contains("body :is"), "{script}");
 }
 
+/// A base script that already contains a command (e.g. a `vacation` action)
+/// must not end up with the generated `require` AFTER it: RFC 5228 §3.2
+/// requires every `require` to precede all executable commands. The gateway's
+/// extensions are merged with the base's and hoisted to the top.
+#[test]
+fn generated_require_precedes_retained_base_commands() {
+    let base = "require [\"vacation\"];\nvacation \"away\";\n";
+    let (script, _rules) = render_script(base, &[sample_rule()], &|id| {
+        (id == 0x0102_0304_0506_0708).then(|| "mbox-42".to_string())
+    });
+    let req_pos = script.find("require [").expect("a require line");
+    let cmd_pos = script
+        .find("vacation \"away\";")
+        .expect("the base command is retained");
+    assert!(
+        req_pos < cmd_pos,
+        "require must precede the retained command:\n{script}"
+    );
+    let require_line = script
+        .lines()
+        .find(|l| l.starts_with("require ["))
+        .expect("require line");
+    assert!(
+        require_line.contains("\"vacation\""),
+        "the base's own extension survives the merge: {require_line}"
+    );
+    assert!(
+        require_line.contains("\"fileinto\""),
+        "the gateway's extension is merged in: {require_line}"
+    );
+    // Re-rendering the output must not duplicate the require line.
+    let (script2, _) = render_script(&script, &[sample_rule()], &|id| {
+        (id == 0x0102_0304_0506_0708).then(|| "mbox-42".to_string())
+    });
+    assert_eq!(
+        script2.matches("require [").count(),
+        1,
+        "exactly one require after a re-render:\n{script2}"
+    );
+}
+
+/// FL_IGNORENONSPACE folds combining marks (`café` matches `cafe`); no Sieve
+/// comparator does that, so the rule must become ST_ERROR rather than an octet
+/// test that silently selects a different set of messages.
+#[test]
+fn nonspace_fuzzy_modifier_is_not_falsely_translated() {
+    let mut rule = sample_rule();
+    rule.condition = {
+        let rst = crate::mapi::restrict::SRestriction::Content {
+            fuzzy_level: FuzzyLevel::from_wire(
+                FuzzyLevel::FL_FULLSTRING,
+                FuzzyLevel::FL_IGNORENONSPACE,
+            ),
+            content_tag: PropertyTag::new(PropertyType::PTYP_STRING, 0x0037),
+            property_tag: PropertyTag::new(PropertyType::PTYP_STRING, 0x0037),
+            value: PropertyValue::String("café".into()),
+        };
+        let mut c = Vec::new();
+        rst.encode(&mut c);
+        c
+    };
+    let (script, rules) = render_script("", &[rule], &|_| None);
+    assert_eq!(rules.len(), 1);
+    assert!(
+        rules[0].state & ST_ERROR != 0,
+        "an unrepresentable fuzzy modifier must set ST_ERROR"
+    );
+    assert!(
+        !script.contains("header :is"),
+        "no header test may be emitted for an unrepresentable modifier:\n{script}"
+    );
+}
+
 /// Without FL_IGNORECASE a MAPI header test is case-SENSITIVE; Sieve's default
 /// comparator folds ASCII case, so the octet comparator must be pinned.
 #[test]

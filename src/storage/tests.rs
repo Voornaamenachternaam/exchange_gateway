@@ -71,6 +71,56 @@ async fn mapi_receive_folders_round_trip_replace_and_scope() {
     );
 }
 
+/// Deleting a folder subtree must drop exactly the registrations that pointed
+/// into it, leaving other folders' rows and other owners untouched.
+#[tokio::test]
+async fn delete_mapi_receive_folders_in_drops_only_matching_targets() {
+    let storage = mem_storage().await;
+    let deleted_a = 0x1111_2222_3333_4444u64;
+    let deleted_b = 0x5555_6666_7777_8888u64;
+    let kept = 0x9999_AAAA_BBBB_CCCCu64;
+    storage
+        .set_mapi_receive_folder("u@example.com", "ipm.note", "IPM.Note", deleted_a, 1)
+        .await
+        .expect("insert a");
+    storage
+        .set_mapi_receive_folder("u@example.com", "ipm.post", "IPM.Post", deleted_b, 2)
+        .await
+        .expect("insert b");
+    storage
+        .set_mapi_receive_folder("u@example.com", "ipm.task", "IPM.Task", kept, 3)
+        .await
+        .expect("insert kept");
+    storage
+        .set_mapi_receive_folder("other@example.com", "ipm.note", "IPM.Note", deleted_a, 4)
+        .await
+        .expect("insert other owner");
+
+    storage
+        .delete_mapi_receive_folders_in("u@example.com", &[deleted_a, deleted_b])
+        .await
+        .expect("prune subtree");
+
+    let remaining = storage
+        .get_mapi_receive_folders("u@example.com")
+        .await
+        .expect("read");
+    assert_eq!(
+        remaining,
+        vec![("ipm.task".to_string(), "IPM.Task".to_string(), kept, 3)],
+        "only the registrations pointing into the deleted subtree are removed"
+    );
+    assert_eq!(
+        storage
+            .get_mapi_receive_folders("other@example.com")
+            .await
+            .expect("read")
+            .len(),
+        1,
+        "another mailbox's registration is untouched"
+    );
+}
+
 /// The random first-reservation seed must always leave room for the batch:
 /// with `next_gid` unset, a seed near the top of the 48-bit space used to make
 /// `reserve_replica_gids` report exhaustion for a mailbox with full capacity.
@@ -286,6 +336,15 @@ async fn receive_folder_cap_refuses_one_past_the_limit() {
     .execute(storage.pool())
     .await
     .expect("legacy over-cap row");
+    // A READ of a table already over the cap is a typed error, not a silent
+    // truncation that would drop a registration.
+    assert!(
+        storage
+            .get_mapi_receive_folders("u@example.com")
+            .await
+            .is_err(),
+        "an over-cap table read fails closed"
+    );
     storage
         .set_mapi_receive_folder("u@example.com", "class.1", "Class", 3, 3)
         .await

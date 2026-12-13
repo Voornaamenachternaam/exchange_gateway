@@ -2510,7 +2510,7 @@ async fn execute_chain_defers_the_unexecuted_suffix_at_the_budget() {
                 data: Some(Arc::new(parking_lot::RwLock::new(filler))),
                 known_len: Some(total as u64),
                 cursor: 0,
-                is_dirty: false,
+                is_dirty: crate::mapi::session::new_dirty_flag(),
                 read_only: true,
             },
         );
@@ -2623,6 +2623,22 @@ async fn execute_chain_defers_the_unexecuted_suffix_at_the_budget() {
         cursor,
         (served + replayed) as u64,
         "the replayed suffix advances the cursor by exactly its bytes"
+    );
+}
+
+/// An Execute body larger than the response budget cannot be echoed back as a
+/// replay suffix, so it must be rejected BEFORE any ROP runs (transport code 9)
+/// rather than executed and truncated mid-chain.
+#[tokio::test]
+async fn execute_rejects_a_body_too_large_to_continue_intact() {
+    let (base, _record) = spawn_stub(Vec::new(), None, Vec::new(), false).await;
+    let (state, sid) = compose_state(&base);
+    let body = vec![0x0Fu8; crate::mapi::handler::MAX_EXECUTE_RESPONSE_BYTES + 1024];
+    let resp = crate::mapi::handler::handle(execute_body(&sid, body), &state).await;
+    assert_eq!(
+        resp.code,
+        ResponseCode::TooLarge,
+        "an Execute body too large to continue intact is rejected up front"
     );
 }
 

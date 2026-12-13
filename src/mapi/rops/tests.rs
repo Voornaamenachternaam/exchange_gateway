@@ -1183,20 +1183,26 @@ fn rop_reset_table_roundtrip() {
 
 #[test]
 fn rop_sort_table_decode() {
-    // SortFlags(1) + SortCount(2 LE) + SortOrders[] (each SortFlags(1)+Tag(4)).
+    // [MS-OXCROPS] §2.2.5.2.1: SortTableFlags(1) + SortOrderCount(2 LE) +
+    // CategoryCount(2 LE) + ExpandedCount(2 LE) + SortOrders[] (each
+    // PropertyTag(4) + Order(1), [MS-OXCDATA] §2.13.1).
     let tag = PropertyTag::new(crate::mapi::data::PropertyType::PTYP_STRING, 0x0037);
     let mut tag_bytes = Vec::new();
     tag.encode(&mut tag_bytes);
     let mut body = Vec::new();
-    body.push(0x00); // sort flags
-    body.extend_from_slice(&1u16.to_le_bytes()); // 1 sort order
-    body.push(0x01); // descending
-    body.extend_from_slice(&tag_bytes);
+    body.push(0x00); // SortTableFlags
+    body.extend_from_slice(&1u16.to_le_bytes()); // SortOrderCount
+    body.extend_from_slice(&0u16.to_le_bytes()); // CategoryCount
+    body.extend_from_slice(&0u16.to_le_bytes()); // ExpandedCount
+    body.extend_from_slice(&tag_bytes); // SortOrder.PropertyTag
+    body.push(0x01); // SortOrder.Order = descending
     let mut cur = Buf::new(&body);
     let req = RopSortTableRequest::decode(&mut cur).expect("decode");
     assert_eq!(req.sort_flags, 0);
+    assert_eq!(req.category_count, 0);
+    assert_eq!(req.expanded_count, 0);
     assert_eq!(req.sort_orders.len(), 1);
-    assert_eq!(req.sort_orders[0].sort_flags, 0x01);
+    assert_eq!(req.sort_orders[0].order, 0x01);
     assert_eq!(req.sort_orders[0].tag, tag);
     assert_eq!(cur.remaining(), 0);
 }
@@ -1359,15 +1365,18 @@ fn rop_fast_transfer_destination_configure_decode() {
 
 #[test]
 fn rop_fast_transfer_source_copy_messages_decode() {
-    // Flags(1) + MessageIdCount(2 LE)=2 + two 8-byte ids.
+    // [MS-OXCROPS] §2.2.12.6.1: MessageIdCount(2 LE)=2 + two 8-byte ids +
+    // CopyFlags(1) + SendOptions(1).
     let mut body = Vec::new();
-    body.push(0x00);
     body.extend_from_slice(&2u16.to_le_bytes());
     body.extend_from_slice(&100u64.to_le_bytes());
     body.extend_from_slice(&200u64.to_le_bytes());
+    body.push(0x00); // CopyFlags
+    body.push(0x00); // SendOptions
     let mut cur = Buf::new(&body);
     let req = RopFastTransferSourceCopyMessagesRequest::decode(&mut cur).expect("decode");
-    assert_eq!(req.flags, 0);
+    assert_eq!(req.copy_flags, 0);
+    assert_eq!(req.send_options, 0);
     assert_eq!(req.message_ids, vec![100, 200]);
     assert_eq!(cur.remaining(), 0);
 }

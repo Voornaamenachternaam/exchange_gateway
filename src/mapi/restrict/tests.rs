@@ -516,9 +516,8 @@ fn mixed_string_encodings_keep_the_operand_order() {
     assert!(r.matches(&row));
 }
 
-/// The Horspool scan behind the binary SUBSTRING match must handle the
-/// self-overlap and near-miss shapes that a naive first-byte scan gets wrong,
-/// and must terminate on a needle longer than the haystack.
+/// The binary SUBSTRING match must handle self-overlap, near-miss, and
+/// longer-needle-than-haystack shapes correctly.
 #[test]
 fn binary_substring_scan_handles_overlaps_and_misses() {
     let binary_tag = tag(0x3701, 0x0102);
