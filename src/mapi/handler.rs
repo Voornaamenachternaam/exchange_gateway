@@ -2901,7 +2901,16 @@ async fn rop_arm_rop_query_rows(
                         materialise_table_row(r, cs, pk, mailbox_id);
                         let mut scratch = Vec::new();
                         encode_table_row(&mut scratch, r, cs);
-                        if served > 0 && buf.len().saturating_add(scratch.len()) > row_budget {
+                        if buf.len().saturating_add(scratch.len()) > row_budget {
+                            // Never append a row past the remaining budget:
+                            // that would leave no room for the ROP-continuation
+                            // suffix and silently drop the rest of the chain.
+                            // An oversized FIRST row cannot be served within
+                            // budget at all, so answer a typed error with the
+                            // cursor unchanged (retry in a fresh Execute).
+                            if served == 0 {
+                                return QueryRowsOutcome::TooLarge;
+                            }
                             break;
                         }
                         buf.extend_from_slice(&scratch);
@@ -2927,7 +2936,16 @@ async fn rop_arm_rop_query_rows(
                         materialise_table_row(r, cs, pk, mailbox_id);
                         let mut scratch = Vec::new();
                         encode_table_row(&mut scratch, r, cs);
-                        if served > 0 && buf.len().saturating_add(scratch.len()) > row_budget {
+                        if buf.len().saturating_add(scratch.len()) > row_budget {
+                            // Never append a row past the remaining budget:
+                            // that would leave no room for the ROP-continuation
+                            // suffix and silently drop the rest of the chain.
+                            // An oversized FIRST row cannot be served within
+                            // budget at all, so answer a typed error with the
+                            // cursor unchanged (retry in a fresh Execute).
+                            if served == 0 {
+                                return QueryRowsOutcome::TooLarge;
+                            }
                             break;
                         }
                         buf.extend_from_slice(&scratch);
@@ -2969,6 +2987,14 @@ async fn rop_arm_rop_query_rows(
                 }
                 .encode(out);
             }
+            QueryRowsOutcome::TooLarge => {
+                RopErrorResponse {
+                    rop_id: RopId::ROP_QUERY_ROWS,
+                    output_handle_index: input_handle_index,
+                    return_value: RopErrorCode::NotEnoughMemory,
+                }
+                .encode(out);
+            }
         }
     }
     Ok(())
@@ -2993,6 +3019,9 @@ enum QueryRowsOutcome {
     Retry,
     /// The handle is not a table (`ecNotSupported`).
     NotATable,
+    /// The first row alone exceeds the remaining Execute budget and cannot be
+    /// served without overshooting the `RopBufferTooSmall` continuation room.
+    TooLarge,
 }
 
 /// [MS-OXCTABL] §2.2.2.5.2: `Origin` is `BOOKMARK_END` once no rows remain in
@@ -7578,6 +7607,19 @@ async fn rop_arm_rop_sort_table(
         let _logon = cur.take_u8()?;
         let input_handle_index = cur.take_u8()?;
         let req = RopSortTableRequest::decode(cur)?;
+        // The gateway builds no category rows, so a categorized sort would
+        // acknowledge a grouping the client can never expand/collapse. Reject
+        // it BEFORE touching the table ([MS-OXCFOLD] §2.2.5.2): an ordinary
+        // sort with both counts zero is still accepted.
+        if req.category_count != 0 || req.expanded_count != 0 {
+            RopErrorResponse {
+                rop_id: RopId::ROP_SORT_TABLE,
+                output_handle_index: input_handle_index,
+                return_value: RopErrorCode::NoSupport,
+            }
+            .encode(out);
+            return Ok(());
+        }
         // Sorting orders the WHOLE row set; materialise a lazily paged table
         // first. A failure is a typed error, never a partially sorted view.
         bump_table_generation(ctx, input_handle_index);
@@ -8075,18 +8117,27 @@ async fn rop_arm_rop_fast_transfer_source_copy_messages(
         ..
     } = *ctx;
     {
-        // [MS-OXCROPS] ┬¦2.2.12.6.1: RopId + LogonId + InputHandleIndex +
+        // [MS-OXCROPS] §2.2.12.6.1: RopId + LogonId + InputHandleIndex +
         // OutputHandleIndex + MessageIdCount(2 LE) + MessageIds[] +
         // CopyFlags(1) + SendOptions(1). The input handle is a contents/folder
-        // table; we serialise its cached rows as an incremental-change ICS
-        // stream installed under the output handle. A non-empty `message_ids`
-        // selects only those messages (matched by `row_id`, which is the
-        // stable message Mid); an empty list means "all messages in the
-        // view" per MS-OXCFXICS, so we do NOT truncate.
+        // table; we serialise the SELECTED rows (matched by `row_id`, the
+        // stable message Mid) as an incremental-change ICS stream installed
+        // under the output handle.
         let _logon = cur.take_u8()?;
         let input_handle_index = cur.take_u8()?;
         let output_handle_index = cur.take_u8()?;
         let req = RopFastTransferSourceCopyMessagesRequest::decode(cur)?;
+        // [MS-OXCFXICS] §2.2.3.1.1.3.1: `MessageIdCount` MUST be > 0. The old
+        // code read an empty list as "all messages in the view", which the
+        // spec does not allow; reject it before building a stream.
+        if req.message_ids.is_empty() {
+            RopFastTransferSourceOpenResponse {
+                output_handle_index,
+                return_value: RopErrorCode::InvalidParameter,
+            }
+            .encode(out, RopId::ROP_FAST_TRANSFER_SOURCE_COPY_MESSAGES);
+            return Ok(());
+        }
         tracing::debug!(
             copy_flags = req.copy_flags,
             send_options = req.send_options,
@@ -8108,15 +8159,11 @@ async fn rop_arm_rop_fast_transfer_source_copy_messages(
         let return_value = sessions
             .with_session_mut(session_id, |s| {
                 fasttransfer_source_from_input(s, input_handle_index, |s, rows, cs, kind, mb| {
-                    let stream = if message_ids.is_empty() {
-                        build_ics_stream(rows, &cs, kind, mb)
-                    } else {
-                        let selection: Vec<&crate::mapi::session::TableRow> = rows
-                            .iter()
-                            .filter(|r| message_ids.contains(&r.row_id))
-                            .collect();
-                        build_ics_stream_sel(&selection, &cs, kind, mb)
-                    };
+                    let selection: Vec<&crate::mapi::session::TableRow> = rows
+                        .iter()
+                        .filter(|r| message_ids.contains(&r.row_id))
+                        .collect();
+                    let stream = build_ics_stream_sel(&selection, &cs, kind, mb);
                     s.set_handle(
                         output_handle_index,
                         Handle::FastTransferSource {
@@ -8336,9 +8383,11 @@ async fn rop_arm_rop_fast_transfer_source_get_buffer(
         // for 0 gets 0 bytes and the cursor does not move (clamping to 1 would
         // hand back a byte the client said it could not take and advance past
         // it).
-        // Reserve the 14-byte GetBuffer success header so one chunk cannot
-        // push the chain past the aggregate budget.
-        let max = usize::from(req.effective_buffer_size()).min(ctx.budget.saturating_sub(14));
+        // Reserve the 15-byte GetBuffer fixed header (RopId · InputHandle ·
+        // ReturnValue(4) · TransferStatus(2) · InProgressCount(2) ·
+        // TotalStepCount(2) · Reserved(1) · TransferBufferSize(2)) so one
+        // chunk cannot push the chain past the aggregate budget.
+        let max = usize::from(req.effective_buffer_size()).min(ctx.budget.saturating_sub(15));
         let resp = sessions
             .with_session_mut(session_id, |s| {
                 // A `RopSynchronizationGetTransferState` handle is served by
@@ -10727,17 +10776,37 @@ async fn rop_arm_rop_get_owning_servers(
 }
 
 /// `RopPublicFolderIsGhosted` (0x45, [MS-OXCROPS] §2.2.3.7.1): `FolderId(8)`.
-/// The gateway has no public-folder store, so no folder is ghosted; the
-/// response carries `IsGhosted = 0` and no server tail.
+/// The gateway has no public-folder store. On a PRIVATE logon (where
+/// [MS-OXCSTOR] §2.2.1.7.1 says the ROP SHOULD NOT be issued) `IsGhosted = 0`
+/// is a benign answer. On a public-folder logon the requested FID is never in
+/// the (nonexistent) public folder container, so answer `NotFound` instead of
+/// telling the client a folder it cannot open exists and is not ghosted.
 async fn rop_arm_rop_public_folder_is_ghosted(
     rop_id: RopId,
     cur: &mut Buf<'_>,
     out: &mut Vec<u8>,
-    _ctx: &RopContext<'_>,
+    ctx: &RopContext<'_>,
 ) -> RopOutcome {
+    let RopContext {
+        session_id,
+        sessions,
+        ..
+    } = *ctx;
     {
         let (_, idx) = decode_header3(cur)?;
         let _folder_id = cur.take_u64_le()?;
+        let is_private = sessions
+            .with_session_mut(session_id, |s| s.is_private_logon())
+            .unwrap_or(false);
+        if !is_private {
+            RopErrorResponse {
+                rop_id,
+                output_handle_index: idx,
+                return_value: RopErrorCode::NotFound,
+            }
+            .encode(out);
+            return Ok(());
+        }
         crate::mapi::rops::RopPublicFolderIsGhostedSuccess {
             input_handle_index: idx,
             return_value: RopErrorCode::Success,
@@ -10747,7 +10816,6 @@ async fn rop_arm_rop_public_folder_is_ghosted(
         }
         .encode(out);
     }
-    let _ = rop_id;
     Ok(())
 }
 
@@ -13739,13 +13807,20 @@ fn gid_allocator_seed() -> u64 {
     }
 }
 
-/// Whether `count` ids starting at `start` fit inside the 48-bit GID space.
-/// Past the end the allocator answers `NotEnoughMemory` rather than wrapping —
-/// a wrapped GID would silently alias an id the client already holds.
+/// Base of the CLIENT-GID half of the 48-bit space (bit 47 set). Every
+/// store-derived ObjectId keeps this bit clear, so a reserved range that
+/// starts below it could alias an existing folder/message.
+const CLIENT_GID_BASE: u64 = 1 << 47;
+
+/// Whether `count` ids starting at `start` fit inside the CLIENT half of the
+/// 48-bit GID space. A start below the client half is refused (it could alias
+/// a store-derived id); past the end the allocator answers `NotEnoughMemory`
+/// rather than wrapping.
 fn gid_batch_fits(start: u64, count: u32) -> bool {
-    start
-        .checked_add(u64::from(count))
-        .is_some_and(|end| end <= GID_SPACE)
+    start >= CLIENT_GID_BASE
+        && start
+            .checked_add(u64::from(count))
+            .is_some_and(|end| end <= GID_SPACE)
 }
 
 /// `RopOptionsData` (§2.2.7.9): no address-book provider behind the gateway

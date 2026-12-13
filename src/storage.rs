@@ -5779,16 +5779,25 @@ impl Storage {
         // read snapshot (SQLITE_BUSY_SNAPSHOT). The `WHERE` refuses the
         // advance past the 48-bit space: no row is updated and `RETURNING`
         // yields nothing, which is the exhausted-space signal.
+        // The stored counter MUST already live in the client-GID half
+        // (`next_gid >= 2^47`). A row left below it (corruption, a
+        // hand-edited DB) would otherwise hand out a start in the
+        // store-derived half, aliasing an existing folder/message, so the
+        // update refuses it (`next_gid >= ?5`) exactly as it refuses an
+        // exhausted counter. On an empty `RETURNING` we re-read the row to
+        // tell "corrupt" (a storage error, counter unchanged) from
+        // "exhausted" (a permanent NotEnoughMemory).
         let rows: Vec<i64> = sqlx::query_scalar(
             "INSERT INTO mapi_gid_counter (owner, next_gid) VALUES (?1, ?2) \
              ON CONFLICT(owner) DO UPDATE SET next_gid = next_gid + ?3 \
-             WHERE next_gid + ?3 <= ?4 \
+             WHERE next_gid >= ?5 AND next_gid + ?3 <= ?4 \
              RETURNING next_gid - ?3",
         )
-        .bind(owner)
+        .bind(owner.as_str())
         .bind(first_end as i64)
         .bind(batch as i64)
         .bind(1i64 << 48)
+        .bind(1i64 << 47)
         // `fetch_all` drains the single-row `RETURNING` statement to completion
         // before returning, so a failed commit/reset (e.g. SQLITE_IOERR while
         // the WAL grows) surfaces as a storage error instead of being discarded
@@ -5797,7 +5806,28 @@ impl Storage {
         .fetch_all(&mut *conn)
         .await
         .map_err(|e| GidReserveError::Storage(GatewayError::Storage(format!("DB error: {}", e))))?;
-        let start = rows.into_iter().next().ok_or(GidReserveError::Exhausted)?;
+        let start = match rows.into_iter().next() {
+            Some(v) => v,
+            None => {
+                let current: Option<i64> =
+                    sqlx::query_scalar("SELECT next_gid FROM mapi_gid_counter WHERE owner = ?1")
+                        .bind(owner.as_str())
+                        .fetch_optional(&mut *conn)
+                        .await
+                        .map_err(|e| {
+                            GidReserveError::Storage(GatewayError::Storage(format!(
+                                "DB error: {}",
+                                e
+                            )))
+                        })?;
+                return match current {
+                    Some(v) if v < (1i64 << 47) => Err(GidReserveError::Storage(
+                        GatewayError::Storage("GID counter is below the client half".to_string()),
+                    )),
+                    _ => Err(GidReserveError::Exhausted),
+                };
+            }
+        };
         u64::try_from(start).map_err(|_| {
             GidReserveError::Storage(GatewayError::Storage("negative GID counter".to_string()))
         })

@@ -5538,6 +5538,13 @@ pub const MAX_RECIPIENT_STRING_UNITS: usize = 4096;
 fn push_utf16_nul(out: &mut Vec<u8>, s: &str, max_units: usize) {
     let mut units = 0usize;
     for ch in s.chars() {
+        // A `RecipientRow` string is NUL-terminated ([MS-OXCDATA] §2.8.3.2);
+        // an embedded NUL in a display name or address would terminate the
+        // field early and make the client read the tail as the next column.
+        // Truncate at the first NUL so the row stays well-formed.
+        if ch == '\0' {
+            break;
+        }
         let width = ch.len_utf16();
         if units + width > max_units {
             break;

@@ -3812,10 +3812,7 @@ impl JmapClient {
         for (method, data, _) in response.method_responses {
             if method == "Email/get" {
                 found = true;
-                let mut decoded: Vec<JmapEmail> = data
-                    .get("list")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or_default();
+                let mut decoded = decode_email_get_list(&data)?;
                 list.append(&mut decoded);
             }
         }
@@ -10491,3 +10488,15 @@ fn copy_import_entry(source: &Value, mailbox_ids: Value) -> Result<Value> {
 mod junk_tests;
 #[cfg(test)]
 mod tests;
+
+/// Decode an `Email/get` response's `list` array FAIL-CLOSED: a missing or
+/// malformed `list` is an error, never an empty batch (which a split retry
+/// would otherwise treat as "these ids were not delivered" and silently drop).
+/// A valid empty list (`[]`) decodes to an empty vec and succeeds.
+fn decode_email_get_list(data: &Value) -> Result<Vec<JmapEmail>> {
+    let list_value = data
+        .get("list")
+        .ok_or_else(|| anyhow!("Email/get response missing 'list'"))?;
+    serde_json::from_value(list_value.clone())
+        .map_err(|e| anyhow!("Email/get 'list' decode failed: {e}"))
+}

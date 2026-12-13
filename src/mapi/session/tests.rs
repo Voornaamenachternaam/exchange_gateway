@@ -920,3 +920,51 @@ fn a_seed_does_not_overwrite_a_refresh_that_started_later() {
         "the later-started refresh's value survives the stale seed"
     );
 }
+
+/// Adopting a seed must NOT bump the mutation generation: otherwise an
+/// earlier seed would invalidate a LATER-STARTED refresh that read newer
+/// storage data. The generation tracks CLIENT mutations only.
+#[test]
+fn a_seed_adoption_does_not_invalidate_a_later_refresh() {
+    let mgr = SessionManager::new();
+    let id = mgr.create(principal("u@example.com"));
+    let generation = mgr
+        .with_session_mut(&id, |s| s.receive_folders_generation())
+        .expect("session");
+    let seed_ticket = mgr
+        .with_session_mut(&id, |s| s.begin_receive_folder_refresh())
+        .expect("session");
+    assert!(
+        mgr.with_session_mut(&id, |s| {
+            s.set_receive_folder_if_unchanged(generation, seed_ticket, "IPM", 111, 1)
+        })
+        .expect("session"),
+        "the first seed adopts"
+    );
+    let gen_after = mgr
+        .with_session_mut(&id, |s| s.receive_folders_generation())
+        .expect("session");
+    assert_eq!(
+        gen_after, generation,
+        "a seed adoption is not a client mutation and must not bump the generation"
+    );
+    // A refresh that STARTED later still adopts (its newer snapshot wins).
+    let refresh_ticket = mgr
+        .with_session_mut(&id, |s| s.begin_receive_folder_refresh())
+        .expect("session");
+    assert!(
+        mgr.with_session_mut(&id, |s| {
+            s.replace_receive_folders_if_unchanged(
+                generation,
+                refresh_ticket,
+                vec![("ipm".to_string(), "IPM".to_string(), 222, 1)],
+            )
+        })
+        .expect("session"),
+        "the later-started refresh must still adopt after a seed"
+    );
+    let row = mgr
+        .with_session_mut(&id, |s| s.receive_folder_exact("IPM"))
+        .flatten();
+    assert_eq!(row.map(|(fid, _)| fid), Some(222));
+}

@@ -2633,12 +2633,27 @@ async fn execute_chain_defers_the_unexecuted_suffix_at_the_budget() {
 async fn execute_rejects_a_body_too_large_to_continue_intact() {
     let (base, _record) = spawn_stub(Vec::new(), None, Vec::new(), false).await;
     let (state, sid) = compose_state(&base);
-    let body = vec![0x0Fu8; crate::mapi::handler::MAX_EXECUTE_RESPONSE_BYTES + 1024];
+    // Create a real message handle, then prefix the oversized chain with a
+    // VALID RopRelease for it. If the rejection happened AFTER dispatching the
+    // first ROP (the regression this test guards), the release would run and
+    // the handle would vanish — so asserting it still exists proves the body
+    // is rejected BEFORE any ROP runs.
+    run(&state, &sid, create_message_body()).await;
+    let mut body = vec![0x01u8, 0x00, MESSAGE_HANDLE]; // RopRelease(logon, handle)
+    body.resize(
+        crate::mapi::handler::MAX_EXECUTE_RESPONSE_BYTES + 1024,
+        0x0F,
+    );
     let resp = crate::mapi::handler::handle(execute_body(&sid, body), &state).await;
     assert_eq!(
         resp.code,
         ResponseCode::TooLarge,
         "an Execute body too large to continue intact is rejected up front"
+    );
+    let snap = state.sessions.get(&sid).expect("session");
+    assert!(
+        snap.handles.contains_key(&MESSAGE_HANDLE),
+        "the oversized body is rejected before any ROP runs, so the RopRelease never executed"
     );
 }
 

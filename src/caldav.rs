@@ -1581,6 +1581,14 @@ fn parse_calendar_collection_hrefs(xml_body: &str, home_url: &str) -> (Vec<Strin
                         href = %r.href,
                         "caldav: discovery href outside the configured origin ignored"
                     );
+                    // A foreign-origin href is NEVER adopted or requested (we
+                    // must not attach the user's credentials to it), but its
+                    // normalized path must still count as SEEN so destructive
+                    // reconciliation treats a matching stored folder as
+                    // *ambiguous* (retain), never as confirmed-absent (prune).
+                    // Dropping it here would let a foreign href that shares a
+                    // stored folder's path delete that folder.
+                    all_seen.push(r.href.clone());
                     continue;
                 }
                 Err(_) => None,

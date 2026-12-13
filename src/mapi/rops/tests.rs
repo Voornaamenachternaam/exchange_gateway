@@ -2397,3 +2397,18 @@ fn every_client_rop_is_dispatched_by_its_own_nibble() {
         );
     }
 }
+
+/// A `RecipientRow` string is NUL-terminated ([MS-OXCDATA] §2.8.3.2). An
+/// embedded NUL in a display name or address must be truncated, not written
+/// verbatim (the client would read the tail as the next column).
+#[test]
+fn recipient_row_strings_truncate_at_an_embedded_nul() {
+    let mut with_nul = Vec::new();
+    super::encode_recipient_row("a\0b", "x@y", &mut with_nul);
+    let mut without = Vec::new();
+    super::encode_recipient_row("a", "x@y", &mut without);
+    assert_eq!(
+        with_nul, without,
+        "the embedded NUL and everything after it are dropped"
+    );
+}

@@ -682,3 +682,32 @@ fn absolute_url_rejects_a_foreign_origin() {
         "a relative reference resolves within the base"
     );
 }
+
+/// A discovery href on a FOREIGN origin is never adopted (its path could
+/// share a stored folder's path, but we must not attach credentials to it),
+/// yet it must still count as SEEN so destructive reconciliation treats the
+/// folder as ambiguous (retain), never as confirmed-absent (prune).
+#[test]
+fn rejected_foreign_href_is_seen_but_not_confirmed() {
+    let body = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:response>
+    <D:href>https://evil.example.com/dav/cal/user/x/</D:href>
+    <D:propstat>
+      <D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype></D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>"#;
+    let (confirmed, all_seen) =
+        parse_calendar_collection_hrefs(body, "https://dav.example.com/dav/cal/user/");
+    assert!(
+        confirmed.is_empty(),
+        "a foreign-origin href is never confirmed as a calendar"
+    );
+    assert_eq!(
+        all_seen.len(),
+        1,
+        "but it stays SEEN so reconciliation retains the folder"
+    );
+}

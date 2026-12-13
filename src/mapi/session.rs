@@ -1048,7 +1048,19 @@ impl Session {
             return false;
         }
         self.receive_folders_last_adopted_seq = ticket;
-        self.set_receive_folder(message_class, folder_id, modified);
+        // Adopt the seeded row WITHOUT bumping the mutation generation: the
+        // seed comes from the same durable snapshot a refresh reads, so it is
+        // NOT a client mutation. Bumping here would make a later-STARTED
+        // refresh (which read newer storage) refuse to install, so an earlier
+        // seed could invalidate a newer snapshot.
+        self.receive_folders.insert(
+            message_class.to_ascii_lowercase(),
+            ReceiveFolderRow {
+                explicit_class: message_class.to_string(),
+                folder_id,
+                modified,
+            },
+        );
         true
     }
 

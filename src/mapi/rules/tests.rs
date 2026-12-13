@@ -250,24 +250,51 @@ fn generated_require_precedes_retained_base_commands() {
 /// FL_IGNORENONSPACE folds combining marks (`café` matches `cafe`); no Sieve
 /// comparator does that, so the rule must become ST_ERROR rather than an octet
 /// test that silently selects a different set of messages.
+/// Encode a `Subject` content restriction with the given fuzzy level and value.
+fn subject_content_condition(fuzzy_level: FuzzyLevel, value: &str) -> Vec<u8> {
+    let rst = crate::mapi::restrict::SRestriction::Content {
+        fuzzy_level,
+        content_tag: PropertyTag::new(PropertyType::PTYP_STRING, 0x0037),
+        property_tag: PropertyTag::new(PropertyType::PTYP_STRING, 0x0037),
+        value: PropertyValue::String(value.into()),
+    };
+    let mut c = Vec::new();
+    rst.encode(&mut c);
+    c
+}
+
 #[test]
 fn nonspace_fuzzy_modifier_is_not_falsely_translated() {
+    // The action resolves, so ST_ERROR can only come from the CONDITION — a
+    // failing action no longer masks a removed guard.
+    let resolve = |_: u64| Some("Inbox".to_string());
+
+    // Control: the SAME predicate without FL_IGNORENONSPACE is faithfully
+    // translatable (case-sensitive `i;octet` handles the non-ASCII value), so
+    // it must emit a header test and leave ST_ERROR clear.
+    let mut control = sample_rule();
+    control.condition =
+        subject_content_condition(FuzzyLevel::from_u16(FuzzyLevel::FL_FULLSTRING), "café");
+    let (script, rules) = render_script("", &[control], &resolve);
+    assert_eq!(rules.len(), 1);
+    assert_eq!(
+        rules[0].state & ST_ERROR,
+        0,
+        "the control predicate must translate cleanly:\n{script}"
+    );
+    assert!(
+        script.contains("header :is"),
+        "the control emits a header test:\n{script}"
+    );
+
+    // Guard: adding FL_IGNORENONSPACE makes the predicate unrepresentable, so
+    // the rule becomes ST_ERROR even though its action resolves.
     let mut rule = sample_rule();
-    rule.condition = {
-        let rst = crate::mapi::restrict::SRestriction::Content {
-            fuzzy_level: FuzzyLevel::from_wire(
-                FuzzyLevel::FL_FULLSTRING,
-                FuzzyLevel::FL_IGNORENONSPACE,
-            ),
-            content_tag: PropertyTag::new(PropertyType::PTYP_STRING, 0x0037),
-            property_tag: PropertyTag::new(PropertyType::PTYP_STRING, 0x0037),
-            value: PropertyValue::String("café".into()),
-        };
-        let mut c = Vec::new();
-        rst.encode(&mut c);
-        c
-    };
-    let (script, rules) = render_script("", &[rule], &|_| None);
+    rule.condition = subject_content_condition(
+        FuzzyLevel::from_wire(FuzzyLevel::FL_FULLSTRING, FuzzyLevel::FL_IGNORENONSPACE),
+        "café",
+    );
+    let (script, rules) = render_script("", &[rule], &resolve);
     assert_eq!(rules.len(), 1);
     assert!(
         rules[0].state & ST_ERROR != 0,
@@ -304,4 +331,37 @@ fn case_insensitive_header_filter_uses_the_default_comparator() {
     };
     let expr = super::sieve_test(&r, &mut Vec::new()).expect("translatable");
     assert!(!expr.contains(":comparator"), "{expr}");
+}
+
+/// MAPI FL_IGNORECASE folds Unicode case, but Sieve's default
+/// `i;ascii-casemap` folds only ASCII, so a non-ASCII ignore-case value would
+/// select a different set of messages and must become ST_ERROR.
+#[test]
+fn non_ascii_ignore_case_is_refused() {
+    let resolve = |_: u64| Some("Inbox".to_string());
+    let mut rule = sample_rule();
+    rule.condition = subject_content_condition(
+        FuzzyLevel::from_wire(FuzzyLevel::FL_FULLSTRING, FuzzyLevel::FL_IGNORECASE),
+        "café",
+    );
+    let (script, rules) = render_script("", &[rule], &resolve);
+    assert!(
+        rules[0].state & ST_ERROR != 0,
+        "a non-ASCII ignore-case predicate must set ST_ERROR:\n{script}"
+    );
+    assert!(!script.contains("header :is"));
+
+    // Control: the SAME ignore-case value in ASCII translates cleanly.
+    let mut ok = sample_rule();
+    ok.condition = subject_content_condition(
+        FuzzyLevel::from_wire(FuzzyLevel::FL_FULLSTRING, FuzzyLevel::FL_IGNORECASE),
+        "cafe",
+    );
+    let (script, rules) = render_script("", &[ok], &resolve);
+    assert_eq!(
+        rules[0].state & ST_ERROR,
+        0,
+        "ASCII ignore-case translates:\n{script}"
+    );
+    assert!(script.contains("header :is"));
 }

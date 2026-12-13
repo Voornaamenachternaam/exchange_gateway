@@ -3811,3 +3811,30 @@ async fn exhausted_replica_gid_space_is_a_typed_error() {
         other => panic!("expected Exhausted, got {other:?}"),
     }
 }
+
+/// A stored counter BELOW the client half (bit 47 clear) is corruption: it
+/// could alias a store-derived ObjectId, so the reservation is a storage
+/// error (NOT `Exhausted`) and the counter is left untouched.
+#[tokio::test]
+async fn corrupt_gid_counter_below_the_client_half_is_refused() {
+    let storage = mem_storage().await;
+    sqlx::query("INSERT INTO mapi_gid_counter (owner, next_gid) VALUES (?1, 0)")
+        .bind("u@example.com")
+        .execute(storage.pool())
+        .await
+        .expect("seed corrupt counter");
+    let err = storage
+        .reserve_replica_gids("u@example.com", 3)
+        .await
+        .expect_err("a sub-client-half counter must be refused");
+    assert!(
+        matches!(err, super::GidReserveError::Storage(_)),
+        "a corrupt counter is a storage error, not exhaustion"
+    );
+    let current: i64 = sqlx::query_scalar("SELECT next_gid FROM mapi_gid_counter WHERE owner = ?1")
+        .bind("u@example.com")
+        .fetch_one(storage.pool())
+        .await
+        .expect("read counter");
+    assert_eq!(current, 0, "the corrupt counter is left unchanged");
+}

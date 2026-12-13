@@ -5128,3 +5128,23 @@ async fn get_emails_splits_a_batch_whose_response_exceeds_the_ceiling() {
         "the oversize batch was split down to single ids: {calls:?}"
     );
 }
+
+/// A split `Email/get` retry that returns a malformed or missing `list` must
+/// be an error, never an empty batch (which would silently drop the ids).
+#[test]
+fn email_get_list_decode_fails_closed() {
+    assert!(
+        super::decode_email_get_list(&json!({})).is_err(),
+        "a missing `list` is an error"
+    );
+    assert!(
+        super::decode_email_get_list(&json!({"list": [{"id": 123}]})).is_err(),
+        "a malformed element is an error, not an empty list"
+    );
+    assert_eq!(
+        super::decode_email_get_list(&json!({"list": []}))
+            .expect("a valid empty list is Ok")
+            .len(),
+        0
+    );
+}

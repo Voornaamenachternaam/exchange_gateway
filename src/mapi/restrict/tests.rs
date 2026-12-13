@@ -739,3 +739,54 @@ fn multivalue_string_tag_switches_encoding_without_dropping_the_flag() {
         other => panic!("expected Content, got {other:?}"),
     }
 }
+
+/// [MS-OXCDATA] §2.12.4.1: `FuzzyLevelLow` is an enum (FULLSTRING=0,
+/// SUBSTRING=1, PREFIX=2). An undefined value must be REJECTED at decode,
+/// never silently treated as FULLSTRING (which would select a different set
+/// than the client asked for).
+#[test]
+fn content_restriction_rejects_an_undefined_fuzzy_low_word() {
+    let r = SRestriction::Content {
+        fuzzy_level: FuzzyLevel::from_wire(FuzzyLevel::FL_FULLSTRING, 0),
+        content_tag: tag(0x0037, 0x001F),
+        property_tag: tag(0x0037, 0x001F),
+        value: PropertyValue::String("x".to_string()),
+    };
+    let mut buf = Vec::new();
+    r.encode(&mut buf);
+    // The low FuzzyLevel word is bytes 1..3 (resContent is byte 0).
+    buf[1] = 4;
+    buf[2] = 0;
+    let mut cur = Buf::new(&buf);
+    assert!(
+        matches!(
+            SRestriction::decode(&mut cur),
+            Err(DecodeError::InvalidValue)
+        ),
+        "an undefined FuzzyLevelLow must be a decode error"
+    );
+}
+
+/// [MS-OXCDATA] §2.12.5.1: a Property restriction compares the ROW cell (the
+/// LEFT operand) to the restriction value (the RIGHT). When the row cell is
+/// PtypString8 and the value PtypString, `LT` must mean "cell < value", never
+/// the reverse (a combined match arm swapped the operands for LT/LE/GT/GE).
+#[test]
+fn property_restriction_lt_keeps_the_row_on_the_left_for_string8() {
+    let value_tag = tag(0x0037, 0x001F);
+    let lt = |row_value: PropertyValue, needle: &str| {
+        let row: Vec<CellForMatcher> = vec![cell(0x0037, 0x001E, row_value)];
+        SRestriction::Property {
+            relop: RelOp::LT,
+            tag: value_tag,
+            value: PropertyValue::String(needle.to_string()),
+        }
+        .matches(&row)
+    };
+    assert!(lt(PropertyValue::String8("a".into()), "b"), "a < b");
+    assert!(
+        !lt(PropertyValue::String8("b".into()), "a"),
+        "b < a is false"
+    );
+    assert!(lt(PropertyValue::String("a".into()), "b"), "String a < b");
+}

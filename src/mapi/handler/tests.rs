@@ -3066,11 +3066,22 @@ async fn metadata_rops_answer_truthfully_and_stay_aligned() {
     let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x42, &body).await;
     assert_eq!(rop_rv(&probe), RopErrorCode::NotFound);
     assert_eq!(probe.len(), 6, "typed error, no server tail");
-    // RopPublicFolderIsGhosted (0x45): IsGhosted = 0, no server tail.
+    // RopPublicFolderIsGhosted (0x45): on a PRIVATE logon IsGhosted = 0 with
+    // no server tail; on a non-private (public-folder) logon the FID is not
+    // in the (nonexistent) public container, so it is NotFound.
+    state
+        .sessions
+        .with_session_mut(&sid, |s| s.set_private_logon(true));
     let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x45, &body).await;
     assert_eq!(rop_rv(&probe), RopErrorCode::Success);
     assert_eq!(probe.len(), 7);
     assert_eq!(probe[6], 0);
+    state
+        .sessions
+        .with_session_mut(&sid, |s| s.set_private_logon(false));
+    let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x45, &body).await;
+    assert_eq!(rop_rv(&probe), RopErrorCode::NotFound);
+    assert_eq!(probe.len(), 6, "typed error, no server tail");
     // RopSetSpooler (0x47) and RopSpoolerLockMessage (0x48).
     let (probe, _) = chained_rop_and_sentinel(&state, &sid, 0x47, &[0x00, 0x01]).await;
     assert_eq!(rop_rv(&probe), RopErrorCode::Success);
@@ -3624,9 +3635,12 @@ async fn fast_transfer_source_copy_messages_then_get_buffer() {
     install_mail_table_with_subject(&state, &sid, 5);
 
     // RopFastTransferSourceCopyMessages: RopId(0x4B) ┬Ę LogonId(0) ┬Ę
-    // InHandle(5) ┬Ę OutHandle(6) ┬Ę MessageIdCount(2 LE=0) ┬Ę CopyFlags(0)
-    // ┬Ę SendOptions(0).
-    let copy_body: Vec<u8> = vec![0x4B, 0, 5, 6, 0, 0, 0, 0];
+    // InHandle(5) ┬Ę OutHandle(6) ┬Ę MessageIdCount(2 LE=1) ┬Ę MessageIds[0]
+    // (8 LE) ┬Ę CopyFlags(0) ┬Ę SendOptions(0). MessageIdCount MUST be > 0.
+    let mid = crate::mapi::store::message_id_from_jmap("M1");
+    let mut copy_body: Vec<u8> = vec![0x4B, 0, 5, 6, 1, 0];
+    copy_body.extend_from_slice(&mid.to_le_bytes());
+    copy_body.extend_from_slice(&[0, 0]);
     let out = dispatch(&state, &sid, &copy_body).await;
     assert_eq!(out[0], 0x4B);
     assert_eq!(out[1], 6); // OutputHandleIndex
@@ -3679,7 +3693,10 @@ async fn fast_transfer_source_copy_messages_then_get_buffer() {
 async fn get_buffer_honours_a_zero_maximum_without_consuming_data() {
     let (state, sid) = state_with_session();
     install_mail_table_with_subject(&state, &sid, 5);
-    let copy_body: Vec<u8> = vec![0x4B, 0, 5, 6, 0, 0, 0, 0];
+    let mid = crate::mapi::store::message_id_from_jmap("M1");
+    let mut copy_body: Vec<u8> = vec![0x4B, 0, 5, 6, 1, 0];
+    copy_body.extend_from_slice(&mid.to_le_bytes());
+    copy_body.extend_from_slice(&[0, 0]);
     let out = dispatch(&state, &sid, &copy_body).await;
     assert_eq!(rop_rv(&out), RopErrorCode::Success);
     let (before_len, before_cursor) =
@@ -9795,7 +9812,14 @@ async fn get_receive_folder_serves_the_ipc_root_without_a_backend() {
 /// than wrapping onto ids a client already holds).
 #[test]
 fn gid_batch_fits_stays_inside_the_48_bit_space() {
-    assert!(super::gid_batch_fits(0, 1));
+    assert!(
+        !super::gid_batch_fits(0, 1),
+        "a start below the client half is refused (it could alias a store id)"
+    );
+    assert!(
+        super::gid_batch_fits(1u64 << 47, 1),
+        "the first client-half id fits"
+    );
     assert!(
         super::gid_batch_fits(super::GID_SPACE - 1, 1),
         "last id fits"
@@ -11026,5 +11050,165 @@ async fn open_folder_resolves_a_client_search_folder_fid() {
         opened,
         Some(fid2),
         "the opened handle must be the REQUESTED search folder, not the first one"
+    );
+}
+
+/// A categorized `RopSortTable` (CategoryCount/ExpandedCount != 0) must be
+/// rejected BEFORE the table is touched: the gateway builds no category rows,
+/// so acknowledging it would leave the client unable to expand/collapse.
+#[tokio::test]
+async fn sort_table_rejects_a_categorized_sort() {
+    let (state, sid) = state_with_session();
+    let tag = crate::mapi::data::PropertyTag::new(
+        crate::mapi::data::PropertyType::PTYP_INTEGER32,
+        0x0017, // PR_IMPORTANCE
+    );
+    let cs = vec![tag];
+    let mk_row = |i: i32| crate::mapi::session::TableRow {
+        row_id: i as u64,
+        cells: vec![crate::mapi::data::PropertyValue::Integer32(i)],
+        source: None,
+    };
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            9,
+            crate::mapi::session::Handle::Table {
+                is_hierarchy: false,
+                is_contents: true,
+                kind: FolderKind::Mail,
+                parent_handle: -1,
+                parent_backend_id: "I".into(),
+                column_set: cs.clone(),
+                rows: vec![mk_row(1), mk_row(5), mk_row(3)],
+                window_start: 0,
+                page_source: None,
+                cursor: 0,
+                total: 3,
+                restriction: crate::mapi::restrict::SRestriction::default(),
+                sort_orders: Vec::new(),
+                next_bookmark: 0,
+                collapse_state: Vec::new(),
+            },
+        );
+    });
+
+    // SortTable: RopId(0x13) · LogonId(0) · InHandle(9) · SortTableFlags(0) ·
+    // SortOrderCount(1) · CategoryCount(1) · ExpandedCount(0) · SortOrder.
+    let mut body = vec![0x13, 0, 9, 0, 1, 0, 1, 0, 0, 0];
+    let mut tagb = Vec::new();
+    tag.encode(&mut tagb);
+    body.extend_from_slice(&tagb);
+    body.push(0x01);
+    let out = dispatch(&state, &sid, &body).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::NoSupport);
+
+    // The table is untouched: a subsequent QueryRows returns the ORIGINAL
+    // ascending order 1,5,3 (a rejected sort must not reorder anything).
+    let qr = dispatch(&state, &sid, &[0x15, 0, 9, 0, 0, 3, 0]).await;
+    assert_eq!(u16::from_le_bytes([qr[7], qr[8]]), 3);
+    let vals: Vec<i32> = (0..3)
+        .map(|i| {
+            let base = 9 + i * 5;
+            i32::from_le_bytes([qr[base + 1], qr[base + 2], qr[base + 3], qr[base + 4]])
+        })
+        .collect();
+    assert_eq!(vals, vec![1, 5, 3]);
+}
+
+/// [MS-OXCFXICS] §2.2.3.1.1.3.1: `MessageIdCount` MUST be > 0. An empty
+/// selection is a typed error, not "all messages in the view".
+#[tokio::test]
+async fn fast_transfer_source_copy_messages_rejects_an_empty_selection() {
+    let (state, sid) = state_with_session();
+    install_mail_table_with_subject(&state, &sid, 5);
+    // MessageIdCount(0) · CopyFlags(0) · SendOptions(0).
+    let copy_body: Vec<u8> = vec![0x4B, 0, 5, 6, 0, 0, 0, 0];
+    let out = dispatch(&state, &sid, &copy_body).await;
+    assert_eq!(out[0], 0x4B);
+    assert_eq!(rop_rv(&out), RopErrorCode::InvalidParameter);
+    // No source handle was installed.
+    let snap = state.sessions.get(&sid).expect("session");
+    assert!(
+        !snap.handles.contains_key(&6),
+        "no stream for an empty selection"
+    );
+}
+
+/// A first row larger than the remaining Execute budget must NOT be appended
+/// (that would drop the ROP-continuation suffix); it is a typed error and the
+/// cursor does not advance.
+#[tokio::test]
+async fn query_rows_rejects_a_first_row_larger_than_the_budget() {
+    let (state, sid) = state_with_session();
+    let subject = "x".repeat(500);
+    let cs = vec![crate::mapi::data::PropertyTag::new(
+        crate::mapi::data::PropertyType::PTYP_STRING,
+        0x0037, // PR_SUBJECT
+    )];
+    state.sessions.with_session_mut(&sid, |s| {
+        s.set_handle(
+            5,
+            crate::mapi::session::Handle::Table {
+                is_hierarchy: false,
+                is_contents: true,
+                kind: FolderKind::Mail,
+                parent_handle: -1,
+                parent_backend_id: "I".into(),
+                column_set: cs,
+                rows: vec![crate::mapi::session::TableRow {
+                    row_id: 1,
+                    cells: vec![crate::mapi::data::PropertyValue::String(subject)],
+                    source: None,
+                }],
+                window_start: 0,
+                page_source: None,
+                cursor: 0,
+                total: 1,
+                restriction: crate::mapi::restrict::SRestriction::default(),
+                sort_orders: Vec::new(),
+                next_bookmark: 0,
+                collapse_state: Vec::new(),
+            },
+        );
+    });
+    // QueryRows(1) with a 100-byte budget: the ~1 KB row cannot fit.
+    let body = [0x15u8, 0, 5, 0, 0, 1, 0];
+    let out = dispatch_budgeted(&state, &sid, &body, 100).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::NotEnoughMemory);
+    let snap = state.sessions.get(&sid).expect("session");
+    match snap.handles.get(&5) {
+        Some(crate::mapi::session::Handle::Table { cursor, .. }) => {
+            assert_eq!(
+                *cursor, 0,
+                "an oversized first row must not advance the cursor"
+            );
+        }
+        other => panic!("expected Table, got {other:?}"),
+    }
+}
+
+/// The GetBuffer response reserves its FULL 15-byte fixed header. A budget of
+/// exactly 15 leaves zero bytes for the transfer buffer (the old 14-byte
+/// reservation overshot by one).
+#[tokio::test]
+async fn get_buffer_reserves_its_full_fifteen_byte_header() {
+    let (state, sid) = state_with_session();
+    install_mail_table_with_subject(&state, &sid, 5);
+    let mid = crate::mapi::store::message_id_from_jmap("M1");
+    let mut copy_body: Vec<u8> = vec![0x4B, 0, 5, 6, 1, 0];
+    copy_body.extend_from_slice(&mid.to_le_bytes());
+    copy_body.extend_from_slice(&[0, 0]);
+    let out = dispatch(&state, &sid, &copy_body).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+
+    // GetBuffer with a 15-byte remaining budget: only the fixed header fits.
+    let gb = vec![0x4E, 0, 6, 0xFF, 0xFF, 0];
+    let out = dispatch_budgeted(&state, &sid, &gb, 15).await;
+    assert_eq!(rop_rv(&out), RopErrorCode::Success);
+    assert_eq!(out.len(), 15, "the 15-byte header fills the budget exactly");
+    assert_eq!(
+        u16::from_le_bytes([out[13], out[14]]),
+        0,
+        "no transfer buffer may be returned past the budget"
     );
 }

@@ -529,6 +529,15 @@ fn sieve_test(r: &SRestriction, reqs: &mut Vec<&'static str>) -> Option<String> 
             if crate::mapi::restrict::fuzzy_ignore_nonspace(*fuzzy_level) {
                 return None;
             }
+            // MAPI FL_IGNORECASE folds UNICODE case; Sieve's default
+            // `i;ascii-casemap` folds only ASCII (RFC 5228 §2.7.3), so a
+            // non-ASCII ignore-case value would select a different set of
+            // messages. Refuse it instead of over/under-matching.
+            let ignore_case =
+                fuzzy_level.high & (FuzzyLevel::FL_IGNORECASE | FuzzyLevel::FL_LOOSE) != 0;
+            if ignore_case && !needle.is_ascii() {
+                return None;
+            }
             // MAPI is case-SENSITIVE unless FL_IGNORECASE/FL_LOOSE is set;
             // Sieve's default comparator folds ASCII case, so a case-sensitive
             // restriction needs the octet comparator or it over-matches.
@@ -616,6 +625,12 @@ fn body_test(
         PropertyValue::String(s) | PropertyValue::String8(s) => s.clone(),
         _ => return None,
     };
+    // Same Unicode-case-folding caveat as a header test: `i;ascii-casemap`
+    // cannot faithfully reproduce a non-ASCII FL_IGNORECASE match.
+    let ignore_case = fl.high & (FuzzyLevel::FL_IGNORECASE | FuzzyLevel::FL_LOOSE) != 0;
+    if ignore_case && !needle.is_ascii() {
+        return None;
+    }
     // Body matching honours the SAME three modes as a header test; always
     // translating to `:contains` made a FULLSTRING body filter fire on every
     // message whose body merely mentioned the phrase.

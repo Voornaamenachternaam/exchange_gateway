@@ -397,6 +397,14 @@ impl SRestriction {
             RestrictionType::Content => {
                 let low = cur.take_u16_le()?;
                 let high = cur.take_u16_le()?;
+                // [MS-OXCDATA] §2.12.4.1: `FuzzyLevelLow` is exactly
+                // FL_FULLSTRING (0), FL_SUBSTRING (1) or FL_PREFIX (2). Any
+                // other value is undefined; falling through to FULLSTRING
+                // would silently select a different set than the client
+                // asked for, so reject it at decode time.
+                if low > FuzzyLevel::FL_PREFIX {
+                    return Err(DecodeError::InvalidValue);
+                }
                 let fuzzy_level = FuzzyLevel::from_wire(low, high);
                 let content_tag = PropertyTag::decode(cur)?;
                 let property_tag = PropertyTag::decode(cur)?;
@@ -1027,8 +1035,12 @@ fn scalar_ord_impl(lhs: &PropertyValue, rhs: &PropertyValue) -> Option<ScalarOrd
         (V::Integer64(a), V::Integer16(b)) => a.cmp(&i64::from(*b)),
         (V::Integer32(a), V::Integer64(b)) => i64::from(*a).cmp(b),
         (V::Integer64(a), V::Integer32(b)) => a.cmp(&i64::from(*b)),
-        // String vs String8: compare as str.
-        (V::String(a), V::String8(b)) | (V::String8(b), V::String(a)) => a.as_str().cmp(b.as_str()),
+        // String vs String8: compare as str, LEFT to RIGHT. A single
+        // combined pattern bound the operands differently per alternative,
+        // so the String8-on-the-left case compared rhs to lhs and reversed
+        // LT/LE/GT/GE (EQ was unaffected).
+        (V::String(a), V::String8(b)) => a.as_str().cmp(b.as_str()),
+        (V::String8(a), V::String(b)) => a.as_str().cmp(b.as_str()),
         _ => return None,
     };
     Some(match ord {

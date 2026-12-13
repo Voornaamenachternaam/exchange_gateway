@@ -1433,8 +1433,10 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   encoding a property response; an over-budget property ROP answers
   `NotEnoughMemory`, and the chain-level stop uses the
   `RopBufferTooSmall` tail (`RopId · SizeNeeded(2)`, [MS-OXCROPS]
-  §2.2.15.1.1, saturated to `u16::MAX`). `size_needed` is the saturated
-  already-written + unexecuted-input total, not the suffix length. The bound
+  §2.2.15.1.1). `SizeNeeded` is reported as the conservative upper bound
+  `u16::MAX` (the exact deferred output size is unknowable without executing
+  the deferred ROPs, and the 8 MiB budget exceeds a u16); `RequestBuffers` is
+  the unexecuted input suffix truncated to the space still available. The bound
   is per-CHAIN plus per-chunked-ROP (see the accepted risk below): one
   non-chunked table/state encoder can still exceed it in a single response.
 - Property ROP responses are bounded BEFORE allocation:
@@ -1468,14 +1470,16 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   it returns `Success` without touching the flags or the retained snapshot, so
   a completed dynamic population keeps its results ([MS-OXCFOLD] §3.2.5.4); a
   STOP that accompanies new criteria still cancels that initial population.
-- `replace_receive_folders_if_unchanged` BUMPS `receive_folders_generation`
-  on adoption, so two refreshes that captured the same generation cannot both
-  install, AND orders them by a monotonic START ticket
-  (`begin_receive_folder_refresh` -> `receive_folders_last_adopted_seq`): a
-  refresh that STARTED earlier is refused even when it finishes later, so
-  completion order cannot decide which snapshot wins. A `SetReceiveFolder`
-  mutation bumps the same generation, so an in-flight refresh cannot resurrect
-  the previous folder id.
+- `replace_receive_folders_if_unchanged` does NOT bump
+  `receive_folders_generation` on adoption (only a client mutation does);
+  ordering between concurrent refreshes and seed-adoptions is carried by a
+  monotonic START ticket (`begin_receive_folder_refresh` ->
+  `receive_folders_last_adopted_seq`): a read that STARTED earlier is refused
+  even when it finishes later, so completion order cannot decide which
+  snapshot wins. `set_receive_folder_if_unchanged` (the seed path) also adopts
+  WITHOUT bumping the generation, so an earlier seed cannot invalidate a
+  later-started refresh. A `SetReceiveFolder` mutation bumps the generation,
+  so an in-flight refresh cannot resurrect the previous folder id.
 - Restriction wire: `FuzzyLevel` is TWO 16-bit words (`FuzzyLevelLow`,
   `FuzzyLevelHigh`) and `PropertyRestriction`/`ContentRestriction` carry a
   `TaggedValue`; `RopGetSearchCriteria` honours `UseUnicode`
@@ -1493,7 +1497,7 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   wording (a per-chain bound plus chunked-ROP clamps, with the non-chunked
   single-encoder risk now in the accepted-risk list), the search-folder scope
   mapping (unknown FID dropped; recursive Root expands to every top-level
-  mailbox), `SizeNeeded` (saturated written+unexecuted total), and the stale
+  mailbox), `SizeNeeded` (a conservative `u16::MAX` upper bound), and the stale
   `gid_seed` zero-pattern assertion (the seed starts at the 2^47 client-half
   base, never at 1). New regression test
   `execute_chain_defers_the_unexecuted_suffix_at_the_budget` proves the
@@ -1578,3 +1582,52 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   + 6 + 5 + 10 + 15 + 11 + 10 + 8 + 1 + 8 + 1 doc), clippy `--all-targets
   -D warnings` 0, never-crash lints 0, release build 0 warnings, rustfmt clean
   on all touched files.
+
+## PR #2119 review triage — post-`2b27a16` round 2 (2026-12-13)
+- A categorized `RopSortTable` (`CategoryCount`/`ExpandedCount` != 0) is
+  rejected `NoSupport` BEFORE `bump_table_generation`/`sort_rows`, so a sort
+  the gateway cannot make expandable never reorders or dirties the table
+  (`sort_table_rejects_a_categorized_sort`).
+- `RopFastTransferSourceCopyMessages` rejects `MessageIdCount == 0` with
+  `InvalidParameter` ([MS-OXCFXICS] §2.2.3.1.1.3.1: "MUST be greater than
+  zero"); the old "empty = all messages in the view" was a spec violation and
+  is gone (`fast_transfer_source_copy_messages_rejects_an_empty_selection`;
+  the two existing tests now send a real MID).
+- `RopPublicFolderIsGhosted` answers `NotFound` on a NON-private (public
+  folder) logon — the FID is not in the (nonexistent) public container — and
+  `IsGhosted=0` only on a private logon (`metadata_rops_answer_truthfully_and_stay_aligned`).
+- `RecipientRow` strings truncate at an embedded NUL ([MS-OXCDATA] §2.8.3.2)
+  (`recipient_row_strings_truncate_at_an_embedded_nul`).
+- A MAPI `FL_IGNORECASE` predicate whose value is NON-ASCII becomes `ST_ERROR`
+  (Sieve's `i;ascii-casemap` folds only ASCII, so it would select a different
+  set); ASCII values still translate (`non_ascii_ignore_case_is_refused`).
+- Seed adoption (`set_receive_folder_if_unchanged`) no longer bumps
+  `receive_folders_generation`; the generation tracks CLIENT mutations only,
+  so an earlier seed cannot invalidate a later-started refresh
+  (`a_seed_adoption_does_not_invalidate_a_later_refresh`).
+- A stored GID counter BELOW the client half (bit 47 clear) is corruption: the
+  reservation is a storage error (not `Exhausted`) and the counter is left
+  untouched (`corrupt_gid_counter_below_the_client_half_is_refused`).
+- A Tasks/Notes reconcile targeted GET that FAILS (not 404) propagates, so a
+  partial reconcile is never acknowledged and the row is not deleted
+  (`reconcile_tasks_fails_closed_when_a_resource_get_fails`).
+- A discovery href rejected for a FOREIGN origin is still counted as SEEN (so
+  destructive reconciliation retains the folder) but never confirmed
+  (`rejected_foreign_href_is_seen_but_not_confirmed`).
+- A split `Email/get` retry whose `list` is missing/malformed is an error, not
+  an empty batch (`email_get_list_decode_fails_closed`; decode moved into
+  `decode_email_get_list`).
+- `RopQueryRows` whose FIRST row alone exceeds the remaining Execute budget is
+  `NotEnoughMemory` with the cursor UNCHANGED, never a truncated response that
+  drops the ROP-continuation suffix (`query_rows_rejects_a_first_row_larger_than_the_budget`).
+- `RopFastTransferSourceGetBuffer` reserves its FULL 15-byte fixed header, so a
+  15-byte budget yields a 15-byte header and zero data
+  (`get_buffer_reserves_its_full_fifteen_byte_header`).
+- Doc corrections: `SizeNeeded` is reported as `u16::MAX` (not a computed
+  saturated total) and `replace_receive_folders_if_unchanged` does NOT bump the
+  generation on adoption (AGENTS.md + ROADMAP item 11).
+- Refuted: GetBuffer header-does-not-fit (a 15-byte budget cannot fit any ROP;
+  the chain must stop), sorting-before-filtering (correct output; perf-only),
+  GetOwningServers-for-a-folder (single store), and the "silent deletion" framing
+  of the reconcile GET (the old `continue` retained the row; the fix upgrades it
+  to fail-closed propagation).
