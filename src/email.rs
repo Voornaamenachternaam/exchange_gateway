@@ -506,6 +506,92 @@ fn render_jmap_email_as_ews_message_inner(
     )
 }
 
+/// Upper bound on the size of the XML
+/// [`render_jmap_email_as_ews_message_with_mime`] produces for `email`, given a
+/// MIME payload of `mime_len` bytes.
+///
+/// Every dynamic string is written through `xml_escape`, which expands one byte
+/// to at most six (`&quot;`/`&apos;`), so `6 × (sum of source lengths)` plus a
+/// fixed per-element overhead bounds the escaped portion; the MIME is base64
+/// (`ceil(n/3)*4`) and is never escaped. Callers use this to reject an oversized
+/// render BEFORE building it (e.g. ExportItems): a size check placed after a
+/// buffer is built does not bound that buffer.
+pub fn ews_message_xml_upper_bound(email: &JmapEmail, mime_len: usize) -> usize {
+    fn add(src: &mut usize, elems: &mut usize, s: &str) {
+        *src = src.saturating_add(s.len());
+        *elems += 1;
+    }
+
+    let mut src = 0usize;
+    let mut elems = 0usize;
+    add(
+        &mut src,
+        &mut elems,
+        email.subject.as_deref().unwrap_or("(No Subject)"),
+    );
+    if let Some(sender) = email.from.as_ref().and_then(|v| v.first()) {
+        add(&mut src, &mut elems, sender.name.as_deref().unwrap_or(""));
+        add(&mut src, &mut elems, sender.email.as_deref().unwrap_or(""));
+    }
+    for list in [email.to.as_ref(), email.cc.as_ref(), email.bcc.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        for r in list {
+            add(&mut src, &mut elems, r.name.as_deref().unwrap_or(""));
+            add(&mut src, &mut elems, r.email.as_deref().unwrap_or(""));
+        }
+    }
+    add(&mut src, &mut elems, email.preview.as_deref().unwrap_or(""));
+    let (body, _) = extract_jmap_body(email);
+    add(&mut src, &mut elems, body);
+    add(
+        &mut src,
+        &mut elems,
+        compute_email_date_received(email).unwrap_or(""),
+    );
+    add(&mut src, &mut elems, email.sent_at.as_deref().unwrap_or(""));
+    add(
+        &mut src,
+        &mut elems,
+        email.message_id.as_deref().unwrap_or(""),
+    );
+    if let Some(m) = email.in_reply_to.as_ref().and_then(|v| v.first()) {
+        add(&mut src, &mut elems, m);
+    }
+    if let Some(m) = email.references.as_ref().and_then(|v| v.first()) {
+        add(&mut src, &mut elems, m);
+    }
+    if let Some(t) = email.thread_id.as_deref() {
+        add(&mut src, &mut elems, t);
+    }
+    add(
+        &mut src,
+        &mut elems,
+        email.header_raw.as_deref().unwrap_or(""),
+    );
+    if let Some(atts) = email.attachments.as_ref() {
+        for a in atts {
+            add(
+                &mut src,
+                &mut elems,
+                a.blob_id.as_deref().or(a.id.as_deref()).unwrap_or(""),
+            );
+            add(&mut src, &mut elems, a.name.as_deref().unwrap_or(""));
+            add(
+                &mut src,
+                &mut elems,
+                a.content_type.as_deref().unwrap_or(""),
+            );
+        }
+    }
+    let base64 = mime_len.div_ceil(3).saturating_mul(4);
+    src.saturating_mul(6)
+        .saturating_add(elems.saturating_mul(64))
+        .saturating_add(base64)
+        .saturating_add(1024)
+}
+
 /// Render the `<t:Attachments>` block per [MS-OXWSATT]. Includes base64
 /// `<t:Content>` only when `attachment_blobs` provides bytes for the
 /// attachment's blobId (GetItem); otherwise metadata-only (FindItem/Sync).
@@ -2185,6 +2271,22 @@ pub fn eas_collection_id_to_mailbox_role(collection_id: &str) -> Option<&'static
             );
             None
         }
+    }
+}
+
+/// Map a JMAP mailbox role back to the EAS CollectionId the gateway advertises
+/// for the corresponding system folder. Inverse of
+/// [`eas_collection_id_to_mailbox_role`]; the Outbox has no JMAP role so it has
+/// no entry. Used to render a Find result's `<CollectionId>` when the search
+/// was not scoped to one folder.
+pub fn mailbox_role_to_eas_collection_id(role: &str) -> Option<&'static str> {
+    match role {
+        "inbox" => Some("2"),
+        "drafts" => Some("3"),
+        "trash" => Some("4"),
+        "sent" => Some("5"),
+        "junk" => Some("12"),
+        _ => None,
     }
 }
 

@@ -380,15 +380,19 @@ fn find_range_never_overflows_on_hostile_values() {
     let req = parse_find_request(&hostile_end).expect("valid request");
     assert_eq!(req.range_end, MAX_FIND_WINDOW - 1);
 
-    // A hostile START is status 4, never an offset that reaches the backend.
+    // A hostile START parses (the parser keeps the requested offset so a
+    // continuation can page) but the handler's gate rejects it when no SearchId
+    // is known, so it never reaches the backend.
     let hostile_start = format!(
         r#"<Find xmlns="Find:"><ExecuteSearch><MailBoxSearchCriterion><Query><FreeText>x</FreeText></Query><Options><Range>{}-{}</Range></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#,
         usize::MAX - 1,
         usize::MAX
     );
-    assert_eq!(
-        parse_find_request(&hostile_start),
-        Err(super::FindParseError::StartWithRangeZero)
+    let req = parse_find_request(&hostile_start).expect("parses");
+    assert_eq!(req.range_start, usize::MAX - 1);
+    assert!(
+        !super::find_range_start_allowed(req.range_start, false),
+        "a non-zero start with no known SearchId must be rejected (status 4)"
     );
 
     // An inverted range is ignored and the default window applies.

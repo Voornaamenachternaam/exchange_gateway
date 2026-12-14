@@ -1455,13 +1455,14 @@ fn apply_environment_overrides(cfg: &mut Config) {
             c.smime_cert_store_dir = v;
         },
     );
-    apply_env_string(
-        cfg,
-        get_env_with_fallback(ENV_SMIME_CA_BUNDLE, None),
-        |c, v| {
-            c.smime_ca_bundle = v;
-        },
-    );
+    // GATEWAY_SMIME_CA_BUNDLE: an explicitly empty value is meaningful (it
+    // selects the OS trust store), so distinguish "unset" (keep the TOML/default
+    // value) from "set but empty" (clear it). `get_env_with_fallback` drops
+    // empty values, which would otherwise make a TOML-configured bundle
+    // impossible to override with an empty environment variable.
+    if let Ok(v) = std::env::var(ENV_SMIME_CA_BUNDLE) {
+        cfg.smime_ca_bundle = v;
+    }
     // Audit §2f.1 — contents-table row bounds (formerly a hard 200-row cap).
     apply_env_usize(cfg, ENV_MAPI_MAX_CONTENTS_ROWS, |c, v| {
         c.mapi_max_contents_rows = v;

@@ -6480,3 +6480,219 @@ async fn export_items_rejects_more_than_the_item_cap() {
         "a request above the item cap must be rejected, got: {text}"
     );
 }
+
+/// A successful ExportItems must carry the raw RFC 5322 message (including
+/// attachment bytes) in the item XML's `<t:MimeContent>`, and use the messages
+/// namespace `m:ItemId` (not the types namespace `t:ItemId`). Without the MIME
+/// the export is metadata-only and a later UploadItems loses attachments.
+#[tokio::test]
+async fn export_items_carries_the_raw_mime_and_uses_the_messages_item_id() {
+    use axum::routing::{get, post};
+    use base64::Engine;
+    use serde_json::{Value, json};
+    use std::sync::Arc as StdArc;
+
+    const MIME: &[u8] = b"Subject: hello\r\nFrom: s@example.com\r\n\r\nBody\r\n";
+
+    #[derive(Clone)]
+    struct Ctl {
+        base: String,
+    }
+
+    async fn session(axum::Extension(ctl): axum::Extension<Ctl>) -> axum::Json<Value> {
+        axum::Json(json!({
+            "apiUrl": ctl.base,
+            "downloadUrl": format!("{}/download/{{accountId}}/{{blobId}}", ctl.base),
+            "uploadUrl": format!("{}/upload/{{accountId}}", ctl.base),
+            "eventSourceUrl": format!("{}/eventsource", ctl.base),
+            "state": "s",
+            "username": "u",
+            "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+            "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+            "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500}}
+        }))
+    }
+
+    async fn api(body: String) -> axum::response::Response {
+        let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let mut responses = Vec::new();
+        for call in req
+            .get("methodCalls")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+            let cid = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
+            let result = match name {
+                "Email/get" => json!({
+                    "accountId": "a",
+                    "state": "S1",
+                    "list": [{
+                        "id": "m1",
+                        "blobId": "b1",
+                        "threadId": "t1",
+                        "mailboxIds": {"mbx-inbox": true},
+                        "keywords": {},
+                        "subject": "hello",
+                        "from": [{"name": "S", "email": "s@example.com"}],
+                        "to": [{"name": "R", "email": "r@example.com"}],
+                        "receivedAt": "2026-11-10T12:00:00Z",
+                        "sentAt": "2026-11-10T12:00:00Z",
+                        "size": 10,
+                        "preview": "hi",
+                        "hasAttachment": false
+                    }],
+                }),
+                _ => json!({"accountId": "a"}),
+            };
+            responses.push(json!([name, result, cid]));
+        }
+        let resp = json!({"methodResponses": responses, "sessionState": "s"});
+        axum::response::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(serde_json::to_vec(&resp).unwrap()))
+            .unwrap()
+    }
+
+    async fn download() -> axum::response::Response {
+        axum::response::Response::builder()
+            .status(200)
+            .header("content-type", "message/rfc822")
+            .body(axum::body::Body::from(MIME))
+            .unwrap()
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let ctl = Ctl { base: base.clone() };
+    let app = axum::Router::new()
+        .route("/session", get(session))
+        .route("/", post(api))
+        .route("/download/{account}/{blob}", get(download))
+        .layer(axum::Extension(ctl));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let storage = crate::storage::Storage::new("sqlite::memory:")
+        .await
+        .unwrap();
+    storage.init_schema().await.unwrap();
+    let cfg = crate::config::Config {
+        jmap_base: base.clone(),
+        email_enabled: true,
+        mail_domain: "example.com".to_string(),
+        hmac_secret: SecretString::from("a".repeat(32)),
+        ..Default::default()
+    };
+    let state = StdArc::new(crate::models::AppState::new(cfg, StdArc::new(storage)));
+
+    let body = r#"<m:ExportItems xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><m:ItemIds><t:ItemId Id="em-m1"/></m:ItemIds></m:ExportItems>"#;
+    let text = response_body(
+        crate::ews_folder_ops::handle_export_items(&state, &meeting_auth(), body).await,
+    )
+    .await;
+    assert!(
+        text.contains("ResponseClass=\"Success\""),
+        "a served item must export successfully, got: {text}"
+    );
+    assert!(
+        text.contains("<m:ItemId Id=\"em-m1\""),
+        "the ItemId must be in the messages namespace (m:), got: {text}"
+    );
+    assert!(
+        !text.contains("<t:ItemId Id=\"em-m1\""),
+        "the ItemId must NOT be in the types namespace, got: {text}"
+    );
+
+    // Decode the outer base64 (<m:Data> = base64(item XML)) and assert the raw
+    // MIME is carried (base64) in <t:MimeContent>.
+    let data_start = text.find("<m:Data>").expect("Data element") + "<m:Data>".len();
+    let data_end = text[data_start..]
+        .find("</m:Data>")
+        .map(|i| data_start + i)
+        .expect("Data close");
+    let item_xml = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(&text[data_start..data_end])
+            .expect("outer base64 decodes"),
+    )
+    .expect("item XML utf8");
+    let mime_b64 = base64::engine::general_purpose::STANDARD.encode(MIME);
+    assert!(
+        item_xml.contains(&mime_b64),
+        "the export must carry the raw MIME bytes (base64) in MimeContent; item XML: {item_xml}"
+    );
+
+    // At the cap (MAX_EXPORT_ITEMS = 100) every item exports successfully; the
+    // 101-item rejection is covered by export_items_rejects_more_than_the_item_cap.
+    let mut ids = String::new();
+    for n in 0..crate::ews_folder_ops::MAX_EXPORT_ITEMS {
+        let _ = std::fmt::Write::write_fmt(&mut ids, format_args!("<t:ItemId Id=\"em-m{n}\"/>"));
+    }
+    let body = format!(
+        r#"<m:ExportItems xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><m:ItemIds>{ids}</m:ItemIds></m:ExportItems>"#
+    );
+    let text = response_body(
+        crate::ews_folder_ops::handle_export_items(&state, &meeting_auth(), &body).await,
+    )
+    .await;
+    assert_eq!(
+        text.matches("ResponseClass=\"Success\"").count(),
+        crate::ews_folder_ops::MAX_EXPORT_ITEMS,
+        "all items must export successfully at the cap"
+    );
+    assert!(
+        !text.contains("ResponseClass=\"Error\""),
+        "a full at-cap export must not contain per-item errors"
+    );
+}
+
+/// `ews_message_xml_upper_bound` must bound the ACTUAL render (the guard is only
+/// valid if it is never below the true size), including when a value expands
+/// under XML escaping.
+#[test]
+fn ews_message_xml_upper_bound_covers_the_render() {
+    use crate::email::{ews_message_xml_upper_bound, render_jmap_email_as_ews_message_with_mime};
+    use crate::jmap::{JmapEmail, JmapEmailAddress};
+
+    let email = JmapEmail {
+        id: Some("m1".to_string()),
+        blob_id: Some("b1".to_string()),
+        thread_id: Some("t1".to_string()),
+        mailbox_ids: None,
+        keywords: None,
+        subject: Some("<&>\"'".repeat(50)),
+        from: Some(vec![JmapEmailAddress {
+            name: Some("<&>".to_string()),
+            email: Some("s@example.com".to_string()),
+        }]),
+        to: None,
+        cc: None,
+        bcc: None,
+        received_at: Some("2026-11-10T12:00:00Z".to_string()),
+        sent_at: Some("2026-11-10T12:00:00Z".to_string()),
+        size: Some(10),
+        preview: Some("<&>".repeat(100)),
+        has_attachment: Some(false),
+        body_values: None,
+        text_body: None,
+        html_body: None,
+        attachments: None,
+        message_id: None,
+        in_reply_to: None,
+        references: None,
+        header_raw: Some("<&>".repeat(100)),
+        ..Default::default()
+    };
+    let mime = vec![b'x'; 4096];
+    let rendered = render_jmap_email_as_ews_message_with_mime(&email, "em-m1", "ck", Some(&mime));
+    let bound = ews_message_xml_upper_bound(&email, mime.len());
+    assert!(
+        bound >= rendered.len(),
+        "the bound ({bound}) must cover the render ({}); otherwise the pre-render guard is unsound",
+        rendered.len()
+    );
+}

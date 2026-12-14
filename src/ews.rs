@@ -4383,7 +4383,7 @@ fn include_mime_content_requested(body: &str) -> bool {
 /// endpoint. Fails closed when the backend cannot produce the whole blob:
 /// a partial `<t:MimeContent>` would corrupt every client that saves or
 /// forwards the message.
-async fn fetch_message_mime(
+pub(crate) async fn fetch_message_mime(
     state: &Arc<AppState>,
     auth: &AuthContext,
     account_id: &str,

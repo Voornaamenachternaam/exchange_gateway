@@ -16,10 +16,11 @@
 //! attacker-supplied CRL distribution point would be an SSRF surface), so an
 //! unverifiable revocation status is treated exactly as the spec directs:
 //! `CheckCRL=0` (the default) tells the server it *should* ignore an unverifiable
-//! status, so a chain that is otherwise valid is reported `Status 1`;
-//! `CheckCRL=1` tells the server it *must not* ignore it, so the certificate is
-//! reported `Status 14` (revocation status cannot be determined) rather than a
-//! fabricated success.
+//! status, so a chain that is otherwise valid is reported `Status 1` — this
+//! means revocation was NOT checked, and `Status 1` does not establish that the
+//! certificate is unrevoked; `CheckCRL=1` tells the server it *must not* ignore
+//! it, so the certificate is reported `Status 14` (revocation status cannot be
+//! determined) rather than a fabricated success.
 
 use rustls_pki_types::{CertificateDer, TrustAnchor, UnixTime};
 use webpki::{EndEntityCert, KeyUsage, anchor_from_trusted_cert};
@@ -67,7 +68,8 @@ const STATUS_UNKNOWN_SERVER_ERROR: u8 = 17;
 
 /// One parsed `ValidateCert` request. A `certificates` entry is `None` when the
 /// client's base64/DER for that `<Certificate>` could not be decoded, so the
-/// per-certificate status can still be reported (`Status 5`).
+/// per-certificate status can still be reported (`Status 10` — the certificate
+/// format is incorrect).
 #[derive(Debug, Default)]
 pub struct ParsedValidateCert {
     /// End-entity certificates from `<Certificates>` (in request order).
@@ -93,6 +95,17 @@ impl ValidateCertOutcome {
     fn protocol_error() -> Self {
         Self {
             global_status: STATUS_PROTOCOL_ERROR,
+            cert_statuses: Vec::new(),
+        }
+    }
+
+    /// Global `Status 17` (failure) with no per-certificate verdicts, used when
+    /// the server cannot run validation at all (for example a configured trust
+    /// bundle could not be loaded). [MS-ASCMD] §2.2.3.177.18 defines only `1`
+    /// (success) and `17` (failure) as global status values.
+    pub fn server_error() -> Self {
+        Self {
+            global_status: STATUS_UNKNOWN_SERVER_ERROR,
             cert_statuses: Vec::new(),
         }
     }
@@ -145,11 +158,12 @@ pub fn parse_request(xml: &str) -> Option<ParsedValidateCert> {
     // The local name of the element whose text we are accumulating.
     let mut capture: Option<u8> = None; // 1 = certificate text, 2 = checkcrl
     let mut text_buf = String::new();
-    // Set when the accumulated text of the current element exceeds
-    // `MAX_CERT_TEXT_BYTES`; the buffer then stops growing and the value is
-    // treated as undecodable/invalid. This bounds accumulation independently of
-    // the (already bounded) request body and WBXML expansion factor.
-    let mut text_oversize = false;
+    // Set when the accumulated text of the current element is unusable: it
+    // exceeds `MAX_CERT_TEXT_BYTES` (the buffer then stops growing, bounding
+    // accumulation independently of the already-bounded request body and WBXML
+    // expansion factor) or contains a character reference that does not resolve
+    // to a character. Either way the value is treated as undecodable/invalid.
+    let mut text_invalid = false;
     let mut check_crl_text: Option<String> = None;
     let mut total_certs = 0usize;
 
@@ -161,14 +175,14 @@ pub fn parse_request(xml: &str) -> Option<ParsedValidateCert> {
                 "Certificate" => {
                     capture = Some(1);
                     text_buf.clear();
-                    text_oversize = false;
+                    text_invalid = false;
                 }
                 // The XSD spells this `CheckCrl`; the WBXML tag table spells it
                 // `CheckCRL`. Accept both.
                 "CheckCRL" | "CheckCrl" => {
                     capture = Some(2);
                     text_buf.clear();
-                    text_oversize = false;
+                    text_invalid = false;
                 }
                 _ => {}
             },
@@ -190,24 +204,46 @@ pub fn parse_request(xml: &str) -> Option<ParsedValidateCert> {
                 _ => {}
             },
             Ok(Event::Text(t)) => {
-                if capture.is_some() && !text_oversize {
+                if capture.is_some() && !text_invalid {
                     let s = match quick_xml::escape::unescape(t.as_ref()) {
                         Ok(s) => s,
                         Err(_) => std::borrow::Cow::Borrowed(t.as_ref()),
                     };
                     if text_buf.len().saturating_add(s.len()) > MAX_CERT_TEXT_BYTES {
-                        text_oversize = true;
+                        text_invalid = true;
                     } else {
                         text_buf.push_str(&s);
                     }
                 }
             }
             Ok(Event::CData(t)) => {
-                if capture.is_some() && !text_oversize {
+                if capture.is_some() && !text_invalid {
                     if text_buf.len().saturating_add(t.len()) > MAX_CERT_TEXT_BYTES {
-                        text_oversize = true;
+                        text_invalid = true;
                     } else {
                         text_buf.push_str(t.as_ref());
+                    }
+                }
+            }
+            // A character reference (`&#49;`) is a valid lexical form of the
+            // same text (e.g. `<CheckCRL>&#49;</CheckCRL>` means `1`). Resolve
+            // it into the buffer under the same bound. A reference that does
+            // not resolve to a character (a named entity such as `&amp;`, which
+            // is not valid base64/boolean text here) makes the value invalid
+            // instead of silently dropping it and reading the flag as absent.
+            Ok(Event::GeneralRef(r)) => {
+                if capture.is_some() && !text_invalid {
+                    match r.resolve_char_ref() {
+                        Ok(Some(c)) => {
+                            let mut utf8 = [0u8; 4];
+                            let s = c.encode_utf8(&mut utf8);
+                            if text_buf.len().saturating_add(s.len()) > MAX_CERT_TEXT_BYTES {
+                                text_invalid = true;
+                            } else {
+                                text_buf.push_str(s);
+                            }
+                        }
+                        Ok(None) | Err(_) => text_invalid = true,
                     }
                 }
             }
@@ -222,7 +258,7 @@ pub fn parse_request(xml: &str) -> Option<ParsedValidateCert> {
                                 // than validate an unbounded set.
                                 return None;
                             }
-                            let der = if text_oversize {
+                            let der = if text_invalid {
                                 None
                             } else {
                                 decode_cert_base64(&text_buf)
@@ -238,7 +274,7 @@ pub fn parse_request(xml: &str) -> Option<ParsedValidateCert> {
                     "CheckCRL" | "CheckCrl" => {
                         if capture == Some(2) {
                             capture = None;
-                            if text_oversize {
+                            if text_invalid {
                                 // An over-long CheckCRL is not a valid boolean.
                                 return None;
                             }
@@ -300,6 +336,44 @@ fn map_webpki_error(err: &webpki::Error) -> u8 {
         | E::MaximumNameConstraintComparisonsExceeded => STATUS_UNTRUSTED_SOURCE,
         _ => STATUS_UNKNOWN_SERVER_ERROR,
     }
+}
+
+/// Return `true` when the leaf certificate carries an X.509 KeyUsage extension
+/// that permits neither `digitalSignature` nor `nonRepudiation`.
+///
+/// `rustls-webpki` deliberately ignores the KeyUsage BIT STRING (see
+/// `rustls-webpki` `verify_cert.rs`: "For cert validation, we ignore the
+/// KeyUsage extension. For CA certificates, BasicConstraints.cA makes KeyUsage
+/// redundant."). `webpki::KeyUsage::required_if_present` checks the Extended
+/// KeyUsage OIDs, not these bits, so a leaf with `emailProtection` EKU but a
+/// KeyUsage of only `keyEncipherment`/`keyAgreement` would otherwise be reported
+/// valid for S/MIME signing. A certificate with NO KeyUsage extension is
+/// unconstrained (RFC 5280 §4.2.1.3) and is not rejected here; a certificate
+/// `x509-cert` cannot parse keeps webpki's verdict (webpki already accepted it).
+fn key_usage_forbids_signing(der: &[u8]) -> bool {
+    use der::Decode;
+    use x509_cert::ext::pkix::KeyUsage as X509KeyUsage;
+
+    // id-ce-keyUsage (RFC 5280 §4.2.1.3).
+    const OID_KEY_USAGE: der::oid::ObjectIdentifier =
+        der::oid::ObjectIdentifier::new_unwrap("2.5.29.15");
+
+    let Ok(cert) = x509_cert::Certificate::from_der(der) else {
+        return false;
+    };
+    let Some(extensions) = cert.tbs_certificate().extensions() else {
+        return false;
+    };
+    for ext in extensions.iter() {
+        if ext.extn_id != OID_KEY_USAGE {
+            continue;
+        }
+        return match X509KeyUsage::from_der(ext.extn_value.as_bytes()) {
+            Ok(ku) => !ku.digital_signature() && !ku.non_repudiation(),
+            Err(_) => false,
+        };
+    }
+    false
 }
 
 /// Validate every end-entity certificate in `parsed` against `anchors` at `now`.
@@ -364,7 +438,11 @@ pub fn validate(
         );
         let status = match result {
             Ok(_) => {
-                if parsed.check_crl {
+                if key_usage_forbids_signing(der) {
+                    // Status 6: the certificate is not valid for signing email
+                    // messages ([MS-ASCMD] §2.2.3.177.18).
+                    STATUS_NOT_FOR_SIGNING
+                } else if parsed.check_crl {
                     // CheckCRL=1: MUST NOT ignore an unverifiable revocation
                     // status, and we have no revocation source.
                     STATUS_REVOCATION_UNKNOWN
@@ -426,31 +504,27 @@ fn read_bounded(path: &str, max: usize) -> std::io::Result<Vec<u8>> {
 }
 
 /// Load trusted CA certificates from `bundle_path` when set, otherwise from the
-/// operating system's trust store. Returns an empty vector (with a warning) when
-/// neither yields a usable certificate, so `ValidateCert` fails closed instead
-/// of trusting everything.
-pub fn load_trust_anchors(bundle_path: &str) -> Vec<CertificateDer<'static>> {
+/// operating system's trust store.
+///
+/// A non-empty `bundle_path` is an EXPLICIT trust policy: when it cannot be read
+/// (missing, unreadable, oversized) the load FAILS (`Err`) instead of silently
+/// falling back to the OS store, whose roots the operator did not authorize.
+/// The caller answers a server error (ValidateCert global `Status 17`) rather
+/// than validating against an unintended trust set. A bundle that reads but
+/// contains no certificate yields `Ok(empty)` (fail-closed: every chain is
+/// reported untrusted), matching a deliberate "trust nothing" configuration.
+pub fn load_trust_anchors(bundle_path: &str) -> std::io::Result<Vec<CertificateDer<'static>>> {
     if !bundle_path.trim().is_empty() {
-        match read_bounded(bundle_path, MAX_CA_BUNDLE_BYTES) {
-            Ok(bytes) => {
-                let anchors = parse_pem_certificates(&bytes);
-                if anchors.is_empty() {
-                    tracing::warn!(
-                        path = %bundle_path,
-                        "GATEWAY_SMIME_CA_BUNDLE contained no X.509 certificates; \
-                         ValidateCert will report every chain as untrusted"
-                    );
-                }
-                return anchors;
-            }
-            Err(e) => {
-                tracing::warn!(
-                    path = %bundle_path,
-                    error = %e,
-                    "Failed to read GATEWAY_SMIME_CA_BUNDLE; falling back to the system trust store"
-                );
-            }
+        let bytes = read_bounded(bundle_path, MAX_CA_BUNDLE_BYTES)?;
+        let anchors = parse_pem_certificates(&bytes);
+        if anchors.is_empty() {
+            tracing::warn!(
+                path = %bundle_path,
+                "GATEWAY_SMIME_CA_BUNDLE contained no X.509 certificates; \
+                 ValidateCert will report every chain as untrusted"
+            );
         }
+        return Ok(anchors);
     }
     let result = rustls_native_certs::load_native_certs();
     if result.certs.is_empty() {
@@ -460,7 +534,7 @@ pub fn load_trust_anchors(bundle_path: &str) -> Vec<CertificateDer<'static>> {
              every chain as untrusted"
         );
     }
-    result.certs
+    Ok(result.certs)
 }
 
 /// Extract every `-----BEGIN CERTIFICATE-----` block from a PEM bundle.

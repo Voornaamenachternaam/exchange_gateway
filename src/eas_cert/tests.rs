@@ -23,6 +23,14 @@ const EXPIRED_B64: &str = "MIIDljCCAn6gAwIBAgIUTNSJSyz7If4JCzLQu+n1/A27UtgwDQYJK
 
 const UNTRUSTED_B64: &str = "MIIDNzCCAh+gAwIBAgIUTmqYF9+FZHPZn0xHjdpjLpznZX0wDQYJKoZIhvcNAQELBQAwIzERMA8GA1UEAwwIUm9ndWUgQ0ExDjAMBgNVBAoMBVJvZ3VlMB4XDTI2MTIxMzIxNTEyMFoXDTM2MTIxMDIxNTEyMFowIzERMA8GA1UEAwwIUm9ndWUgQ0ExDjAMBgNVBAoMBVJvZ3VlMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0aVZQV+1suIOTXTNpNOYcLNyvioh43ZQZzPbv4ZHh1cxfCvNV6q6toet0T9NUlkWodr/xpOoho2ug7HGVtQcVqqhKsFHUzAbv/H0RKSEtxLHAAZkkpgrKsZboVecSaK21Rd7Frpbu7jP6Hjgom6NKdKJYva2n/ge6W/87B4Emc5N+kHPgFaDglKr1mrFu9QhgnDzj2E5QpgDWSnGTQWNNNCO/e7mcP0iOJ1nY1mbGmtV4fWUWZbH43XwCYnvZY52Md+eCD1TQMb3q8gXk1SnhGyz4OGN5fLl+CVSc1V0urlYsjFsR85QST0JHskEQvoqotzewfzyBKKf17pSllutBQIDAQABo2MwYTAdBgNVHQ4EFgQUiTv9akoxIvvSJ2zU7xcayjM9e20wHwYDVR0jBBgwFoAUiTv9akoxIvvSJ2zU7xcayjM9e20wDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwDQYJKoZIhvcNAQELBQADggEBAGWLyYqxZKdP6EIJ1w0tc4eJUpEH9kAt519OGXjU0Lin1vmCfLxozXkQF8H/e4fZGuWaUnId4ksNAEHvs3pynWHL6tG+1S6OK9LQ2jzCG0EJT8y4sfpkr5mMRPw/s14HPnd0/4svts+1/FrNyHmLbCtm4NDocXdG83DBBVnE7ZAskNaToqbxihfaTBT5wgp/h4Ta/8yYWRC9FVie5GauJmWU1aZ6ScRui7PPKx+eoDf9KOmkOHrmoG020JG1EBKWuAfscXr6ZivAQs5jaRUzueiMo87QbZw7ZKLF1AKTN9Gcf4xIYZm7ttna7DOyLanB5RvVvq4d5rSGmvE9C9q84Mg=";
 
+/// A self-signed CA (KeyUsage = keyCertSign|cRLSign) used only to chain
+/// [`NOSIGN_LEAF_B64`], whose KeyUsage is `keyEncipherment` only.
+const NOSIGN_CA_B64: &str = "MIIDOTCCAiGgAwIBAgIUbR72h0QbfV/EVJvnqhg2ZX9VE8kwDQYJKoZIhvcNAQELBQAwJDETMBEGA1UEAwwKS1UgVGVzdCBDQTENMAsGA1UECgwEVGVzdDAeFw0yNjEyMTQxNjM0NDZaFw0zNjEyMTExNjM0NDZaMCQxEzARBgNVBAMMCktVIFRlc3QgQ0ExDTALBgNVBAoMBFRlc3QwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDP42meJeeaMhBzk+8yyIzhRjFcLf6O3jdNX57LxJ//EklmPDzZRrkl69FvncsQlZbAhEQ6QYVI9WrOvYrrXGX1qLW/GX8KgML/mJInJ/77lBc+JAhuy9COvIyJDbTfk89E/XZQQwrDsUNizsyFu1G0zrKpMkJH4LPu+ORUJtK4fhB+qw0jEGgg2/DO5pjRJvhjf3O11zxO9IRSEqeeXucvxluk0avrbXQYRFscb3pp0rOWw9my8OZjCb/FkYUKDZ3dEj8Anz3fEfbt3gLfEHBGn7MSudUCBcwgQ9RyoeVMsInUBZO6YOZnGePTskimSPMK1lm9yriKkFLqZqwRreo7AgMBAAGjYzBhMB0GA1UdDgQWBBTR1p8c1jDWxpFDcoW6mH2m+XflQTAfBgNVHSMEGDAWgBTR1p8c1jDWxpFDcoW6mH2m+XflQTAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjANBgkqhkiG9w0BAQsFAAOCAQEAhEKWGQXU5z96f8l5yB65TRSQiIRZHpPRmKnWRxhcplafWz0AagpUWnbhyXY6RBc8WaAvxvE387YU2WdjAJ+io9k81fjIhPYH103rNWinq4S6Q8RdGYGtUgBRYkFCIq2PAzVF+cZWvmIX6lVo/cX45kCG/uysSArZOZFZghK9hIuTtEjh4XfrlGRUTKk8TEzWT6kb5fO/cL0bbhkInZtb5I3NsADQjQ9g42BlA/dxNQrtCUKC9ORR93glGWY3nyC8jY2UiS63Idq2AfxIz8ucaN3NC210GCcuLvnQ8vATzJmRN2Rtmd4ho7xk/fhXMbEzowfjUMrbBIeezNtPheOUGA==";
+
+/// emailProtection leaf whose KeyUsage is `keyEncipherment` ONLY (no
+/// digitalSignature / nonRepudiation), so it is not valid for S/MIME signing.
+const NOSIGN_LEAF_B64: &str = "MIIDizCCAnOgAwIBAgIUEaCVNhJwr4IXh61y7HQhYyKdSOUwDQYJKoZIhvcNAQELBQAwJDETMBEGA1UEAwwKS1UgVGVzdCBDQTENMAsGA1UECgwEVGVzdDAeFw0yNjEyMTQxNjM0NDZaFw0yODEyMTMxNjM0NDZaMEMxDzANBgNVBAMMBk5vU2lnbjENMAsGA1UECgwEVGVzdDEhMB8GCSqGSIb3DQEJARYSbm9zaWduQGV4YW1wbGUuY29tMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsy3RycuVYTHkbcmkFPwUozcqg5BKXg+4V15UJ7cAT9yYVpMFYyAQ58CJEJrWS5sZaMcwDHPDNZPZnlRAToMqrp9bIddx4i3n+8SeqqsuVuWdeNw+vmysHQODtFctyBuy9oWWjGvRgeyK1Hzy2VCmZqmebA6H0f9Zh2wimCFwql9MZy8SyKnrW5Y8lIvN9KG0g1p5fS16xmEJzjpROy4kDKgKmfh8TPkz11YQPSYKZ7hSjEcXLL/YD/bScfPGZPm8gqxjnGufhJfysXahUrPX1u1KWffbAlZ0gPZtXHuue3zBEzSyXhJl7CsnSpbUePm1o/HwicHSB4DjzT6WiMtlCwIDAQABo4GVMIGSMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgUgMBMGA1UdJQQMMAoGCCsGAQUFBwMEMB0GA1UdEQQWMBSBEm5vc2lnbkBleGFtcGxlLmNvbTAdBgNVHQ4EFgQUJqE4U/P4FzNmm6ePXmsyvjT5A7AwHwYDVR0jBBgwFoAU0dafHNYw1saRQ3KFuph9pvl35UEwDQYJKoZIhvcNAQELBQADggEBAM1Gv1MnXoPxM/QNxI5HYcl/cIlj2PsFtfZhGBdJbcb2GlzfvZBFWU82TKJS/iW0VPVYDNGNEEjLz40jycRKtE3mU9fSl3G/Eq7vW+NQ/NkTmdcwGTQkpyxuyufBL1XBPki4lo6aTYRzFoOTMNilOE7d4P4GtGCe1HuBRGS2ewNw6CC0sPuAp4faol2ra0att3U+SYfBiXPEg1JDHgP4IelhS7Fc7T492nJCXghnQ6xGB/yD3StRgXo5hck8HkSa5fhGdQ9QUmfREZwqqOEQm4Cw2+6c7OGnJe4GqAVFJ7bEs19/AQucILGzyymEq2kPxPPEEqG7bi3spWJz5FH1F4U=";
+
 fn der(b64: &str) -> Vec<u8> {
     base64::engine::general_purpose::STANDARD
         .decode(b64)
@@ -61,8 +69,14 @@ fn request_xml(certificates: &[&str], chain: &[&str], check_crl: Option<&str>) -
     xml
 }
 
+/// A FIXED instant inside the fixture certificates' validity windows
+/// (2027-06-01T00:00:00Z). Using `UnixTime::now()` made the tests depend on the
+/// wall clock: the `LEAF` fixture is valid 2026-12-13..2027-12-13, so the suite
+/// would start failing after that date. The `EXPIRED` fixture (2020-2021) is
+/// expired at this instant, so the expiry test still exercises a real expired
+/// certificate.
 fn now() -> UnixTime {
-    UnixTime::now()
+    UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_811_808_000))
 }
 
 #[test]
@@ -307,4 +321,210 @@ async fn eas_command_dispatches_validate_cert_with_configured_anchors() {
     );
 
     let _ = std::fs::remove_file(&path);
+}
+
+/// Drive a real `ValidateCert` request through the EAS front door
+/// ([`crate::eas::handle`]) so removing the dispatcher's `ValidateCert` arm
+/// (or reverting it to an unconditional success) fails this test. The auth
+/// probe is answered by a stub JMAP `/session` endpoint.
+#[tokio::test]
+async fn validate_cert_reaches_the_handler_through_the_eas_front_door() {
+    async fn session() -> axum::response::Response {
+        axum::response::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "apiUrl": "http://127.0.0.1:1/",
+                    "downloadUrl": "http://127.0.0.1:1/download/{accountId}/{blobId}",
+                    "uploadUrl": "http://127.0.0.1:1/upload/{accountId}",
+                    "eventSourceUrl": "http://127.0.0.1:1/eventsource",
+                    "state": "s",
+                    "username": "u",
+                    "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+                    "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+                    "capabilities": {}
+                }))
+                .expect("session json"),
+            ))
+            .expect("session response")
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub");
+    let base = format!(
+        "http://127.0.0.1:{}",
+        listener.local_addr().expect("addr").port()
+    );
+    let app = axum::Router::new().route("/session", axum::routing::get(session));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // A configured ROOT bundle lets the EXPIRED fixture chain to a trusted
+    // anchor, so the per-certificate verdict is status 7 (expired), not 4.
+    let dir = std::env::temp_dir();
+    let path = dir.join(format!(
+        "gw-validatecert-frontdoor-{}.pem",
+        std::process::id()
+    ));
+    let pem = format!("-----BEGIN CERTIFICATE-----\n{ROOT_B64}\n-----END CERTIFICATE-----\n");
+    std::fs::write(&path, pem).expect("write PEM");
+
+    let storage = crate::storage::Storage::new("sqlite::memory:")
+        .await
+        .expect("in-memory storage");
+    storage.init_schema().await.expect("schema init");
+    let cfg = crate::config::Config {
+        jmap_base: base,
+        caldav_base: String::new(),
+        email_enabled: false,
+        mail_domain: "example.com".to_string(),
+        smime_ca_bundle: path.to_string_lossy().into_owned(),
+        hmac_secret: secrecy::SecretString::from("a".repeat(32)),
+        auth_probe_min_interval_ms: 0,
+        ..Default::default()
+    };
+    let state = std::sync::Arc::new(crate::models::AppState::new(
+        cfg,
+        std::sync::Arc::new(storage),
+    ));
+
+    // The front door always WBXML-decodes the request body.
+    let xml = request_xml(&[EXPIRED_B64], &[INT_B64], None);
+    let body = crate::wbxml::Wbxml::new()
+        .encode(&xml)
+        .expect("encode ValidateCert request");
+
+    let auth = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("user@example.com:pw")
+    );
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::AUTHORIZATION,
+        axum::http::HeaderValue::from_str(&auth).expect("auth header"),
+    );
+    headers.insert(
+        "x-forwarded-proto",
+        axum::http::HeaderValue::from_static("https"),
+    );
+    headers.insert(
+        "MS-ASProtocolVersion",
+        axum::http::HeaderValue::from_static("16.1"),
+    );
+    let mut query = std::collections::HashMap::new();
+    query.insert("Cmd".to_string(), "ValidateCert".to_string());
+
+    let resp = crate::eas::handle(
+        axum::extract::State(state),
+        axum::http::Method::POST,
+        axum::extract::Query(query),
+        headers,
+        axum::body::Bytes::from(body),
+    )
+    .await;
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("response body");
+    let text = crate::wbxml::Wbxml::new()
+        .decode(&bytes)
+        .expect("decode WBXML response");
+    assert!(
+        text.contains("<Certificate><Status>7</Status>"),
+        "the front door must dispatch ValidateCert and report the expired certificate as \
+         status 7, got: {text}"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn char_reference_in_check_crl_is_parsed() {
+    // quick-xml 0.42 emits `Event::GeneralRef` for `&#49;`; it must resolve to
+    // "1" (CheckCRL on), not be silently dropped (which would read as CheckCRL
+    // absent and report a revoked-but-unchecked chain as success).
+    let xml = format!(
+        r#"<ValidateCert xmlns="ValidateCert:"><Certificates><Certificate>{LEAF_B64}</Certificate></Certificates><CertificateChain><Certificate>{INT_B64}</Certificate></CertificateChain><CheckCRL>&#49;</CheckCRL></ValidateCert>"#
+    );
+    let parsed = parse_request(&xml).expect("request parses");
+    assert!(parsed.check_crl, "&#49; must decode to CheckCRL=1");
+    // With CheckCRL on and no revocation source, a valid chain is status 14.
+    let out = validate(&parsed, &[anchor(ROOT_B64)], now());
+    assert_eq!(out.cert_statuses, vec![14]);
+}
+
+#[test]
+fn key_usage_without_signing_bits_is_status_6() {
+    // A leaf with emailProtection EKU but KeyUsage = keyEncipherment only is
+    // NOT valid for signing. rustls-webpki ignores the KeyUsage BIT STRING, so
+    // the gateway checks it explicitly ([MS-ASCMD] §2.2.3.177.18 status 6).
+    let xml = format!(
+        r#"<ValidateCert xmlns="ValidateCert:"><Certificates><Certificate>{NOSIGN_LEAF_B64}</Certificate></Certificates></ValidateCert>"#
+    );
+    let parsed = parse_request(&xml).expect("request parses");
+    let out = validate(&parsed, &[anchor(NOSIGN_CA_B64)], now());
+    assert_eq!(out.global_status, 17);
+    assert_eq!(
+        out.cert_statuses,
+        vec![6],
+        "a certificate whose KeyUsage forbids signing must be status 6"
+    );
+
+    // Sanity: the leaf with a Digital Signature KeyUsage is not rejected by the
+    // KeyUsage check (it succeeds against its own anchor).
+    let xml = format!(
+        r#"<ValidateCert xmlns="ValidateCert:"><Certificates><Certificate>{LEAF_B64}</Certificate></Certificates><CertificateChain><Certificate>{INT_B64}</Certificate></CertificateChain></ValidateCert>"#
+    );
+    let parsed = parse_request(&xml).expect("request parses");
+    let out = validate(&parsed, &[anchor(ROOT_B64)], now());
+    assert_eq!(out.cert_statuses, vec![1]);
+}
+
+#[test]
+fn key_usage_helper_reads_the_bit_string() {
+    // The CA fixtures have KeyUsage = keyCertSign|cRLSign (no signing bits); the
+    // leaf fixtures have digitalSignature.
+    assert!(key_usage_forbids_signing(&der(ROOT_B64)));
+    assert!(key_usage_forbids_signing(&der(INT_B64)));
+    assert!(!key_usage_forbids_signing(&der(LEAF_B64)));
+    assert!(!key_usage_forbids_signing(&der(EXPIRED_B64)));
+    assert!(key_usage_forbids_signing(&der(NOSIGN_LEAF_B64)));
+}
+
+#[test]
+fn certificate_list_accepts_exactly_the_cap_and_rejects_one_past() {
+    // MAX_VALIDATE_CERTIFICATES is the per-request ceiling; at the cap the
+    // request parses (each entry reported), one past is a protocol error.
+    let at_cap = (0..MAX_VALIDATE_CERTIFICATES)
+        .map(|_| format!("<Certificate>{LEAF_B64}</Certificate>"))
+        .collect::<String>();
+    let xml = format!(
+        r#"<ValidateCert xmlns="ValidateCert:"><Certificates>{at_cap}</Certificates></ValidateCert>"#
+    );
+    let parsed = parse_request(&xml).expect("at the cap the request parses");
+    assert_eq!(parsed.certificates.len(), MAX_VALIDATE_CERTIFICATES);
+
+    let over = format!("{at_cap}<Certificate>{LEAF_B64}</Certificate>");
+    let xml = format!(
+        r#"<ValidateCert xmlns="ValidateCert:"><Certificates>{over}</Certificates></ValidateCert>"#
+    );
+    assert!(
+        parse_request(&xml).is_none(),
+        "one past the cap is rejected"
+    );
+}
+
+#[test]
+fn der_size_cap_is_enforced_at_the_boundary() {
+    // MAX_CERT_BYTES bounds the DECODED DER. At exactly the cap the value is
+    // accepted; one byte past is rejected (the observable is Some/None, not a
+    // crash). (The text-level cap has its own test,
+    // `oversized_certificate_text_is_rejected_before_decode`.)
+    let at_cap = base64::engine::general_purpose::STANDARD.encode(vec![0u8; MAX_CERT_BYTES]);
+    assert!(super::decode_cert_base64(&at_cap).is_some());
+    let over = base64::engine::general_purpose::STANDARD.encode(vec![0u8; MAX_CERT_BYTES + 1]);
+    assert!(super::decode_cert_base64(&over).is_none());
 }

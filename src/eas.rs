@@ -5864,7 +5864,19 @@ pub(crate) async fn handle_validate_cert(
         let Some(parsed) = crate::eas_cert::parse_request(&xml) else {
             return crate::eas_cert::render_protocol_error();
         };
-        let anchors = state.smime_trust_anchors();
+        let anchors = match state.smime_trust_anchors() {
+            Ok(anchors) => anchors,
+            Err(e) => {
+                // A configured trust bundle that cannot be loaded is a server
+                // error, not a per-certificate "untrusted" verdict and never a
+                // silent OS-store fallback ([MS-ASCMD] §2.2.3.177.18: global
+                // Status 17 is failure).
+                tracing::error!(error = %e, "ValidateCert: S/MIME trust anchors unavailable");
+                return crate::eas_cert::render_response(
+                    &crate::eas_cert::ValidateCertOutcome::server_error(),
+                );
+            }
+        };
         let outcome =
             crate::eas_cert::validate(&parsed, &anchors, crate::eas_cert::now_unix_time());
         crate::eas_cert::render_response(&outcome)
@@ -6739,23 +6751,33 @@ struct FindRequest {
     is_gal: bool,
     query: String,
     /// `airSync:CollectionId` inside the criterion's `<Query>` scopes the search
-    /// to one folder ([MS-ASCMD] §2.2.3.99). Absent means the whole mailbox.
+    /// to one folder ([MS-ASCMD] §2.2.3.30.1). Absent means the whole mailbox.
     collection_id: Option<String>,
-    /// Inclusive end of the result window, always measured from 0. The Find
-    /// `Range` must begin at 0 ([MS-ASCMD] §2.2.3.177.2 status 4), so there is no
-    /// start offset.
+    /// Inclusive start of the requested result window. `0` for a new search; a
+    /// continuation request (same `<SearchId>`) may start higher
+    /// ([MS-ASCMD] §2.2.3.160).
+    range_start: usize,
+    /// Inclusive end of the requested window, clamped so a single response
+    /// never spans more than `MAX_FIND_WINDOW` rows.
     range_end: usize,
+    /// `<SearchId>` — a GUID that identifies the search across pagination
+    /// requests ([MS-ASCMD] §2.2.3.160). `None` when absent or implausibly long
+    /// (a valid SearchId is a 36-char GUID).
+    search_id: Option<String>,
 }
 
 /// Why a `Find` request could not be turned into a search.
 #[derive(Debug, PartialEq, Eq)]
 enum FindParseError {
-    /// No `MailBoxSearchCriterion`/`GALSearchCriterion` (or unparseable XML):
-    /// global status 2.
+    /// No `MailBoxSearchCriterion`/`GALSearchCriterion`, both at once, or
+    /// unparseable XML: global status 2.
     Invalid,
-    /// The `<Range>` does not begin at 0: global status 4 (`StartWithRangeZero`).
-    StartWithRangeZero,
 }
+
+/// Maximum accepted `<SearchId>` length. The schema restricts it to a 36-char
+/// GUID ([MS-ASCMD] §6.7); a longer value cannot be a real continuation key and
+/// is treated as absent so it never becomes a large cache key.
+const MAX_FIND_SEARCH_ID_LEN: usize = 64;
 
 /// Parse the inclusive `start-end` window of the Find `<Options><Range>` element
 /// ([MS-ASCMD] §2.2.3.143.1).
@@ -6782,20 +6804,22 @@ fn find_element<'a, 'input>(
 /// Parse a 16.1 `Find` request ([MS-ASCMD] §2.2.1.2, schema §6.7).
 ///
 /// The request MUST carry exactly one of `MailBoxSearchCriterion` or
-/// `GALSearchCriterion`; a request with neither is a protocol error (status 2)
-/// rather than an accidental whole-mailbox dump. A `<Range>` that does not
-/// begin at 0 is status 4, per the spec's `StartWithRangeZero`.
+/// `GALSearchCriterion`; a request with neither — or with BOTH, which the schema
+/// forbids ([MS-ASCMD] §6.7 `<xs:choice>` maxOccurs="1") — is a protocol error
+/// (status 2) rather than an accidental whole-mailbox dump. Pagination is
+/// validated by the caller against `<SearchId>` (status 4), so this parser only
+/// records the requested window.
 fn parse_find_request(xml: &str) -> Result<FindRequest, FindParseError> {
     let doc = roxmltree::Document::parse(xml).map_err(|_| FindParseError::Invalid)?;
     let root = doc.root_element();
     let mailbox = find_element(root, "MailBoxSearchCriterion");
     let gal = find_element(root, "GALSearchCriterion");
-    let Some(criterion) = mailbox.or(gal) else {
-        return Err(FindParseError::Invalid);
+    let (criterion, is_gal) = match (mailbox, gal) {
+        (Some(m), None) => (m, false),
+        (None, Some(g)) => (g, true),
+        // Neither criterion, or both at once (ambiguous): reject.
+        _ => return Err(FindParseError::Invalid),
     };
-    // A request carrying both criteria is ambiguous; prefer the mailbox one
-    // (the schema allows only one).
-    let is_gal = mailbox.is_none() && gal.is_some();
 
     // Query text: the criterion's `<FreeText>` is authoritative; fall back to a
     // bare `<Query>` (legacy) or the criterion's `<Query>` text node.
@@ -6824,24 +6848,52 @@ fn parse_find_request(xml: &str) -> Result<FindRequest, FindParseError> {
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let range_end = match find_element(criterion, "Range")
+    // `<SearchId>` identifies the search across pagination requests. An
+    // implausibly long value cannot be a valid GUID, so it is dropped (treated
+    // as a new search) rather than becoming a large cache key.
+    let search_id = find_element(root, "SearchId")
+        .and_then(|n| n.text())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= MAX_FIND_SEARCH_ID_LEN)
+        .map(str::to_string);
+
+    let (range_start, range_end) = match find_element(criterion, "Range")
         .and_then(|r| parse_inclusive_range(r.text().unwrap_or("")))
     {
         Some((start, end)) => {
-            if start != 0 {
-                return Err(FindParseError::StartWithRangeZero);
-            }
-            end.min(MAX_FIND_WINDOW.saturating_sub(1))
+            // Cap the SPAN of one response at MAX_FIND_WINDOW rows; a
+            // continuation may start beyond it but never returns more than
+            // one window at a time.
+            let end = end
+                .max(start)
+                .min(start.saturating_add(MAX_FIND_WINDOW.saturating_sub(1)));
+            (start, end)
         }
-        None => MAX_FIND_WINDOW.saturating_sub(1),
+        None => (0, MAX_FIND_WINDOW.saturating_sub(1)),
     };
 
     Ok(FindRequest {
         is_gal,
         query,
         collection_id,
+        range_start,
         range_end,
+        search_id,
     })
+}
+
+/// Cache key for an active Find search: owner-scoped so a SearchId cannot be
+/// reused across accounts to bypass the start-at-zero rule.
+fn find_search_key(owner: &str, search_id: &str) -> String {
+    format!("{owner}\u{1f}{search_id}")
+}
+
+/// Whether a Find `<Range>` start is legal: a new search (start 0) is always
+/// allowed; a non-zero start is a pagination continuation and requires a
+/// `<SearchId>` the client already used ([MS-ASCMD] §2.2.3.160). A new search
+/// that starts above 0 is `StartWithRangeZero` (status 4).
+fn find_range_start_allowed(start: usize, search_id_known: bool) -> bool {
+    start == 0 || search_id_known
 }
 
 /// Map a Find KQL string onto a JMAP `Email/query` filter (RFC 8621 §4.4.1).
@@ -6899,15 +6951,41 @@ fn format_eas_address(addr: &crate::jmap::JmapEmailAddress) -> String {
     }
 }
 
-fn join_eas_addresses(list: Option<&Vec<crate::jmap::JmapEmailAddress>>) -> String {
-    list.map(|l| {
-        l.iter()
-            .map(format_eas_address)
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("; ")
-    })
-    .unwrap_or_default()
+/// Join EAS address strings (`"Name <addr>"`) with `"; "`, bounding the output
+/// at `max_bytes` on a UTF-8 boundary. The bound is applied DURING construction
+/// so a message with thousands of recipients cannot build an unbounded string
+/// (each Find result is capped at `FIND_ADDRESS_MAX`).
+fn join_eas_addresses(
+    list: Option<&Vec<crate::jmap::JmapEmailAddress>>,
+    max_bytes: usize,
+) -> String {
+    let Some(list) = list else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for addr in list {
+        let formatted = format_eas_address(addr);
+        if formatted.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            if out.len() + 2 > max_bytes {
+                break;
+            }
+            out.push_str("; ");
+        }
+        if out.len() + formatted.len() > max_bytes {
+            let remaining = max_bytes.saturating_sub(out.len());
+            let mut end = remaining.min(formatted.len());
+            while end > 0 && !formatted.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.push_str(&formatted[..end]);
+            break;
+        }
+        out.push_str(&formatted);
+    }
+    out
 }
 
 /// Per-field caps for a Find email result. Find can return up to
@@ -6949,14 +7027,10 @@ fn render_find_email_properties(email: &crate::jmap::JmapEmail) -> String {
         FIND_RECEIVED_MAX,
     );
     let preview = truncate_chars(email.preview.as_deref().unwrap_or(""), FIND_PREVIEW_MAX);
-    let from_s = join_eas_addresses(email.from.as_ref());
-    let to_s = join_eas_addresses(email.to.as_ref());
-    let cc_s = join_eas_addresses(email.cc.as_ref());
-    let bcc_s = join_eas_addresses(email.bcc.as_ref());
-    let from = truncate_chars(&from_s, FIND_ADDRESS_MAX);
-    let to = truncate_chars(&to_s, FIND_ADDRESS_MAX);
-    let cc = truncate_chars(&cc_s, FIND_ADDRESS_MAX);
-    let bcc = truncate_chars(&bcc_s, FIND_ADDRESS_MAX);
+    let from = join_eas_addresses(email.from.as_ref(), FIND_ADDRESS_MAX);
+    let to = join_eas_addresses(email.to.as_ref(), FIND_ADDRESS_MAX);
+    let cc = join_eas_addresses(email.cc.as_ref(), FIND_ADDRESS_MAX);
+    let bcc = join_eas_addresses(email.bcc.as_ref(), FIND_ADDRESS_MAX);
 
     let mut props =
         String::with_capacity(160 + FIND_SUBJECT_MAX + FIND_PREVIEW_MAX + 4 * FIND_ADDRESS_MAX);
@@ -6973,20 +7047,20 @@ fn render_find_email_properties(email: &crate::jmap::JmapEmail) -> String {
         );
     }
     if !from.is_empty() {
-        let _ = write!(props, "<email:From>{}</email:From>", xml_escape(from));
+        let _ = write!(props, "<email:From>{}</email:From>", xml_escape(&from));
     }
     if !to.is_empty() {
         let _ = write!(
             props,
             "<email:DisplayTo>{}</email:DisplayTo>",
-            xml_escape(to)
+            xml_escape(&to)
         );
     }
     if !cc.is_empty() {
-        let _ = write!(props, "<DisplayCc>{}</DisplayCc>", xml_escape(cc));
+        let _ = write!(props, "<DisplayCc>{}</DisplayCc>", xml_escape(&cc));
     }
     if !bcc.is_empty() {
-        let _ = write!(props, "<DisplayBcc>{}</DisplayBcc>", xml_escape(bcc));
+        let _ = write!(props, "<DisplayBcc>{}</DisplayBcc>", xml_escape(&bcc));
     }
     let _ = write!(
         props,
@@ -7043,6 +7117,19 @@ fn render_find_status(status: &str) -> String {
     )
 }
 
+/// The Find response for a range that does not begin at 0 for a NEW search
+/// (`StartWithRangeZero`, [MS-ASCMD] §2.2.3.177.2 status 4). Unlike a bare
+/// status error, status 4 is defined as a child of the `<Response>` element, so
+/// it must be emitted there. The schema requires `Store`, `Status` and `Total`
+/// inside `<Response>` (§6.8), so all three are present (`Total` 0 — there are
+/// no results).
+fn render_find_range_zero(store: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><Find xmlns="Find:" xmlns:itemoperations="ItemOperations:"><Status>1</Status><Response><itemoperations:Store>{}</itemoperations:Store><Status>4</Status><Total>0</Total></Response></Find>"#,
+        xml_escape(store)
+    )
+}
+
 /// `Find` ([MS-ASCMD] §2.2.1.2): route to the GAL or mailbox branch and render
 /// the 16.1 `<Find><Response>` shape (§2.2.3.153.2).
 async fn handle_find(
@@ -7056,14 +7143,33 @@ async fn handle_find(
 ) -> Response {
     let req = match parse_find_request(xml) {
         Ok(req) => req,
-        // §2.2.3.177.2: 2 = invalid request, 4 = range does not begin at 0.
+        // §2.2.3.177.2: 2 = protocol error / invalid request.
         Err(FindParseError::Invalid) => {
             return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("2"), request_id);
         }
-        Err(FindParseError::StartWithRangeZero) => {
-            return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("4"), request_id);
-        }
     };
+
+    // Pagination gate ([MS-ASCMD] §2.2.3.160): a non-zero `<Range>` start is a
+    // continuation and is legal only for a `<SearchId>` the client already used
+    // for a search that began at 0. A new search (unknown SearchId) that starts
+    // above 0 is `StartWithRangeZero` (status 4); the client then re-issues the
+    // search starting at 0.
+    let search_id_known = req.search_id.as_deref().is_some_and(|sid| {
+        state
+            .find_searches
+            .get(&find_search_key(owner, sid))
+            .is_some()
+    });
+    if !find_range_start_allowed(req.range_start, search_id_known) {
+        let store = if req.is_gal { "GAL" } else { "Mailbox" };
+        return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_range_zero(store), request_id);
+    }
+    // Record/refresh the SearchId so the next page is recognized as a
+    // continuation. The cache is capacity- and TTL-bounded (AppState).
+    if let Some(sid) = req.search_id.as_deref() {
+        state.find_searches.insert(find_search_key(owner, sid), ());
+    }
+
     if req.is_gal {
         return handle_find_gal(state, &req, wbxml, as_wbxml, request_id).await;
     }
@@ -7105,13 +7211,50 @@ async fn handle_find_mailbox(
             return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("111"), request_id);
         }
     };
-    let window = req.range_end.saturating_add(1).clamp(1, MAX_FIND_WINDOW);
+    // Resolve the folder scope (EAS CollectionId -> JMAP mailbox id). A system
+    // folder's EAS id ("2".."12") is NOT a JMAP mailbox id, so filtering with
+    // it would return nothing; resolve through the same mapper Sync and
+    // ItemOperations use. An unknown folder (or the Outbox) has no mailbox to
+    // search, so answer an empty successful window rather than an unbounded
+    // whole-mailbox search.
+    let resolved_scope = match req.collection_id.as_deref() {
+        Some(cid) => {
+            match resolve_email_mailbox_id(state, &jmap, &account_id, owner, password, cid).await {
+                Ok(Some(mid)) => Some(mid),
+                Ok(None) => {
+                    let body = render_find_response("Mailbox", "1", "", None, Some(0));
+                    return xml_or_wbxml_response(wbxml, as_wbxml, &body, request_id);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        request_id = %request_id,
+                        error = %e,
+                        "Find mailbox: folder resolution failed"
+                    );
+                    return xml_or_wbxml_response(
+                        wbxml,
+                        as_wbxml,
+                        &render_find_status("111"),
+                        request_id,
+                    );
+                }
+            }
+        }
+        None => None,
+    };
+    // One response never spans more than MAX_FIND_WINDOW rows; `position`
+    // advances to the requested start so a continuation pages through the set.
+    let window = req
+        .range_end
+        .saturating_sub(req.range_start)
+        .saturating_add(1)
+        .clamp(1, MAX_FIND_WINDOW);
     let result = match jmap
         .query_emails(crate::jmap::QueryEmailsParams {
             account_id: &account_id,
-            filter: jmap_find_filter(&req.query, req.collection_id.as_deref()),
+            filter: jmap_find_filter(&req.query, resolved_scope.as_deref()),
             sort: None,
-            position: 0,
+            position: req.range_start as u64,
             limit: window as u64,
             anchor: None,
             anchor_offset: 0,
@@ -7127,31 +7270,77 @@ async fn handle_find_mailbox(
         }
     };
     let total = result.total;
+    // For an UNscoped search, map each result's JMAP mailbox id back to the EAS
+    // CollectionId the client knows (system folders use the distinguished id
+    // "2"/"3"/"4"/"5"/"12"; user folders use the mailbox id). One bounded
+    // mailbox walk per unscoped Find with results; a failure falls back to the
+    // raw id (still a valid opaque CollectionId) rather than failing the search.
+    let eas_mailbox_map: Option<std::collections::HashMap<String, String>> =
+        if req.collection_id.is_none() && !result.emails.is_empty() {
+            match jmap.query_all_mailboxes(owner, password).await {
+                Ok(list) => Some(
+                    list.mailboxes
+                        .iter()
+                        .filter_map(|m| {
+                            let id = m.id.clone()?;
+                            let eas = m
+                                .role
+                                .as_deref()
+                                .and_then(crate::email::mailbox_role_to_eas_collection_id)
+                                .map(str::to_string)
+                                .unwrap_or_else(|| id.clone());
+                            Some((id, eas))
+                        })
+                        .collect(),
+                ),
+                Err(e) => {
+                    tracing::warn!(
+                        request_id = %request_id,
+                        error = %e,
+                        "Find mailbox: mailbox map lookup failed; using raw mailbox ids"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
     let mut results = String::new();
     let mut shown = 0usize;
     for email in result.emails.iter() {
         if shown >= window {
             break;
         }
-        let id = email.id.as_deref().unwrap_or_default();
-        // `CollectionId` is required inside `<Result>` (§6.8). The EAS folder id
-        // of a mail folder is the JMAP mailbox id, so use the scoped folder when
-        // the client named one, else the message's first active mailbox.
-        let collection_id = req
-            .collection_id
-            .clone()
-            .or_else(|| first_active_mailbox(email))
-            .unwrap_or_default();
+        let Some(jmap_id) = email.id.as_deref() else {
+            continue;
+        };
+        // ServerId MUST be the gateway email id (`em-<jmapId>`) that
+        // ItemOperations Fetch and Sync use; the raw JMAP id is not resolvable.
+        let server_id = crate::email::email_server_id_from_jmap_id(jmap_id);
+        // `CollectionId` is required inside `<Result>` (§6.8). Echo the scoped
+        // folder when the client named one, else map the message's first active
+        // mailbox back to an EAS id.
+        let collection_id = if let Some(cid) = req.collection_id.as_deref() {
+            cid.to_string()
+        } else {
+            match first_active_mailbox(email) {
+                Some(mid) => eas_mailbox_map
+                    .as_ref()
+                    .and_then(|m| m.get(&mid).cloned())
+                    .unwrap_or(mid),
+                None => String::new(),
+            }
+        };
         let _ = write!(
             results,
             "<Result><airsync:Class>Email</airsync:Class><airsync:ServerId>{}</airsync:ServerId><airsync:CollectionId>{}</airsync:CollectionId><Properties>{}</Properties></Result>",
-            xml_escape(id),
+            xml_escape(&server_id),
             xml_escape(&collection_id),
             render_find_email_properties(email)
         );
         shown += 1;
     }
-    let range = (shown > 0).then(|| (0, shown - 1));
+    let range = (shown > 0).then(|| (req.range_start, req.range_start + shown - 1));
     let body = render_find_response("Mailbox", "1", &results, range, Some(total));
     xml_or_wbxml_response(wbxml, as_wbxml, &body, request_id)
 }
@@ -7185,9 +7374,18 @@ async fn handle_find_gal(
         return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("110"), request_id);
     };
     let query = req.query.clone();
-    let window = req.range_end.saturating_add(1).clamp(1, MAX_FIND_WINDOW);
+    let window = req
+        .range_end
+        .saturating_sub(req.range_start)
+        .saturating_add(1)
+        .clamp(1, MAX_FIND_WINDOW);
+    // The directory API has no offset: ask for the first `start + window`
+    // matches and skip `start` of them. `search_blocking` truncates its result
+    // to this limit and reports the full match count in `total_estimate`, so a
+    // continuation sees the next page rather than the first one again.
+    let fetch_limit = req.range_start.saturating_add(window);
     let search = match tokio::task::spawn_blocking(move || {
-        directory.search_blocking(&query, Some(window))
+        directory.search_blocking(&query, Some(fetch_limit))
     })
     .await
     {
@@ -7201,10 +7399,13 @@ async fn handle_find_gal(
             return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("111"), request_id);
         }
     };
+    // `total_estimate` is the exact match count unless the directory account
+    // scan itself was truncated at MAX_ACCOUNTS, in which case it is a lower
+    // bound (the directory exposes no count query — see the risk register).
     let total = search.total_estimate as u64;
     let mut results = String::new();
     let mut shown = 0usize;
-    for contact in search.contacts.iter().take(window) {
+    for contact in search.contacts.iter().skip(req.range_start).take(window) {
         let mut props = format!(
             "<gal:DisplayName>{}</gal:DisplayName>",
             xml_escape(&contact.display_name)
@@ -7231,11 +7432,20 @@ async fn handle_find_gal(
             "<gal:EmailAddress>{}</gal:EmailAddress>",
             xml_escape(&contact.email)
         );
-        let _ = write!(results, "<Result><Properties>{props}</Properties></Result>");
+        // `Class`, `ServerId` and `CollectionId` are REQUIRED children of a Find
+        // `<Result>` ([MS-ASCMD] §2.2.3.27.1, §2.2.3.166.1, §2.2.3.30.1) even
+        // for GAL entries. A GAL entry is a directory contact, identified by its
+        // email address; it is not backed by a mail folder, so its CollectionId
+        // is Root ("0").
+        let _ = write!(
+            results,
+            "<Result><airsync:Class>Contacts</airsync:Class><airsync:ServerId>{}</airsync:ServerId><airsync:CollectionId>0</airsync:CollectionId><Properties>{props}</Properties></Result>",
+            xml_escape(&contact.email)
+        );
         shown += 1;
     }
-    let range = (shown > 0).then(|| (0, shown - 1));
-    let body = render_find_response("GAL", "1", &results, range, Some(total as u64));
+    let range = (shown > 0).then(|| (req.range_start, req.range_start + shown - 1));
+    let body = render_find_response("GAL", "1", &results, range, Some(total));
     xml_or_wbxml_response(wbxml, as_wbxml, &body, request_id)
 }
 

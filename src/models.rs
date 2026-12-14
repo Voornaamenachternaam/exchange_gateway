@@ -19,6 +19,16 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Trust-anchor cache for EAS `ValidateCert`: the last SUCCESSFUL load plus the
+/// time of the last failed attempt (for bounded retry backoff). A failed load is
+/// never cached as a success, so a transient bundle-mount outage recovers on a
+/// later request instead of pinning the gateway to the fallback for its lifetime.
+#[derive(Default)]
+struct SmimeAnchorCache {
+    loaded: Option<Arc<Vec<rustls_pki_types::CertificateDer<'static>>>>,
+    last_failure: Option<std::time::Instant>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub cfg: Config,
@@ -91,11 +101,17 @@ pub struct AppState {
     /// identity is stable across requests.
     pub ews_delta_locks: Arc<dashmap::DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Lazily-loaded trusted CA certificates for EAS `ValidateCert`
-    /// ([MS-ASCMD] §2.2.1.22). Initialized on the first `ValidateCert` request
-    /// so startup — and the many tests that never exercise the command — do not
-    /// pay to parse the OS trust store. Loaded from `GATEWAY_SMIME_CA_BUNDLE`
-    /// when set, otherwise from the operating system store.
-    smime_trust_anchors: std::sync::OnceLock<Arc<Vec<rustls_pki_types::CertificateDer<'static>>>>,
+    /// ([MS-ASCMD] §2.2.1.22). Loaded on the first `ValidateCert` request so
+    /// startup — and the many tests that never exercise the command — do not pay
+    /// to parse the OS trust store. Loaded from `GATEWAY_SMIME_CA_BUNDLE` when
+    /// set, otherwise from the operating system store. Only a SUCCESSFUL load is
+    /// cached; a failure is retried after a bounded backoff.
+    smime_trust_anchors: Arc<parking_lot::Mutex<SmimeAnchorCache>>,
+    /// Active EAS `Find` searches keyed by `owner + U+001F + SearchId`, used to
+    /// validate pagination: a non-zero `<Range>` start is a continuation and is
+    /// legal only for a `<SearchId>` the client already used ([MS-ASCMD]
+    /// §2.2.3.160). Capacity- and TTL-bounded so it cannot grow without limit.
+    pub find_searches: moka::sync::Cache<String, ()>,
 }
 
 impl AppState {
@@ -431,21 +447,47 @@ impl AppState {
             push_registry,
             jmap_calendar_write_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             ews_delta_locks: Arc::new(dashmap::DashMap::new()),
-            smime_trust_anchors: std::sync::OnceLock::new(),
+            smime_trust_anchors: Arc::new(parking_lot::Mutex::new(SmimeAnchorCache::default())),
+            find_searches: moka::sync::Cache::builder()
+                .max_capacity(10_000)
+                .time_to_live(Duration::from_secs(3600))
+                .build(),
         }
     }
 
-    /// The trusted CA certificates used by EAS `ValidateCert`, loaded once on
-    /// first use. An empty result means no chain can be trusted, so every
-    /// certificate is reported untrusted (fail-closed) rather than accepted.
-    pub fn smime_trust_anchors(&self) -> Arc<Vec<rustls_pki_types::CertificateDer<'static>>> {
-        self.smime_trust_anchors
-            .get_or_init(|| {
-                Arc::new(crate::eas_cert::load_trust_anchors(
-                    &self.cfg.smime_ca_bundle,
+    /// The trusted CA certificates used by EAS `ValidateCert`, loaded lazily and
+    /// cached only after a SUCCESSFUL load. A configured-but-unreadable bundle is
+    /// a typed error (the caller answers ValidateCert global `Status 17`), never
+    /// a silent OS-store fallback; a failed load is retried only after
+    /// `RETRY_BACKOFF` so a dead mount is not hammered on every request. An empty
+    /// anchor set means no chain can be trusted (fail-closed).
+    pub fn smime_trust_anchors(
+        &self,
+    ) -> anyhow::Result<Arc<Vec<rustls_pki_types::CertificateDer<'static>>>> {
+        const RETRY_BACKOFF: Duration = Duration::from_secs(30);
+        let mut cache = self.smime_trust_anchors.lock();
+        if let Some(anchors) = &cache.loaded {
+            return Ok(Arc::clone(anchors));
+        }
+        if let Some(failed_at) = cache.last_failure
+            && failed_at.elapsed() < RETRY_BACKOFF
+        {
+            anyhow::bail!("S/MIME trust anchors unavailable; retry after the backoff window");
+        }
+        match crate::eas_cert::load_trust_anchors(&self.cfg.smime_ca_bundle) {
+            Ok(anchors) => {
+                let anchors = Arc::new(anchors);
+                cache.loaded = Some(Arc::clone(&anchors));
+                cache.last_failure = None;
+                Ok(anchors)
+            }
+            Err(e) => {
+                cache.last_failure = Some(std::time::Instant::now());
+                Err(anyhow::anyhow!(
+                    "failed to load the S/MIME trust anchors: {e}"
                 ))
-            })
-            .clone()
+            }
+        }
     }
 
     /// Whether event create/update traffic may use the JMAP calendar write

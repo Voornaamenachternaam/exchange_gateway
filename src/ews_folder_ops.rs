@@ -2513,11 +2513,12 @@ pub(crate) async fn handle_export_items(
 
     let mut messages = String::new();
     let mut encoded_total: usize = 0;
+    let mut fetched_raw_total: usize = 0;
     for id in &ids {
         let Some(jmap_id) = crate::email::jmap_id_from_email_server_id(id) else {
             let _ = write!(
                 messages,
-                "<m:ExportItemsResponseMessage ResponseClass=\"Error\"><m:MessageText>Item is not an email message</m:MessageText><m:ResponseCode>ErrorItemNotFound</m:ResponseCode><t:ItemId Id=\"{}\"/></m:ExportItemsResponseMessage>",
+                "<m:ExportItemsResponseMessage ResponseClass=\"Error\"><m:MessageText>Item is not an email message</m:MessageText><m:ResponseCode>ErrorItemNotFound</m:ResponseCode><m:ItemId Id=\"{}\"/></m:ExportItemsResponseMessage>",
                 xml_escape(id)
             );
             continue;
@@ -2529,17 +2530,76 @@ pub(crate) async fn handle_export_items(
             Ok(Some(email)) => {
                 let server_id = crate::email::email_server_id_from_jmap_id(jmap_id);
                 let change_key = server_id.clone();
+                // Fetch the raw RFC 5322 message so the export carries the
+                // attachment bytes: the item XML alone is metadata-only
+                // ([MS-OXWSMSG] surfaces `<t:Attachments>` names/sizes, not
+                // content), so an attachment-less export would lose data on a
+                // later UploadItems. The fetch is bounded by the MIME budget; a
+                // too-large message is reported per item, a backend failure
+                // aborts the whole response (never a silently truncated export).
+                let mime = match crate::ews::fetch_message_mime(state, auth, &account_id, &email)
+                    .await
+                {
+                    Ok(m) => m,
+                    Err(e) => {
+                        if matches!(
+                            e.downcast_ref::<crate::jmap::BlobFetchError>(),
+                            Some(crate::jmap::BlobFetchError::TooLarge { .. })
+                                | Some(crate::jmap::BlobFetchError::RangeTooLarge { .. })
+                        ) {
+                            let _ = write!(
+                                messages,
+                                "<m:ExportItemsResponseMessage ResponseClass=\"Error\"><m:MessageText>Item is too large to export</m:MessageText><m:ResponseCode>ErrorMessageSizeExceeded</m:ResponseCode><m:ItemId Id=\"{}\"/></m:ExportItemsResponseMessage>",
+                                xml_escape(id)
+                            );
+                            continue;
+                        }
+                        tracing::warn!(error = %e, item_id = %id, "ExportItems: MIME fetch failed");
+                        return operation_error_response(
+                            &EwsAction::ExportItems,
+                            "ErrorServerBusy",
+                            "Failed to read an item from the mail backend",
+                            StatusCode::SERVICE_UNAVAILABLE,
+                        );
+                    }
+                };
+                // Bound the TOTAL raw bytes fetched across the request so a
+                // request naming many large items cannot allocate unbounded
+                // memory before the per-response base64 budget is checked.
+                if fetched_raw_total.saturating_add(mime.len()) > MAX_EXPORT_TOTAL_ENCODED_BYTES {
+                    let _ = write!(
+                        messages,
+                        "<m:ExportItemsResponseMessage ResponseClass=\"Error\"><m:MessageText>Item is too large to export</m:MessageText><m:ResponseCode>ErrorMessageSizeExceeded</m:ResponseCode><m:ItemId Id=\"{}\"/></m:ExportItemsResponseMessage>",
+                        xml_escape(id)
+                    );
+                    continue;
+                }
+                fetched_raw_total = fetched_raw_total.saturating_add(mime.len());
+                // Reject an oversized render BEFORE building it: XML escaping can
+                // expand a value up to 6x, so a check on the finished buffer does
+                // not bound that buffer.
+                if crate::email::ews_message_xml_upper_bound(&email, mime.len())
+                    > MAX_EXPORT_ITEM_BYTES
+                {
+                    let _ = write!(
+                        messages,
+                        "<m:ExportItemsResponseMessage ResponseClass=\"Error\"><m:MessageText>Item is too large to export</m:MessageText><m:ResponseCode>ErrorMessageSizeExceeded</m:ResponseCode><m:ItemId Id=\"{}\"/></m:ExportItemsResponseMessage>",
+                        xml_escape(id)
+                    );
+                    continue;
+                }
                 let item_xml = crate::email::render_jmap_email_as_ews_message_with_mime(
                     &email,
                     &server_id,
                     &change_key,
-                    None,
+                    Some(&mime),
                 );
+                // Defense in depth: the actual render must still fit the budget.
                 let budget = export_budget(item_xml.len(), encoded_total);
                 if budget != ExportBudget::Fits {
                     let _ = write!(
                         messages,
-                        "<m:ExportItemsResponseMessage ResponseClass=\"Error\"><m:MessageText>Item is too large to export</m:MessageText><m:ResponseCode>ErrorMessageSizeExceeded</m:ResponseCode><t:ItemId Id=\"{}\"/></m:ExportItemsResponseMessage>",
+                        "<m:ExportItemsResponseMessage ResponseClass=\"Error\"><m:MessageText>Item is too large to export</m:MessageText><m:ResponseCode>ErrorMessageSizeExceeded</m:ResponseCode><m:ItemId Id=\"{}\"/></m:ExportItemsResponseMessage>",
                         xml_escape(id)
                     );
                     continue;
@@ -2549,7 +2609,7 @@ pub(crate) async fn handle_export_items(
                 let data = STANDARD.encode(item_xml.as_bytes());
                 let _ = write!(
                     messages,
-                    "<m:ExportItemsResponseMessage ResponseClass=\"Success\"><m:ResponseCode>NoError</m:ResponseCode><t:ItemId Id=\"{}\" ChangeKey=\"{}\"/><m:Data>{}</m:Data></m:ExportItemsResponseMessage>",
+                    "<m:ExportItemsResponseMessage ResponseClass=\"Success\"><m:ResponseCode>NoError</m:ResponseCode><m:ItemId Id=\"{}\" ChangeKey=\"{}\"/><m:Data>{}</m:Data></m:ExportItemsResponseMessage>",
                     xml_escape(id),
                     xml_escape(&change_key),
                     data
@@ -2558,7 +2618,7 @@ pub(crate) async fn handle_export_items(
             Ok(None) => {
                 let _ = write!(
                     messages,
-                    "<m:ExportItemsResponseMessage ResponseClass=\"Error\"><m:MessageText>Item does not exist</m:MessageText><m:ResponseCode>ErrorItemNotFound</m:ResponseCode><t:ItemId Id=\"{}\"/></m:ExportItemsResponseMessage>",
+                    "<m:ExportItemsResponseMessage ResponseClass=\"Error\"><m:MessageText>Item does not exist</m:MessageText><m:ResponseCode>ErrorItemNotFound</m:ResponseCode><m:ItemId Id=\"{}\"/></m:ExportItemsResponseMessage>",
                     xml_escape(id)
                 );
             }

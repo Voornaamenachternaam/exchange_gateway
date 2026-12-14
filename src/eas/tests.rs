@@ -11779,13 +11779,65 @@ fn parse_find_request_detects_gal_criterion() {
 }
 
 #[test]
-fn parse_find_request_rejects_a_nonzero_range_start() {
-    // §2.2.3.177.2 status 4 (StartWithRangeZero): a Find range must begin at 0.
-    let xml = r#"<Find xmlns="Find:"><ExecuteSearch><MailBoxSearchCriterion><Query><FreeText>x</FreeText></Query><Options><Range>10-19</Range></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#;
+fn parse_find_request_keeps_a_nonzero_range_start_for_pagination() {
+    // A continuation request may start above 0; the handler decides legality
+    // against the SearchId ([MS-ASCMD] §2.2.3.160), so the parser must NOT
+    // reset the start to 0 (that would re-serve page one forever).
+    let xml = r#"<Find xmlns="Find:"><SearchId>00000000-0000-0000-0000-000000000000</SearchId><ExecuteSearch><MailBoxSearchCriterion><Query><FreeText>x</FreeText></Query><Options><Range>10-19</Range></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#;
+    let req = super::parse_find_request(xml).expect("valid request");
+    assert_eq!(req.range_start, 10);
+    assert_eq!(req.range_end, 19);
+    assert_eq!(
+        req.search_id.as_deref(),
+        Some("00000000-0000-0000-0000-000000000000")
+    );
+}
+
+#[test]
+fn find_range_start_gate_requires_a_known_search_id() {
+    // New search (start 0) is always allowed; a non-zero start needs a known
+    // SearchId, else status 4 (StartWithRangeZero).
+    assert!(super::find_range_start_allowed(0, false));
+    assert!(super::find_range_start_allowed(0, true));
+    assert!(!super::find_range_start_allowed(10, false));
+    assert!(super::find_range_start_allowed(10, true));
+}
+
+#[test]
+fn render_find_range_zero_places_status_4_in_the_response() {
+    // §2.2.3.177.2: status 4 is a child of <Response>; the schema requires
+    // Store + Status + Total inside <Response> (§6.8).
+    let xml = super::render_find_range_zero("Mailbox");
+    assert!(xml.contains("<itemoperations:Store>Mailbox</itemoperations:Store>"));
+    assert!(xml.contains("<Status>4</Status>"));
+    assert!(xml.contains("<Total>0</Total>"));
+    // WBXML-encodable (the client speaks WBXML only).
+    let wbxml = Wbxml::new();
+    let encoded = wbxml.encode(&xml).expect("range-zero response must encode");
+    let decoded = wbxml
+        .decode(&encoded)
+        .expect("range-zero response must decode");
+    assert!(decoded.contains("<Status>4</Status>"), "decoded: {decoded}");
+}
+
+#[test]
+fn parse_find_request_rejects_both_criteria() {
+    // §6.7 makes the criterion an xs:choice of exactly one; both is ambiguous.
+    let xml = r#"<Find xmlns="Find:"><ExecuteSearch><MailBoxSearchCriterion><Query><FreeText>x</FreeText></Query></MailBoxSearchCriterion><GALSearchCriterion><Query><FreeText>y</FreeText></Query></GALSearchCriterion></ExecuteSearch></Find>"#;
     assert_eq!(
         super::parse_find_request(xml),
-        Err(super::FindParseError::StartWithRangeZero)
+        Err(super::FindParseError::Invalid)
     );
+}
+
+#[test]
+fn parse_find_request_bounds_the_window_span() {
+    // A single response never spans more than MAX_FIND_WINDOW rows even when the
+    // requested Range is wider; a continuation may still start beyond it.
+    let xml = r#"<Find xmlns="Find:"><SearchId>s</SearchId><ExecuteSearch><MailBoxSearchCriterion><Options><Range>100-100000</Range></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#;
+    let req = super::parse_find_request(xml).expect("valid");
+    assert_eq!(req.range_start, 100);
+    assert_eq!(req.range_end, 100 + super::MAX_FIND_WINDOW - 1);
 }
 
 #[test]
