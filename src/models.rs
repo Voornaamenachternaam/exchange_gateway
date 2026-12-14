@@ -111,7 +111,7 @@ pub struct AppState {
     /// validate pagination: a non-zero `<Range>` start is a continuation and is
     /// legal only for a `<SearchId>` the client already used ([MS-ASCMD]
     /// §2.2.3.160). Capacity- and TTL-bounded so it cannot grow without limit.
-    pub find_searches: moka::sync::Cache<String, ()>,
+    pub find_searches: moka::sync::Cache<String, crate::eas::FindSnapshot>,
 }
 
 impl AppState {
@@ -449,7 +449,10 @@ impl AppState {
             ews_delta_locks: Arc::new(dashmap::DashMap::new()),
             smime_trust_anchors: Arc::new(parking_lot::Mutex::new(SmimeAnchorCache::default())),
             find_searches: moka::sync::Cache::builder()
-                .max_capacity(10_000)
+                // Each entry holds a bounded result snapshot (<= 2048 ids / 256
+                // GAL rows), so 256 concurrent searches caps the pinned memory
+                // (~<= 21 MB of mailbox ids or ~<= 32 MB of GAL rows worst case).
+                .max_capacity(256)
                 .time_to_live(Duration::from_secs(3600))
                 .build(),
         }

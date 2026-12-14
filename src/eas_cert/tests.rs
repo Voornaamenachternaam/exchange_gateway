@@ -487,11 +487,63 @@ fn key_usage_without_signing_bits_is_status_6() {
 fn key_usage_helper_reads_the_bit_string() {
     // The CA fixtures have KeyUsage = keyCertSign|cRLSign (no signing bits); the
     // leaf fixtures have digitalSignature.
-    assert!(key_usage_forbids_signing(&der(ROOT_B64)));
-    assert!(key_usage_forbids_signing(&der(INT_B64)));
-    assert!(!key_usage_forbids_signing(&der(LEAF_B64)));
-    assert!(!key_usage_forbids_signing(&der(EXPIRED_B64)));
-    assert!(key_usage_forbids_signing(&der(NOSIGN_LEAF_B64)));
+    assert_eq!(
+        key_usage_verdict(&der(ROOT_B64)),
+        KeyUsageVerdict::Forbidden
+    );
+    assert_eq!(key_usage_verdict(&der(INT_B64)), KeyUsageVerdict::Forbidden);
+    assert_eq!(key_usage_verdict(&der(LEAF_B64)), KeyUsageVerdict::Allowed);
+    assert_eq!(
+        key_usage_verdict(&der(EXPIRED_B64)),
+        KeyUsageVerdict::Allowed
+    );
+    assert_eq!(
+        key_usage_verdict(&der(NOSIGN_LEAF_B64)),
+        KeyUsageVerdict::Forbidden
+    );
+}
+
+#[test]
+fn malformed_key_usage_value_is_rejected_not_treated_as_absent() {
+    // A decodable KeyUsage BIT STRING with digitalSignature (bit 0): allowed.
+    assert_eq!(
+        classify_key_usage(&[0x03, 0x02, 0x07, 0x80]),
+        KeyUsageVerdict::Allowed
+    );
+    // keyCertSign only (bit 5): decodable but no signing bit → forbidden.
+    assert_eq!(
+        classify_key_usage(&[0x03, 0x02, 0x02, 0x04]),
+        KeyUsageVerdict::Forbidden
+    );
+    // A value that is not a BIT STRING (here an OCTET STRING) cannot be
+    // decoded: FAIL CLOSED (Malformed), never silently "allowed" like an
+    // absent KeyUsage.
+    assert_eq!(
+        classify_key_usage(&[0x04, 0x01, 0x00]),
+        KeyUsageVerdict::Malformed
+    );
+    // A truncated BIT STRING (length says 5, one byte present) is malformed.
+    assert_eq!(
+        classify_key_usage(&[0x03, 0x05, 0x07, 0x80]),
+        KeyUsageVerdict::Malformed
+    );
+}
+
+#[test]
+fn failed_os_trust_store_load_is_retryable_not_cached_empty() {
+    // An empty store WITH load errors is a transient failure → Err, so the
+    // cache retries after its backoff instead of permanently caching an empty
+    // anchor set (which would distrust every chain even after recovery).
+    assert!(
+        resolve_native_anchors(Vec::new(), 2).is_err(),
+        "an errored empty OS load must be retryable"
+    );
+    // A genuinely empty store (no errors) is "trust nothing".
+    let empty = resolve_native_anchors(Vec::new(), 0).expect("empty store is Ok");
+    assert!(empty.is_empty());
+    // A partially-loaded store (some errors, some certs) is used as-is.
+    let loaded = resolve_native_anchors(vec![anchor(LEAF_B64)], 3).expect("partial load is Ok");
+    assert_eq!(loaded.len(), 1);
 }
 
 #[test]

@@ -101,7 +101,8 @@ const ENV_SMIME_CERT_STORE_DIR: &str = "GATEWAY_SMIME_CERT_STORE_DIR";
 /// Path to a PEM bundle of trusted CA certificates used by EAS `ValidateCert`
 /// ([MS-ASCMD] §2.2.1.22). Empty means "use the operating system trust store"
 /// (the image ships `ca-certificates`). A configured bundle that cannot be read
-/// falls back to the system store.
+/// is a server error (ValidateCert global Status 17, retried after a backoff),
+/// never a silent fallback to the system store.
 const ENV_SMIME_CA_BUNDLE: &str = "GATEWAY_SMIME_CA_BUNDLE";
 /// ROADMAP P0 item 6 — ceiling for a FULL-TABLE MAPI operation (Restrict,
 /// SortTable, FindRow, FastTransfer) that must materialise every row of a

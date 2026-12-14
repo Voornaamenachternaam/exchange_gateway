@@ -2,13 +2,13 @@ use super::{
     EasEmailMutation, EasEmailMutationResult, EwsMessage, HashMap, JmapEmail, MessageDisposition,
     apply_eas_email_mutations, contains_ci_unfolded, eas_collection_id_to_mailbox_role,
     eas_email_folders_xml, eas_folder_type, email_server_id_from_jmap_id,
-    email_server_id_from_send_result, extract_jmap_body, inject_collection_responses,
-    is_eas_email_collection_id, is_email_server_id, jmap_id_from_email_server_id,
-    mime_header_id_list, parse_eas_email_flag_patch, parse_eas_email_mutations, parse_eas_sendmail,
-    parse_ews_message, parse_mime_for_send, render_eas_email_mutation_responses,
-    render_ews_message_item_xml, render_jmap_email_as_eas_application_data,
-    render_jmap_email_as_ews_message, render_jmap_email_as_ews_message_with_mime,
-    rewrite_mime_headers, unescape_xml_text,
+    email_server_id_from_send_result, ews_message_xml_upper_bound, extract_jmap_body,
+    inject_collection_responses, is_eas_email_collection_id, is_email_server_id,
+    jmap_id_from_email_server_id, mime_header_id_list, parse_eas_email_flag_patch,
+    parse_eas_email_mutations, parse_eas_sendmail, parse_ews_message, parse_mime_for_send,
+    render_eas_email_mutation_responses, render_ews_message_item_xml,
+    render_jmap_email_as_eas_application_data, render_jmap_email_as_ews_message,
+    render_jmap_email_as_ews_message_with_mime, rewrite_mime_headers, unescape_xml_text,
 };
 
 #[test]
@@ -153,6 +153,28 @@ fn render_ews_message_places_base64_mime_content_before_item_id() {
     // Without MIME content the element is absent.
     let plain = render_jmap_email_as_ews_message(&email, "em-1", "ck-1");
     assert!(!plain.contains("MimeContent"));
+}
+
+#[test]
+fn ews_message_xml_upper_bound_accounts_for_per_header_markup() {
+    // Many SHORT header fields: the rendered size grows with the header COUNT
+    // (~64 bytes of markup each), which `src × 6` cannot see because the markup
+    // is not part of any source string. The bound must cover the actual render
+    // so ExportItems rejects an oversized export BEFORE building the buffer.
+    let header_raw = "X: v\r\n".repeat(20_000);
+    let email = JmapEmail {
+        subject: Some("subject".to_string()),
+        header_raw: Some(header_raw),
+        ..Default::default()
+    };
+    let mime = vec![b'a'; 4096];
+    let bound = ews_message_xml_upper_bound(&email, mime.len());
+    let actual =
+        render_jmap_email_as_ews_message_with_mime(&email, "em-1", "ck-1", Some(&mime)).len();
+    assert!(
+        bound >= actual,
+        "upper bound {bound} must be >= the actual render {actual}"
+    );
 }
 
 #[test]

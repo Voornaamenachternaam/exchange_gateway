@@ -6650,6 +6650,191 @@ async fn export_items_carries_the_raw_mime_and_uses_the_messages_item_id() {
     );
 }
 
+/// ExportItems must distinguish an EXPLICIT `notFound` (the item is gone →
+/// per-item `ErrorItemNotFound`) from a response that does not account for the
+/// id (a live item could still exist → retryable `ErrorServerBusy`). The old
+/// `get_email` collapsed both to `Ok(None)` and reported the latter as missing,
+/// which makes an export client skip a live item.
+#[tokio::test]
+async fn export_items_distinguishes_explicit_not_found_from_unaccounted() {
+    use axum::routing::{get, post};
+    use serde_json::{Value, json};
+    use std::sync::Arc as StdArc;
+
+    #[derive(Clone)]
+    struct Ctl {
+        base: String,
+    }
+
+    async fn session(axum::Extension(ctl): axum::Extension<Ctl>) -> axum::Json<Value> {
+        axum::Json(json!({
+            "apiUrl": ctl.base,
+            "downloadUrl": format!("{}/download/{{accountId}}/{{blobId}}", ctl.base),
+            "uploadUrl": format!("{}/upload/{{accountId}}", ctl.base),
+            "eventSourceUrl": format!("{}/eventsource", ctl.base),
+            "state": "s",
+            "username": "u",
+            "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+            "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+            "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500}}
+        }))
+    }
+
+    async fn api(body: String) -> axum::response::Response {
+        let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let mut responses = Vec::new();
+        for call in req
+            .get("methodCalls")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+            let cid = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
+            let id = call
+                .get(1)
+                .and_then(|a| a.get("ids"))
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let result = match name {
+                "Email/get" => match id {
+                    // Explicit absence: listed in notFound.
+                    "m-missing" => {
+                        json!({"accountId": "a", "state": "S1", "list": [], "notFound": ["m-missing"]})
+                    }
+                    // Unaccounted: empty list AND no notFound.
+                    "m-ghost" => json!({"accountId": "a", "state": "S1", "list": []}),
+                    // A live, decodable row.
+                    _ => json!({"accountId": "a", "state": "S1", "list": [{
+                        "id": "m1", "blobId": "b1", "threadId": "t1",
+                        "mailboxIds": {"mbx-inbox": true}, "keywords": {},
+                        "subject": "hello", "from": [{"name": "S", "email": "s@example.com"}],
+                        "to": [{"name": "R", "email": "r@example.com"}],
+                        "receivedAt": "2026-11-10T12:00:00Z", "sentAt": "2026-11-10T12:00:00Z",
+                        "size": 10, "preview": "hi", "hasAttachment": false
+                    }]}),
+                },
+                _ => json!({"accountId": "a"}),
+            };
+            responses.push(json!([name, result, cid]));
+        }
+        let resp = json!({"methodResponses": responses, "sessionState": "s"});
+        axum::response::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(serde_json::to_vec(&resp).unwrap()))
+            .unwrap()
+    }
+
+    async fn download() -> axum::response::Response {
+        axum::response::Response::builder()
+            .status(200)
+            .header("content-type", "message/rfc822")
+            .body(axum::body::Body::from(
+                b"Subject: hi\r\n\r\nBody\r\n".as_slice(),
+            ))
+            .unwrap()
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let ctl = Ctl { base: base.clone() };
+    let app = axum::Router::new()
+        .route("/session", get(session))
+        .route("/", post(api))
+        .route("/download/{account}/{blob}", get(download))
+        .layer(axum::Extension(ctl));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let storage = crate::storage::Storage::new("sqlite::memory:")
+        .await
+        .unwrap();
+    storage.init_schema().await.unwrap();
+    let cfg = crate::config::Config {
+        jmap_base: base.clone(),
+        email_enabled: true,
+        mail_domain: "example.com".to_string(),
+        hmac_secret: SecretString::from("a".repeat(32)),
+        ..Default::default()
+    };
+    let state = StdArc::new(crate::models::AppState::new(cfg, StdArc::new(storage)));
+
+    let export = |id: &str| {
+        format!(
+            r#"<m:ExportItems xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><m:ItemIds><t:ItemId Id="{id}"/></m:ItemIds></m:ExportItems>"#
+        )
+    };
+
+    // Explicit notFound → per-item ErrorItemNotFound.
+    let text = response_body(
+        crate::ews_folder_ops::handle_export_items(
+            &state,
+            &meeting_auth(),
+            &export("em-m-missing"),
+        )
+        .await,
+    )
+    .await;
+    assert!(
+        text.contains("ErrorItemNotFound"),
+        "an explicit notFound must be a per-item missing result, got: {text}"
+    );
+
+    // Unaccounted id (no list row, no notFound) → retryable server error.
+    let text = response_body(
+        crate::ews_folder_ops::handle_export_items(&state, &meeting_auth(), &export("em-m-ghost"))
+            .await,
+    )
+    .await;
+    assert!(
+        text.contains("ErrorServerBusy"),
+        "an unaccounted id must fail closed retryable, got: {text}"
+    );
+    assert!(
+        !text.contains("ErrorItemNotFound"),
+        "an unaccounted id must NOT be reported as missing, got: {text}"
+    );
+
+    // Control: a live row still exports successfully.
+    let text = response_body(
+        crate::ews_folder_ops::handle_export_items(&state, &meeting_auth(), &export("em-m1")).await,
+    )
+    .await;
+    assert!(
+        text.contains("ResponseClass=\"Success\""),
+        "a live row must export, got: {text}"
+    );
+}
+
+/// The aggregate export budget caps the MIME download BEFORE it happens: when
+/// the budget is exhausted the cap is `None`, so the handler reports a per-item
+/// size error without fetching a blob it would only discard.
+#[test]
+fn export_fetch_cap_stops_before_downloading_when_budget_is_exhausted() {
+    use crate::ews_folder_ops::{MAX_EXPORT_TOTAL_ENCODED_BYTES, export_fetch_cap};
+    const MAX_MIME: usize = 34 * 1024 * 1024;
+    // Fresh budget: the cap is the per-message MIME max.
+    assert_eq!(export_fetch_cap(0, MAX_MIME), Some(MAX_MIME));
+    // Partly used: the cap is the REMAINING budget when it is smaller.
+    assert_eq!(
+        export_fetch_cap(MAX_EXPORT_TOTAL_ENCODED_BYTES - 10, MAX_MIME),
+        Some(10)
+    );
+    // Exhausted (or over): None → do not download.
+    assert_eq!(
+        export_fetch_cap(MAX_EXPORT_TOTAL_ENCODED_BYTES, MAX_MIME),
+        None
+    );
+    assert_eq!(
+        export_fetch_cap(MAX_EXPORT_TOTAL_ENCODED_BYTES + 1, MAX_MIME),
+        None
+    );
+}
+
 /// `ews_message_xml_upper_bound` must bound the ACTUAL render (the guard is only
 /// valid if it is never below the true size), including when a value expands
 /// under XML escaping.

@@ -2458,6 +2458,15 @@ pub(crate) fn export_budget(rendered_len: usize, encoded_total: usize) -> Export
     ExportBudget::Fits
 }
 
+/// The per-item MIME download cap given the raw bytes already fetched. `None`
+/// when the aggregate export budget is exhausted (report a per-item size error
+/// WITHOUT downloading a blob that would only be discarded), else
+/// `min(max_mime, remaining)`.
+pub(crate) fn export_fetch_cap(fetched_raw_total: usize, max_mime: usize) -> Option<usize> {
+    let remaining = MAX_EXPORT_TOTAL_ENCODED_BYTES.saturating_sub(fetched_raw_total);
+    (remaining > 0).then(|| remaining.min(max_mime))
+}
+
 /// `ExportItems` ([MS-OXWSBTRF] §3.1.4.1): export the requested items as
 /// base64-encoded EWS item XML. Only email items are exportable — the gateway
 /// has no exported-XML form for calendar/contact items, so those ids yield a
@@ -2524,7 +2533,7 @@ pub(crate) async fn handle_export_items(
             continue;
         };
         match jmap
-            .get_email(&account_id, jmap_id, &auth.username, &auth.password, true)
+            .get_email_strict(&account_id, jmap_id, &auth.username, &auth.password, true)
             .await
         {
             Ok(Some(email)) => {
@@ -2533,12 +2542,29 @@ pub(crate) async fn handle_export_items(
                 // Fetch the raw RFC 5322 message so the export carries the
                 // attachment bytes: the item XML alone is metadata-only
                 // ([MS-OXWSMSG] surfaces `<t:Attachments>` names/sizes, not
-                // content), so an attachment-less export would lose data on a
-                // later UploadItems. The fetch is bounded by the MIME budget; a
-                // too-large message is reported per item, a backend failure
-                // aborts the whole response (never a silently truncated export).
-                let mime = match crate::ews::fetch_message_mime(state, auth, &account_id, &email)
-                    .await
+                // content), so an attachment-less export would lose data. The
+                // fetch is bounded by the REMAINING aggregate budget BEFORE the
+                // download, so 100 over-budget items cannot each pull a full
+                // MIME blob just to be discarded; a too-large message is
+                // reported per item, a backend failure aborts the whole response.
+                let Some(fetch_cap) =
+                    export_fetch_cap(fetched_raw_total, state.cfg.max_mime_data_bytes())
+                else {
+                    let _ = write!(
+                        messages,
+                        "<m:ExportItemsResponseMessage ResponseClass=\"Error\"><m:MessageText>Item is too large to export</m:MessageText><m:ResponseCode>ErrorMessageSizeExceeded</m:ResponseCode><m:ItemId Id=\"{}\"/></m:ExportItemsResponseMessage>",
+                        xml_escape(id)
+                    );
+                    continue;
+                };
+                let mime = match crate::ews::fetch_message_mime_bounded(
+                    state,
+                    auth,
+                    &account_id,
+                    &email,
+                    fetch_cap,
+                )
+                .await
                 {
                     Ok(m) => m,
                     Err(e) => {

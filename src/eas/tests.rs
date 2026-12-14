@@ -11806,18 +11806,305 @@ fn find_range_start_gate_requires_a_known_search_id() {
 #[test]
 fn render_find_range_zero_places_status_4_in_the_response() {
     // §2.2.3.177.2: status 4 is a child of <Response>; the schema requires
-    // Store + Status + Total inside <Response> (§6.8).
+    // Store + Status + Total inside <Response> (§6.8). Parse the (namespace-
+    // declared) rendered XML and assert the ELEMENT HIERARCHY, so a renderer
+    // that put status 4 under <Find> and status 1 under <Response> — which a
+    // flat `contains` check would accept — fails here.
     let xml = super::render_find_range_zero("Mailbox");
-    assert!(xml.contains("<itemoperations:Store>Mailbox</itemoperations:Store>"));
-    assert!(xml.contains("<Status>4</Status>"));
-    assert!(xml.contains("<Total>0</Total>"));
-    // WBXML-encodable (the client speaks WBXML only).
+    let doc = roxmltree::Document::parse(&xml).expect("rendered XML parses");
+    let find = doc.root_element();
+    assert_eq!(find.tag_name().name(), "Find");
+    let child = |name: &str| {
+        find.children()
+            .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case(name))
+    };
+    // Find/Status MUST be 1 (success framing).
+    assert_eq!(
+        child("Status").and_then(|n: roxmltree::Node| n.text()),
+        Some("1"),
+        "Find/Status must be 1, xml: {xml}"
+    );
+    // Exactly one <Response>, and status 4 lives INSIDE it (not under Find).
+    assert_eq!(
+        find.children()
+            .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("Response"))
+            .count(),
+        1,
+        "exactly one <Response>, xml: {xml}"
+    );
+    let response = child("Response").expect("Response present");
+    let rc = |name: &str| {
+        response
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case(name))
+    };
+    assert_eq!(
+        rc("Status").and_then(|n: roxmltree::Node| n.text()),
+        Some("4"),
+        "Response/Status must be 4, xml: {xml}"
+    );
+    assert!(rc("Store").is_some(), "Store must be under Response");
+    assert!(
+        rc("Total").and_then(|n: roxmltree::Node| n.text()) == Some("0"),
+        "Total 0 must be under Response"
+    );
+
+    // WBXML round-trip (the client speaks WBXML only) preserves status 4.
     let wbxml = Wbxml::new();
     let encoded = wbxml.encode(&xml).expect("range-zero response must encode");
     let decoded = wbxml
         .decode(&encoded)
         .expect("range-zero response must decode");
     assert!(decoded.contains("<Status>4</Status>"), "decoded: {decoded}");
+}
+
+#[test]
+fn find_response_range_saturates_on_hostile_start() {
+    // A known SearchId permits a non-zero start; `usize::MAX` with one shown row
+    // must not overflow-check-panic in the echoed <Range>.
+    assert_eq!(
+        super::find_response_range(usize::MAX, 1),
+        Some((usize::MAX, usize::MAX))
+    );
+    assert_eq!(super::find_response_range(5, 3), Some((5, 7)));
+    assert_eq!(super::find_response_range(0, 0), None);
+}
+
+/// A stub JMAP backend for Find handler tests: an `Email/query` result set,
+/// `Email/get` rows for the requested ids (back-reference aware), and empty
+/// mailbox tables. `query_calls` counts `Email/query` invocations so a
+/// continuation can be proven NOT to re-query.
+async fn spawn_find_stub(
+    initial_ids: Vec<String>,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use axum::routing::{get, post};
+    use serde_json::{Value, json};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc as StdArc, Mutex};
+
+    #[derive(Clone)]
+    struct Ctl {
+        base: String,
+        ids: StdArc<Mutex<Vec<String>>>,
+        query_calls: StdArc<AtomicUsize>,
+    }
+
+    async fn session(axum::Extension(ctl): axum::Extension<Ctl>) -> axum::Json<Value> {
+        axum::Json(json!({
+            "apiUrl": ctl.base,
+            "downloadUrl": format!("{}/download/{{accountId}}/{{blobId}}", ctl.base),
+            "uploadUrl": format!("{}/upload/{{accountId}}", ctl.base),
+            "eventSourceUrl": format!("{}/eventsource", ctl.base),
+            "state": "s",
+            "username": "u",
+            "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+            "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+            "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500}}
+        }))
+    }
+
+    async fn api(
+        axum::Extension(ctl): axum::Extension<Ctl>,
+        body: String,
+    ) -> axum::response::Response {
+        use std::sync::atomic::Ordering;
+        let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let mut responses = Vec::new();
+        let mut last_query_ids: Vec<String> = Vec::new();
+        for call in req
+            .get("methodCalls")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+            let args = call.get(1).cloned().unwrap_or(Value::Null);
+            let cid = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
+            let result = match name {
+                "Email/query" => {
+                    ctl.query_calls.fetch_add(1, Ordering::SeqCst);
+                    let ids = ctl.ids.lock().map(|v| v.clone()).unwrap_or_default();
+                    last_query_ids = ids.clone();
+                    json!({"accountId": "a", "ids": ids, "total": ids.len(), "queryState": "s"})
+                }
+                "Email/get" => {
+                    let requested: Vec<String> = args
+                        .get("ids")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_else(|| last_query_ids.clone());
+                    let list: Vec<Value> = requested
+                        .iter()
+                        .map(|id| {
+                            json!({
+                                "id": id,
+                                "blobId": format!("blob-{id}"),
+                                "threadId": "t",
+                                "mailboxIds": {"mbx": true},
+                                "keywords": {},
+                                "subject": format!("subject-{id}"),
+                                "from": [{"name": "S", "email": "s@example.com"}],
+                                "receivedAt": "2026-11-10T12:00:00Z",
+                                "preview": "p",
+                                "hasAttachment": false
+                            })
+                        })
+                        .collect();
+                    json!({"accountId": "a", "state": "S", "list": list})
+                }
+                "Mailbox/query" => {
+                    json!({"accountId": "a", "ids": [], "total": 0, "queryState": "s"})
+                }
+                "Mailbox/get" => json!({"accountId": "a", "state": "s", "list": []}),
+                _ => json!({"accountId": "a"}),
+            };
+            responses.push(json!([name, result, cid]));
+        }
+        let resp = json!({"methodResponses": responses, "sessionState": "s"});
+        axum::response::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(serde_json::to_vec(&resp).unwrap()))
+            .unwrap()
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let ctl = Ctl {
+        base: base.clone(),
+        ids: StdArc::new(Mutex::new(initial_ids)),
+        query_calls: StdArc::new(AtomicUsize::new(0)),
+    };
+    let query_calls = ctl.query_calls.clone();
+    let app = axum::Router::new()
+        .route("/session", get(session))
+        .route("/", post(api))
+        .layer(axum::Extension(ctl));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (base, query_calls)
+}
+
+/// An AppState wired to the stub at `base`.
+async fn find_state(base: &str) -> Arc<AppState> {
+    let storage = crate::storage::Storage::new("sqlite::memory:")
+        .await
+        .unwrap();
+    storage.init_schema().await.unwrap();
+    let cfg = crate::config::Config {
+        jmap_base: base.to_string(),
+        email_enabled: true,
+        mail_domain: "example.com".to_string(),
+        hmac_secret: SecretString::from("a".repeat(32)),
+        ..Default::default()
+    };
+    Arc::new(crate::models::AppState::new(cfg, Arc::new(storage)))
+}
+
+async fn find_body_text(resp: Response) -> String {
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8_lossy(&bytes).to_string()
+}
+
+fn find_mailbox_xml(search_id: Option<&str>, range: &str) -> String {
+    let sid = search_id
+        .map(|s| format!("<SearchId>{s}</SearchId>"))
+        .unwrap_or_default();
+    format!(
+        r#"<Find xmlns="Find:">{sid}<ExecuteSearch><MailBoxSearchCriterion><Query><FreeText>x</FreeText></Query><Options><Range>{range}</Range></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#
+    )
+}
+
+#[tokio::test]
+async fn find_continuation_serves_a_stable_snapshot_without_requerying() {
+    use std::sync::atomic::Ordering;
+    let (base, query_calls) = spawn_find_stub(vec!["a".into(), "b".into(), "c".into()]).await;
+    let state = find_state(&base).await;
+    let password = SecretString::from("pw");
+    let wbxml = Wbxml::new();
+
+    // New search (Range 0-0): page 1 is "a", total 3; the snapshot records a,b,c.
+    let xml = find_mailbox_xml(Some("S"), "0-0");
+    let body =
+        find_body_text(super::handle_find(&state, "u", &password, &xml, &wbxml, false, "r1").await)
+            .await;
+    assert!(
+        body.contains("em-a"),
+        "page 1 must be the first result: {body}"
+    );
+    assert!(
+        !body.contains("em-b"),
+        "page 1 must not leak page 2: {body}"
+    );
+    assert!(body.contains("<Total>3</Total>"), "total must be 3: {body}");
+
+    // Continuation Range 1-1 must serve "b" from the snapshot, keep total 3, and
+    // NOT re-run Email/query (a re-query on changed data is exactly the
+    // skip/repeat bug the snapshot prevents).
+    query_calls.store(0, Ordering::SeqCst);
+    let xml = find_mailbox_xml(Some("S"), "1-1");
+    let body =
+        find_body_text(super::handle_find(&state, "u", &password, &xml, &wbxml, false, "r2").await)
+            .await;
+    assert!(
+        body.contains("em-b"),
+        "continuation must serve the snapshot row b: {body}"
+    );
+    assert!(
+        body.contains("<Total>3</Total>"),
+        "total must stay pinned at 3: {body}"
+    );
+    assert_eq!(
+        query_calls.load(Ordering::SeqCst),
+        0,
+        "a continuation must NOT re-run Email/query (it serves the snapshot)"
+    );
+}
+
+#[tokio::test]
+async fn find_rejects_nonzero_start_for_unknown_search_id_without_touching_the_backend() {
+    use std::sync::atomic::Ordering;
+    let (base, query_calls) = spawn_find_stub(vec!["a".into()]).await;
+    let state = find_state(&base).await;
+    let password = SecretString::from("pw");
+    let wbxml = Wbxml::new();
+
+    // Unknown SearchId + nonzero Range start → status 4, and NO Email/query.
+    let xml = find_mailbox_xml(Some("NEVER"), "5-9");
+    let body =
+        find_body_text(super::handle_find(&state, "u", &password, &xml, &wbxml, false, "r1").await)
+            .await;
+    assert!(
+        body.contains("<Status>4</Status>"),
+        "must be status 4: {body}"
+    );
+    assert_eq!(
+        query_calls.load(Ordering::SeqCst),
+        0,
+        "status 4 must not touch the backend"
+    );
+
+    // Control: Range 0-0 with the same SearchId reaches the backend (proves the
+    // gate above is what short-circuited, not a broken stub).
+    let xml = find_mailbox_xml(Some("NEVER"), "0-0");
+    let body =
+        find_body_text(super::handle_find(&state, "u", &password, &xml, &wbxml, false, "r2").await)
+            .await;
+    assert!(
+        body.contains("em-a"),
+        "control must reach the backend: {body}"
+    );
+    assert!(
+        query_calls.load(Ordering::SeqCst) >= 1,
+        "control must run Email/query"
+    );
 }
 
 #[test]

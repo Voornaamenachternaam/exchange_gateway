@@ -338,8 +338,21 @@ fn map_webpki_error(err: &webpki::Error) -> u8 {
     }
 }
 
-/// Return `true` when the leaf certificate carries an X.509 KeyUsage extension
-/// that permits neither `digitalSignature` nor `nonRepudiation`.
+/// The verdict of the KeyUsage signer check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyUsageVerdict {
+    /// No KeyUsage extension, or it permits `digitalSignature`/`nonRepudiation`.
+    Allowed,
+    /// A KeyUsage extension is present and permits neither signing bit.
+    Forbidden,
+    /// A KeyUsage extension is present but its value cannot be decoded
+    /// (malformed BIT STRING). Fail closed: an extension we cannot interpret
+    /// must not be treated like an absent one, so the certificate is rejected.
+    Malformed,
+}
+
+/// Classify the leaf certificate's X.509 KeyUsage extension (RFC 5280 §4.2.1.3)
+/// for S/MIME signing.
 ///
 /// `rustls-webpki` deliberately ignores the KeyUsage BIT STRING (see
 /// `rustls-webpki` `verify_cert.rs`: "For cert validation, we ignore the
@@ -348,32 +361,46 @@ fn map_webpki_error(err: &webpki::Error) -> u8 {
 /// KeyUsage OIDs, not these bits, so a leaf with `emailProtection` EKU but a
 /// KeyUsage of only `keyEncipherment`/`keyAgreement` would otherwise be reported
 /// valid for S/MIME signing. A certificate with NO KeyUsage extension is
-/// unconstrained (RFC 5280 §4.2.1.3) and is not rejected here; a certificate
-/// `x509-cert` cannot parse keeps webpki's verdict (webpki already accepted it).
-fn key_usage_forbids_signing(der: &[u8]) -> bool {
+/// unconstrained (RFC 5280 §4.2.1.3) and is [`KeyUsageVerdict::Allowed`]. A
+/// certificate `x509-cert` cannot parse at all keeps webpki's verdict (webpki
+/// already accepted it, so there is no KeyUsage to contradict it). A KeyUsage
+/// extension whose DER value cannot be decoded is [`KeyUsageVerdict::Malformed`]
+/// — chain validation never decodes a leaf's KeyUsage, so this is the only place
+/// a malformed BIT STRING is seen, and treating it as absent would pass a
+/// tampered leaf as a signer.
+fn key_usage_verdict(der: &[u8]) -> KeyUsageVerdict {
     use der::Decode;
-    use x509_cert::ext::pkix::KeyUsage as X509KeyUsage;
 
     // id-ce-keyUsage (RFC 5280 §4.2.1.3).
     const OID_KEY_USAGE: der::oid::ObjectIdentifier =
         der::oid::ObjectIdentifier::new_unwrap("2.5.29.15");
 
     let Ok(cert) = x509_cert::Certificate::from_der(der) else {
-        return false;
+        return KeyUsageVerdict::Allowed;
     };
     let Some(extensions) = cert.tbs_certificate().extensions() else {
-        return false;
+        return KeyUsageVerdict::Allowed;
     };
     for ext in extensions.iter() {
         if ext.extn_id != OID_KEY_USAGE {
             continue;
         }
-        return match X509KeyUsage::from_der(ext.extn_value.as_bytes()) {
-            Ok(ku) => !ku.digital_signature() && !ku.non_repudiation(),
-            Err(_) => false,
-        };
+        return classify_key_usage(ext.extn_value.as_bytes());
     }
-    false
+    KeyUsageVerdict::Allowed
+}
+
+/// Classify a KeyUsage extension's DER VALUE (a BIT STRING). A value that does
+/// not decode is [`KeyUsageVerdict::Malformed`] (fail closed), distinct from a
+/// decodable extension that simply lacks the signing bits.
+fn classify_key_usage(value: &[u8]) -> KeyUsageVerdict {
+    use der::Decode;
+    use x509_cert::ext::pkix::KeyUsage as X509KeyUsage;
+    match X509KeyUsage::from_der(value) {
+        Ok(ku) if !ku.digital_signature() && !ku.non_repudiation() => KeyUsageVerdict::Forbidden,
+        Ok(_) => KeyUsageVerdict::Allowed,
+        Err(_) => KeyUsageVerdict::Malformed,
+    }
 }
 
 /// Validate every end-entity certificate in `parsed` against `anchors` at `now`.
@@ -437,19 +464,24 @@ pub fn validate(
             None,
         );
         let status = match result {
-            Ok(_) => {
-                if key_usage_forbids_signing(der) {
-                    // Status 6: the certificate is not valid for signing email
-                    // messages ([MS-ASCMD] §2.2.3.177.18).
-                    STATUS_NOT_FOR_SIGNING
-                } else if parsed.check_crl {
-                    // CheckCRL=1: MUST NOT ignore an unverifiable revocation
-                    // status, and we have no revocation source.
-                    STATUS_REVOCATION_UNKNOWN
-                } else {
-                    STATUS_SUCCESS
+            Ok(_) => match key_usage_verdict(der) {
+                // Status 6: the certificate is not valid for signing email
+                // messages ([MS-ASCMD] §2.2.3.177.18).
+                KeyUsageVerdict::Forbidden => STATUS_NOT_FOR_SIGNING,
+                // Status 10: a KeyUsage extension we cannot decode is a
+                // malformed certificate — reject it rather than let a tampered
+                // leaf pass as a signer (webpki does not decode a leaf's KU).
+                KeyUsageVerdict::Malformed => STATUS_BAD_CERT_FORMAT,
+                KeyUsageVerdict::Allowed => {
+                    if parsed.check_crl {
+                        // CheckCRL=1: MUST NOT ignore an unverifiable revocation
+                        // status, and we have no revocation source.
+                        STATUS_REVOCATION_UNKNOWN
+                    } else {
+                        STATUS_SUCCESS
+                    }
                 }
-            }
+            },
             Err(e) => map_webpki_error(&e),
         };
         cert_statuses.push(status);
@@ -527,14 +559,32 @@ pub fn load_trust_anchors(bundle_path: &str) -> std::io::Result<Vec<CertificateD
         return Ok(anchors);
     }
     let result = rustls_native_certs::load_native_certs();
-    if result.certs.is_empty() {
+    resolve_native_anchors(result.certs, result.errors.len())
+}
+
+/// Classify the outcome of `rustls_native_certs::load_native_certs`.
+///
+/// A non-empty result (even with some per-file errors) is used as-is. An empty
+/// result with NO errors is a genuine "trust nothing" store (`Ok(empty)`). An
+/// empty result WITH errors is a transient load failure and is a typed `Err`, so
+/// the cache retries after its backoff instead of permanently caching an empty
+/// anchor set.
+fn resolve_native_anchors(
+    certs: Vec<CertificateDer<'static>>,
+    errors: usize,
+) -> std::io::Result<Vec<CertificateDer<'static>>> {
+    if certs.is_empty() {
+        if errors > 0 {
+            return Err(std::io::Error::other(format!(
+                "failed to load the OS trust store ({errors} error(s), 0 certificates)"
+            )));
+        }
         tracing::warn!(
-            errors = result.errors.len(),
             "No system trust anchors could be loaded; ValidateCert will report \
              every chain as untrusted"
         );
     }
-    Ok(result.certs)
+    Ok(certs)
 }
 
 /// Extract every `-----BEGIN CERTIFICATE-----` block from a PEM bundle.

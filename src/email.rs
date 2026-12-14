@@ -570,6 +570,18 @@ pub fn ews_message_xml_upper_bound(email: &JmapEmail, mime_len: usize) -> usize 
         &mut elems,
         email.header_raw.as_deref().unwrap_or(""),
     );
+    // Every rendered `<t:InternetMessageHeader>` adds ~64 bytes of fixed markup
+    // (open tag + HeaderName attribute + close tag) that is NOT part of any
+    // source string, so `src × 6` does not cover it. Count the header fields
+    // (an upper bound: suppression only removes elements) and add their markup,
+    // or an oversized header block would pass this pre-render check and then
+    // allocate past the export bound during construction.
+    let header_markup = email
+        .header_raw
+        .as_deref()
+        .map(count_raw_headers)
+        .unwrap_or(0)
+        .saturating_mul(HEADER_MARKUP_BYTES);
     if let Some(atts) = email.attachments.as_ref() {
         for a in atts {
             add(
@@ -588,8 +600,30 @@ pub fn ews_message_xml_upper_bound(email: &JmapEmail, mime_len: usize) -> usize 
     let base64 = mime_len.div_ceil(3).saturating_mul(4);
     src.saturating_mul(6)
         .saturating_add(elems.saturating_mul(64))
+        .saturating_add(header_markup)
         .saturating_add(base64)
         .saturating_add(1024)
+}
+
+/// Fixed per-header markup of one `<t:InternetMessageHeader HeaderName="...">`
+/// element (`[MS-OXWSMSG]`): `<t:InternetMessageHeader HeaderName="` (37) +
+/// closing quote (1) + `>` (1) + `</t:InternetMessageHeader>` (25) = 64, plus a
+/// small margin for the sanitized name.
+const HEADER_MARKUP_BYTES: usize = 72;
+
+/// Count RFC 5322 header fields in a raw header blob: one per non-empty,
+/// non-continuation line (a continuation line starts with SP/HTAB). This is an
+/// upper bound on the `<t:InternetMessageHeader>` elements the renderer emits
+/// (it also suppresses a handful of first-class headers, which only lowers the
+/// count).
+fn count_raw_headers(raw: &str) -> usize {
+    let use_crlf = raw.contains("\r\n");
+    let count = |s: &str| -> usize {
+        s.split(if use_crlf { "\r\n" } else { "\n" })
+            .filter(|l| !l.is_empty() && !l.starts_with(' ') && !l.starts_with('\t'))
+            .count()
+    };
+    count(raw)
 }
 
 /// Render the `<t:Attachments>` block per [MS-OXWSATT]. Includes base64

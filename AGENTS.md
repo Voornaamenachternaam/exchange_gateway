@@ -1849,8 +1849,10 @@ release build warning-free.
   instead of a false `Success`. `ExportItems` ([MS-OXWSBTRF] §3.1.4.1) is
   implemented for email items (resolve ItemId → JMAP email → raw RFC 5322 MIME
   via `ews::fetch_message_mime` → the exported item XML carries
-  `<t:MimeContent>`, then base64-encoded into `<m:Data>`), so attachments
-  survive a later `UploadItems`; `ews_message_xml_upper_bound` rejects an
+  `<t:MimeContent>`, then base64-encoded into `<m:Data>`), so the export
+  retains the attachment MIME bytes (the gateway's own `UploadItems` answers
+  `ErrorNotSupported`, so this benefits external import tools, not an in-gateway
+  round trip); `ews_message_xml_upper_bound` rejects an
   oversized render BEFORE it is built (6× XML-escaping expansion + base64) and
   the raw bytes are summed against `MAX_EXPORT_TOTAL_ENCODED_BYTES`; the
   response id is `<m:ItemId>` (messages namespace), not `<t:ItemId>`; a
@@ -1869,3 +1871,62 @@ release build warning-free.
 - Gate: 2262 tests green (2118 lib + 56 + 3 + 10 + 6 + 5 + 10 + 15 + 11 + 10
   + 8 + 1 + 8 + 1 doc), `cargo clippy --all-targets -D warnings` 0, the
   never-crash lints 0, rustfmt clean on every touched file.
+
+- PR #2124 round-2 review triage (comments posted after `8a5f73af`): 11 inline
+  findings audited against the source; all 11 concurred and fixed (none
+  refuted), no comment replies (resolve via code/push). Delivered hardening:
+  (1) **Find pagination pins a snapshot** (`FindSnapshot` in `eas.rs`;
+  `AppState::find_searches` is now `Cache<String, FindSnapshot>` capped 256, was
+  `Cache<String, ()>` at 10k). A NEW search (Range 0) records the full bounded
+  ordered id list (`MAX_FIND_SNAPSHOT_IDS` 2048) or the pre-rendered GAL rows
+  (`MAX_FIND_SNAPSHOT_GAL` 256); a CONTINUATION (known SearchId, Range start > 0)
+  serves its window from that snapshot (`get_emails` by id, reordered) and NEVER
+  re-runs `Email/query`, so a concurrent delete/insert cannot shift a numeric
+  offset and skip/repeat rows, and `<Total>` stays pinned. If the snapshot id
+  query fails the key is LEFT ABSENT, so the next continuation answers status 4
+  and re-primes (never a partial snapshot). A result set larger than the cap
+  serves its first cap rows then a deeper page is empty — bounded by design.
+  `handle_find_mailbox` is 9 args → `#[allow(clippy::too_many_arguments)]`.
+  (2) Find `<Range>` end is `start.saturating_add(shown-1)` (`find_response_range`)
+  so a `usize::MAX` start with one row cannot overflow-panic.
+  (3) `render_find_range_zero` status-4 placement is asserted by PARSING the XML
+  (Find/Status 1, Find/Response/Status 4, Store+Total under Response), not a
+  flat `contains`; a handler-level test proves an unknown-SearchId non-zero Range
+  answers status 4 with ZERO `Email/query` calls plus a Range-0 control that
+  reaches the backend (stub JMAP counting Email/query).
+  (4) **ExportItems underfetch** — `JmapClient::get_email_strict` returns
+  `Ok(None)` ONLY for an explicit `notFound`; an id absent from both `list` and
+  `notFound` is a typed `Err` → `ErrorServerBusy` (retryable), never a false
+  `ErrorItemNotFound`. ExportItems uses it.
+  (5) **ExportItems budget before download** — `fetch_message_mime_bounded` caps
+  the blob download at the REMAINING aggregate budget (`export_fetch_cap` returns
+  `None` when exhausted → per-item size error WITHOUT fetching), so 100
+  over-budget items cannot each pull a full MIME blob just to be discarded.
+  (6) `ews_message_xml_upper_bound` adds per-header MARKUP
+  (`count_raw_headers × HEADER_MARKUP_BYTES`), so a header block of many short
+  fields cannot pass the pre-render check and allocate past the export bound.
+  (7) **ValidateCert KeyUsage fail-closed** — `classify_key_usage` is three-state
+  (`Allowed`/`Forbidden`/`Malformed`); a KeyUsage extension that cannot be
+  decoded is status 10 (malformed), not silently treated as absent (webpki never
+  decodes a leaf's KeyUsage, so this is the only check).
+  (8) **OS trust-store failure is retryable** — `resolve_native_anchors`: an empty
+  `load_native_certs` WITH errors is a typed `Err` (the cache retries after its
+  backoff) instead of caching an empty anchor set forever; a genuine empty store
+  (no errors) stays trust-nothing.
+  Docs: AGENTS ExportItems wording ("attachments survive a later UploadItems" →
+  the export retains the MIME bytes; the gateway's own UploadItems is
+  `ErrorNotSupported`) and `config.rs` (`GATEWAY_SMIME_CA_BUNDLE` unreadable is a
+  retryable Status 17, not "falls back to the system store").
+  Tests: `find_continuation_serves_a_stable_snapshot_without_requerying`,
+  `find_rejects_nonzero_start_for_unknown_search_id_without_touching_the_backend`,
+  `find_response_range_saturates_on_hostile_start`, the parsed
+  `render_find_range_zero_places_status_4_in_the_response`,
+  `export_items_distinguishes_explicit_not_found_from_unaccounted`,
+  `export_fetch_cap_stops_before_downloading_when_budget_is_exhausted`,
+  `ews_message_xml_upper_bound_accounts_for_per_header_markup`,
+  `malformed_key_usage_value_is_rejected_not_treated_as_absent`,
+  `failed_os_trust_store_load_is_retryable_not_cached_empty`.
+- Gate: 2282 tests green (2138 lib + 56 + 3 + 10 + 6 + 5 + 10 + 15 + 11 + 10
+  + 8 + 1 + 8 + 1 doc), `cargo clippy --all-targets -D warnings` 0, the
+  never-crash lints 0, rustfmt clean on every touched file, release build
+  warning-free.

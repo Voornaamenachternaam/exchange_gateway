@@ -7130,6 +7130,29 @@ fn render_find_range_zero(store: &str) -> String {
     )
 }
 
+/// A bounded, immutable result snapshot for one active `Find` search, keyed by
+/// `(owner, SearchId)` in `AppState::find_searches`.
+///
+/// A continuation page is served from this snapshot so a concurrent mailbox
+/// change cannot shift a numeric offset and skip or repeat a surviving row (the
+/// "multi-request flows pin a snapshot" invariant). `ids` holds the mailbox
+/// result ids in result order; `rows` holds pre-rendered GAL `<Result>` rows
+/// (the directory has no id-based get for a second round trip).
+#[derive(Debug, Clone, Default)]
+pub struct FindSnapshot {
+    is_gal: bool,
+    total: u64,
+    ids: Vec<String>,
+    rows: Vec<String>,
+}
+
+/// Maximum result ids retained per active mailbox Find search. A deeper page
+/// than this re-queries best-effort, so an enormous result set cannot pin
+/// unbounded memory.
+const MAX_FIND_SNAPSHOT_IDS: usize = 2048;
+/// Maximum pre-rendered GAL rows retained per active GAL Find search.
+const MAX_FIND_SNAPSHOT_GAL: usize = 256;
+
 /// `Find` ([MS-ASCMD] §2.2.1.2): route to the GAL or mailbox branch and render
 /// the 16.1 `<Find><Response>` shape (§2.2.3.153.2).
 async fn handle_find(
@@ -7152,28 +7175,38 @@ async fn handle_find(
     // Pagination gate ([MS-ASCMD] §2.2.3.160): a non-zero `<Range>` start is a
     // continuation and is legal only for a `<SearchId>` the client already used
     // for a search that began at 0. A new search (unknown SearchId) that starts
-    // above 0 is `StartWithRangeZero` (status 4); the client then re-issues the
-    // search starting at 0.
-    let search_id_known = req.search_id.as_deref().is_some_and(|sid| {
-        state
-            .find_searches
-            .get(&find_search_key(owner, sid))
-            .is_some()
-    });
+    // above 0 is `StartWithRangeZero` (status 4); the client re-issues at 0.
+    let key = req
+        .search_id
+        .as_deref()
+        .map(|sid| find_search_key(owner, sid));
+    let existing = key.as_ref().and_then(|k| state.find_searches.get(k));
+    let search_id_known = existing.is_some();
     if !find_range_start_allowed(req.range_start, search_id_known) {
         let store = if req.is_gal { "GAL" } else { "Mailbox" };
         return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_range_zero(store), request_id);
     }
-    // Record/refresh the SearchId so the next page is recognized as a
-    // continuation. The cache is capacity- and TTL-bounded (AppState).
-    if let Some(sid) = req.search_id.as_deref() {
-        state.find_searches.insert(find_search_key(owner, sid), ());
-    }
+    // A non-zero start (the gate above proves the SearchId is known) is served
+    // from the immutable snapshot recorded when the search began, so a
+    // concurrent mailbox change cannot shift a numeric offset. A start==0
+    // request re-runs the search and refreshes the snapshot.
+    let continuation = existing.filter(|s| s.is_gal == req.is_gal && req.range_start > 0);
 
     if req.is_gal {
-        return handle_find_gal(state, &req, wbxml, as_wbxml, request_id).await;
+        return handle_find_gal(state, &req, continuation, key, wbxml, as_wbxml, request_id).await;
     }
-    handle_find_mailbox(state, owner, password, &req, wbxml, as_wbxml, request_id).await
+    handle_find_mailbox(
+        state,
+        owner,
+        password,
+        &req,
+        continuation,
+        key,
+        wbxml,
+        as_wbxml,
+        request_id,
+    )
+    .await
 }
 
 /// Upper bound on the Find result window requested from JMAP. Mirrors the EAS
@@ -7181,13 +7214,114 @@ async fn handle_find(
 /// 512) so a hostile `Range` cannot ask the backend for an unbounded result set.
 const MAX_FIND_WINDOW: usize = 512;
 
+/// The inclusive `[start, start+shown-1]` window echoed in a Find `<Range>`,
+/// saturating at `usize::MAX` so a hostile `range_start` (a valid continuation
+/// offset with a known `<SearchId>`) cannot overflow-check-panic when the
+/// backend returns a row.
+fn find_response_range(start: usize, shown: usize) -> Option<(usize, usize)> {
+    (shown > 0).then(|| (start, start.saturating_add(shown - 1)))
+}
+
+/// Render one mailbox `<Result>` row: ServerId (`em-<jmapId>`), CollectionId
+/// (scoped folder, or the message's first active mailbox mapped back to an EAS
+/// id) and the property block. Shared by the new-search and continuation paths
+/// so both emit identical rows. `None` when the email has no id.
+fn render_find_mailbox_row(
+    email: &crate::jmap::JmapEmail,
+    req: &FindRequest,
+    eas_mailbox_map: Option<&std::collections::HashMap<String, String>>,
+) -> Option<String> {
+    let jmap_id = email.id.as_deref()?;
+    let server_id = crate::email::email_server_id_from_jmap_id(jmap_id);
+    let collection_id = if let Some(cid) = req.collection_id.as_deref() {
+        cid.to_string()
+    } else {
+        match first_active_mailbox(email) {
+            Some(mid) => eas_mailbox_map
+                .and_then(|m| m.get(&mid).cloned())
+                .unwrap_or(mid),
+            None => String::new(),
+        }
+    };
+    Some(format!(
+        "<Result><airsync:Class>Email</airsync:Class><airsync:ServerId>{}</airsync:ServerId><airsync:CollectionId>{}</airsync:CollectionId><Properties>{}</Properties></Result>",
+        xml_escape(&server_id),
+        xml_escape(&collection_id),
+        render_find_email_properties(email)
+    ))
+}
+
+/// Render up to `window` mailbox rows from `emails` (already in result order).
+fn render_find_mailbox_rows(
+    emails: &[crate::jmap::JmapEmail],
+    req: &FindRequest,
+    eas_mailbox_map: Option<&std::collections::HashMap<String, String>>,
+    window: usize,
+) -> (String, usize) {
+    let mut results = String::new();
+    let mut shown = 0usize;
+    for email in emails {
+        if shown >= window {
+            break;
+        }
+        if let Some(row) = render_find_mailbox_row(email, req, eas_mailbox_map) {
+            results.push_str(&row);
+            shown += 1;
+        }
+    }
+    (results, shown)
+}
+
+/// The unscoped CollectionId map (JMAP mailbox id -> EAS CollectionId). `None`
+/// for a scoped search, or when the bounded mailbox walk fails (the row then
+/// falls back to the raw mailbox id, still a valid opaque CollectionId).
+async fn find_mailbox_eas_map(
+    jmap: &crate::jmap::JmapClient,
+    owner: &str,
+    password: &SecretString,
+    req: &FindRequest,
+) -> Option<std::collections::HashMap<String, String>> {
+    if req.collection_id.is_some() {
+        return None;
+    }
+    match jmap.query_all_mailboxes(owner, password).await {
+        Ok(list) => Some(
+            list.mailboxes
+                .iter()
+                .filter_map(|m| {
+                    let id = m.id.clone()?;
+                    let eas = m
+                        .role
+                        .as_deref()
+                        .and_then(crate::email::mailbox_role_to_eas_collection_id)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| id.clone());
+                    Some((id, eas))
+                })
+                .collect(),
+        ),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "Find mailbox: mailbox map lookup failed; using raw mailbox ids"
+            );
+            None
+        }
+    }
+}
+
 /// Mailbox branch of Find: JMAP `Email/query` with the requested KQL filter,
-/// rendered in the Find response shape.
+/// rendered in the Find response shape. A `continuation` serves the requested
+/// window from the immutable snapshot; otherwise a new search runs the query and
+/// records the snapshot.
+#[allow(clippy::too_many_arguments)]
 async fn handle_find_mailbox(
     state: &Arc<AppState>,
     owner: &str,
     password: &SecretString,
     req: &FindRequest,
+    continuation: Option<FindSnapshot>,
+    search_key: Option<String>,
     wbxml: &Wbxml,
     as_wbxml: bool,
     request_id: &str,
@@ -7211,12 +7345,61 @@ async fn handle_find_mailbox(
             return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("111"), request_id);
         }
     };
-    // Resolve the folder scope (EAS CollectionId -> JMAP mailbox id). A system
-    // folder's EAS id ("2".."12") is NOT a JMAP mailbox id, so filtering with
-    // it would return nothing; resolve through the same mapper Sync and
+    let window = req
+        .range_end
+        .saturating_sub(req.range_start)
+        .saturating_add(1)
+        .clamp(1, MAX_FIND_WINDOW);
+
+    // Continuation: serve the requested window from the immutable snapshot so a
+    // concurrent delete/insert cannot shift a numeric offset.
+    if let Some(snap) = continuation {
+        let page_ids: Vec<String> = snap
+            .ids
+            .iter()
+            .skip(req.range_start)
+            .take(window)
+            .cloned()
+            .collect();
+        let (results, shown) = if page_ids.is_empty() {
+            (String::new(), 0usize)
+        } else {
+            match jmap
+                .get_emails(&account_id, &page_ids, None, owner, password, false)
+                .await
+            {
+                Ok(emails) => {
+                    let mut by_id: std::collections::HashMap<String, crate::jmap::JmapEmail> =
+                        emails
+                            .into_iter()
+                            .filter_map(|e| e.id.clone().map(|id| (id, e)))
+                            .collect();
+                    let ordered: Vec<crate::jmap::JmapEmail> =
+                        page_ids.iter().filter_map(|id| by_id.remove(id)).collect();
+                    let eas_map = find_mailbox_eas_map(&jmap, owner, password, req).await;
+                    render_find_mailbox_rows(&ordered, req, eas_map.as_ref(), window)
+                }
+                Err(e) => {
+                    tracing::warn!(request_id = %request_id, error = %e, "Find mailbox: continuation fetch failed");
+                    return xml_or_wbxml_response(
+                        wbxml,
+                        as_wbxml,
+                        &render_find_status("111"),
+                        request_id,
+                    );
+                }
+            }
+        };
+        let range = find_response_range(req.range_start, shown);
+        let body = render_find_response("Mailbox", "1", &results, range, Some(snap.total));
+        return xml_or_wbxml_response(wbxml, as_wbxml, &body, request_id);
+    }
+
+    // New search: resolve the folder scope (EAS CollectionId -> JMAP mailbox).
+    // A system folder's EAS id ("2".."12") is NOT a JMAP mailbox id, so filtering
+    // with it would return nothing; resolve through the same mapper Sync and
     // ItemOperations use. An unknown folder (or the Outbox) has no mailbox to
-    // search, so answer an empty successful window rather than an unbounded
-    // whole-mailbox search.
+    // search, so answer an empty successful window.
     let resolved_scope = match req.collection_id.as_deref() {
         Some(cid) => {
             match resolve_email_mailbox_id(state, &jmap, &account_id, owner, password, cid).await {
@@ -7242,13 +7425,6 @@ async fn handle_find_mailbox(
         }
         None => None,
     };
-    // One response never spans more than MAX_FIND_WINDOW rows; `position`
-    // advances to the requested start so a continuation pages through the set.
-    let window = req
-        .range_end
-        .saturating_sub(req.range_start)
-        .saturating_add(1)
-        .clamp(1, MAX_FIND_WINDOW);
     let result = match jmap
         .query_emails(crate::jmap::QueryEmailsParams {
             account_id: &account_id,
@@ -7270,83 +7446,58 @@ async fn handle_find_mailbox(
         }
     };
     let total = result.total;
-    // For an UNscoped search, map each result's JMAP mailbox id back to the EAS
-    // CollectionId the client knows (system folders use the distinguished id
-    // "2"/"3"/"4"/"5"/"12"; user folders use the mailbox id). One bounded
-    // mailbox walk per unscoped Find with results; a failure falls back to the
-    // raw id (still a valid opaque CollectionId) rather than failing the search.
-    let eas_mailbox_map: Option<std::collections::HashMap<String, String>> =
-        if req.collection_id.is_none() && !result.emails.is_empty() {
-            match jmap.query_all_mailboxes(owner, password).await {
-                Ok(list) => Some(
-                    list.mailboxes
-                        .iter()
-                        .filter_map(|m| {
-                            let id = m.id.clone()?;
-                            let eas = m
-                                .role
-                                .as_deref()
-                                .and_then(crate::email::mailbox_role_to_eas_collection_id)
-                                .map(str::to_string)
-                                .unwrap_or_else(|| id.clone());
-                            Some((id, eas))
-                        })
-                        .collect(),
-                ),
-                Err(e) => {
-                    tracing::warn!(
-                        request_id = %request_id,
-                        error = %e,
-                        "Find mailbox: mailbox map lookup failed; using raw mailbox ids"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
+    let eas_map = if result.emails.is_empty() {
+        None
+    } else {
+        find_mailbox_eas_map(&jmap, owner, password, req).await
+    };
+    let (results, shown) = render_find_mailbox_rows(&result.emails, req, eas_map.as_ref(), window);
+
+    // Record the search snapshot for later continuation pages. The key is stored
+    // only when the full ordered id list can be read; on failure it is LEFT
+    // ABSENT so a later continuation answers status 4 and re-issues from 0
+    // (never a partial snapshot that could skip rows).
+    if let Some(sid_key) = search_key {
+        let id_query = crate::jmap::QueryEmailsParams {
+            account_id: &account_id,
+            filter: jmap_find_filter(&req.query, resolved_scope.as_deref()),
+            sort: None,
+            position: 0,
+            limit: MAX_FIND_SNAPSHOT_IDS as u64,
+            anchor: None,
+            anchor_offset: 0,
+            username: owner,
+            password,
         };
-    let mut results = String::new();
-    let mut shown = 0usize;
-    for email in result.emails.iter() {
-        if shown >= window {
-            break;
+        match jmap.query_email_ids(id_query).await {
+            Ok(ids) => {
+                state.find_searches.insert(
+                    sid_key,
+                    FindSnapshot {
+                        is_gal: false,
+                        total,
+                        ids,
+                        rows: Vec::new(),
+                    },
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    request_id = %request_id,
+                    error = %e,
+                    "Find mailbox: result snapshot query failed; a continuation will re-prime"
+                );
+            }
         }
-        let Some(jmap_id) = email.id.as_deref() else {
-            continue;
-        };
-        // ServerId MUST be the gateway email id (`em-<jmapId>`) that
-        // ItemOperations Fetch and Sync use; the raw JMAP id is not resolvable.
-        let server_id = crate::email::email_server_id_from_jmap_id(jmap_id);
-        // `CollectionId` is required inside `<Result>` (§6.8). Echo the scoped
-        // folder when the client named one, else map the message's first active
-        // mailbox back to an EAS id.
-        let collection_id = if let Some(cid) = req.collection_id.as_deref() {
-            cid.to_string()
-        } else {
-            match first_active_mailbox(email) {
-                Some(mid) => eas_mailbox_map
-                    .as_ref()
-                    .and_then(|m| m.get(&mid).cloned())
-                    .unwrap_or(mid),
-                None => String::new(),
-            }
-        };
-        let _ = write!(
-            results,
-            "<Result><airsync:Class>Email</airsync:Class><airsync:ServerId>{}</airsync:ServerId><airsync:CollectionId>{}</airsync:CollectionId><Properties>{}</Properties></Result>",
-            xml_escape(&server_id),
-            xml_escape(&collection_id),
-            render_find_email_properties(email)
-        );
-        shown += 1;
     }
-    let range = (shown > 0).then(|| (req.range_start, req.range_start + shown - 1));
+
+    let range = find_response_range(req.range_start, shown);
     let body = render_find_response("Mailbox", "1", &results, range, Some(total));
     xml_or_wbxml_response(wbxml, as_wbxml, &body, request_id)
 }
 
-/// The first mailbox an email is actively in, in a deterministic order (the
-/// JMAP `mailboxIds` map has no inherent order).
+/// The first mailbox an email is actively in, in a deterministic order (the JMAP
+/// `mailboxIds` map has no inherent order).
 fn first_active_mailbox(email: &crate::jmap::JmapEmail) -> Option<String> {
     let mut ids: Vec<&str> = email
         .mailbox_ids
@@ -7360,10 +7511,14 @@ fn first_active_mailbox(email: &crate::jmap::JmapEmail) -> Option<String> {
 }
 
 /// GAL branch of Find: the server directory, rendered in the Find shape with
-/// `<gal:*>` property children ([MS-ASCMD] §2.2.3.9.1).
+/// `<gal:*>` property children ([MS-ASCMD] §2.2.3.9.1). A `continuation` serves
+/// the requested window from the immutable snapshot; otherwise a new search runs
+/// the directory query and records the snapshot.
 async fn handle_find_gal(
     state: &Arc<AppState>,
     req: &FindRequest,
+    continuation: Option<FindSnapshot>,
+    search_key: Option<String>,
     wbxml: &Wbxml,
     as_wbxml: bool,
     request_id: &str,
@@ -7373,19 +7528,29 @@ async fn handle_find_gal(
         // (§2.2.2 status 110), not a client error.
         return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("110"), request_id);
     };
-    let query = req.query.clone();
     let window = req
         .range_end
         .saturating_sub(req.range_start)
         .saturating_add(1)
         .clamp(1, MAX_FIND_WINDOW);
-    // The directory API has no offset: ask for the first `start + window`
-    // matches and skip `start` of them. `search_blocking` truncates its result
-    // to this limit and reports the full match count in `total_estimate`, so a
-    // continuation sees the next page rather than the first one again.
-    let fetch_limit = req.range_start.saturating_add(window);
+
+    if let Some(snap) = continuation {
+        let results: String = snap
+            .rows
+            .iter()
+            .skip(req.range_start)
+            .take(window)
+            .cloned()
+            .collect();
+        let shown = snap.rows.iter().skip(req.range_start).take(window).count();
+        let range = find_response_range(req.range_start, shown);
+        let body = render_find_response("GAL", "1", &results, range, Some(snap.total));
+        return xml_or_wbxml_response(wbxml, as_wbxml, &body, request_id);
+    }
+
+    let query = req.query.clone();
     let search = match tokio::task::spawn_blocking(move || {
-        directory.search_blocking(&query, Some(fetch_limit))
+        directory.search_blocking(&query, Some(MAX_FIND_SNAPSHOT_GAL))
     })
     .await
     {
@@ -7403,9 +7568,11 @@ async fn handle_find_gal(
     // scan itself was truncated at MAX_ACCOUNTS, in which case it is a lower
     // bound (the directory exposes no count query — see the risk register).
     let total = search.total_estimate as u64;
-    let mut results = String::new();
-    let mut shown = 0usize;
-    for contact in search.contacts.iter().skip(req.range_start).take(window) {
+    // Render every returned contact into a `<Result>` row (bounded by
+    // MAX_FIND_SNAPSHOT_GAL) so continuation pages are stable.
+    let mut rows: Vec<String> =
+        Vec::with_capacity(search.contacts.len().min(MAX_FIND_SNAPSHOT_GAL));
+    for contact in search.contacts.iter().take(MAX_FIND_SNAPSHOT_GAL) {
         let mut props = format!(
             "<gal:DisplayName>{}</gal:DisplayName>",
             xml_escape(&contact.display_name)
@@ -7434,17 +7601,32 @@ async fn handle_find_gal(
         );
         // `Class`, `ServerId` and `CollectionId` are REQUIRED children of a Find
         // `<Result>` ([MS-ASCMD] §2.2.3.27.1, §2.2.3.166.1, §2.2.3.30.1) even
-        // for GAL entries. A GAL entry is a directory contact, identified by its
-        // email address; it is not backed by a mail folder, so its CollectionId
-        // is Root ("0").
-        let _ = write!(
-            results,
+        // for GAL entries; a GAL entry is identified by its email address and its
+        // CollectionId is Root ("0").
+        rows.push(format!(
             "<Result><airsync:Class>Contacts</airsync:Class><airsync:ServerId>{}</airsync:ServerId><airsync:CollectionId>0</airsync:CollectionId><Properties>{props}</Properties></Result>",
             xml_escape(&contact.email)
-        );
-        shown += 1;
+        ));
     }
-    let range = (shown > 0).then(|| (req.range_start, req.range_start + shown - 1));
+    if let Some(sid_key) = search_key {
+        state.find_searches.insert(
+            sid_key,
+            FindSnapshot {
+                is_gal: true,
+                total,
+                ids: Vec::new(),
+                rows: rows.clone(),
+            },
+        );
+    }
+    let results: String = rows
+        .iter()
+        .skip(req.range_start)
+        .take(window)
+        .cloned()
+        .collect();
+    let shown = rows.iter().skip(req.range_start).take(window).count();
+    let range = find_response_range(req.range_start, shown);
     let body = render_find_response("GAL", "1", &results, range, Some(total));
     xml_or_wbxml_response(wbxml, as_wbxml, &body, request_id)
 }

@@ -3846,6 +3846,81 @@ impl JmapClient {
         Ok(emails.into_iter().next())
     }
 
+    /// Get ONE email, FAIL-CLOSED on a backend response that does not account
+    /// for the id.
+    ///
+    /// [`Self::get_email`] returns `Ok(None)` whenever the `Email/get` list has
+    /// no row, which conflates an EXPLICIT `notFound` (the message is gone) with
+    /// a row the typed decode dropped or an id the response omitted entirely. A
+    /// caller that reports "not found" for the latter makes a client skip a live
+    /// item. This variant returns `Ok(None)` ONLY for an explicit `notFound`; an
+    /// id that is neither in `list` nor in `notFound` is a typed `Err` (the
+    /// caller answers a retryable server error).
+    pub async fn get_email_strict(
+        &self,
+        account_id: &str,
+        email_id: &str,
+        username: &str,
+        password: &SecretString,
+        fetch_bodies: bool,
+    ) -> Result<Option<JmapEmail>> {
+        let session = self.get_session(username, password).await?;
+        let api_url = &session.api_url;
+        let mut arguments = json!({
+            "accountId": account_id,
+            "ids": [email_id],
+            "properties": json!(Self::MAIL_PROPERTIES),
+            "bodyProperties": ["partId", "blobId", "size", "type", "charset", "value"],
+        });
+        if fetch_bodies {
+            arguments["fetchTextBodyValues"] = json!(true);
+            arguments["fetchHTMLBodyValues"] = json!(true);
+        }
+        let response = self
+            .api_call(
+                api_url,
+                &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+                vec![("Email/get", arguments, "g0")],
+                username,
+                password,
+            )
+            .await?;
+        for (method, data, _) in response.method_responses {
+            if method == "Email/get" {
+                let in_list = data
+                    .get("list")
+                    .and_then(|l| l.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .any(|e| e.get("id").and_then(|v| v.as_str()) == Some(email_id))
+                    })
+                    .unwrap_or(false);
+                let not_found = data
+                    .get("notFound")
+                    .and_then(|l| l.as_array())
+                    .map(|a| a.iter().any(|v| v.as_str() == Some(email_id)))
+                    .unwrap_or(false);
+                if not_found && !in_list {
+                    return Ok(None);
+                }
+                let mut decoded = decode_email_get_list(&data)?;
+                return match decoded.pop() {
+                    Some(email) => Ok(Some(email)),
+                    // Listed but dropped by the typed decode, or absent from
+                    // both `list` and `notFound`: a live item could still exist,
+                    // so fail closed instead of reporting it missing.
+                    None => Err(anyhow!(
+                        "Email/get did not return a usable row for the requested id (neither in `list` nor in `notFound`)"
+                    )),
+                };
+            }
+            if method == "error" {
+                return Err(anyhow!("Email/get failed: {data}"));
+            }
+        }
+        Err(anyhow!("Email/get returned no method response"))
+    }
+
     /// Authoritative membership of ONE message in ONE mailbox.
     ///
     /// [`JmapClient::get_email`] cannot answer this: a `list` row whose

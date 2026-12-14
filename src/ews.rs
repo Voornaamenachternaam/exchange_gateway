@@ -4389,6 +4389,29 @@ pub(crate) async fn fetch_message_mime(
     account_id: &str,
     email: &crate::jmap::JmapEmail,
 ) -> anyhow::Result<Vec<u8>> {
+    fetch_message_mime_bounded(
+        state,
+        auth,
+        account_id,
+        email,
+        state.cfg.max_mime_data_bytes(),
+    )
+    .await
+}
+
+/// Like [`fetch_message_mime`] but with an explicit `max_bytes` cap, so a caller
+/// with a REMAINING aggregate budget (ExportItems) bounds the download BEFORE it
+/// happens instead of downloading a blob and discarding it for being over
+/// budget. `download_blob_range` rejects a blob whose `Content-Length` exceeds
+/// `max_bytes` (and aborts a stream that crosses it) with `BlobFetchError::
+/// TooLarge`, so no more than `max_bytes` raw bytes are ever read.
+pub(crate) async fn fetch_message_mime_bounded(
+    state: &Arc<AppState>,
+    auth: &AuthContext,
+    account_id: &str,
+    email: &crate::jmap::JmapEmail,
+    max_bytes: usize,
+) -> anyhow::Result<Vec<u8>> {
     let jmap = state
         .jmap_client
         .as_ref()
@@ -4404,7 +4427,7 @@ pub(crate) async fn fetch_message_mime(
             &auth.username,
             &auth.password,
             None,
-            state.cfg.max_mime_data_bytes(),
+            max_bytes,
         )
         .await?;
     if !fetch.complete {
