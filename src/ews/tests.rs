@@ -6395,3 +6395,46 @@ async fn export_items_fails_closed_when_backend_is_unreachable() {
         "a failed export must not report success, got: {text}"
     );
 }
+
+#[test]
+fn export_budget_boundaries() {
+    use crate::ews_folder_ops::{
+        ExportBudget, MAX_EXPORT_ITEM_BYTES, MAX_EXPORT_TOTAL_ENCODED_BYTES, export_budget,
+    };
+    assert_eq!(export_budget(0, 0), ExportBudget::Fits);
+    // Per-item ceiling: exactly at the cap fits, one byte past is too large.
+    assert_eq!(export_budget(MAX_EXPORT_ITEM_BYTES, 0), ExportBudget::Fits);
+    assert_eq!(
+        export_budget(MAX_EXPORT_ITEM_BYTES + 1, 0),
+        ExportBudget::ItemTooLarge
+    );
+    // Total ceiling: 3 bytes encode to 4 base64 bytes.
+    let four = 4;
+    assert_eq!(
+        export_budget(3, MAX_EXPORT_TOTAL_ENCODED_BYTES - four),
+        ExportBudget::Fits
+    );
+    assert_eq!(
+        export_budget(3, MAX_EXPORT_TOTAL_ENCODED_BYTES - four + 1),
+        ExportBudget::TotalExceeded
+    );
+}
+
+#[tokio::test]
+async fn export_items_rejects_more_than_the_item_cap() {
+    let state = meeting_test_state().await;
+    let auth = meeting_auth();
+    let mut ids = String::new();
+    for n in 0..=crate::ews_folder_ops::MAX_EXPORT_ITEMS {
+        let _ = std::fmt::Write::write_fmt(&mut ids, format_args!("<t:ItemId Id=\"em-{n}\"/>"));
+    }
+    let body = format!(
+        r#"<m:ExportItems xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><m:ItemIds>{ids}</m:ItemIds></m:ExportItems>"#
+    );
+    let text =
+        response_body(crate::ews_folder_ops::handle_export_items(&state, &auth, &body).await).await;
+    assert!(
+        text.contains("ErrorInvalidRequest"),
+        "a request above the item cap must be rejected, got: {text}"
+    );
+}

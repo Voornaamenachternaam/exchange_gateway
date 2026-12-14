@@ -2430,6 +2430,34 @@ pub(crate) async fn handle_upload_items(_auth: &AuthContext) -> Response {
     )
 }
 
+/// ExportItems bounds: a request may name at most `MAX_EXPORT_ITEMS` items,
+/// each item's rendered XML may be at most `MAX_EXPORT_ITEM_BYTES`, and the
+/// base64 `Data` across the whole response is capped so one request cannot
+/// allocate unbounded memory.
+pub(crate) const MAX_EXPORT_ITEMS: usize = 100;
+pub(crate) const MAX_EXPORT_ITEM_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_EXPORT_TOTAL_ENCODED_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ExportBudget {
+    Fits,
+    ItemTooLarge,
+    TotalExceeded,
+}
+
+/// Decide whether an item of `rendered_len` bytes fits, given the base64 bytes
+/// already accumulated in this response.
+pub(crate) fn export_budget(rendered_len: usize, encoded_total: usize) -> ExportBudget {
+    if rendered_len > MAX_EXPORT_ITEM_BYTES {
+        return ExportBudget::ItemTooLarge;
+    }
+    let encoded = rendered_len.div_ceil(3).saturating_mul(4);
+    if encoded_total.saturating_add(encoded) > MAX_EXPORT_TOTAL_ENCODED_BYTES {
+        return ExportBudget::TotalExceeded;
+    }
+    ExportBudget::Fits
+}
+
 /// `ExportItems` ([MS-OXWSBTRF] §3.1.4.1): export the requested items as
 /// base64-encoded EWS item XML. Only email items are exportable — the gateway
 /// has no exported-XML form for calendar/contact items, so those ids yield a
@@ -2447,6 +2475,14 @@ pub(crate) async fn handle_export_items(
             &EwsAction::ExportItems,
             "ErrorInvalidRequest",
             "ExportItems requires at least one ItemId",
+            StatusCode::OK,
+        );
+    }
+    if ids.len() > MAX_EXPORT_ITEMS {
+        return operation_error_response(
+            &EwsAction::ExportItems,
+            "ErrorInvalidRequest",
+            "ExportItems supports at most 100 items per request",
             StatusCode::OK,
         );
     }
@@ -2476,6 +2512,7 @@ pub(crate) async fn handle_export_items(
     };
 
     let mut messages = String::new();
+    let mut encoded_total: usize = 0;
     for id in &ids {
         let Some(jmap_id) = crate::email::jmap_id_from_email_server_id(id) else {
             let _ = write!(
@@ -2498,6 +2535,17 @@ pub(crate) async fn handle_export_items(
                     &change_key,
                     None,
                 );
+                let budget = export_budget(item_xml.len(), encoded_total);
+                if budget != ExportBudget::Fits {
+                    let _ = write!(
+                        messages,
+                        "<m:ExportItemsResponseMessage ResponseClass=\"Error\"><m:MessageText>Item is too large to export</m:MessageText><m:ResponseCode>ErrorMessageSizeExceeded</m:ResponseCode><t:ItemId Id=\"{}\"/></m:ExportItemsResponseMessage>",
+                        xml_escape(id)
+                    );
+                    continue;
+                }
+                encoded_total =
+                    encoded_total.saturating_add(item_xml.len().div_ceil(3).saturating_mul(4));
                 let data = STANDARD.encode(item_xml.as_bytes());
                 let _ = write!(
                     messages,

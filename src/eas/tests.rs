@@ -11861,3 +11861,13 @@ fn render_find_status_is_a_bare_status_document() {
         "error must not emit a Total-less Response: {xml}"
     );
 }
+
+#[test]
+fn truncate_chars_respects_char_boundaries() {
+    assert_eq!(super::truncate_chars("abcde", 5), "abcde");
+    assert_eq!(super::truncate_chars("abcdef", 5), "abcde");
+    // "aé" is 3 bytes; byte 2 is inside 'é', so truncating at 2 keeps "a".
+    assert_eq!(super::truncate_chars("aé", 2), "a");
+    assert_eq!(super::truncate_chars("aé", 3), "aé");
+    assert_eq!(super::truncate_chars("", 10), "");
+}

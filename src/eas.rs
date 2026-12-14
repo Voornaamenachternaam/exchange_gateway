@@ -6859,6 +6859,26 @@ fn join_eas_addresses(list: Option<&Vec<crate::jmap::JmapEmailAddress>>) -> Stri
     .unwrap_or_default()
 }
 
+/// Per-field caps for a Find email result. Find can return up to
+/// `MAX_FIND_WINDOW` results, so every backend-controlled string is bounded
+/// before it is written into the response (a sender controls Subject/Preview).
+const FIND_SUBJECT_MAX: usize = 512;
+const FIND_ADDRESS_MAX: usize = 1024;
+const FIND_PREVIEW_MAX: usize = 256;
+const FIND_RECEIVED_MAX: usize = 64;
+
+/// Truncate `s` to at most `max` BYTES on a UTF-8 character boundary.
+fn truncate_chars(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// The `<Properties>` block of one Find email result ([MS-ASCMD] §2.2.3.155.1).
 fn render_find_email_properties(email: &crate::jmap::JmapEmail) -> String {
     let keywords = email.keywords.as_ref();
@@ -6872,15 +6892,23 @@ fn render_find_email_properties(email: &crate::jmap::JmapEmail) -> String {
         }
     });
     let has_attachments = email.has_attachment.unwrap_or(false);
-    let subject = email.subject.as_deref().unwrap_or("");
-    let received = email.received_at.as_deref().unwrap_or("");
-    let preview = email.preview.as_deref().unwrap_or("");
-    let from = join_eas_addresses(email.from.as_ref());
-    let to = join_eas_addresses(email.to.as_ref());
-    let cc = join_eas_addresses(email.cc.as_ref());
-    let bcc = join_eas_addresses(email.bcc.as_ref());
+    let subject = truncate_chars(email.subject.as_deref().unwrap_or(""), FIND_SUBJECT_MAX);
+    let received = truncate_chars(
+        email.received_at.as_deref().unwrap_or(""),
+        FIND_RECEIVED_MAX,
+    );
+    let preview = truncate_chars(email.preview.as_deref().unwrap_or(""), FIND_PREVIEW_MAX);
+    let from_s = join_eas_addresses(email.from.as_ref());
+    let to_s = join_eas_addresses(email.to.as_ref());
+    let cc_s = join_eas_addresses(email.cc.as_ref());
+    let bcc_s = join_eas_addresses(email.bcc.as_ref());
+    let from = truncate_chars(&from_s, FIND_ADDRESS_MAX);
+    let to = truncate_chars(&to_s, FIND_ADDRESS_MAX);
+    let cc = truncate_chars(&cc_s, FIND_ADDRESS_MAX);
+    let bcc = truncate_chars(&bcc_s, FIND_ADDRESS_MAX);
 
-    let mut props = String::with_capacity(160 + subject.len() + preview.len());
+    let mut props =
+        String::with_capacity(160 + FIND_SUBJECT_MAX + FIND_PREVIEW_MAX + 4 * FIND_ADDRESS_MAX);
     let _ = write!(
         props,
         "<email:Subject>{}</email:Subject>",
@@ -6894,20 +6922,20 @@ fn render_find_email_properties(email: &crate::jmap::JmapEmail) -> String {
         );
     }
     if !from.is_empty() {
-        let _ = write!(props, "<email:From>{}</email:From>", xml_escape(&from));
+        let _ = write!(props, "<email:From>{}</email:From>", xml_escape(from));
     }
     if !to.is_empty() {
         let _ = write!(
             props,
             "<email:DisplayTo>{}</email:DisplayTo>",
-            xml_escape(&to)
+            xml_escape(to)
         );
     }
     if !cc.is_empty() {
-        let _ = write!(props, "<DisplayCc>{}</DisplayCc>", xml_escape(&cc));
+        let _ = write!(props, "<DisplayCc>{}</DisplayCc>", xml_escape(cc));
     }
     if !bcc.is_empty() {
-        let _ = write!(props, "<DisplayBcc>{}</DisplayBcc>", xml_escape(&bcc));
+        let _ = write!(props, "<DisplayBcc>{}</DisplayBcc>", xml_escape(bcc));
     }
     let _ = write!(
         props,
