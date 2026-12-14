@@ -1825,24 +1825,37 @@ release build warning-free.
   `subject:/from:/to:/body:` → JMAP `Email/query` (else `text`),
   `<Result><airsync:Class/ServerId/CollectionId>` + `email:*`/`email2:*`/Find
   properties, `<itemoperations:Store>` + `<Range>` + `<Total>`. `Find` status
-  codes: a missing criterion is `2`; a `<Range>` not beginning at 0 is `4`
-  (`StartWithRangeZero`); a missing JMAP/directory backend is `110`; a backend
-  error is `111` (retry later) — never a silent empty result. A criterion
-  `CollectionId` scopes the query with JMAP `inMailbox`; the response
-  `<Range>` is always measured from 0 and `CollectionId` is the scoped folder
-  (else the message's first active mailbox). `ValidateCert` is in the OPTIONS
-  command list. Tests: 21 in `src/eas_cert/tests.rs` + 8 in `src/eas/tests.rs`
-  (incl. a Find WBXML round-trip and a full command-grammar inventory) + the
-  hostile-range overflow sweep in `src/eas/junk_tests.rs`.
+  codes: a missing criterion is `2`; a non-zero `<Range>` start is served ONLY
+  as a continuation of a known `<SearchId>` (an owner-scoped, TTL/capacity-
+  bounded cache), so a new search that starts above 0 is `4`
+  (`StartWithRangeZero`, emitted inside `<Response>`); a missing
+  JMAP/directory backend is `110`; a backend error is `111` (retry later) —
+  never a silent empty result. A criterion `CollectionId` scopes the query
+  with JMAP `inMailbox`; the response `<Range>` reports the actual window
+  (`range_start`..`range_end`, span clamped to `MAX_FIND_WINDOW`) with
+  `position` = `range_start`, and `CollectionId` is the scoped folder (else
+  the message's first active mailbox). `ServerId` is `em-<jmapId>` (the id
+  `Fetch` resolves); each address list is bounded DURING construction by
+  `FIND_ADDRESS_MAX`. `ValidateCert` is in the OPTIONS
+  command list. Tests: the `src/eas_cert/tests.rs` suite (27, incl. the
+  ValidateCert dispatch front-door test) + the Find tests in
+  `src/eas/tests.rs` (incl. a Find WBXML round-trip and a full command-grammar
+  inventory) + the hostile-range overflow sweep in `src/eas/junk_tests.rs`.
 - **Item 13 DELIVERED.** `IncludeMimeContent` was already honored by
   GetItem/FindItem (`fetch_message_mime` → `download_blob_range`, fail-closed,
   base64 `<t:MimeContent>`, page-sum bounded by `max_attachment_bytes`); the
   stale "ignored" comment/log and the unused `requires_mime_validation` are
   removed. `InstallApp`/`UninstallApp` now answer a truthful `ErrorNotSupported`
   instead of a false `Success`. `ExportItems` ([MS-OXWSBTRF] §3.1.4.1) is
-  implemented for email items (resolve ItemId → JMAP email → EWS item XML →
-  base64 `<m:Data>`); a non-email/missing id is a per-item `ErrorItemNotFound`
-  and a backend failure is `ErrorServerBusy` (never a silently-omitted item).
+  implemented for email items (resolve ItemId → JMAP email → raw RFC 5322 MIME
+  via `ews::fetch_message_mime` → the exported item XML carries
+  `<t:MimeContent>`, then base64-encoded into `<m:Data>`), so attachments
+  survive a later `UploadItems`; `ews_message_xml_upper_bound` rejects an
+  oversized render BEFORE it is built (6× XML-escaping expansion + base64) and
+  the raw bytes are summed against `MAX_EXPORT_TOTAL_ENCODED_BYTES`; the
+  response id is `<m:ItemId>` (messages namespace), not `<t:ItemId>`; a
+  non-email/missing id is a per-item `ErrorItemNotFound` and a backend failure
+  is `ErrorServerBusy` (never a silently-omitted item).
   `UploadItems` stays a truthful `ErrorNotSupported` (faithful item-XML import
   incl. attachments is not safe over JMAP; target clients do not use it).
   False-success/false-permanence fix: a GetItem whose JMAP account lookup or
