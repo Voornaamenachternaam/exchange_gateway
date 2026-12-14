@@ -11755,45 +11755,85 @@ async fn item_operations_empty_folder_drains_mailbox_via_jmap() {
 #[test]
 fn parse_find_request_reads_16_1_mailbox_shape() {
     let xml = r#"<Find xmlns="Find:" xmlns:A0="AirSync:"><SearchId>s</SearchId><ExecuteSearch><MailBoxSearchCriterion><Query><A0:Class>Email</A0:Class><FreeText>subject: mobile</FreeText></Query><Options><Range>0-5</Range></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#;
-    let req = super::parse_find_request(xml);
+    let req = super::parse_find_request(xml).expect("valid request");
     assert!(!req.is_gal);
     assert_eq!(req.query, "subject: mobile");
-    assert_eq!((req.range_start, req.range_end), (0, 5));
+    assert_eq!(req.range_end, 5);
+    assert_eq!(req.collection_id, None);
+}
+
+#[test]
+fn parse_find_request_reads_a_folder_scope() {
+    let xml = r#"<Find xmlns="Find:" xmlns:A0="AirSync:"><ExecuteSearch><MailBoxSearchCriterion><Query><FreeText>invoice</FreeText><A0:CollectionId>mbx-7</A0:CollectionId></Query><Options><Range>0-9</Range></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#;
+    let req = super::parse_find_request(xml).expect("valid request");
+    assert_eq!(req.collection_id.as_deref(), Some("mbx-7"));
 }
 
 #[test]
 fn parse_find_request_detects_gal_criterion() {
-    let xml = r#"<Find xmlns="Find:"><ExecuteSearch><GALSearchCriterion><Query><FreeText>bob</FreeText></Query><Options><Range>10-19</Range></Options></GALSearchCriterion></ExecuteSearch></Find>"#;
-    let req = super::parse_find_request(xml);
+    let xml = r#"<Find xmlns="Find:"><ExecuteSearch><GALSearchCriterion><Query><FreeText>bob</FreeText></Query><Options><Range>0-19</Range></Options></GALSearchCriterion></ExecuteSearch></Find>"#;
+    let req = super::parse_find_request(xml).expect("valid request");
     assert!(req.is_gal);
     assert_eq!(req.query, "bob");
-    assert_eq!((req.range_start, req.range_end), (10, 19));
+    assert_eq!(req.range_end, 19);
+}
+
+#[test]
+fn parse_find_request_rejects_a_nonzero_range_start() {
+    // §2.2.3.177.2 status 4 (StartWithRangeZero): a Find range must begin at 0.
+    let xml = r#"<Find xmlns="Find:"><ExecuteSearch><MailBoxSearchCriterion><Query><FreeText>x</FreeText></Query><Options><Range>10-19</Range></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#;
+    assert_eq!(
+        super::parse_find_request(xml),
+        Err(super::FindParseError::StartWithRangeZero)
+    );
+}
+
+#[test]
+fn parse_find_request_rejects_a_missing_criterion() {
+    // No criterion is a protocol error, never an implicit whole-mailbox dump.
+    let xml = r#"<Find xmlns="Find:"><SearchId>s</SearchId><ExecuteSearch></ExecuteSearch></Find>"#;
+    assert_eq!(
+        super::parse_find_request(xml),
+        Err(super::FindParseError::Invalid)
+    );
 }
 
 #[test]
 fn parse_find_request_clamps_a_hostile_range() {
     let xml = r#"<Find xmlns="Find:"><ExecuteSearch><MailBoxSearchCriterion><Options><Range>0-100000</Range></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#;
-    let req = super::parse_find_request(xml);
-    assert_eq!(req.range_start, 0);
+    let req = super::parse_find_request(xml).expect("valid request");
     assert_eq!(req.range_end, super::MAX_FIND_WINDOW - 1);
 }
 
 #[test]
 fn jmap_find_filter_maps_kql_property_prefixes() {
     assert_eq!(
-        super::jmap_find_filter("subject: hi"),
+        super::jmap_find_filter("subject: hi", None),
         Some(serde_json::json!({"subject": "hi"}))
     );
     assert_eq!(
-        super::jmap_find_filter("FROM: alice@example.com"),
+        super::jmap_find_filter("FROM: alice@example.com", None),
         Some(serde_json::json!({"from": "alice@example.com"}))
     );
     assert_eq!(
-        super::jmap_find_filter("plain words"),
+        super::jmap_find_filter("plain words", None),
         Some(serde_json::json!({"text": "plain words"}))
     );
-    assert_eq!(super::jmap_find_filter("   "), None);
-    assert_eq!(super::jmap_find_filter("subject:"), None);
+    assert_eq!(super::jmap_find_filter("   ", None), None);
+    assert_eq!(super::jmap_find_filter("subject:", None), None);
+}
+
+#[test]
+fn jmap_find_filter_scopes_to_a_collection() {
+    assert_eq!(
+        super::jmap_find_filter("invoice", Some("mbx-7")),
+        Some(serde_json::json!({"text": "invoice", "inMailbox": "mbx-7"}))
+    );
+    // A folder scope with no text still produces a valid inMailbox filter.
+    assert_eq!(
+        super::jmap_find_filter("", Some("mbx-7")),
+        Some(serde_json::json!({"inMailbox": "mbx-7"}))
+    );
 }
 
 #[test]

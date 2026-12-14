@@ -152,14 +152,51 @@ fn empty_certificates_is_protocol_error() {
 }
 
 #[test]
-fn malformed_base64_certificate_is_status_5() {
+fn malformed_base64_certificate_is_status_10() {
     let xml = request_xml(&["not-valid-base64!!"], &[INT_B64], None);
     let parsed = parse_request(&xml).expect("request parses");
     assert_eq!(parsed.certificates.len(), 1);
     assert!(parsed.certificates[0].is_none());
     let out = validate(&parsed, &[anchor(ROOT_B64)], now());
     assert_eq!(out.global_status, 17);
-    assert_eq!(out.cert_statuses, vec![5]);
+    assert_eq!(
+        out.cert_statuses,
+        vec![10],
+        "a malformed certificate is a format error (status 10), not a chain error"
+    );
+}
+
+#[test]
+fn self_closing_certificate_is_status_10() {
+    let xml = r#"<ValidateCert xmlns="ValidateCert:"><Certificates><Certificate/></Certificates></ValidateCert>"#;
+    let parsed = parse_request(xml).expect("request parses");
+    assert_eq!(parsed.certificates.len(), 1);
+    assert!(parsed.certificates[0].is_none());
+    let out = validate(&parsed, &[anchor(ROOT_B64)], now());
+    assert_eq!(out.cert_statuses, vec![10]);
+}
+
+#[test]
+fn oversized_certificate_text_is_rejected_before_decode() {
+    // More than MAX_CERT_TEXT_BYTES of base64 is rejected as an undecodable
+    // certificate rather than being decoded into a large buffer.
+    let huge = "A".repeat(MAX_CERT_TEXT_BYTES + 4);
+    let xml = request_xml(&[&huge], &[], None);
+    let parsed = parse_request(&xml).expect("request parses");
+    assert_eq!(parsed.certificates.len(), 1);
+    assert!(parsed.certificates[0].is_none());
+}
+
+#[test]
+fn check_crl_xsd_spelling_is_accepted() {
+    let xml = format!(
+        r#"<ValidateCert xmlns="ValidateCert:"><Certificates><Certificate>{LEAF_B64}</Certificate></Certificates><CheckCrl>1</CheckCrl></ValidateCert>"#
+    );
+    let parsed = parse_request(&xml).expect("request parses");
+    assert!(
+        parsed.check_crl,
+        "the XSD spelling CheckCrl must be honored"
+    );
 }
 
 #[test]
@@ -248,7 +285,7 @@ async fn eas_command_dispatches_validate_cert_with_configured_anchors() {
     let wbxml = crate::wbxml::Wbxml::new();
 
     let valid = request_xml(&[LEAF_B64], &[INT_B64], None);
-    let resp = crate::eas::handle_validate_cert(&state, &valid, &wbxml, false, "req-valid");
+    let resp = crate::eas::handle_validate_cert(&state, &valid, &wbxml, false, "req-valid").await;
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .expect("body");
@@ -259,7 +296,7 @@ async fn eas_command_dispatches_validate_cert_with_configured_anchors() {
     );
 
     let expired = request_xml(&[EXPIRED_B64], &[INT_B64], None);
-    let resp = crate::eas::handle_validate_cert(&state, &expired, &wbxml, false, "req-exp");
+    let resp = crate::eas::handle_validate_cert(&state, &expired, &wbxml, false, "req-exp").await;
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .expect("body");

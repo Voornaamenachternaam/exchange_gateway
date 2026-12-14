@@ -2487,6 +2487,48 @@ async fn contacts_find_item_fails_retryably_on_jmap_outage() {
     );
 }
 
+/// A GetItem whose JMAP backend is unreachable must fail retryably, not as
+/// `ErrorItemNotFound`: a false "gone" makes the client drop a message that
+/// still exists on the server.
+#[tokio::test]
+async fn get_item_backend_outage_is_server_busy_not_item_not_found() {
+    let cfg = crate::config::Config {
+        jmap_base: "http://127.0.0.1:1".to_string(),
+        email_enabled: true,
+        mail_domain: "example.com".to_string(),
+        hmac_secret: SecretString::from("a".repeat(32)),
+        ..Default::default()
+    };
+    let storage = crate::storage::Storage::new("sqlite::memory:")
+        .await
+        .expect("storage");
+    storage.init_schema().await.expect("schema");
+    let state = Arc::new(crate::models::AppState::new(cfg, Arc::new(storage)));
+    let auth = AuthContext {
+        username: "user@example.com".to_string(),
+        password: SecretString::from("pw"),
+    };
+
+    let body = r#"<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+  <soap:Body>
+    <m:GetItem xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"
+               xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types">
+      <m:ItemShape><t:BaseShape>Default</t:BaseShape></m:ItemShape>
+      <m:ItemIds><t:ItemId Id="em-does-not-matter"/></m:ItemIds>
+    </m:GetItem>
+  </soap:Body>
+</soap:Envelope>"#;
+    let text = response_body(handle_get_item(&state, &auth, body).await).await;
+    assert!(
+        text.contains("ErrorServerBusy"),
+        "a JMAP outage must be retryable, got: {text}"
+    );
+    assert!(
+        !text.contains("ErrorItemNotFound"),
+        "a backend outage must not masquerade as a missing item, got: {text}"
+    );
+}
+
 // ---- AUDIT3.MD #3: EWS contacts SyncFolderItems -------------------------
 
 fn sync_contacts_request(sync_state: Option<&str>) -> String {

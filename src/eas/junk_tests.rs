@@ -6,7 +6,10 @@
 //! a command must always answer with a typed status (never panic), and any
 //! body it returns must be a well-formed XML/WBXML document.
 
-use super::{BASE64, Engine, MAX_FIND_WINDOW, Wbxml, command_grammar, find_range_bounds, handle};
+use super::{
+    BASE64, Engine, MAX_FIND_WINDOW, Wbxml, command_grammar, handle, parse_find_request,
+    parse_inclusive_range,
+};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -360,34 +363,38 @@ async fn assert_typed_response(response: Response, context: &str) -> StatusCode 
     status
 }
 
-/// Regression: a Find request with `RowStart` but no `NumRows` computed
-/// `usize::MAX - 0 + 1` for the result window and panicked on overflow.
+/// Regression: a Find `<Range>` with a hostile end (or an end before the start)
+/// must never overflow and must be clamped to `MAX_FIND_WINDOW`.
 #[test]
-fn find_range_bounds_never_overflows_on_hostile_rows() {
-    let (start, end) = find_range_bounds("<Find><RowStart>0</RowStart></Find>");
-    assert_eq!(start, 0);
-    assert_eq!(end, usize::MAX - 1);
-    let window = end
-        .saturating_sub(start)
-        .saturating_add(1)
-        .min(MAX_FIND_WINDOW);
-    assert_eq!(window, MAX_FIND_WINDOW);
+fn find_range_never_overflows_on_hostile_values() {
+    assert_eq!(
+        parse_inclusive_range(&format!("0-{}", usize::MAX)),
+        Some((0, usize::MAX))
+    );
+    assert_eq!(parse_inclusive_range("10-5"), None);
 
-    let (start, end) = find_range_bounds(&format!(
-        "<Find><RowStart>{}</RowStart><NumRows>1</NumRows></Find>",
+    let hostile_end = format!(
+        r#"<Find xmlns="Find:"><ExecuteSearch><MailBoxSearchCriterion><Query><FreeText>x</FreeText></Query><Options><Range>0-{}</Range></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#,
         usize::MAX
-    ));
-    assert_eq!((start, end), (usize::MAX - 1, usize::MAX - 1));
+    );
+    let req = parse_find_request(&hostile_end).expect("valid request");
+    assert_eq!(req.range_end, MAX_FIND_WINDOW - 1);
 
-    let (start, end) = find_range_bounds(&format!(
-        "<Find><RowStart>0</RowStart><NumRows>{}</NumRows></Find>",
+    // A hostile START is status 4, never an offset that reaches the backend.
+    let hostile_start = format!(
+        r#"<Find xmlns="Find:"><ExecuteSearch><MailBoxSearchCriterion><Query><FreeText>x</FreeText></Query><Options><Range>{}-{}</Range></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#,
+        usize::MAX - 1,
         usize::MAX
-    ));
-    assert_eq!((start, end), (0, usize::MAX - 1));
+    );
+    assert_eq!(
+        parse_find_request(&hostile_start),
+        Err(super::FindParseError::StartWithRangeZero)
+    );
 
-    let (start, end) =
-        find_range_bounds("<Find><RowStart>10</RowStart><NumRows>5</NumRows></Find>");
-    assert_eq!((start, end), (10, 14));
+    // An inverted range is ignored and the default window applies.
+    let inverted = r#"<Find xmlns="Find:"><ExecuteSearch><MailBoxSearchCriterion><Query><FreeText>x</FreeText></Query><Options><Range>10-5</Range></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#;
+    let req = parse_find_request(inverted).expect("valid request");
+    assert_eq!(req.range_end, MAX_FIND_WINDOW - 1);
 }
 
 #[test]

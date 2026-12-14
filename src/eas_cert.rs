@@ -39,6 +39,17 @@ pub const MAX_VALIDATE_CERTIFICATES: usize = 64;
 /// 64 KiB is generous headroom while bounding one hostile base64 field.
 pub const MAX_CERT_BYTES: usize = 64 * 1024;
 
+/// Upper bound on the RAW base64 text of one `<Certificate>` before decoding.
+/// 64 KiB of DER encodes to ~87.4 KiB of base64; the extra headroom allows
+/// whitespace/line wrapping. Checking this BEFORE decoding means a hostile
+/// multi-megabyte field is rejected without allocating a decoded buffer for it.
+const MAX_CERT_TEXT_BYTES: usize = 128 * 1024;
+
+/// Upper bound on the operator-configured PEM CA bundle read from disk. A
+/// normal bundle (the OS store or a corporate root set) is well under a
+/// megabyte; the cap keeps a misconfigured path from exhausting memory.
+const MAX_CA_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
+
 // Per-certificate status codes ([MS-ASCMD] §2.2.3.177.18).
 const STATUS_SUCCESS: u8 = 1;
 const STATUS_PROTOCOL_ERROR: u8 = 2;
@@ -91,6 +102,11 @@ impl ValidateCertOutcome {
 /// wrapping) is ignored per the XML `xs:base64Binary` lexical space.
 fn decode_cert_base64(text: &str) -> Option<Vec<u8>> {
     use base64::Engine;
+    // Bound the RAW text before building `compact`/decoding, so a hostile field
+    // cannot force an allocation proportional to the request body.
+    if text.len() > MAX_CERT_TEXT_BYTES {
+        return None;
+    }
     let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     if compact.is_empty() {
         return None;
@@ -111,7 +127,8 @@ fn decode_cert_base64(text: &str) -> Option<Vec<u8>> {
 /// A missing `<Certificates>` element, an empty certificate list, or a
 /// `<CheckCRL>` that is not `0`/`1` yields `None` (a protocol error, global
 /// `Status 2`). A per-certificate base64/DER failure does NOT fail the request:
-/// it becomes a `None` entry so that certificate is reported `Status 5`.
+/// it becomes a `None` entry so that certificate is reported `Status 10` (the
+/// certificate format is incorrect).
 pub fn parse_request(xml: &str) -> Option<ParsedValidateCert> {
     use quick_xml::Reader;
     use quick_xml::events::Event;
@@ -128,6 +145,11 @@ pub fn parse_request(xml: &str) -> Option<ParsedValidateCert> {
     // The local name of the element whose text we are accumulating.
     let mut capture: Option<u8> = None; // 1 = certificate text, 2 = checkcrl
     let mut text_buf = String::new();
+    // Set when the accumulated text of the current element exceeds
+    // `MAX_CERT_TEXT_BYTES`; the buffer then stops growing and the value is
+    // treated as undecodable/invalid. This bounds accumulation independently of
+    // the (already bounded) request body and WBXML expansion factor.
+    let mut text_oversize = false;
     let mut check_crl_text: Option<String> = None;
     let mut total_certs = 0usize;
 
@@ -139,24 +161,54 @@ pub fn parse_request(xml: &str) -> Option<ParsedValidateCert> {
                 "Certificate" => {
                     capture = Some(1);
                     text_buf.clear();
+                    text_oversize = false;
                 }
-                "CheckCRL" => {
+                // The XSD spells this `CheckCrl`; the WBXML tag table spells it
+                // `CheckCRL`. Accept both.
+                "CheckCRL" | "CheckCrl" => {
                     capture = Some(2);
                     text_buf.clear();
+                    text_oversize = false;
                 }
                 _ => {}
             },
+            // A self-closing `<Certificate/>` is an empty (invalid) certificate,
+            // not an absent one: count it so the client still gets a per-cert
+            // status instead of a silent omission.
+            Ok(Event::Empty(e)) => match e.local_name().as_ref() {
+                "Certificate" => {
+                    total_certs += 1;
+                    if total_certs > MAX_VALIDATE_CERTIFICATES {
+                        return None;
+                    }
+                    if in_certificates {
+                        out.had_certificates = true;
+                        out.certificates.push(None);
+                    }
+                }
+                "CheckCRL" | "CheckCrl" => {}
+                _ => {}
+            },
             Ok(Event::Text(t)) => {
-                if capture.is_some() {
-                    match quick_xml::escape::unescape(t.as_ref()) {
-                        Ok(s) => text_buf.push_str(&s),
-                        Err(_) => text_buf.push_str(t.as_ref()),
+                if capture.is_some() && !text_oversize {
+                    let s = match quick_xml::escape::unescape(t.as_ref()) {
+                        Ok(s) => s,
+                        Err(_) => std::borrow::Cow::Borrowed(t.as_ref()),
+                    };
+                    if text_buf.len().saturating_add(s.len()) > MAX_CERT_TEXT_BYTES {
+                        text_oversize = true;
+                    } else {
+                        text_buf.push_str(&s);
                     }
                 }
             }
             Ok(Event::CData(t)) => {
-                if capture.is_some() {
-                    text_buf.push_str(t.as_ref());
+                if capture.is_some() && !text_oversize {
+                    if text_buf.len().saturating_add(t.len()) > MAX_CERT_TEXT_BYTES {
+                        text_oversize = true;
+                    } else {
+                        text_buf.push_str(t.as_ref());
+                    }
                 }
             }
             Ok(Event::End(e)) => {
@@ -170,7 +222,11 @@ pub fn parse_request(xml: &str) -> Option<ParsedValidateCert> {
                                 // than validate an unbounded set.
                                 return None;
                             }
-                            let der = decode_cert_base64(&text_buf);
+                            let der = if text_oversize {
+                                None
+                            } else {
+                                decode_cert_base64(&text_buf)
+                            };
                             if in_certificates {
                                 out.had_certificates = true;
                                 out.certificates.push(der);
@@ -179,9 +235,13 @@ pub fn parse_request(xml: &str) -> Option<ParsedValidateCert> {
                             }
                         }
                     }
-                    "CheckCRL" => {
+                    "CheckCRL" | "CheckCrl" => {
                         if capture == Some(2) {
                             capture = None;
+                            if text_oversize {
+                                // An over-long CheckCRL is not a valid boolean.
+                                return None;
+                            }
                             check_crl_text = Some(std::mem::take(&mut text_buf));
                         }
                     }
@@ -273,12 +333,14 @@ pub fn validate(
     let mut cert_statuses = Vec::with_capacity(parsed.certificates.len());
     for cert in &parsed.certificates {
         let Some(der) = cert.as_deref() else {
-            cert_statuses.push(STATUS_BAD_CHAIN);
+            // The client's base64/DER for this `<Certificate>` could not be
+            // decoded: "certificate format is incorrect" (§2.2.3.177.18 status 10).
+            cert_statuses.push(STATUS_BAD_CERT_FORMAT);
             continue;
         };
         let leaf = CertificateDer::from(der);
         let Ok(end_entity) = EndEntityCert::try_from(&leaf) else {
-            cert_statuses.push(STATUS_BAD_CHAIN);
+            cert_statuses.push(STATUS_BAD_CERT_FORMAT);
             continue;
         };
         // Intermediates: the whole supplied chain, minus any copy of the leaf.
@@ -347,13 +409,29 @@ pub fn render_protocol_error() -> String {
     render_response(&ValidateCertOutcome::protocol_error())
 }
 
+/// Read at most `max` bytes from `path`, refusing a larger file instead of
+/// allocating for its whole (possibly attacker-influenced) size.
+fn read_bounded(path: &str, max: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max as u64 + 1).read_to_end(&mut buf)?;
+    if buf.len() > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds the configured size limit",
+        ));
+    }
+    Ok(buf)
+}
+
 /// Load trusted CA certificates from `bundle_path` when set, otherwise from the
 /// operating system's trust store. Returns an empty vector (with a warning) when
 /// neither yields a usable certificate, so `ValidateCert` fails closed instead
 /// of trusting everything.
 pub fn load_trust_anchors(bundle_path: &str) -> Vec<CertificateDer<'static>> {
     if !bundle_path.trim().is_empty() {
-        match std::fs::read(bundle_path) {
+        match read_bounded(bundle_path, MAX_CA_BUNDLE_BYTES) {
             Ok(bytes) => {
                 let anchors = parse_pem_certificates(&bytes);
                 if anchors.is_empty() {
@@ -413,9 +491,17 @@ fn parse_pem_certificates(bytes: &[u8]) -> Vec<CertificateDer<'static>> {
     out
 }
 
-/// Build a [`UnixTime`] for "now".
+/// Build a [`UnixTime`] for "now" without a panic path.
+///
+/// `UnixTime::now()` unwraps the system-clock-to-epoch conversion; a clock
+/// before 1970 (or a platform anomaly) would abort the request. Treat an
+/// unrepresentable clock as the epoch instead, so validation still runs and
+/// fails on the certificate's own validity rather than crashing the server.
 pub fn now_unix_time() -> UnixTime {
-    UnixTime::now()
+    let since_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    UnixTime::since_unix_epoch(since_epoch)
 }
 
 #[cfg(test)]

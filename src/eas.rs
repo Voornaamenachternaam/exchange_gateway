@@ -5849,24 +5849,31 @@ async fn merged_freebusy_for_mailbox(
 /// request yields the global protocol-error status (2); a valid request whose
 /// certificate cannot be trusted yields the global failure status (17) with the
 /// specific per-certificate reason.
-pub(crate) fn handle_validate_cert(
+pub(crate) async fn handle_validate_cert(
     state: &Arc<AppState>,
     xml: &str,
     wbxml: &Wbxml,
     as_wbxml: bool,
     request_id: &str,
 ) -> Response {
-    let Some(parsed) = crate::eas_cert::parse_request(xml) else {
-        return xml_or_wbxml_response(
-            wbxml,
-            as_wbxml,
-            &crate::eas_cert::render_protocol_error(),
-            request_id,
-        );
-    };
-    let anchors = state.smime_trust_anchors();
-    let outcome = crate::eas_cert::validate(&parsed, &anchors, crate::eas_cert::now_unix_time());
-    let body = crate::eas_cert::render_response(&outcome);
+    // Parsing, first-use trust-anchor loading (OS store / configured bundle) and
+    // path building are CPU/IO work; keep them off the async worker thread.
+    let state = Arc::clone(state);
+    let xml = xml.to_string();
+    let body = tokio::task::spawn_blocking(move || {
+        let Some(parsed) = crate::eas_cert::parse_request(&xml) else {
+            return crate::eas_cert::render_protocol_error();
+        };
+        let anchors = state.smime_trust_anchors();
+        let outcome =
+            crate::eas_cert::validate(&parsed, &anchors, crate::eas_cert::now_unix_time());
+        crate::eas_cert::render_response(&outcome)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        tracing::error!(error = %e, "ValidateCert worker task failed");
+        crate::eas_cert::render_protocol_error()
+    });
     xml_or_wbxml_response(wbxml, as_wbxml, &body, request_id)
 }
 
@@ -6727,11 +6734,27 @@ fn get_attachment_server_error(request_id: &str) -> Response {
 
 /// A parsed `Find` request ([MS-ASCMD] §2.2.1.2). The 16.1 request nests the
 /// criterion under `<ExecuteSearch>`; the pre-14.0 flat shape is still accepted.
+#[derive(Debug, PartialEq, Eq)]
 struct FindRequest {
     is_gal: bool,
     query: String,
-    range_start: usize,
+    /// `airSync:CollectionId` inside the criterion's `<Query>` scopes the search
+    /// to one folder ([MS-ASCMD] §2.2.3.99). Absent means the whole mailbox.
+    collection_id: Option<String>,
+    /// Inclusive end of the result window, always measured from 0. The Find
+    /// `Range` must begin at 0 ([MS-ASCMD] §2.2.3.177.2 status 4), so there is no
+    /// start offset.
     range_end: usize,
+}
+
+/// Why a `Find` request could not be turned into a search.
+#[derive(Debug, PartialEq, Eq)]
+enum FindParseError {
+    /// No `MailBoxSearchCriterion`/`GALSearchCriterion` (or unparseable XML):
+    /// global status 2.
+    Invalid,
+    /// The `<Range>` does not begin at 0: global status 4 (`StartWithRangeZero`).
+    StartWithRangeZero,
 }
 
 /// Parse the inclusive `start-end` window of the Find `<Options><Range>` element
@@ -6756,32 +6779,33 @@ fn find_element<'a, 'input>(
         .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case(name))
 }
 
-fn parse_find_request(xml: &str) -> FindRequest {
-    let mut req = FindRequest {
-        is_gal: false,
-        query: String::new(),
-        range_start: 0,
-        range_end: MAX_FIND_WINDOW.saturating_sub(1),
-    };
-    let Ok(doc) = roxmltree::Document::parse(xml) else {
-        return req;
-    };
+/// Parse a 16.1 `Find` request ([MS-ASCMD] §2.2.1.2, schema §6.7).
+///
+/// The request MUST carry exactly one of `MailBoxSearchCriterion` or
+/// `GALSearchCriterion`; a request with neither is a protocol error (status 2)
+/// rather than an accidental whole-mailbox dump. A `<Range>` that does not
+/// begin at 0 is status 4, per the spec's `StartWithRangeZero`.
+fn parse_find_request(xml: &str) -> Result<FindRequest, FindParseError> {
+    let doc = roxmltree::Document::parse(xml).map_err(|_| FindParseError::Invalid)?;
     let root = doc.root_element();
     let mailbox = find_element(root, "MailBoxSearchCriterion");
     let gal = find_element(root, "GALSearchCriterion");
-    req.is_gal = gal.is_some() && mailbox.is_none();
-    let criterion = if req.is_gal { gal } else { mailbox };
+    let Some(criterion) = mailbox.or(gal) else {
+        return Err(FindParseError::Invalid);
+    };
+    // A request carrying both criteria is ambiguous; prefer the mailbox one
+    // (the schema allows only one).
+    let is_gal = mailbox.is_none() && gal.is_some();
 
     // Query text: the criterion's `<FreeText>` is authoritative; fall back to a
     // bare `<Query>` (legacy) or the criterion's `<Query>` text node.
-    let query = criterion
-        .and_then(|c| find_element(c, "FreeText"))
+    let query = find_element(criterion, "FreeText")
         .and_then(|n| n.text())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| {
-            find_element(root, "Query")
+            find_element(criterion, "Query")
                 .and_then(|q| {
                     find_element(q, "FreeText")
                         .and_then(|f| f.text())
@@ -6792,51 +6816,78 @@ fn parse_find_request(xml: &str) -> FindRequest {
                 .map(str::to_string)
         })
         .unwrap_or_default();
-    req.query = query;
 
-    if let Some((start, end)) =
-        find_element(root, "Range").and_then(|r| parse_inclusive_range(r.text().unwrap_or("")))
+    // `<Query>` may scope the search to a folder with `airSync:CollectionId`.
+    let collection_id = find_element(criterion, "CollectionId")
+        .and_then(|n| n.text())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let range_end = match find_element(criterion, "Range")
+        .and_then(|r| parse_inclusive_range(r.text().unwrap_or("")))
     {
-        req.range_start = start;
-        req.range_end = end.min(start.saturating_add(MAX_FIND_WINDOW.saturating_sub(1)));
-    } else {
-        let (start, end) = find_range_bounds(xml);
-        req.range_start = start;
-        req.range_end = end.min(start.saturating_add(MAX_FIND_WINDOW.saturating_sub(1)));
-    }
-    req
+        Some((start, end)) => {
+            if start != 0 {
+                return Err(FindParseError::StartWithRangeZero);
+            }
+            end.min(MAX_FIND_WINDOW.saturating_sub(1))
+        }
+        None => MAX_FIND_WINDOW.saturating_sub(1),
+    };
+
+    Ok(FindRequest {
+        is_gal,
+        query,
+        collection_id,
+        range_end,
+    })
 }
 
 /// Map a Find KQL string onto a JMAP `Email/query` filter (RFC 8621 §4.4.1).
 /// A recognised `property:` prefix scopes the search; anything else is a
-/// mailbox-wide `text` match.
-fn jmap_find_filter(query: &str) -> Option<serde_json::Value> {
+/// mailbox-wide `text` match. A criterion `CollectionId` adds `inMailbox`.
+fn jmap_find_filter(query: &str, collection_id: Option<&str>) -> Option<serde_json::Value> {
     let q = query.trim();
-    if q.is_empty() {
-        return None;
-    }
-    let lower = q.to_ascii_lowercase();
-    for (prefix, field) in [
-        ("subject:", "subject"),
-        ("from:", "from"),
-        ("to:", "to"),
-        ("body:", "body"),
-    ] {
-        if lower.starts_with(prefix) {
-            let value = q[prefix.len()..].trim();
-            if value.is_empty() {
-                return None;
+    let mut filter = serde_json::Map::new();
+    if !q.is_empty() {
+        let lower = q.to_ascii_lowercase();
+        let mut matched = false;
+        for (prefix, field) in [
+            ("subject:", "subject"),
+            ("from:", "from"),
+            ("to:", "to"),
+            ("body:", "body"),
+        ] {
+            if lower.starts_with(prefix) {
+                let value = q[prefix.len()..].trim();
+                if !value.is_empty() {
+                    filter.insert(
+                        field.to_string(),
+                        serde_json::Value::String(value.to_string()),
+                    );
+                }
+                // A recognised prefix with an empty value is an empty search,
+                // not a literal text search for the prefix itself.
+                matched = true;
+                break;
             }
-            // Explicit dynamic key: the property name is a variable.
-            let mut filter = serde_json::Map::new();
-            filter.insert(
-                field.to_string(),
-                serde_json::Value::String(value.to_string()),
-            );
-            return Some(serde_json::Value::Object(filter));
+        }
+        if !matched && filter.is_empty() {
+            filter.insert("text".to_string(), serde_json::Value::String(q.to_string()));
         }
     }
-    Some(serde_json::json!({ "text": q }))
+    if let Some(cid) = collection_id.map(str::trim).filter(|c| !c.is_empty()) {
+        filter.insert(
+            "inMailbox".to_string(),
+            serde_json::Value::String(cid.to_string()),
+        );
+    }
+    if filter.is_empty() {
+        None
+    } else {
+        Some(serde_json::Value::Object(filter))
+    }
 }
 
 /// `"Display Name" <addr>` (or the bare address) for a JMAP address.
@@ -7003,7 +7054,16 @@ async fn handle_find(
     as_wbxml: bool,
     request_id: &str,
 ) -> Response {
-    let req = parse_find_request(xml);
+    let req = match parse_find_request(xml) {
+        Ok(req) => req,
+        // §2.2.3.177.2: 2 = invalid request, 4 = range does not begin at 0.
+        Err(FindParseError::Invalid) => {
+            return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("2"), request_id);
+        }
+        Err(FindParseError::StartWithRangeZero) => {
+            return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("4"), request_id);
+        }
+    };
     if req.is_gal {
         return handle_find_gal(state, &req, wbxml, as_wbxml, request_id).await;
     }
@@ -7014,24 +7074,6 @@ async fn handle_find(
 /// `WindowSize` ceiling ([MS-ASCMD] §2.2.3.199: values above 512 are treated as
 /// 512) so a hostile `Range` cannot ask the backend for an unbounded result set.
 const MAX_FIND_WINDOW: usize = 512;
-
-/// Legacy `(RowStart, NumRows)` window, used only when the 16.1 `<Range>` is
-/// absent. Overflow-safe so the inclusive `range_end + 1` the GAL path uses can
-/// never overflow.
-fn find_range_bounds(xml: &str) -> (usize, usize) {
-    let fields = RequestFields::parse(xml);
-    let row_start = fields
-        .first(b"RowStart")
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .unwrap_or(0);
-    let range_end = fields
-        .first(b"NumRows")
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .map(|n| row_start.saturating_add(n.saturating_sub(1)))
-        .unwrap_or(usize::MAX - 1)
-        .min(usize::MAX - 1);
-    (row_start.min(range_end), range_end)
-}
 
 /// Mailbox branch of Find: JMAP `Email/query` with the requested KQL filter,
 /// rendered in the Find response shape.
@@ -7044,34 +7086,32 @@ async fn handle_find_mailbox(
     as_wbxml: bool,
     request_id: &str,
 ) -> Response {
+    // Common status codes (§2.2.2): 110 = server error (not retryable, a
+    // configuration gap), 111 = server error, retry later (a backend outage).
     if !state.can_read_email() {
-        return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("6"), request_id);
+        return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("110"), request_id);
     }
     let Some(jmap) = state
         .jmap_client
         .clone()
         .filter(|_| state.cfg.email_enabled)
     else {
-        return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("6"), request_id);
+        return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("110"), request_id);
     };
     let account_id = match jmap.get_account_id(owner, password).await {
         Ok(id) => id,
         Err(e) => {
             tracing::warn!(request_id = %request_id, error = %e, "Find mailbox: JMAP account lookup failed");
-            return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("6"), request_id);
+            return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("111"), request_id);
         }
     };
-    let window = req
-        .range_end
-        .saturating_sub(req.range_start)
-        .saturating_add(1)
-        .clamp(1, MAX_FIND_WINDOW);
+    let window = req.range_end.saturating_add(1).clamp(1, MAX_FIND_WINDOW);
     let result = match jmap
         .query_emails(crate::jmap::QueryEmailsParams {
             account_id: &account_id,
-            filter: jmap_find_filter(&req.query),
+            filter: jmap_find_filter(&req.query, req.collection_id.as_deref()),
             sort: None,
-            position: req.range_start as u64,
+            position: 0,
             limit: window as u64,
             anchor: None,
             anchor_offset: 0,
@@ -7083,7 +7123,7 @@ async fn handle_find_mailbox(
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(request_id = %request_id, error = %e, "Find mailbox: email search failed");
-            return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("6"), request_id);
+            return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("111"), request_id);
         }
     };
     let total = result.total;
@@ -7094,17 +7134,40 @@ async fn handle_find_mailbox(
             break;
         }
         let id = email.id.as_deref().unwrap_or_default();
+        // `CollectionId` is required inside `<Result>` (§6.8). The EAS folder id
+        // of a mail folder is the JMAP mailbox id, so use the scoped folder when
+        // the client named one, else the message's first active mailbox.
+        let collection_id = req
+            .collection_id
+            .clone()
+            .or_else(|| first_active_mailbox(email))
+            .unwrap_or_default();
         let _ = write!(
             results,
-            "<Result><airsync:Class>Email</airsync:Class><airsync:ServerId>{}</airsync:ServerId><airsync:CollectionId>2</airsync:CollectionId><Properties>{}</Properties></Result>",
+            "<Result><airsync:Class>Email</airsync:Class><airsync:ServerId>{}</airsync:ServerId><airsync:CollectionId>{}</airsync:CollectionId><Properties>{}</Properties></Result>",
             xml_escape(id),
+            xml_escape(&collection_id),
             render_find_email_properties(email)
         );
         shown += 1;
     }
-    let range = (shown > 0).then(|| (req.range_start, req.range_start.saturating_add(shown - 1)));
+    let range = (shown > 0).then(|| (0, shown - 1));
     let body = render_find_response("Mailbox", "1", &results, range, Some(total));
     xml_or_wbxml_response(wbxml, as_wbxml, &body, request_id)
+}
+
+/// The first mailbox an email is actively in, in a deterministic order (the
+/// JMAP `mailboxIds` map has no inherent order).
+fn first_active_mailbox(email: &crate::jmap::JmapEmail) -> Option<String> {
+    let mut ids: Vec<&str> = email
+        .mailbox_ids
+        .as_ref()?
+        .iter()
+        .filter(|(_, active)| **active)
+        .map(|(id, _)| id.as_str())
+        .collect();
+    ids.sort_unstable();
+    ids.first().map(|id| (*id).to_string())
 }
 
 /// GAL branch of Find: the server directory, rendered in the Find shape with
@@ -7117,39 +7180,31 @@ async fn handle_find_gal(
     request_id: &str,
 ) -> Response {
     let Some(directory) = state.directory.clone() else {
-        return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("8"), request_id);
+        // No directory backend configured: a server-side configuration gap
+        // (§2.2.2 status 110), not a client error.
+        return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("110"), request_id);
     };
     let query = req.query.clone();
-    let range_start = req.range_start;
-    let range_end = req.range_end.max(range_start);
-    let contacts = match tokio::task::spawn_blocking(move || {
-        directory.search_blocking(&query, Some(range_end.saturating_add(1)))
+    let window = req.range_end.saturating_add(1).clamp(1, MAX_FIND_WINDOW);
+    let search = match tokio::task::spawn_blocking(move || {
+        directory.search_blocking(&query, Some(window))
     })
     .await
     {
-        Ok(Ok(result)) => result.contacts,
+        Ok(Ok(result)) => result,
         Ok(Err(e)) => {
             tracing::warn!(request_id = %request_id, error = %e, "Find GAL directory lookup failed");
-            return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("6"), request_id);
+            return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("111"), request_id);
         }
         Err(e) => {
             tracing::error!(request_id = %request_id, error = %e, "Find GAL directory task failed");
-            return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("6"), request_id);
+            return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("111"), request_id);
         }
     };
-    let truncated = contacts.len() > range_end;
-    let total = if truncated {
-        range_end.saturating_add(1)
-    } else {
-        contacts.len()
-    };
+    let total = search.total_estimate as u64;
     let mut results = String::new();
     let mut shown = 0usize;
-    for contact in contacts
-        .iter()
-        .skip(range_start)
-        .take(range_end - range_start + 1)
-    {
+    for contact in search.contacts.iter().take(window) {
         let mut props = format!(
             "<gal:DisplayName>{}</gal:DisplayName>",
             xml_escape(&contact.display_name)
@@ -7179,7 +7234,7 @@ async fn handle_find_gal(
         let _ = write!(results, "<Result><Properties>{props}</Properties></Result>");
         shown += 1;
     }
-    let range = (shown > 0).then(|| (range_start, range_start.saturating_add(shown - 1)));
+    let range = (shown > 0).then(|| (0, shown - 1));
     let body = render_find_response("GAL", "1", &results, range, Some(total as u64));
     xml_or_wbxml_response(wbxml, as_wbxml, &body, request_id)
 }
@@ -11631,7 +11686,9 @@ pub async fn handle(
             )
             .await
         }
-        "ValidateCert" => handle_validate_cert(&state, &xml, &wbxml, wants_wbxml, &request_id),
+        "ValidateCert" => {
+            handle_validate_cert(&state, &xml, &wbxml, wants_wbxml, &request_id).await
+        }
         "GetItemEstimate" => {
             handle_get_item_estimate(&state, &username, &req, &wbxml, wants_wbxml, &request_id)
                 .await

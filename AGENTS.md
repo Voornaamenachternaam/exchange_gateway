@@ -1808,15 +1808,32 @@ release build warning-free.
   so `CheckCRL=0` tolerates an unknown status (Status 1) while `CheckCRL=1`
   reports Status 14 — never a fabricated success. Trust anchors load lazily
   from `GATEWAY_SMIME_CA_BUNDLE` (PEM) or the OS store; an empty anchor set
-  reports every chain untrusted. `Find` now emits the 16.1
+  reports every chain untrusted. Hardening (post-review re-audit): a
+  `<Certificates>` entry whose base64/DER is malformed — including a
+  self-closing `<Certificate/>` — is `Status 10` ("certificate format is
+  incorrect"), not a chain error; the per-element text buffer stops growing at
+  `MAX_CERT_TEXT_BYTES` (128 KiB) so a hostile field cannot allocate an
+  unbounded buffer before decode (checked BEFORE `decode_cert_base64`); the
+  configured CA bundle is read through `MAX_CA_BUNDLE_BYTES` (16 MiB); `now` is
+  a non-panicking `SystemTime` conversion; and the whole parse/validate/render
+  runs on `tokio::task::spawn_blocking` (path building and the first-use OS
+  trust-store read are CPU/IO work). Both `CheckCRL` (WBXML table) and
+  `CheckCrl` (XSD spelling) are accepted. `Find` now emits the 16.1
   `<Find><Response>` shape (§2.2.3.153.2): nested
   `<ExecuteSearch><MailBoxSearchCriterion|GALSearchCriterion>` + `<Options>
-  <Range>` (clamped to `MAX_FIND_WINDOW`=512), KQL `subject:/from:/to:/body:`
-  → JMAP `Email/query` (else `text`), `<Result><airsync:Class/ServerId/
-  CollectionId>` + `email:*`/`email2:*`/Find properties, `<itemoperations:Store>`
-  + `<Range>` + `<Total>`. `ValidateCert` is in the OPTIONS command list.
-  Tests: 18 in `src/eas_cert/tests.rs` + 6 in `src/eas/tests.rs` (incl. a Find
-  WBXML round-trip and a full command-grammar inventory).
+  <Range>` (window clamped to `MAX_FIND_WINDOW`=512), KQL
+  `subject:/from:/to:/body:` → JMAP `Email/query` (else `text`),
+  `<Result><airsync:Class/ServerId/CollectionId>` + `email:*`/`email2:*`/Find
+  properties, `<itemoperations:Store>` + `<Range>` + `<Total>`. `Find` status
+  codes: a missing criterion is `2`; a `<Range>` not beginning at 0 is `4`
+  (`StartWithRangeZero`); a missing JMAP/directory backend is `110`; a backend
+  error is `111` (retry later) — never a silent empty result. A criterion
+  `CollectionId` scopes the query with JMAP `inMailbox`; the response
+  `<Range>` is always measured from 0 and `CollectionId` is the scoped folder
+  (else the message's first active mailbox). `ValidateCert` is in the OPTIONS
+  command list. Tests: 21 in `src/eas_cert/tests.rs` + 8 in `src/eas/tests.rs`
+  (incl. a Find WBXML round-trip and a full command-grammar inventory) + the
+  hostile-range overflow sweep in `src/eas/junk_tests.rs`.
 - **Item 13 DELIVERED.** `IncludeMimeContent` was already honored by
   GetItem/FindItem (`fetch_message_mime` → `download_blob_range`, fail-closed,
   base64 `<t:MimeContent>`, page-sum bounded by `max_attachment_bytes`); the
@@ -1828,8 +1845,14 @@ release build warning-free.
   and a backend failure is `ErrorServerBusy` (never a silently-omitted item).
   `UploadItems` stays a truthful `ErrorNotSupported` (faithful item-XML import
   incl. attachments is not safe over JMAP; target clients do not use it).
-  Tests: 4 in `src/ews/tests.rs`. `GATEWAY_SMIME_CA_BUNDLE` added to
-  docker-compose.yml (optional, empty = OS trust store).
-- Gate: 2251 tests green (2107 lib + 56 + 3 + 10 + 6 + 5 + 10 + 15 + 11 + 10
+  False-success/false-permanence fix: a GetItem whose JMAP account lookup or
+  `Email/get` fails, and a FindItem whose JMAP query fails, now answer
+  `ErrorServerBusy` (HTTP 503) instead of `ErrorItemNotFound` (a false "the
+  message is gone", which makes the client delete its local copy) or
+  `ErrorInternalServerError` (a false permanent fault).
+  Tests: 5 in `src/ews/tests.rs` (incl. the GetItem-outage retryable case).
+  `GATEWAY_SMIME_CA_BUNDLE` added to docker-compose.yml (optional, empty = OS
+  trust store).
+- Gate: 2262 tests green (2118 lib + 56 + 3 + 10 + 6 + 5 + 10 + 15 + 11 + 10
   + 8 + 1 + 8 + 1 doc), `cargo clippy --all-targets -D warnings` 0, the
   never-crash lints 0, rustfmt clean on every touched file.

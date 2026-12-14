@@ -3067,11 +3067,13 @@ async fn handle_find_email_item(
         }
         Err(e) => {
             tracing::error!(error = %e, "Failed to fetch emails from JMAP for FindItem");
+            // A backend outage is retryable; do not report it as a permanent
+            // 500 that makes the client stop retrying.
             operation_error_response(
                 &EwsAction::FindItem,
-                "ErrorInternalServerError",
-                "Failed to fetch email items",
-                StatusCode::INTERNAL_SERVER_ERROR,
+                "ErrorServerBusy",
+                "Failed to fetch email items from the mail backend",
+                StatusCode::SERVICE_UNAVAILABLE,
             )
         }
     }
@@ -4441,11 +4443,13 @@ async fn handle_get_email_item(
         Ok(id) => id,
         Err(e) => {
             tracing::error!(error = %e, "Failed to get JMAP account ID for GetItem email");
+            // A backend outage is retryable; a 500 would read as a permanent
+            // server fault and make the client give up on the item.
             return operation_error_response(
                 &EwsAction::GetItem,
-                "ErrorInternalServerError",
-                "Failed to get email account",
-                StatusCode::INTERNAL_SERVER_ERROR,
+                "ErrorServerBusy",
+                "Failed to reach the mail backend",
+                StatusCode::SERVICE_UNAVAILABLE,
             );
         }
     };
@@ -4504,12 +4508,15 @@ async fn handle_get_email_item(
             StatusCode::OK,
         ),
         Err(e) => {
+            // Distinguish "the backend failed" from "the item is gone": a
+            // transient JMAP error must not be reported as ItemNotFound, or the
+            // client deletes its local copy of a message that still exists.
             tracing::warn!(error = %e, item_id = %item_id, "Failed to fetch email from JMAP for GetItem");
             operation_error_response(
                 &EwsAction::GetItem,
-                "ErrorItemNotFound",
-                "Requested email item does not exist",
-                StatusCode::OK,
+                "ErrorServerBusy",
+                "Failed to read the message from the mail backend",
+                StatusCode::SERVICE_UNAVAILABLE,
             )
         }
     }
