@@ -11751,3 +11751,113 @@ async fn item_operations_empty_folder_drains_mailbox_via_jmap() {
         "paging must re-query until empty"
     );
 }
+
+#[test]
+fn parse_find_request_reads_16_1_mailbox_shape() {
+    let xml = r#"<Find xmlns="Find:" xmlns:A0="AirSync:"><SearchId>s</SearchId><ExecuteSearch><MailBoxSearchCriterion><Query><A0:Class>Email</A0:Class><FreeText>subject: mobile</FreeText></Query><Options><Range>0-5</Range></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#;
+    let req = super::parse_find_request(xml);
+    assert!(!req.is_gal);
+    assert_eq!(req.query, "subject: mobile");
+    assert_eq!((req.range_start, req.range_end), (0, 5));
+}
+
+#[test]
+fn parse_find_request_detects_gal_criterion() {
+    let xml = r#"<Find xmlns="Find:"><ExecuteSearch><GALSearchCriterion><Query><FreeText>bob</FreeText></Query><Options><Range>10-19</Range></Options></GALSearchCriterion></ExecuteSearch></Find>"#;
+    let req = super::parse_find_request(xml);
+    assert!(req.is_gal);
+    assert_eq!(req.query, "bob");
+    assert_eq!((req.range_start, req.range_end), (10, 19));
+}
+
+#[test]
+fn parse_find_request_clamps_a_hostile_range() {
+    let xml = r#"<Find xmlns="Find:"><ExecuteSearch><MailBoxSearchCriterion><Options><Range>0-100000</Range></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#;
+    let req = super::parse_find_request(xml);
+    assert_eq!(req.range_start, 0);
+    assert_eq!(req.range_end, super::MAX_FIND_WINDOW - 1);
+}
+
+#[test]
+fn jmap_find_filter_maps_kql_property_prefixes() {
+    assert_eq!(
+        super::jmap_find_filter("subject: hi"),
+        Some(serde_json::json!({"subject": "hi"}))
+    );
+    assert_eq!(
+        super::jmap_find_filter("FROM: alice@example.com"),
+        Some(serde_json::json!({"from": "alice@example.com"}))
+    );
+    assert_eq!(
+        super::jmap_find_filter("plain words"),
+        Some(serde_json::json!({"text": "plain words"}))
+    );
+    assert_eq!(super::jmap_find_filter("   "), None);
+    assert_eq!(super::jmap_find_filter("subject:"), None);
+}
+
+#[test]
+fn render_find_response_is_16_1_and_wbxml_encodable() {
+    let results = r#"<Result><airsync:Class>Email</airsync:Class><airsync:ServerId>id1</airsync:ServerId><airsync:CollectionId>2</airsync:CollectionId><Properties><email:Subject>Hi</email:Subject><HasAttachments>0</HasAttachments></Properties></Result>"#;
+    let xml = super::render_find_response("Mailbox", "1", results, Some((0, 0)), Some(1));
+    assert!(xml.contains("<itemoperations:Store>Mailbox</itemoperations:Store>"));
+    assert!(xml.contains("<Range>0-0</Range>"));
+    assert!(xml.contains("<Total>1</Total>"));
+
+    // Every element in the response must resolve to a WBXML token, so the
+    // client (which speaks WBXML only) can decode it.
+    let wbxml = Wbxml::new();
+    let encoded = wbxml
+        .encode(&xml)
+        .expect("Find response must encode as WBXML");
+    let decoded = wbxml.decode(&encoded).expect("Find response must decode");
+    assert!(decoded.contains("<Status>1</Status>"), "decoded: {decoded}");
+    assert!(decoded.contains("id1"), "decoded: {decoded}");
+}
+
+#[test]
+fn eas_command_inventory_is_complete() {
+    // The commands the gateway advertises in the OPTIONS response must each have
+    // a grammar entry, otherwise `validate_payload` rejects the request as
+    // "Unsupported command" before any handler runs.
+    for command in [
+        "Sync",
+        "FolderSync",
+        "Provision",
+        "MeetingResponse",
+        "MoveItems",
+        "Settings",
+        "Ping",
+        "ItemOperations",
+        "Search",
+        "ResolveRecipients",
+        "GetItemEstimate",
+        "ValidateCert",
+        "SendMail",
+        "SmartReply",
+        "SmartForward",
+        "FolderCreate",
+        "FolderDelete",
+        "FolderUpdate",
+        "GetHierarchy",
+        "GetAttachment",
+        "Find",
+    ] {
+        assert!(
+            super::command_grammar(command).is_some(),
+            "{command} must have a command grammar"
+        );
+    }
+}
+
+#[test]
+fn render_find_status_is_a_bare_status_document() {
+    // Find's `<Response>` is optional, but its `Total` child is required
+    // (§6.8), so an error must omit the whole `<Response>` block.
+    let xml = super::render_find_status("6");
+    assert!(xml.contains("<Find xmlns=\"Find:\"><Status>6</Status></Find>"));
+    assert!(
+        !xml.contains("<Response>"),
+        "error must not emit a Total-less Response: {xml}"
+    );
+}

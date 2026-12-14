@@ -149,13 +149,6 @@ pub(crate) enum EwsAction {
 }
 
 impl EwsAction {
-    /// Returns true if this action may include `IncludeMimeContent` in requests.
-    /// The gateway does not validate MIME content; if the element is present,
-    /// it is ignored. The method name is retained for historical compatibility.
-    const fn requires_mime_validation(&self) -> bool {
-        matches!(self, EwsAction::FindItem | EwsAction::SyncFolderItems)
-    }
-
     pub(crate) const fn response_message_name(&self) -> &'static str {
         match self {
             EwsAction::GetFolder => "GetFolderResponseMessage",
@@ -230,7 +223,7 @@ impl EwsAction {
     }
 }
 
-fn validate_schema(action: &EwsAction, xml: &str) -> Result<(), &'static str> {
+fn validate_schema(_action: &EwsAction, xml: &str) -> Result<(), &'static str> {
     if !xml.contains("Envelope") || !xml.contains("Body") {
         return Err("Missing SOAP Envelope or Body");
     }
@@ -238,15 +231,10 @@ fn validate_schema(action: &EwsAction, xml: &str) -> Result<(), &'static str> {
         return Err("Missing EWS messages namespace");
     }
 
-    // Note: IncludeMimeContent is allowed but will be ignored. We don't include
-    // MIME content in responses to keep payloads small. This is acceptable per
-    // MS-OXWSCORE which allows servers to omit optional elements.
-    if action.requires_mime_validation() && xml.contains("IncludeMimeContent") {
-        tracing::debug!(
-            action = ?action,
-            "Client requested IncludeMimeContent; it will be ignored"
-        );
-    }
+    // `IncludeMimeContent` ([MS-OXWSMSG] §2.2.4.1) is honored by the GetItem and
+    // FindItem handlers, which fetch the full RFC 5322 source from the JMAP Blob
+    // endpoint and render `<t:MimeContent>`. It is optional there, so a client
+    // that omits it gets the metadata-only shape.
 
     Ok(())
 }
@@ -489,7 +477,9 @@ pub async fn handle(
             crate::ews_folder_ops::handle_delete_user_configuration(&state, &auth, &body).await
         }
         EwsAction::UploadItems => crate::ews_folder_ops::handle_upload_items(&auth).await,
-        EwsAction::ExportItems => crate::ews_folder_ops::handle_export_items(&auth).await,
+        EwsAction::ExportItems => {
+            crate::ews_folder_ops::handle_export_items(&state, &auth, &body).await
+        }
     }
 }
 
@@ -13006,31 +12996,26 @@ async fn handle_get_app_marketplace_url() -> Response {
 }
 
 async fn handle_install_app() -> Response {
-    let inner = format!(
-        r#"<m:InstallAppResponse xmlns:m="{}" xmlns:t="{}">
-<m:ResponseMessages>
-<m:InstallAppResponseMessage ResponseClass="Success">
-<m:ResponseCode>NoError</m:ResponseCode>
-</m:InstallAppResponseMessage>
-</m:ResponseMessages>
-</m:InstallAppResponse>"#,
-        EWS_MSG_NS, EWS_TYPE_NS
-    );
-    soap_ok(inner)
+    // No add-in store is configured, and the gateway cannot install a mail app.
+    // Reporting Success here would be a false success: the client would believe
+    // the add-in was installed when nothing changed.
+    operation_error_response(
+        &EwsAction::InstallApp,
+        "ErrorNotSupported",
+        "Mail app installation is not supported by the gateway",
+        StatusCode::OK,
+    )
 }
 
 async fn handle_uninstall_app() -> Response {
-    let inner = format!(
-        r#"<m:UninstallAppResponse xmlns:m="{}" xmlns:t="{}">
-<m:ResponseMessages>
-<m:UninstallAppResponseMessage ResponseClass="Success">
-<m:ResponseCode>NoError</m:ResponseCode>
-</m:UninstallAppResponseMessage>
-</m:ResponseMessages>
-</m:UninstallAppResponse>"#,
-        EWS_MSG_NS, EWS_TYPE_NS
-    );
-    soap_ok(inner)
+    // Symmetric with InstallApp: nothing is ever installed, so nothing can be
+    // removed. A Success here would falsely claim a state change.
+    operation_error_response(
+        &EwsAction::UninstallApp,
+        "ErrorNotSupported",
+        "Mail app removal is not supported by the gateway",
+        StatusCode::OK,
+    )
 }
 
 /// Handle EWS GetClientAccessToken (MS-OXWSCORE §3.1.4.35).

@@ -466,7 +466,12 @@ fn command_grammar(command: &str) -> Option<CommandGrammar> {
         "validatecert" => Some(CommandGrammar {
             namespace: "ValidateCert:",
             required_tags: &[],
-            _optional_tags: &["Certificates", "Certificate", "CertChain"],
+            _optional_tags: &[
+                "Certificates",
+                "Certificate",
+                "CertificateChain",
+                "CheckCRL",
+            ],
         }),
         "getitemestimate" => Some(CommandGrammar {
             namespace: "GetItemEstimate:",
@@ -5838,6 +5843,33 @@ async fn merged_freebusy_for_mailbox(
     merged.into_iter().collect()
 }
 
+/// `ValidateCert` ([MS-ASCMD] §2.2.1.22): validate the S/MIME certificates a
+/// client supplied against the configured trust anchors and return the
+/// per-certificate status codes of §2.2.3.177.18. A structurally invalid
+/// request yields the global protocol-error status (2); a valid request whose
+/// certificate cannot be trusted yields the global failure status (17) with the
+/// specific per-certificate reason.
+pub(crate) fn handle_validate_cert(
+    state: &Arc<AppState>,
+    xml: &str,
+    wbxml: &Wbxml,
+    as_wbxml: bool,
+    request_id: &str,
+) -> Response {
+    let Some(parsed) = crate::eas_cert::parse_request(xml) else {
+        return xml_or_wbxml_response(
+            wbxml,
+            as_wbxml,
+            &crate::eas_cert::render_protocol_error(),
+            request_id,
+        );
+    };
+    let anchors = state.smime_trust_anchors();
+    let outcome = crate::eas_cert::validate(&parsed, &anchors, crate::eas_cert::now_unix_time());
+    let body = crate::eas_cert::render_response(&outcome);
+    xml_or_wbxml_response(wbxml, as_wbxml, &body, request_id)
+}
+
 async fn handle_resolve_recipients(
     state: &Arc<AppState>,
     username: &str,
@@ -6693,19 +6725,247 @@ fn get_attachment_server_error(request_id: &str) -> Response {
     r
 }
 
-/// Legacy Find ([MS-ASCMD] §2.2.1.2, removed in 14.0). The modern
-/// replacement is Search (Store=GAL/Mailbox). Find has its own
-/// request/response shape (`<Find>` with `GALSearchCriterion` /
-/// `MailBoxSearchCriterion`, `<ExecuteSearch>`, `<Response>/<Result>`
-/// carrying `airsync:Class` / `airsync:CollectionId` and per-result
-/// `email:*` vs `gal:*` property blocks), so the Search envelopes
-/// cannot be reused verbatim. The gateway routes each Find form to
-/// the matching Search path: GAL criteria to the GAL path, mailbox
-/// criteria to the mailbox path, rendered in the Find shape. The
-/// mailbox path reuses the JMAP email search query (the same filter
-/// the Search command builds) and renders `email:*` properties
-/// (Subject/DisplayName/EmailAddress) — the only fields the EAS
-/// mailbox search returns.
+/// A parsed `Find` request ([MS-ASCMD] §2.2.1.2). The 16.1 request nests the
+/// criterion under `<ExecuteSearch>`; the pre-14.0 flat shape is still accepted.
+struct FindRequest {
+    is_gal: bool,
+    query: String,
+    range_start: usize,
+    range_end: usize,
+}
+
+/// Parse the inclusive `start-end` window of the Find `<Options><Range>` element
+/// ([MS-ASCMD] §2.2.3.143.1).
+fn parse_inclusive_range(text: &str) -> Option<(usize, usize)> {
+    let (start, end) = text.trim().split_once('-')?;
+    let start = start.trim().parse::<usize>().ok()?;
+    let end = end.trim().parse::<usize>().ok()?;
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+/// Case-insensitive, namespace-agnostic descendant lookup (EAS decode keeps the
+/// local names the client sent, with or without a prefix).
+fn find_element<'a, 'input>(
+    node: roxmltree::Node<'a, 'input>,
+    name: &str,
+) -> Option<roxmltree::Node<'a, 'input>> {
+    node.descendants()
+        .find(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case(name))
+}
+
+fn parse_find_request(xml: &str) -> FindRequest {
+    let mut req = FindRequest {
+        is_gal: false,
+        query: String::new(),
+        range_start: 0,
+        range_end: MAX_FIND_WINDOW.saturating_sub(1),
+    };
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return req;
+    };
+    let root = doc.root_element();
+    let mailbox = find_element(root, "MailBoxSearchCriterion");
+    let gal = find_element(root, "GALSearchCriterion");
+    req.is_gal = gal.is_some() && mailbox.is_none();
+    let criterion = if req.is_gal { gal } else { mailbox };
+
+    // Query text: the criterion's `<FreeText>` is authoritative; fall back to a
+    // bare `<Query>` (legacy) or the criterion's `<Query>` text node.
+    let query = criterion
+        .and_then(|c| find_element(c, "FreeText"))
+        .and_then(|n| n.text())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            find_element(root, "Query")
+                .and_then(|q| {
+                    find_element(q, "FreeText")
+                        .and_then(|f| f.text())
+                        .or_else(|| q.text())
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    req.query = query;
+
+    if let Some((start, end)) =
+        find_element(root, "Range").and_then(|r| parse_inclusive_range(r.text().unwrap_or("")))
+    {
+        req.range_start = start;
+        req.range_end = end.min(start.saturating_add(MAX_FIND_WINDOW.saturating_sub(1)));
+    } else {
+        let (start, end) = find_range_bounds(xml);
+        req.range_start = start;
+        req.range_end = end.min(start.saturating_add(MAX_FIND_WINDOW.saturating_sub(1)));
+    }
+    req
+}
+
+/// Map a Find KQL string onto a JMAP `Email/query` filter (RFC 8621 §4.4.1).
+/// A recognised `property:` prefix scopes the search; anything else is a
+/// mailbox-wide `text` match.
+fn jmap_find_filter(query: &str) -> Option<serde_json::Value> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    let lower = q.to_ascii_lowercase();
+    for (prefix, field) in [
+        ("subject:", "subject"),
+        ("from:", "from"),
+        ("to:", "to"),
+        ("body:", "body"),
+    ] {
+        if lower.starts_with(prefix) {
+            let value = q[prefix.len()..].trim();
+            if value.is_empty() {
+                return None;
+            }
+            // Explicit dynamic key: the property name is a variable.
+            let mut filter = serde_json::Map::new();
+            filter.insert(
+                field.to_string(),
+                serde_json::Value::String(value.to_string()),
+            );
+            return Some(serde_json::Value::Object(filter));
+        }
+    }
+    Some(serde_json::json!({ "text": q }))
+}
+
+/// `"Display Name" <addr>` (or the bare address) for a JMAP address.
+fn format_eas_address(addr: &crate::jmap::JmapEmailAddress) -> String {
+    let email = addr.email.as_deref().unwrap_or("").trim();
+    match addr.name.as_deref().map(str::trim) {
+        Some(name) if !name.is_empty() && !email.is_empty() => format!("\"{name}\" <{email}>"),
+        _ => email.to_string(),
+    }
+}
+
+fn join_eas_addresses(list: Option<&Vec<crate::jmap::JmapEmailAddress>>) -> String {
+    list.map(|l| {
+        l.iter()
+            .map(format_eas_address)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("; ")
+    })
+    .unwrap_or_default()
+}
+
+/// The `<Properties>` block of one Find email result ([MS-ASCMD] §2.2.3.155.1).
+fn render_find_email_properties(email: &crate::jmap::JmapEmail) -> String {
+    let keywords = email.keywords.as_ref();
+    let is_read = keywords.is_some_and(|k| k.contains_key("$seen"));
+    let is_draft = keywords.is_some_and(|k| k.contains_key("$draft"));
+    let importance = keywords.map_or("1", |k| {
+        if k.contains_key("$important") {
+            "2"
+        } else {
+            "1"
+        }
+    });
+    let has_attachments = email.has_attachment.unwrap_or(false);
+    let subject = email.subject.as_deref().unwrap_or("");
+    let received = email.received_at.as_deref().unwrap_or("");
+    let preview = email.preview.as_deref().unwrap_or("");
+    let from = join_eas_addresses(email.from.as_ref());
+    let to = join_eas_addresses(email.to.as_ref());
+    let cc = join_eas_addresses(email.cc.as_ref());
+    let bcc = join_eas_addresses(email.bcc.as_ref());
+
+    let mut props = String::with_capacity(160 + subject.len() + preview.len());
+    let _ = write!(
+        props,
+        "<email:Subject>{}</email:Subject>",
+        xml_escape(subject)
+    );
+    if !received.is_empty() {
+        let _ = write!(
+            props,
+            "<email:DateReceived>{}</email:DateReceived>",
+            xml_escape(received)
+        );
+    }
+    if !from.is_empty() {
+        let _ = write!(props, "<email:From>{}</email:From>", xml_escape(&from));
+    }
+    if !to.is_empty() {
+        let _ = write!(
+            props,
+            "<email:DisplayTo>{}</email:DisplayTo>",
+            xml_escape(&to)
+        );
+    }
+    if !cc.is_empty() {
+        let _ = write!(props, "<DisplayCc>{}</DisplayCc>", xml_escape(&cc));
+    }
+    if !bcc.is_empty() {
+        let _ = write!(props, "<DisplayBcc>{}</DisplayBcc>", xml_escape(&bcc));
+    }
+    let _ = write!(
+        props,
+        "<email:Importance>{importance}</email:Importance><email:Read>{}</email:Read><email2:IsDraft>{}</email2:IsDraft>",
+        if is_read { 1 } else { 0 },
+        if is_draft { 1 } else { 0 }
+    );
+    if !preview.is_empty() {
+        let _ = write!(props, "<Preview>{}</Preview>", xml_escape(preview));
+    }
+    let _ = write!(
+        props,
+        "<HasAttachments>{}</HasAttachments>",
+        if has_attachments { 1 } else { 0 }
+    );
+    props
+}
+
+/// Build a Find command response ([MS-ASCMD] §2.2.1.2 / §2.2.3.153.2). The
+/// `<Store>` is `itemoperations:Store` (the value is "Mailbox" or "GAL").
+fn render_find_response(
+    store: &str,
+    status: &str,
+    results: &str,
+    range: Option<(usize, usize)>,
+    total: Option<u64>,
+) -> String {
+    let mut body = String::with_capacity(320 + results.len());
+    body.push_str(
+        r#"<?xml version="1.0" encoding="utf-8"?><Find xmlns="Find:" xmlns:airsync="AirSync:" xmlns:email="Email:" xmlns:email2="Email2:" xmlns:gal="GAL:" xmlns:itemoperations="ItemOperations:">"#,
+    );
+    let _ = write!(
+        body,
+        "<Status>{status}</Status><Response><itemoperations:Store>{}</itemoperations:Store><Status>{status}</Status>",
+        xml_escape(store)
+    );
+    body.push_str(results);
+    if let Some((start, end)) = range {
+        let _ = write!(body, "<Range>{start}-{end}</Range>");
+    }
+    if let Some(total) = total {
+        let _ = write!(body, "<Total>{total}</Total>");
+    }
+    body.push_str("</Response></Find>");
+    body
+}
+
+/// A status-only Find response. `<Response>` is optional in the Find schema
+/// (§6.8), and its `Total` child is REQUIRED, so an error must omit the whole
+/// `<Response>` block rather than emit one without a `Total`.
+fn render_find_status(status: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><Find xmlns="Find:"><Status>{status}</Status></Find>"#
+    )
+}
+
+/// `Find` ([MS-ASCMD] §2.2.1.2): route to the GAL or mailbox branch and render
+/// the 16.1 `<Find><Response>` shape (§2.2.3.153.2).
 async fn handle_find(
     state: &Arc<AppState>,
     owner: &str,
@@ -6715,36 +6975,21 @@ async fn handle_find(
     as_wbxml: bool,
     request_id: &str,
 ) -> Response {
-    let is_gal = xml.to_ascii_lowercase().contains("galsearchcriterion")
-        || xml.to_ascii_lowercase().contains("galsearch");
-    if is_gal {
-        // GAL criteria → GAL path, in the Find response shape.
-        return handle_gal_search(
-            state,
-            owner,
-            password,
-            &find_as_search_request(xml),
-            wbxml,
-            as_wbxml,
-            request_id,
-        )
-        .await;
+    let req = parse_find_request(xml);
+    if req.is_gal {
+        return handle_find_gal(state, &req, wbxml, as_wbxml, request_id).await;
     }
-    handle_find_mailbox(state, owner, password, xml, wbxml, as_wbxml, request_id).await
+    handle_find_mailbox(state, owner, password, &req, wbxml, as_wbxml, request_id).await
 }
 
-/// Upper bound on the Find mailbox result window requested from JMAP.
-/// Mirrors the EAS `WindowSize` ceiling ([MS-ASCMD] §2.2.3.199: values above
-/// 512 are treated as 512) so a hostile `RowStart`/`NumRows` pair cannot ask
-/// the backend for an unbounded result set.
+/// Upper bound on the Find result window requested from JMAP. Mirrors the EAS
+/// `WindowSize` ceiling ([MS-ASCMD] §2.2.3.199: values above 512 are treated as
+/// 512) so a hostile `Range` cannot ask the backend for an unbounded result set.
 const MAX_FIND_WINDOW: usize = 512;
 
-/// Overflow-safe `(range_start, range_end)` for the Find command.
-///
-/// `RowStart`/`NumRows` are client-controlled. A missing `NumRows` means "the
-/// rest of the result set", represented as `usize::MAX - 1` so the inclusive
-/// `range_end + 1` used by the GAL path can never overflow — the same
-/// discipline [`parse_search_request`] applies to the Search `<Range>`.
+/// Legacy `(RowStart, NumRows)` window, used only when the 16.1 `<Range>` is
+/// absent. Overflow-safe so the inclusive `range_end + 1` the GAL path uses can
+/// never overflow.
 fn find_range_bounds(xml: &str) -> (usize, usize) {
     let fields = RequestFields::parse(xml);
     let row_start = fields
@@ -6760,77 +7005,45 @@ fn find_range_bounds(xml: &str) -> (usize, usize) {
     (row_start.min(range_end), range_end)
 }
 
-/// Convert a Find request body into the SearchRequest the GAL path
-/// consumes (query text + window), so the GAL dispatch is shared.
-fn find_as_search_request(xml: &str) -> SearchRequest {
-    let fields = RequestFields::parse(xml);
-    let query = fields
-        .first(b"Query")
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    let (range_start, range_end) = find_range_bounds(xml);
-    SearchRequest {
-        store_name: "GAL".to_string(),
-        query_text: Some(query),
-        range_start,
-        range_end,
-        max_items: None,
-    }
-}
-
-/// Mailbox branch of Find: JMAP email search with the Find response
-/// shape (`airsync:Class`, `airsync:CollectionId`, `email:*` props).
+/// Mailbox branch of Find: JMAP `Email/query` with the requested KQL filter,
+/// rendered in the Find response shape.
 async fn handle_find_mailbox(
     state: &Arc<AppState>,
     owner: &str,
     password: &SecretString,
-    xml: &str,
+    req: &FindRequest,
     wbxml: &Wbxml,
     as_wbxml: bool,
     request_id: &str,
 ) -> Response {
-    let fields = RequestFields::parse(xml);
-    let query = fields
-        .first(b"Query")
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    let (range_start, range_end) = find_range_bounds(xml);
     if !state.can_read_email() {
-        let r = find_response_xml("6", "");
-        return wbxml_response(&r, as_wbxml, wbxml, request_id);
+        return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("6"), request_id);
     }
     let Some(jmap) = state
         .jmap_client
         .clone()
         .filter(|_| state.cfg.email_enabled)
     else {
-        let r = find_response_xml("6", "");
-        return wbxml_response(&r, as_wbxml, wbxml, request_id);
+        return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("6"), request_id);
     };
     let account_id = match jmap.get_account_id(owner, password).await {
         Ok(id) => id,
         Err(e) => {
             tracing::warn!(request_id = %request_id, error = %e, "Find mailbox: JMAP account lookup failed");
-            let r = find_response_xml("6", "");
-            return wbxml_response(&r, as_wbxml, wbxml, request_id);
+            return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("6"), request_id);
         }
     };
-    let window = range_end
-        .saturating_sub(range_start)
+    let window = req
+        .range_end
+        .saturating_sub(req.range_start)
         .saturating_add(1)
-        .min(MAX_FIND_WINDOW);
-    // The JMAP Email/query filter has no full-text "search" operator
-    // the gateway renders for Find, so the mailbox branch lists the
-    // account's most-recent emails in the requested window. The query
-    // text is applied as a subject/from substring predicate in memory:
-    // an empty query returns the window unfiltered. The total reported
-    // to the client is the account-wide total from the query result.
+        .clamp(1, MAX_FIND_WINDOW);
     let result = match jmap
         .query_emails(crate::jmap::QueryEmailsParams {
             account_id: &account_id,
-            filter: None,
+            filter: jmap_find_filter(&req.query),
             sort: None,
-            position: range_start as u64,
+            position: req.range_start as u64,
             limit: window as u64,
             anchor: None,
             anchor_offset: 0,
@@ -6842,60 +7055,105 @@ async fn handle_find_mailbox(
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(request_id = %request_id, error = %e, "Find mailbox: email search failed");
-            let r = find_response_xml("6", "");
-            return wbxml_response(&r, as_wbxml, wbxml, request_id);
+            return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("6"), request_id);
         }
     };
     let total = result.total;
-    let needle = query.to_ascii_lowercase();
     let mut results = String::new();
     let mut shown = 0usize;
     for email in result.emails.iter() {
         if shown >= window {
             break;
         }
-        let subject = email.subject.clone().unwrap_or_default();
-        let from = match &email.from {
-            Some(list) => list
-                .iter()
-                .map(|a| a.email.clone().unwrap_or_default())
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(", "),
-            None => String::new(),
-        };
-        if !needle.is_empty()
-            && !subject.to_ascii_lowercase().contains(&needle)
-            && !from.to_ascii_lowercase().contains(&needle)
-        {
-            continue;
-        }
-        let subject = xml_escape(&subject);
-        let from = xml_escape(&from);
+        let id = email.id.as_deref().unwrap_or_default();
         let _ = write!(
             results,
-            "<Result><airsync:Class>Email</airsync:Class><airsync:CollectionId>2</airsync:CollectionId><email:DisplayName>{from}</email:DisplayName><email:Subject>{subject}</email:Subject><email:EmailAddress>{from}</email:EmailAddress></Result>"
+            "<Result><airsync:Class>Email</airsync:Class><airsync:ServerId>{}</airsync:ServerId><airsync:CollectionId>2</airsync:CollectionId><Properties>{}</Properties></Result>",
+            xml_escape(id),
+            render_find_email_properties(email)
         );
         shown += 1;
     }
-    let _ = total;
-    let r = find_response_xml("1", &results);
-    wbxml_response(&r, as_wbxml, wbxml, request_id)
+    let range = (shown > 0).then(|| (req.range_start, req.range_start.saturating_add(shown - 1)));
+    let body = render_find_response("Mailbox", "1", &results, range, Some(total));
+    xml_or_wbxml_response(wbxml, as_wbxml, &body, request_id)
 }
 
-/// The Find response envelope ([MS-ASCMD] §2.2.1.2, §2.2.3.x): a
-/// `<Status>` followed by `<Response>` children, each carrying a
-/// `<Result>` whose status is the same code.
-fn find_response_xml(status: &str, results: &str) -> String {
-    if results.is_empty() {
-        format!(
-            r#"<?xml version="1.0" encoding="utf-8"?><Find xmlns="Find:" xmlns:airsync="AirSync:" xmlns:email="Email:"><Status>{status}</Status><Response><Status>{status}</Status><Result></Result></Response></Find>"#
-        )
+/// GAL branch of Find: the server directory, rendered in the Find shape with
+/// `<gal:*>` property children ([MS-ASCMD] §2.2.3.9.1).
+async fn handle_find_gal(
+    state: &Arc<AppState>,
+    req: &FindRequest,
+    wbxml: &Wbxml,
+    as_wbxml: bool,
+    request_id: &str,
+) -> Response {
+    let Some(directory) = state.directory.clone() else {
+        return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("8"), request_id);
+    };
+    let query = req.query.clone();
+    let range_start = req.range_start;
+    let range_end = req.range_end.max(range_start);
+    let contacts = match tokio::task::spawn_blocking(move || {
+        directory.search_blocking(&query, Some(range_end.saturating_add(1)))
+    })
+    .await
+    {
+        Ok(Ok(result)) => result.contacts,
+        Ok(Err(e)) => {
+            tracing::warn!(request_id = %request_id, error = %e, "Find GAL directory lookup failed");
+            return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("6"), request_id);
+        }
+        Err(e) => {
+            tracing::error!(request_id = %request_id, error = %e, "Find GAL directory task failed");
+            return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("6"), request_id);
+        }
+    };
+    let truncated = contacts.len() > range_end;
+    let total = if truncated {
+        range_end.saturating_add(1)
     } else {
-        format!(
-            r#"<?xml version="1.0" encoding="utf-8"?><Find xmlns="Find:" xmlns:airsync="AirSync:" xmlns:email="Email:"><Status>{status}</Status><Response><Status>{status}</Status>{results}</Response></Find>"#
-        )
+        contacts.len()
+    };
+    let mut results = String::new();
+    let mut shown = 0usize;
+    for contact in contacts
+        .iter()
+        .skip(range_start)
+        .take(range_end - range_start + 1)
+    {
+        let mut props = format!(
+            "<gal:DisplayName>{}</gal:DisplayName>",
+            xml_escape(&contact.display_name)
+        );
+        if let Some(title) = contact.title.as_deref() {
+            let _ = write!(props, "<gal:Title>{}</gal:Title>", xml_escape(title));
+        }
+        if let Some(office) = contact.office.as_deref() {
+            let _ = write!(props, "<gal:Office>{}</gal:Office>", xml_escape(office));
+        }
+        if let Some(company) = contact.company.as_deref() {
+            let _ = write!(props, "<gal:Company>{}</gal:Company>", xml_escape(company));
+        }
+        if let Some(phone) = contact.phone.as_deref() {
+            let _ = write!(
+                props,
+                "<gal:Phone>{}</gal:Phone><gal:MobilePhone>{}</gal:MobilePhone>",
+                xml_escape(phone),
+                xml_escape(phone)
+            );
+        }
+        let _ = write!(
+            props,
+            "<gal:EmailAddress>{}</gal:EmailAddress>",
+            xml_escape(&contact.email)
+        );
+        let _ = write!(results, "<Result><Properties>{props}</Properties></Result>");
+        shown += 1;
     }
+    let range = (shown > 0).then(|| (range_start, range_start.saturating_add(shown - 1)));
+    let body = render_find_response("GAL", "1", &results, range, Some(total as u64));
+    xml_or_wbxml_response(wbxml, as_wbxml, &body, request_id)
 }
 
 /// Handle the `Store=GAL` form of the Search command ([MS-ASCMD] §4.13).
@@ -11345,15 +11603,7 @@ pub async fn handle(
             )
             .await
         }
-        "ValidateCert" => success_status_response(
-            &wbxml,
-            wants_wbxml,
-            "ValidateCert",
-            "ValidateCert:",
-            "1",
-            "",
-            &request_id,
-        ),
+        "ValidateCert" => handle_validate_cert(&state, &xml, &wbxml, wants_wbxml, &request_id),
         "GetItemEstimate" => {
             handle_get_item_estimate(&state, &username, &req, &wbxml, wants_wbxml, &request_id)
                 .await

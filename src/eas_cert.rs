@@ -1,0 +1,422 @@
+//! EAS `ValidateCert` ([MS-ASCMD] §2.2.1.22) — real X.509 chain validation.
+//!
+//! A client that received an S/MIME certificate (in a signed message, or from
+//! `ResolveRecipients` certificate retrieval) asks the server to decide whether
+//! the certificate is trustworthy. The previous handler answered `Status 1` for
+//! every request without ever looking at the certificate — a false success that
+//! let a client trust an expired, self-signed, untrusted or revoked certificate.
+//!
+//! This module parses the request's `<Certificates>`/`<CertificateChain>` and
+//! validates each end-entity certificate against the supplied chain and the
+//! configured trust anchors using `rustls-webpki` (signature, validity period,
+//! basic constraints, path building and trust-anchor membership). The result is
+//! mapped onto the per-certificate status codes of [MS-ASCMD] §2.2.3.177.18.
+//!
+//! Revocation: the gateway has no CRL/OCSP fetcher (fetching a certificate's
+//! attacker-supplied CRL distribution point would be an SSRF surface), so an
+//! unverifiable revocation status is treated exactly as the spec directs:
+//! `CheckCRL=0` (the default) tells the server it *should* ignore an unverifiable
+//! status, so a chain that is otherwise valid is reported `Status 1`;
+//! `CheckCRL=1` tells the server it *must not* ignore it, so the certificate is
+//! reported `Status 14` (revocation status cannot be determined) rather than a
+//! fabricated success.
+
+use rustls_pki_types::{CertificateDer, TrustAnchor, UnixTime};
+use webpki::{EndEntityCert, KeyUsage, anchor_from_trusted_cert};
+
+/// `emailProtection` extended key usage (RFC 5280 §4.2.1.12; OID
+/// 1.3.6.1.5.5.7.3.4) in DER content-octets form (without the OID tag/length,
+/// which is what `webpki::KeyUsage::required_if_present` expects).
+const EKU_EMAIL_PROTECTION: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x04];
+
+/// Upper bound on the number of certificates a single request may carry
+/// (`<Certificates>` + `<CertificateChain>` combined). A legitimate S/MIME
+/// chain is well under a dozen; the cap bounds both the base64 decode and the
+/// path-building work per request.
+pub const MAX_VALIDATE_CERTIFICATES: usize = 64;
+
+/// Upper bound on a single decoded certificate. X.509 certificates are ~1-2 KiB;
+/// 64 KiB is generous headroom while bounding one hostile base64 field.
+pub const MAX_CERT_BYTES: usize = 64 * 1024;
+
+// Per-certificate status codes ([MS-ASCMD] §2.2.3.177.18).
+const STATUS_SUCCESS: u8 = 1;
+const STATUS_PROTOCOL_ERROR: u8 = 2;
+const STATUS_BAD_SIGNATURE: u8 = 3;
+const STATUS_UNTRUSTED_SOURCE: u8 = 4;
+const STATUS_BAD_CHAIN: u8 = 5;
+const STATUS_NOT_FOR_SIGNING: u8 = 6;
+const STATUS_EXPIRED: u8 = 7;
+const STATUS_INCONSISTENT_VALIDITY: u8 = 8;
+const STATUS_BAD_CERT_FORMAT: u8 = 10;
+const STATUS_CERT_MISUSED: u8 = 11;
+const STATUS_REVOKED: u8 = 13;
+const STATUS_REVOCATION_UNKNOWN: u8 = 14;
+const STATUS_UNKNOWN_SERVER_ERROR: u8 = 17;
+
+/// One parsed `ValidateCert` request. A `certificates` entry is `None` when the
+/// client's base64/DER for that `<Certificate>` could not be decoded, so the
+/// per-certificate status can still be reported (`Status 5`).
+#[derive(Debug, Default)]
+pub struct ParsedValidateCert {
+    /// End-entity certificates from `<Certificates>` (in request order).
+    pub certificates: Vec<Option<Vec<u8>>>,
+    /// Intermediate/CA certificates from `<CertificateChain>`.
+    pub chain: Vec<Vec<u8>>,
+    /// `<CheckCRL>` (defaults to `false`, [MS-ASCMD] §2.2.3.26).
+    pub check_crl: bool,
+    /// Whether the required `<Certificates>` element was present.
+    pub had_certificates: bool,
+}
+
+/// The result to render back to the client.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ValidateCertOutcome {
+    /// Global `<Status>`: `1` success, `2` protocol error, `17` failure.
+    pub global_status: u8,
+    /// One `<Certificate><Status>` per entry in `ParsedValidateCert::certificates`.
+    pub cert_statuses: Vec<u8>,
+}
+
+impl ValidateCertOutcome {
+    fn protocol_error() -> Self {
+        Self {
+            global_status: STATUS_PROTOCOL_ERROR,
+            cert_statuses: Vec::new(),
+        }
+    }
+}
+
+/// Decode a base64 `<Certificate>` body into DER bytes. Whitespace (line
+/// wrapping) is ignored per the XML `xs:base64Binary` lexical space.
+fn decode_cert_base64(text: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.is_empty() {
+        return None;
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(compact.as_bytes())
+        .ok()?;
+    if decoded.is_empty() || decoded.len() > MAX_CERT_BYTES {
+        return None;
+    }
+    Some(decoded)
+}
+
+/// Parse a `ValidateCert` request body (already WBXML-decoded to XML).
+///
+/// Element matching is by LOCAL name so both the unqualified form the WBXML
+/// decoder produces and a prefixed XML form (`ValidateCert:Certificate`) work.
+/// A missing `<Certificates>` element, an empty certificate list, or a
+/// `<CheckCRL>` that is not `0`/`1` yields `None` (a protocol error, global
+/// `Status 2`). A per-certificate base64/DER failure does NOT fail the request:
+/// it becomes a `None` entry so that certificate is reported `Status 5`.
+pub fn parse_request(xml: &str) -> Option<ParsedValidateCert> {
+    use quick_xml::Reader;
+    use quick_xml::events::Event;
+
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+
+    let mut out = ParsedValidateCert::default();
+    // Which container we are inside: Some(true) = Certificates, Some(false) =
+    // CertificateChain, None = neither.
+    let mut in_certificates = false;
+    let mut in_chain = false;
+    // The local name of the element whose text we are accumulating.
+    let mut capture: Option<u8> = None; // 1 = certificate text, 2 = checkcrl
+    let mut text_buf = String::new();
+    let mut check_crl_text: Option<String> = None;
+    let mut total_certs = 0usize;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => match e.local_name().as_ref() {
+                "Certificates" => in_certificates = true,
+                "CertificateChain" => in_chain = true,
+                "Certificate" => {
+                    capture = Some(1);
+                    text_buf.clear();
+                }
+                "CheckCRL" => {
+                    capture = Some(2);
+                    text_buf.clear();
+                }
+                _ => {}
+            },
+            Ok(Event::Text(t)) => {
+                if capture.is_some() {
+                    match quick_xml::escape::unescape(t.as_ref()) {
+                        Ok(s) => text_buf.push_str(&s),
+                        Err(_) => text_buf.push_str(t.as_ref()),
+                    }
+                }
+            }
+            Ok(Event::CData(t)) => {
+                if capture.is_some() {
+                    text_buf.push_str(t.as_ref());
+                }
+            }
+            Ok(Event::End(e)) => {
+                match e.local_name().as_ref() {
+                    "Certificate" => {
+                        if capture == Some(1) {
+                            capture = None;
+                            total_certs += 1;
+                            if total_certs > MAX_VALIDATE_CERTIFICATES {
+                                // Too many certificates: refuse the request rather
+                                // than validate an unbounded set.
+                                return None;
+                            }
+                            let der = decode_cert_base64(&text_buf);
+                            if in_certificates {
+                                out.had_certificates = true;
+                                out.certificates.push(der);
+                            } else if in_chain && let Some(der) = der {
+                                out.chain.push(der);
+                            }
+                        }
+                    }
+                    "CheckCRL" => {
+                        if capture == Some(2) {
+                            capture = None;
+                            check_crl_text = Some(std::mem::take(&mut text_buf));
+                        }
+                    }
+                    "Certificates" => in_certificates = false,
+                    "CertificateChain" => in_chain = false,
+                    _ => {}
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => return None,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    if let Some(raw) = check_crl_text {
+        let trimmed = raw.trim();
+        match trimmed {
+            "0" | "false" | "" => out.check_crl = false,
+            "1" | "true" => out.check_crl = true,
+            _ => return None,
+        }
+    }
+
+    if !out.had_certificates || out.certificates.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+/// Map a `rustls-webpki` verification error onto a per-certificate status.
+fn map_webpki_error(err: &webpki::Error) -> u8 {
+    use webpki::Error as E;
+    match err {
+        E::CertExpired { .. } | E::CertNotValidYet { .. } => STATUS_EXPIRED,
+        E::InvalidCertValidity => STATUS_INCONSISTENT_VALIDITY,
+        E::BadDer
+        | E::BadDerTime
+        | E::TrailingData(_)
+        | E::MalformedExtensions
+        | E::UnsupportedCertVersion
+        | E::ExtensionValueInvalid => STATUS_BAD_CHAIN,
+        E::UnknownIssuer => STATUS_UNTRUSTED_SOURCE,
+        E::InvalidSignatureForPublicKey | E::SignatureAlgorithmMismatch => STATUS_BAD_SIGNATURE,
+        E::CaUsedAsEndEntity | E::EndEntityUsedAsCa | E::PathLenConstraintViolated => {
+            STATUS_CERT_MISUSED
+        }
+        E::RequiredEkuNotFoundContext(_) | E::EmptyEkuExtension => STATUS_NOT_FOR_SIGNING,
+        E::CertRevoked => STATUS_REVOKED,
+        E::UnknownRevocationStatus => STATUS_REVOCATION_UNKNOWN,
+        E::UnsupportedCriticalExtension => STATUS_BAD_CERT_FORMAT,
+        // Name-constraint and other policy failures mean the issuer is not an
+        // acceptable authority for this certificate.
+        E::NameConstraintViolation
+        | E::MalformedNameConstraint
+        | E::MaximumNameConstraintComparisonsExceeded => STATUS_UNTRUSTED_SOURCE,
+        _ => STATUS_UNKNOWN_SERVER_ERROR,
+    }
+}
+
+/// Validate every end-entity certificate in `parsed` against `anchors` at `now`.
+///
+/// `anchors` are DER-encoded trusted CA certificates (the operator-configured
+/// bundle or the OS trust store). An empty anchor set means no chain can be
+/// trusted, so every certificate is reported `Status 4` (untrusted source)
+/// rather than a fabricated success.
+pub fn validate(
+    parsed: &ParsedValidateCert,
+    anchors: &[CertificateDer<'static>],
+    now: UnixTime,
+) -> ValidateCertOutcome {
+    if !parsed.had_certificates || parsed.certificates.is_empty() {
+        return ValidateCertOutcome::protocol_error();
+    }
+
+    // Build the trust anchors once. A malformed anchor is skipped (logged) so
+    // one bad entry in the system bundle cannot break every request.
+    let trust_anchors: Vec<TrustAnchor<'_>> = anchors
+        .iter()
+        .filter_map(|a| match anchor_from_trusted_cert(a) {
+            Ok(ta) => Some(ta),
+            Err(e) => {
+                tracing::warn!(error = ?e, "ValidateCert: skipping an unparseable trust anchor");
+                None
+            }
+        })
+        .collect();
+
+    let mut cert_statuses = Vec::with_capacity(parsed.certificates.len());
+    for cert in &parsed.certificates {
+        let Some(der) = cert.as_deref() else {
+            cert_statuses.push(STATUS_BAD_CHAIN);
+            continue;
+        };
+        let leaf = CertificateDer::from(der);
+        let Ok(end_entity) = EndEntityCert::try_from(&leaf) else {
+            cert_statuses.push(STATUS_BAD_CHAIN);
+            continue;
+        };
+        // Intermediates: the whole supplied chain, minus any copy of the leaf.
+        let intermediates: Vec<CertificateDer<'_>> = parsed
+            .chain
+            .iter()
+            .filter(|c| c.as_slice() != der)
+            .map(|c| CertificateDer::from(c.as_slice()))
+            .collect();
+
+        let result = end_entity.verify_for_usage(
+            webpki::ALL_VERIFICATION_ALGS,
+            &trust_anchors,
+            &intermediates,
+            now,
+            KeyUsage::required_if_present(EKU_EMAIL_PROTECTION),
+            // No CRL/OCSP source (see the module docs): revocation is checked
+            // only to the extent the caller asked for it below.
+            None,
+            None,
+        );
+        let status = match result {
+            Ok(_) => {
+                if parsed.check_crl {
+                    // CheckCRL=1: MUST NOT ignore an unverifiable revocation
+                    // status, and we have no revocation source.
+                    STATUS_REVOCATION_UNKNOWN
+                } else {
+                    STATUS_SUCCESS
+                }
+            }
+            Err(e) => map_webpki_error(&e),
+        };
+        cert_statuses.push(status);
+    }
+
+    let global_status = if cert_statuses.iter().all(|s| *s == STATUS_SUCCESS) {
+        STATUS_SUCCESS
+    } else {
+        STATUS_UNKNOWN_SERVER_ERROR
+    };
+    ValidateCertOutcome {
+        global_status,
+        cert_statuses,
+    }
+}
+
+/// Render the `ValidateCert` response ([MS-ASCMD] §6.48) as XML.
+pub fn render_response(outcome: &ValidateCertOutcome) -> String {
+    let mut certs = String::new();
+    for status in &outcome.cert_statuses {
+        let _ = std::fmt::Write::write_fmt(
+            &mut certs,
+            format_args!("<Certificate><Status>{status}</Status></Certificate>"),
+        );
+    }
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><ValidateCert xmlns="ValidateCert:"><Status>{}</Status>{}</ValidateCert>"#,
+        outcome.global_status, certs
+    )
+}
+
+/// Render the protocol-error response (global `Status 2`) for a request that is
+/// structurally invalid ([MS-ASCMD] §2.2.3.177.18).
+pub fn render_protocol_error() -> String {
+    render_response(&ValidateCertOutcome::protocol_error())
+}
+
+/// Load trusted CA certificates from `bundle_path` when set, otherwise from the
+/// operating system's trust store. Returns an empty vector (with a warning) when
+/// neither yields a usable certificate, so `ValidateCert` fails closed instead
+/// of trusting everything.
+pub fn load_trust_anchors(bundle_path: &str) -> Vec<CertificateDer<'static>> {
+    if !bundle_path.trim().is_empty() {
+        match std::fs::read(bundle_path) {
+            Ok(bytes) => {
+                let anchors = parse_pem_certificates(&bytes);
+                if anchors.is_empty() {
+                    tracing::warn!(
+                        path = %bundle_path,
+                        "GATEWAY_SMIME_CA_BUNDLE contained no X.509 certificates; \
+                         ValidateCert will report every chain as untrusted"
+                    );
+                }
+                return anchors;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    path = %bundle_path,
+                    error = %e,
+                    "Failed to read GATEWAY_SMIME_CA_BUNDLE; falling back to the system trust store"
+                );
+            }
+        }
+    }
+    let result = rustls_native_certs::load_native_certs();
+    if result.certs.is_empty() {
+        tracing::warn!(
+            errors = result.errors.len(),
+            "No system trust anchors could be loaded; ValidateCert will report \
+             every chain as untrusted"
+        );
+    }
+    result.certs
+}
+
+/// Extract every `-----BEGIN CERTIFICATE-----` block from a PEM bundle.
+fn parse_pem_certificates(bytes: &[u8]) -> Vec<CertificateDer<'static>> {
+    use base64::Engine;
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(begin) = rest.find("-----BEGIN CERTIFICATE-----") {
+        let after = &rest[begin + "-----BEGIN CERTIFICATE-----".len()..];
+        let Some(end) = after.find("-----END CERTIFICATE-----") else {
+            break;
+        };
+        let body: String = after[..end]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        if let Ok(der) = base64::engine::general_purpose::STANDARD.decode(body.as_bytes())
+            && !der.is_empty()
+            && der.len() <= MAX_CERT_BYTES
+        {
+            out.push(CertificateDer::from(der));
+        }
+        rest = &after[end + "-----END CERTIFICATE-----".len()..];
+    }
+    out
+}
+
+/// Build a [`UnixTime`] for "now".
+pub fn now_unix_time() -> UnixTime {
+    UnixTime::now()
+}
+
+#[cfg(test)]
+mod tests;

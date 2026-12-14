@@ -329,6 +329,10 @@ services:
       # "PKCS#7" (.p7b/.p7c) files imported at startup. Leave empty to serve
       # only harvested certificates.
       - GATEWAY_SMIME_CERT_STORE_DIR=
+      # OPTIONAL trust-anchor bundle (a PEM file of CA certificates) used to
+      # validate S/MIME certificate chains for EAS ValidateCert
+      # ([MS-ASCMD] §2.2.1.22). Leave empty to use the OS trust store.
+      - GATEWAY_SMIME_CA_BUNDLE=
 
     ports:
       # Loopback only: host-run cloudflared reaches the container via

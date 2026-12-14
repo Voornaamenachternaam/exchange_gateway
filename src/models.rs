@@ -90,6 +90,12 @@ pub struct AppState {
     /// order as the other per-user state); entries are left in place so the lock
     /// identity is stable across requests.
     pub ews_delta_locks: Arc<dashmap::DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Lazily-loaded trusted CA certificates for EAS `ValidateCert`
+    /// ([MS-ASCMD] §2.2.1.22). Initialized on the first `ValidateCert` request
+    /// so startup — and the many tests that never exercise the command — do not
+    /// pay to parse the OS trust store. Loaded from `GATEWAY_SMIME_CA_BUNDLE`
+    /// when set, otherwise from the operating system store.
+    smime_trust_anchors: std::sync::OnceLock<Arc<Vec<rustls_pki_types::CertificateDer<'static>>>>,
 }
 
 impl AppState {
@@ -425,7 +431,21 @@ impl AppState {
             push_registry,
             jmap_calendar_write_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             ews_delta_locks: Arc::new(dashmap::DashMap::new()),
+            smime_trust_anchors: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The trusted CA certificates used by EAS `ValidateCert`, loaded once on
+    /// first use. An empty result means no chain can be trusted, so every
+    /// certificate is reported untrusted (fail-closed) rather than accepted.
+    pub fn smime_trust_anchors(&self) -> Arc<Vec<rustls_pki_types::CertificateDer<'static>>> {
+        self.smime_trust_anchors
+            .get_or_init(|| {
+                Arc::new(crate::eas_cert::load_trust_anchors(
+                    &self.cfg.smime_ca_bundle,
+                ))
+            })
+            .clone()
     }
 
     /// Whether event create/update traffic may use the JMAP calendar write

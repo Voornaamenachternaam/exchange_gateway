@@ -20,6 +20,8 @@
 //! consults the same store first, keeping the trio coherent.
 
 use axum::{http::StatusCode, response::Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use secrecy::SecretString;
 use serde_json::json;
 use std::collections::VecDeque;
@@ -2414,23 +2416,120 @@ pub(crate) async fn handle_get_message_tracking_report(_auth: &AuthContext) -> R
 }
 
 pub(crate) async fn handle_upload_items(_auth: &AuthContext) -> Response {
-    // UploadItems is a streaming operation Classic Outlook does not use
-    // interactively; it is only exercised by mailbox-migration tooling.
+    // UploadItems imports an item's exported XML blob into a target folder.
+    // Faithful import (including attachment content and every item property)
+    // is not implementable over JMAP without risking data loss, and the
+    // supported clients (Classic Outlook, Outlook Android) do not use this
+    // migration-only operation. Fail closed with a truthful error rather than
+    // acknowledging an import that did not happen.
     operation_error_response(
         &EwsAction::UploadItems,
         "ErrorNotSupported",
-        "UploadItems streaming is not supported; use CreateItem for new messages",
+        "UploadItems is not supported; use CreateItem to create messages",
         StatusCode::OK,
     )
 }
 
-pub(crate) async fn handle_export_items(_auth: &AuthContext) -> Response {
-    operation_error_response(
-        &EwsAction::ExportItems,
-        "ErrorNotSupported",
-        "ExportItems streaming is not supported; use GetItem for message retrieval",
-        StatusCode::OK,
-    )
+/// `ExportItems` ([MS-OXWSBTRF] §3.1.4.1): export the requested items as
+/// base64-encoded EWS item XML. Only email items are exportable — the gateway
+/// has no exported-XML form for calendar/contact items, so those ids yield a
+/// per-item `ErrorItemNotFound` instead of a fabricated success. A backend
+/// failure aborts the whole response with `ErrorServerBusy` (retryable) rather
+/// than silently omitting the item, which would corrupt a migration.
+pub(crate) async fn handle_export_items(
+    state: &Arc<AppState>,
+    auth: &AuthContext,
+    body: &str,
+) -> Response {
+    let ids = all_attrs(body, Some("ItemIds"), "ItemId", "Id");
+    if ids.is_empty() {
+        return operation_error_response(
+            &EwsAction::ExportItems,
+            "ErrorInvalidRequest",
+            "ExportItems requires at least one ItemId",
+            StatusCode::OK,
+        );
+    }
+    let Some(jmap) = state
+        .jmap_client
+        .clone()
+        .filter(|_| state.cfg.email_enabled)
+    else {
+        return operation_error_response(
+            &EwsAction::ExportItems,
+            "ErrorNotSupported",
+            "Email is not enabled on this server",
+            StatusCode::OK,
+        );
+    };
+    let account_id = match jmap.get_account_id(&auth.username, &auth.password).await {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::error!(error = %e, "ExportItems: JMAP account lookup failed");
+            return operation_error_response(
+                &EwsAction::ExportItems,
+                "ErrorServerBusy",
+                "Failed to reach the mail backend",
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
+        }
+    };
+
+    let mut messages = String::new();
+    for id in &ids {
+        let Some(jmap_id) = crate::email::jmap_id_from_email_server_id(id) else {
+            let _ = write!(
+                messages,
+                "<m:ExportItemsResponseMessage ResponseClass=\"Error\"><m:MessageText>Item is not an email message</m:MessageText><m:ResponseCode>ErrorItemNotFound</m:ResponseCode><t:ItemId Id=\"{}\"/></m:ExportItemsResponseMessage>",
+                xml_escape(id)
+            );
+            continue;
+        };
+        match jmap
+            .get_email(&account_id, jmap_id, &auth.username, &auth.password, true)
+            .await
+        {
+            Ok(Some(email)) => {
+                let server_id = crate::email::email_server_id_from_jmap_id(jmap_id);
+                let change_key = server_id.clone();
+                let item_xml = crate::email::render_jmap_email_as_ews_message_with_mime(
+                    &email,
+                    &server_id,
+                    &change_key,
+                    None,
+                );
+                let data = STANDARD.encode(item_xml.as_bytes());
+                let _ = write!(
+                    messages,
+                    "<m:ExportItemsResponseMessage ResponseClass=\"Success\"><m:ResponseCode>NoError</m:ResponseCode><t:ItemId Id=\"{}\" ChangeKey=\"{}\"/><m:Data>{}</m:Data></m:ExportItemsResponseMessage>",
+                    xml_escape(id),
+                    xml_escape(&change_key),
+                    data
+                );
+            }
+            Ok(None) => {
+                let _ = write!(
+                    messages,
+                    "<m:ExportItemsResponseMessage ResponseClass=\"Error\"><m:MessageText>Item does not exist</m:MessageText><m:ResponseCode>ErrorItemNotFound</m:ResponseCode><t:ItemId Id=\"{}\"/></m:ExportItemsResponseMessage>",
+                    xml_escape(id)
+                );
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, item_id = %id, "ExportItems: email fetch failed");
+                return operation_error_response(
+                    &EwsAction::ExportItems,
+                    "ErrorServerBusy",
+                    "Failed to read an item from the mail backend",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                );
+            }
+        }
+    }
+
+    soap_ok(format!(
+        r#"<m:ExportItemsResponse xmlns:m="{}" xmlns:t="{}"><m:ResponseMessages>{}</m:ResponseMessages></m:ExportItemsResponse>"#,
+        EWS_MSG_NS, EWS_TYPE_NS, messages
+    ))
 }
 
 // ---------------------------------------------------------------------------

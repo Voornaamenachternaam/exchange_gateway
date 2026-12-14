@@ -6336,3 +6336,62 @@ async fn get_user_photo_contact_lookup_failure_is_retryable() {
         "{text}"
     );
 }
+
+#[tokio::test]
+async fn install_and_uninstall_app_report_truthful_unsupported() {
+    // No add-in store is configured: reporting Success would falsely claim a
+    // state change. Both operations must answer a typed error instead.
+    let install = response_body(super::handle_install_app().await).await;
+    assert!(
+        install.contains("ResponseClass=\"Error\"") && install.contains("ErrorNotSupported"),
+        "InstallApp must not report success, got: {install}"
+    );
+    let uninstall = response_body(super::handle_uninstall_app().await).await;
+    assert!(
+        uninstall.contains("ResponseClass=\"Error\"") && uninstall.contains("ErrorNotSupported"),
+        "UninstallApp must not report success, got: {uninstall}"
+    );
+}
+
+#[tokio::test]
+async fn upload_items_reports_truthful_unsupported() {
+    let auth = meeting_auth();
+    let text = response_body(crate::ews_folder_ops::handle_upload_items(&auth).await).await;
+    assert!(
+        text.contains("ResponseClass=\"Error\"") && text.contains("ErrorNotSupported"),
+        "UploadItems must not report success, got: {text}"
+    );
+}
+
+#[tokio::test]
+async fn export_items_without_ids_is_invalid_request() {
+    let state = meeting_test_state().await;
+    let auth = meeting_auth();
+    let body = r#"<m:ExportItems xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><m:ItemIds/></m:ExportItems>"#;
+    let text =
+        response_body(crate::ews_folder_ops::handle_export_items(&state, &auth, body).await).await;
+    assert!(
+        text.contains("ErrorInvalidRequest"),
+        "an empty ItemIds must be a request error, got: {text}"
+    );
+}
+
+#[tokio::test]
+async fn export_items_fails_closed_when_backend_is_unreachable() {
+    // The backend is unreachable (127.0.0.1:1). ExportItems must not fabricate
+    // an empty/successful export — a migration that silently drops items is
+    // worse than a retryable error.
+    let state = meeting_test_state().await;
+    let auth = meeting_auth();
+    let body = r#"<m:ExportItems xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><m:ItemIds><t:ItemId Id="em-abc"/></m:ItemIds></m:ExportItems>"#;
+    let text =
+        response_body(crate::ews_folder_ops::handle_export_items(&state, &auth, body).await).await;
+    assert!(
+        text.contains("ErrorServerBusy"),
+        "a backend outage must be retryable, got: {text}"
+    );
+    assert!(
+        !text.contains("ResponseClass=\"Success\""),
+        "a failed export must not report success, got: {text}"
+    );
+}

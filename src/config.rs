@@ -98,6 +98,11 @@ const ENV_MAPI_OIDC_ISSUER: &str = "GATEWAY_MAPI_OIDC_ISSUER";
 const ENV_MAPI_OIDC_AUDIENCE: &str = "GATEWAY_MAPI_OIDC_AUDIENCE";
 const ENV_MAPI_ORG: &str = "GATEWAY_MAPI_ORG";
 const ENV_SMIME_CERT_STORE_DIR: &str = "GATEWAY_SMIME_CERT_STORE_DIR";
+/// Path to a PEM bundle of trusted CA certificates used by EAS `ValidateCert`
+/// ([MS-ASCMD] §2.2.1.22). Empty means "use the operating system trust store"
+/// (the image ships `ca-certificates`). A configured bundle that cannot be read
+/// falls back to the system store.
+const ENV_SMIME_CA_BUNDLE: &str = "GATEWAY_SMIME_CA_BUNDLE";
 /// ROADMAP P0 item 6 — ceiling for a FULL-TABLE MAPI operation (Restrict,
 /// SortTable, FindRow, FastTransfer) that must materialise every row of a
 /// folder. Normal `RopQueryRows` paging is bounded by a small window and is
@@ -416,6 +421,11 @@ pub struct Config {
     /// via `GATEWAY_SMIME_CERT_STORE_DIR`.
     #[serde(default)]
     pub smime_cert_store_dir: String,
+    /// PEM bundle of trusted CA certificates for EAS `ValidateCert`
+    /// ([MS-ASCMD] §2.2.1.22). Empty means "use the OS trust store".
+    /// Configurable via `GATEWAY_SMIME_CA_BUNDLE`.
+    #[serde(default)]
+    pub smime_ca_bundle: String,
 }
 
 fn default_server_version() -> String {
@@ -1445,6 +1455,13 @@ fn apply_environment_overrides(cfg: &mut Config) {
             c.smime_cert_store_dir = v;
         },
     );
+    apply_env_string(
+        cfg,
+        get_env_with_fallback(ENV_SMIME_CA_BUNDLE, None),
+        |c, v| {
+            c.smime_ca_bundle = v;
+        },
+    );
     // Audit §2f.1 — contents-table row bounds (formerly a hard 200-row cap).
     apply_env_usize(cfg, ENV_MAPI_MAX_CONTENTS_ROWS, |c, v| {
         c.mapi_max_contents_rows = v;
@@ -1831,6 +1848,7 @@ impl Default for Config {
             server_version: default_server_version(),
             server_exchange_version: default_server_exchange_version(),
             smime_cert_store_dir: String::new(),
+            smime_ca_bundle: String::new(),
         }
     }
 }

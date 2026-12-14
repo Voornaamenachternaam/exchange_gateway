@@ -1795,3 +1795,41 @@ release build warning-free.
   nine-byte QueryRows header, two-property sync exact fit, RopRelease sentinel,
   CopyMessages Folder-handle/messageList fixtures, seek-bookmark cursor move,
   open-both-search-folders). Each is documented in the PR body risk register.
+
+## Session notes — ROADMAP P1 items 12 (EAS surface completeness) + 13 (EWS fidelity & false success) (2026-12-13)
+- **Item 12 DELIVERED.** `ValidateCert` ([MS-ASCMD] §2.2.1.22) now does real
+  X.509 chain validation (`src/eas_cert.rs`, `rustls-webpki` + `rustls-pki-types`
+  + `rustls-native-certs`): parses `<Certificates>`/`<CertificateChain>`/
+  `<CheckCRL>` (bounded at `MAX_VALIDATE_CERTIFICATES`=64, `MAX_CERT_BYTES`=64
+  KiB), verifies each end-entity against the chain + trust anchors (signature,
+  validity, basic constraints, path building, `emailProtection` EKU), and maps
+  every `webpki::Error` to §2.2.3.177.18 per-certificate codes. Revocation is
+  fail-closed: no CRL/OCSP fetcher (an attacker-supplied CRL DP would be SSRF),
+  so `CheckCRL=0` tolerates an unknown status (Status 1) while `CheckCRL=1`
+  reports Status 14 — never a fabricated success. Trust anchors load lazily
+  from `GATEWAY_SMIME_CA_BUNDLE` (PEM) or the OS store; an empty anchor set
+  reports every chain untrusted. `Find` now emits the 16.1
+  `<Find><Response>` shape (§2.2.3.153.2): nested
+  `<ExecuteSearch><MailBoxSearchCriterion|GALSearchCriterion>` + `<Options>
+  <Range>` (clamped to `MAX_FIND_WINDOW`=512), KQL `subject:/from:/to:/body:`
+  → JMAP `Email/query` (else `text`), `<Result><airsync:Class/ServerId/
+  CollectionId>` + `email:*`/`email2:*`/Find properties, `<itemoperations:Store>`
+  + `<Range>` + `<Total>`. `ValidateCert` is in the OPTIONS command list.
+  Tests: 18 in `src/eas_cert/tests.rs` + 6 in `src/eas/tests.rs` (incl. a Find
+  WBXML round-trip and a full command-grammar inventory).
+- **Item 13 DELIVERED.** `IncludeMimeContent` was already honored by
+  GetItem/FindItem (`fetch_message_mime` → `download_blob_range`, fail-closed,
+  base64 `<t:MimeContent>`, page-sum bounded by `max_attachment_bytes`); the
+  stale "ignored" comment/log and the unused `requires_mime_validation` are
+  removed. `InstallApp`/`UninstallApp` now answer a truthful `ErrorNotSupported`
+  instead of a false `Success`. `ExportItems` ([MS-OXWSBTRF] §3.1.4.1) is
+  implemented for email items (resolve ItemId → JMAP email → EWS item XML →
+  base64 `<m:Data>`); a non-email/missing id is a per-item `ErrorItemNotFound`
+  and a backend failure is `ErrorServerBusy` (never a silently-omitted item).
+  `UploadItems` stays a truthful `ErrorNotSupported` (faithful item-XML import
+  incl. attachments is not safe over JMAP; target clients do not use it).
+  Tests: 4 in `src/ews/tests.rs`. `GATEWAY_SMIME_CA_BUNDLE` added to
+  docker-compose.yml (optional, empty = OS trust store).
+- Gate: 2251 tests green (2107 lib + 56 + 3 + 10 + 6 + 5 + 10 + 15 + 11 + 10
+  + 8 + 1 + 8 + 1 doc), `cargo clippy --all-targets -D warnings` 0, the
+  never-crash lints 0, rustfmt clean on every touched file.
