@@ -1233,7 +1233,9 @@ async fn download_blob_range_rejects_whole_item_over_cap_via_content_length() {
         err,
         super::BlobFetchError::TooLarge {
             total: 6_000_000,
-            limit: 1024
+            limit: 1024,
+            // Header-only rejection (Content-Length present): no body read.
+            consumed: 0,
         }
     ));
 }
@@ -1247,7 +1249,14 @@ async fn download_blob_range_aborts_chunked_item_over_cap_mid_stream() {
         .download_blob_range("a", "chunked-6000000", "u", &pw, None, 272_144)
         .await
         .expect_err("chunked oversized item must abort mid-stream");
-    assert!(matches!(err, super::BlobFetchError::TooLarge { .. }));
+    let consumed = match err {
+        super::BlobFetchError::TooLarge { consumed, .. } => consumed,
+        other => panic!("expected TooLarge, got {other:?}"),
+    };
+    assert!(
+        consumed > 0,
+        "a chunked rejection must report the bytes actually read so a caller can charge them"
+    );
 }
 
 #[tokio::test]
@@ -3319,6 +3328,100 @@ async fn spawn_paged_mailbox_stub_with_get_cap(
     (base, queries)
 }
 
+/// A response body past the ceiling is refused BEFORE it is buffered whole
+/// (and before any decode), so a hostile backend cannot drive an unbounded
+/// allocation. Removing the ceiling makes this test fail on the decode instead.
+#[tokio::test]
+async fn api_call_refuses_a_response_body_over_the_ceiling() {
+    use axum::routing::{get, post};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let session_base = base.clone();
+    let app = axum::Router::new()
+        .route(
+            "/session",
+            get(move || {
+                let b = session_base.clone();
+                async move {
+                    let mut s = session_json(&b);
+                    s["primaryAccounts"] = json!({ "urn:ietf:params:jmap:mail": "a" });
+                    axum::Json(s)
+                }
+            }),
+        )
+        .route(
+            "/",
+            post(|| async {
+                // 64 KiB of padding in a well-formed response.
+                let pad = "x".repeat(64 * 1024);
+                axum::Json(json!({
+                    "methodResponses": [["Mailbox/query", {"accountId": "a", "ids": [], "padding": pad}, "c0"]],
+                    "sessionState": "s"
+                }))
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = JmapClient::new(&base)
+        .unwrap()
+        .with_max_response_bytes(1024);
+    let pw = SecretString::from("pw");
+    let err = client
+        .query_mailboxes("u", &pw)
+        .await
+        .expect_err("an oversized response must be refused");
+    assert!(
+        err.downcast_ref::<super::ApiResponseTooLarge>().is_some(),
+        "the typed ceiling error surfaces, got: {err}"
+    );
+}
+
+/// A server that ignores `position` (same page forever) must be refused
+/// instead of growing the walk without bound.
+#[tokio::test]
+async fn query_all_mailboxes_rejects_a_non_progressing_walk() {
+    use axum::routing::{get, post};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let session_base = base.clone();
+    let app = axum::Router::new()
+        .route(
+            "/session",
+            get(move || {
+                let b = session_base.clone();
+                async move {
+                    let mut s = session_json(&b);
+                    s["primaryAccounts"] = json!({ "urn:ietf:params:jmap:mail": "a" });
+                    axum::Json(s)
+                }
+            }),
+        )
+        .route(
+            "/",
+            post(|| async {
+                // Always the same single id, with a total that is never reached.
+                axum::Json(json!({
+                    "methodResponses": [
+                        ["Mailbox/query", {"accountId": "a", "ids": ["mb-0"], "total": 100_000, "position": 0}, "c0"],
+                        ["Mailbox/get", {"accountId": "a", "list": [{"id": "mb-0", "name": "mb-0", "parentId": null}]}, "c1"],
+                    ],
+                    "sessionState": "s"
+                }))
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = JmapClient::new(&base).unwrap();
+    let pw = SecretString::from("pw");
+    let err = client
+        .query_all_mailboxes("u", &pw)
+        .await
+        .expect_err("a non-progressing walk must be refused");
+    assert!(err.to_string().contains("same page twice"), "{err}");
+}
+
 #[tokio::test]
 async fn query_all_mailboxes_pages_until_exhausted() {
     // 1200 mailboxes with a server page cap of 500: the walk must issue
@@ -4931,5 +5034,250 @@ async fn destroy_contact_card_outcome_reports_state_mismatch_as_changed() {
         sent[0]["methodCalls"][0][1]["ifInState"],
         json!("st-1"),
         "the guard must travel as ifInState: {sent:?}"
+    );
+}
+
+/// A batch that respects `maxObjectsInGet` can still exceed the gateway's
+/// response-body ceiling when the bodies are large. `get_emails` must split
+/// that batch in half and retry rather than fail the whole delta.
+#[tokio::test]
+async fn get_emails_splits_a_batch_whose_response_exceeds_the_ceiling() {
+    use axum::routing::{get, post};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct St {
+        base: String,
+        calls: Arc<Mutex<Vec<usize>>>,
+    }
+
+    async fn session(axum::Extension(st): axum::Extension<St>) -> axum::Json<Value> {
+        axum::Json(session_json(&st.base))
+    }
+    async fn api(
+        axum::Extension(st): axum::Extension<St>,
+        axum::Json(body): axum::Json<Value>,
+    ) -> axum::Json<Value> {
+        let calls = body
+            .get("methodCalls")
+            .and_then(|c| c.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut responses = Vec::new();
+        for call in calls {
+            let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+            let args = call.get(1).cloned().unwrap_or(Value::Null);
+            let id = call.get(2).and_then(|v| v.as_str()).unwrap_or("x");
+            let ids: Vec<String> = args
+                .get("ids")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            st.calls.lock().unwrap().push(ids.len());
+            // A multi-id response is padded past the 2 KiB test ceiling; a
+            // single-id response stays under it.
+            let pad = if ids.len() > 1 {
+                "P".repeat(4096)
+            } else {
+                String::new()
+            };
+            let list: Vec<Value> = ids
+                .iter()
+                .map(|id| json!({ "id": id, "pad": pad }))
+                .collect();
+            responses.push(json!([
+                name,
+                { "accountId": "acct", "state": "s", "list": list, "notFound": [] },
+                id
+            ]));
+        }
+        axum::Json(json!({ "methodResponses": responses }))
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let st = St {
+        base: base.clone(),
+        calls: Arc::new(Mutex::new(Vec::new())),
+    };
+    let app = axum::Router::new()
+        .route("/session", get(session))
+        .route("/", post(api))
+        .layer(axum::Extension(st.clone()));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = JmapClient::new(&base)
+        .unwrap()
+        .with_max_response_bytes(2048);
+    let pw = SecretString::from("pw");
+    let ids: Vec<String> = (0..4).map(|i| format!("m{i}")).collect();
+    let emails = client
+        .get_emails("acct", &ids, None, "u", &pw, false)
+        .await
+        .expect("an oversized batch must be split and retried");
+    assert_eq!(
+        emails.len(),
+        4,
+        "every id delivered across the split batches"
+    );
+    let calls = st.calls.lock().unwrap().clone();
+    assert!(
+        calls.contains(&4),
+        "the initial 4-id batch was attempted: {calls:?}"
+    );
+    assert!(
+        calls.iter().filter(|n| **n == 1).count() >= 4,
+        "the oversize batch was split down to single ids: {calls:?}"
+    );
+}
+
+/// A split `Email/get` retry that returns a malformed or missing `list` must
+/// be an error, never an empty batch (which would silently drop the ids).
+#[test]
+fn email_get_list_decode_fails_closed() {
+    assert!(
+        super::decode_email_get_list(&json!({})).is_err(),
+        "a missing `list` is an error"
+    );
+    assert!(
+        super::decode_email_get_list(&json!({"list": [{"id": 123}]})).is_err(),
+        "a malformed element is an error, not an empty list"
+    );
+    assert_eq!(
+        super::decode_email_get_list(&json!({"list": []}))
+            .expect("a valid empty list is Ok")
+            .len(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn get_email_strict_selects_the_requested_row_not_the_last() {
+    use axum::routing::{get, post};
+
+    #[derive(Clone)]
+    struct Ctl {
+        base: String,
+    }
+    async fn session(axum::Extension(ctl): axum::Extension<Ctl>) -> axum::Json<Value> {
+        axum::Json(json!({
+            "apiUrl": ctl.base,
+            "downloadUrl": format!("{}/download/{{accountId}}/{{blobId}}", ctl.base),
+            "uploadUrl": format!("{}/upload/{{accountId}}", ctl.base),
+            "eventSourceUrl": format!("{}/eventsource", ctl.base),
+            "state": "s",
+            "username": "u",
+            "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+            "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+            "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500}}
+        }))
+    }
+    async fn api(body: String) -> axum::response::Response {
+        let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let mut responses = Vec::new();
+        for call in req
+            .get("methodCalls")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+            let cid = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
+            let result = if name == "Email/get" {
+                // Hostile backend: the OTHER row first, the requested row LAST.
+                json!({"accountId": "a", "state": "S", "list": [
+                    {"id": "B", "threadId": "t", "mailboxIds": {"mbx": true}, "keywords": {}, "subject": "b", "receivedAt": "2026-11-10T12:00:00Z", "preview": "p", "hasAttachment": false},
+                    {"id": "A", "threadId": "t", "mailboxIds": {"mbx": true}, "keywords": {}, "subject": "a", "receivedAt": "2026-11-10T12:00:00Z", "preview": "p", "hasAttachment": false}
+                ]})
+            } else {
+                json!({"accountId": "a"})
+            };
+            responses.push(json!([name, result, cid]));
+        }
+        let resp = json!({"methodResponses": responses, "sessionState": "s"});
+        axum::response::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(serde_json::to_vec(&resp).unwrap()))
+            .unwrap()
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let app = axum::Router::new()
+        .route("/session", get(session))
+        .route("/", post(api))
+        .layer(axum::Extension(Ctl { base: base.clone() }));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = JmapClient::new(&base).unwrap();
+    let pw = SecretString::from("pw");
+    let email = client
+        .get_email_strict("a", "A", "u", &pw, false)
+        .await
+        .expect("ok")
+        .expect("some");
+    assert_eq!(
+        email.id.as_deref(),
+        Some("A"),
+        "must return the REQUESTED row, not the last row in `list`"
+    );
+}
+
+#[tokio::test]
+async fn query_all_mailboxes_rejects_a_get_that_drops_an_id() {
+    // A `Mailbox/get` that returns FEWER mailboxes than the query page named
+    // would silently omit a live mailbox from the "authoritative" inventory
+    // (which `reconcile_deferred_folder_prunes` would then prune). The walk must
+    // fail instead of returning an incomplete set.
+    use axum::routing::{get, post};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let session_base = base.clone();
+    let app = axum::Router::new()
+        .route(
+            "/session",
+            get(move || {
+                let b = session_base.clone();
+                async move {
+                    let mut s = session_json(&b);
+                    s["primaryAccounts"] = json!({ "urn:ietf:params:jmap:mail": "a" });
+                    axum::Json(s)
+                }
+            }),
+        )
+        .route(
+            "/",
+            post(|| async {
+                axum::Json(json!({
+                    "methodResponses": [
+                        ["Mailbox/query", {"accountId":"a","ids":["mb-0","mb-1"],"total":2,"position":0}, "mq0"],
+                        ["Mailbox/get", {"accountId":"a","list":[{"id":"mb-0","name":"x","parentId":Value::Null}]}, "mg0"],
+                    ],
+                    "sessionState": "s"
+                }))
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = JmapClient::new(&base).unwrap();
+    let pw = SecretString::from("pw");
+    let err = client
+        .query_all_mailboxes("u", &pw)
+        .await
+        .expect_err("a Mailbox/get that drops an id must fail the walk");
+    assert!(
+        err.to_string().contains("Mailbox/get returned"),
+        "the dropped-id mismatch surfaces as a typed walk error, got: {err}"
     );
 }

@@ -126,12 +126,43 @@ fn calendar_to_cells_basic() {
         ttag(PR_BUSY_STATUS, PropertyType::PTYP_INTEGER32),
         ttag(PR_RECURRING, PropertyType::PTYP_BOOLEAN),
     ];
-    let cells = calendar_to_cells(&ev, &cs, store::CALENDAR_BACKEND_ID);
+    let cells = calendar_to_cells(
+        &ev,
+        &cs,
+        store::CALENDAR_BACKEND_ID,
+        store::message_id_from_jmap(&ev.uid),
+    );
     assert!(matches!(&cells[0], PropertyValue::String(s) if s == "Standup"));
     assert!(matches!(cells[1], PropertyValue::Time(_)));
     assert!(matches!(cells[2], PropertyValue::Time(_)));
     assert!(matches!(cells[3], PropertyValue::Integer32(v) if v == 2));
     assert!(matches!(cells[4], PropertyValue::Boolean(v) if !v));
+}
+
+#[test]
+fn calendar_mid_and_entry_id_carry_the_scoped_row_id() {
+    // Two calendars can hold the same UID; the table gives each row a distinct
+    // row id. `PR_MID`/`PR_ENTRYID` MUST therefore be derived from the ROW id,
+    // not the bare UID, or opening the id the client was handed resolves to
+    // no row.
+    let ev = sample_event();
+    let row_id = 0xDEAD_BEEFu64;
+    let cs = vec![
+        ttag(store::PR_MID, PropertyType::PTYP_INTEGER64),
+        ttag(store::PR_ENTRYID, PropertyType::PTYP_BINARY),
+    ];
+    let cells = calendar_to_cells(&ev, &cs, store::CALENDAR_BACKEND_ID, row_id);
+    assert!(
+        matches!(cells[0], PropertyValue::Integer64(v) if v as u64 == row_id),
+        "PR_MID is the scoped row id"
+    );
+    let PropertyValue::Binary(entry) = &cells[1] else {
+        panic!("entry id must be binary");
+    };
+    // flags(4) + provider uid(16) + folder id(8) + mid(8) + instance(8).
+    assert_eq!(entry.len(), 44);
+    let mid = u64::from_le_bytes(entry[28..36].try_into().expect("mid"));
+    assert_eq!(mid, row_id, "PR_ENTRYID encodes the scoped row id");
 }
 
 #[test]
@@ -142,7 +173,12 @@ fn calendar_recurring_flag_and_pattern() {
         ttag(PR_RECURRING, PropertyType::PTYP_BOOLEAN),
         ttag(PR_RECURRENCE_PATTERN, PropertyType::PTYP_BINARY),
     ];
-    let cells = calendar_to_cells(&ev, &cs, store::CALENDAR_BACKEND_ID);
+    let cells = calendar_to_cells(
+        &ev,
+        &cs,
+        store::CALENDAR_BACKEND_ID,
+        store::message_id_from_jmap(&ev.uid),
+    );
     assert!(matches!(cells[0], PropertyValue::Boolean(v) if v));
     if let PropertyValue::Binary(b) = &cells[1] {
         // RecurrenceType (4 LE) = 0 (Daily)
@@ -334,7 +370,12 @@ fn recurrence_until_set_end_date_flag_and_endtime() {
     let mut ev = sample_event();
     ev.rrule = Some("FREQ=DAILY;INTERVAL=1;UNTIL=20251231T235959Z".into());
     let cs = vec![ttag(PR_RECURRENCE_PATTERN, PropertyType::PTYP_BINARY)];
-    let cells = calendar_to_cells(&ev, &cs, store::CALENDAR_BACKEND_ID);
+    let cells = calendar_to_cells(
+        &ev,
+        &cs,
+        store::CALENDAR_BACKEND_ID,
+        store::message_id_from_jmap(&ev.uid),
+    );
     let PropertyValue::Binary(b) = &cells[0] else {
         panic!("expected binary recurrence pattern");
     };
@@ -365,7 +406,12 @@ fn recurrence_count_stamps_occurrence_count() {
     let mut ev = sample_event();
     ev.rrule = Some("FREQ=DAILY;INTERVAL=1;COUNT=5".into());
     let cs = vec![ttag(PR_RECURRENCE_PATTERN, PropertyType::PTYP_BINARY)];
-    let cells = calendar_to_cells(&ev, &cs, store::CALENDAR_BACKEND_ID);
+    let cells = calendar_to_cells(
+        &ev,
+        &cs,
+        store::CALENDAR_BACKEND_ID,
+        store::message_id_from_jmap(&ev.uid),
+    );
     let PropertyValue::Binary(b) = &cells[0] else {
         panic!("expected binary recurrence pattern");
     };
@@ -390,7 +436,12 @@ fn recurrence_exdates_serialised_as_deleted_instances() {
         chrono::Utc.with_ymd_and_hms(2025, 1, 3, 9, 0, 0).unwrap(),
     ];
     let cs = vec![ttag(PR_RECURRENCE_PATTERN, PropertyType::PTYP_BINARY)];
-    let cells = calendar_to_cells(&ev, &cs, store::CALENDAR_BACKEND_ID);
+    let cells = calendar_to_cells(
+        &ev,
+        &cs,
+        store::CALENDAR_BACKEND_ID,
+        store::message_id_from_jmap(&ev.uid),
+    );
     let PropertyValue::Binary(b) = &cells[0] else {
         panic!("expected binary recurrence pattern");
     };
@@ -411,7 +462,12 @@ fn recurrence_exdates_serialised_as_deleted_instances() {
 fn global_object_id_has_full_byte_array_id() {
     let ev = sample_event();
     let cs = vec![ttag(PR_GLOBAL_OBJECT_ID, PropertyType::PTYP_BINARY)];
-    let cells = calendar_to_cells(&ev, &cs, store::CALENDAR_BACKEND_ID);
+    let cells = calendar_to_cells(
+        &ev,
+        &cs,
+        store::CALENDAR_BACKEND_ID,
+        store::message_id_from_jmap(&ev.uid),
+    );
     let PropertyValue::Binary(b) = &cells[0] else {
         panic!("expected binary global object id");
     };

@@ -506,6 +506,156 @@ fn render_jmap_email_as_ews_message_inner(
     )
 }
 
+/// The exact number of bytes `xml_escape` emits for `s`: each of the five XML
+/// metacharacters expands (`&`→`&amp;` 5, `<`/`>`→`&lt;`/`&gt;` 4,
+/// `"`/`'`→`&quot;`/`&apos;` 6) and every other byte passes through unchanged.
+/// Used to bound a render without multiplying a whole body by the worst case.
+pub(crate) fn xml_escaped_len(s: &str) -> usize {
+    s.bytes()
+        .map(|b| match b {
+            b'&' => 5,
+            b'<' | b'>' => 4,
+            b'"' | b'\'' => 6,
+            _ => 1,
+        })
+        .fold(0usize, usize::saturating_add)
+}
+
+/// Upper bound on the size of the XML
+/// [`render_jmap_email_as_ews_message_with_mime`] produces for `email`, given a
+/// MIME payload of `mime_len` bytes.
+///
+/// The escaped portion is counted EXACTLY: [`xml_escaped_len`] sums each byte's
+/// real `xml_escape` expansion (`&amp;`/`&lt;`/`&gt;`/`&quot;`/`&apos;`), so a
+/// large ASCII body is not multiplied by a worst-case 6× factor and falsely
+/// rejected as oversized. A fixed per-element markup allowance plus the header
+/// markup and the base64 MIME (`ceil(n/3)*4`) complete the bound. Callers use
+/// this to reject an oversized render BEFORE building it (e.g. ExportItems): a
+/// size check placed after a buffer is built does not bound that buffer.
+pub fn ews_message_xml_upper_bound(
+    email: &JmapEmail,
+    server_id: &str,
+    change_key: &str,
+    mime_len: usize,
+) -> usize {
+    fn add(src: &mut usize, elems: &mut usize, s: &str) {
+        *src = src.saturating_add(xml_escaped_len(s));
+        *elems += 1;
+    }
+
+    let mut src = 0usize;
+    let mut elems = 0usize;
+    add(
+        &mut src,
+        &mut elems,
+        email.subject.as_deref().unwrap_or("(No Subject)"),
+    );
+    if let Some(sender) = email.from.as_ref().and_then(|v| v.first()) {
+        add(&mut src, &mut elems, sender.name.as_deref().unwrap_or(""));
+        add(&mut src, &mut elems, sender.email.as_deref().unwrap_or(""));
+    }
+    for list in [email.to.as_ref(), email.cc.as_ref(), email.bcc.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        for r in list {
+            add(&mut src, &mut elems, r.name.as_deref().unwrap_or(""));
+            add(&mut src, &mut elems, r.email.as_deref().unwrap_or(""));
+        }
+    }
+    add(&mut src, &mut elems, email.preview.as_deref().unwrap_or(""));
+    let (body, _) = extract_jmap_body(email);
+    add(&mut src, &mut elems, body);
+    add(
+        &mut src,
+        &mut elems,
+        compute_email_date_received(email).unwrap_or(""),
+    );
+    add(&mut src, &mut elems, email.sent_at.as_deref().unwrap_or(""));
+    add(
+        &mut src,
+        &mut elems,
+        email.message_id.as_deref().unwrap_or(""),
+    );
+    if let Some(m) = email.in_reply_to.as_ref().and_then(|v| v.first()) {
+        add(&mut src, &mut elems, m);
+    }
+    if let Some(m) = email.references.as_ref().and_then(|v| v.first()) {
+        add(&mut src, &mut elems, m);
+    }
+    if let Some(t) = email.thread_id.as_deref() {
+        add(&mut src, &mut elems, t);
+    }
+    // The renderer writes the identifiers that are NOT part of `email`: the
+    // `<t:ItemId>` Id/ChangeKey (server_id once, change_key once) and, when a
+    // thread exists, the `<t:ConversationId>` ChangeKey (change_key again). A
+    // long backend id/etag must be counted or the pre-render guard under-counts
+    // the buffer it is meant to bound.
+    add(&mut src, &mut elems, server_id);
+    add(&mut src, &mut elems, change_key);
+    if email.thread_id.is_some() {
+        add(&mut src, &mut elems, change_key);
+    }
+    add(
+        &mut src,
+        &mut elems,
+        email.header_raw.as_deref().unwrap_or(""),
+    );
+    // Every rendered `<t:InternetMessageHeader>` adds ~64 bytes of fixed markup
+    // (open tag + HeaderName attribute + close tag) that is NOT part of any
+    // source string, so `src × 6` does not cover it. Count the header fields
+    // (an upper bound: suppression only removes elements) and add their markup,
+    // or an oversized header block would pass this pre-render check and then
+    // allocate past the export bound during construction.
+    let header_markup = email
+        .header_raw
+        .as_deref()
+        .map(count_raw_headers)
+        .unwrap_or(0)
+        .saturating_mul(HEADER_MARKUP_BYTES);
+    if let Some(atts) = email.attachments.as_ref() {
+        for a in atts {
+            add(
+                &mut src,
+                &mut elems,
+                a.blob_id.as_deref().or(a.id.as_deref()).unwrap_or(""),
+            );
+            add(&mut src, &mut elems, a.name.as_deref().unwrap_or(""));
+            add(
+                &mut src,
+                &mut elems,
+                a.content_type.as_deref().unwrap_or(""),
+            );
+        }
+    }
+    let base64 = mime_len.div_ceil(3).saturating_mul(4);
+    src.saturating_add(elems.saturating_mul(64))
+        .saturating_add(header_markup)
+        .saturating_add(base64)
+        .saturating_add(1024)
+}
+
+/// Fixed per-header markup of one `<t:InternetMessageHeader HeaderName="...">`
+/// element (`[MS-OXWSMSG]`): `<t:InternetMessageHeader HeaderName="` (37) +
+/// closing quote (1) + `>` (1) + `</t:InternetMessageHeader>` (25) = 64, plus a
+/// small margin for the sanitized name.
+const HEADER_MARKUP_BYTES: usize = 72;
+
+/// Count RFC 5322 header fields in a raw header blob: one per non-empty,
+/// non-continuation line (a continuation line starts with SP/HTAB). This is an
+/// upper bound on the `<t:InternetMessageHeader>` elements the renderer emits
+/// (it also suppresses a handful of first-class headers, which only lowers the
+/// count).
+fn count_raw_headers(raw: &str) -> usize {
+    let use_crlf = raw.contains("\r\n");
+    let count = |s: &str| -> usize {
+        s.split(if use_crlf { "\r\n" } else { "\n" })
+            .filter(|l| !l.is_empty() && !l.starts_with(' ') && !l.starts_with('\t'))
+            .count()
+    };
+    count(raw)
+}
+
 /// Render the `<t:Attachments>` block per [MS-OXWSATT]. Includes base64
 /// `<t:Content>` only when `attachment_blobs` provides bytes for the
 /// attachment's blobId (GetItem); otherwise metadata-only (FindItem/Sync).
@@ -2185,6 +2335,22 @@ pub fn eas_collection_id_to_mailbox_role(collection_id: &str) -> Option<&'static
             );
             None
         }
+    }
+}
+
+/// Map a JMAP mailbox role back to the EAS CollectionId the gateway advertises
+/// for the corresponding system folder. Inverse of
+/// [`eas_collection_id_to_mailbox_role`]; the Outbox has no JMAP role so it has
+/// no entry. Used to render a Find result's `<CollectionId>` when the search
+/// was not scoped to one folder.
+pub fn mailbox_role_to_eas_collection_id(role: &str) -> Option<&'static str> {
+    match role {
+        "inbox" => Some("2"),
+        "drafts" => Some("3"),
+        "trash" => Some("4"),
+        "sent" => Some("5"),
+        "junk" => Some("12"),
+        _ => None,
     }
 }
 

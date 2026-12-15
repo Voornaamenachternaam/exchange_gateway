@@ -6,13 +6,14 @@ use super::{
     PR_ATTACH_SIZE, PR_ATTACHMENT_CONTACTPHOTO, PR_BODY, PR_CHANGE_KEY, PR_CONTENT_COUNT,
     PR_DISPLAY_NAME, PR_ENTRYID, PR_FLAG_STATUS, PR_FOLDER_ID, PR_IMPORTANCE,
     PR_MESSAGE_DELIVERY_TIME, PR_MESSAGE_FLAGS, PR_PREDECESSOR_CHANGE_LIST, PR_READ, PR_SUBJECT,
-    PropertyTag, PropertyType, PropertyValue, STORE_CHANGE_KEY_NAMESPACE_GUID, all_attachment_tags,
-    attachment_to_cells, blob_body_parts, change_key_for, contact_photo_to_cells,
-    container_class_for, conversation_id_for, delete_tags_to_patch, email_attach_nums,
-    email_attachment_by_num, email_to_cells, flag_status_for, folder_display_name,
-    folder_id_from_backend, importance_for, inline_body_properties, iso8601_to_filetime,
-    mailbox_to_cells, message_entry_id, msgflag, oneoff_entry_id, predecessor_change_list_for,
-    set_values_to_patch,
+    PropertyTag, PropertyType, PropertyValue, REPLID, STORE_CHANGE_KEY_NAMESPACE_GUID,
+    all_attachment_tags, all_folder_tags, attachment_to_cells, blob_body_parts, change_key_for,
+    contact_photo_to_cells, container_class_for, conversation_id_for, delete_tags_to_patch,
+    email_attach_nums, email_attachment_by_num, email_to_cells, flag_status_for,
+    folder_display_name, folder_id_from_backend, gid_from_object_id, importance_for,
+    inline_body_properties, iso8601_to_filetime, mailbox_to_cells, message_entry_id, msgflag,
+    object_id_from_gid, object_id_from_parts, oneoff_entry_id, predecessor_change_list_for,
+    replid_from_object_id, set_values_to_patch,
 };
 use crate::jmap::JmapEmail;
 use crate::mapi::session::FolderKind;
@@ -57,6 +58,28 @@ fn folder_id_is_total_and_nonzero() {
     assert_eq!(a, b);
     assert_ne!(a, 0);
     assert_ne!(folder_id_from_backend("I"), folder_id_from_backend("J"));
+}
+
+/// A store-derived ObjectId never enters the CLIENT-GID half of the counter
+/// space: bit 47 of its GlobalCounter stays clear, so a `RopGetLocalReplicaIds`
+/// reservation (which starts with bit 47 SET) can never name an existing
+/// folder or message.
+#[test]
+fn store_derived_ids_keep_the_client_gid_half_free() {
+    for backend in ["ROOT", "I", "J", "inbox", "a@example.com", "", "\u{0}odd"] {
+        let id = folder_id_from_backend(backend);
+        let counter = gid_from_object_id(id);
+        assert_eq!(
+            counter & (1 << 47),
+            0,
+            "counter of {backend:?} entered the client-GID half: {counter:#x}"
+        );
+        assert!(
+            counter <= super::HASH_GID_MASK,
+            "counter masked: {counter:#x}"
+        );
+        assert_eq!(super::replid_from_object_id(id), super::REPLID);
+    }
 }
 
 #[test]
@@ -573,7 +596,7 @@ fn set_values_named_property_reports_no_support() {
 }
 
 #[test]
-fn delete_tags_subject_clears_importance_and_flag() {
+fn delete_tags_subject_is_no_support_but_mutable_keywords_clear() {
     let tags = [
         ttag(PR_SUBJECT, crate::mapi::data::PropertyType::PTYP_STRING),
         ttag(
@@ -586,7 +609,9 @@ fn delete_tags_subject_clears_importance_and_flag() {
         ),
     ];
     let patch = delete_tags_to_patch(&tags);
-    assert_eq!(patch.patch.get("subject"), Some(&serde_json::json!("")));
+    // PR_SUBJECT is immutable JMAP content: never an `Email/set` `subject`
+    // patch, which the backend rejects or discards (a false success).
+    assert_eq!(patch.patch.get("subject"), None);
     assert_eq!(
         patch.patch.get("keywords/$important"),
         Some(&serde_json::Value::Null)
@@ -595,7 +620,9 @@ fn delete_tags_subject_clears_importance_and_flag() {
         patch.patch.get("keywords/$flagged"),
         Some(&serde_json::Value::Null)
     );
-    assert!(patch.problems.is_empty());
+    assert_eq!(patch.problems.len(), 1);
+    assert_eq!(patch.problems[0].tag.property_id, PR_SUBJECT);
+    assert_eq!(patch.problems[0].error_code, 0x8004_0102);
 }
 
 #[test]
@@ -1397,4 +1424,65 @@ fn rtf_in_sync_is_true_and_rtf_compressed_cell_is_binary() {
         &cells[0],
         PropertyValue::Binary(b) if b.get(8..12) == Some(&[0x4C, 0x5A, 0x46, 0x75][..])
     ));
+}
+
+/// A folder `RopGetPropertiesAll` must answer the FOLDER tag set, not the
+/// message one: every message tag is a typed NULL on a mailbox, so the old
+/// behaviour reported an empty property list and a blank hierarchy row.
+#[test]
+fn all_folder_tags_materialise_from_a_mailbox() {
+    let mbx = JmapMailbox {
+        id: Some("I".to_string()),
+        name: Some("Inbox".to_string()),
+        parent_id: Some("ROOT".to_string()),
+        role: Some("inbox".to_string()),
+        sort_order: None,
+        total_emails: Some(42),
+        unread_emails: Some(7),
+        total_threads: None,
+        unread_threads: None,
+        is_subscribed: None,
+        share_with: None,
+    };
+    let tags = all_folder_tags();
+    let cells = mailbox_to_cells(&mbx, &tags);
+    let name = tags
+        .iter()
+        .position(|t| t.property_id == PR_DISPLAY_NAME)
+        .expect("display name tag");
+    assert!(matches!(&cells[name], PropertyValue::String(s) if s == "Inbox"));
+    assert!(
+        cells.iter().all(|c| !matches!(c, PropertyValue::Null)),
+        "every advertised folder tag is materialised"
+    );
+}
+
+/// [MS-OXCDATA] §2.2.1.1/§2.2.1.2 + [MS-OXCFXICS] §2.2.2.5: the 8-byte Folder/
+/// Message ID wire image is `ReplicaId(2, little-endian)` followed by
+/// `GlobalCounter(6, big-endian)`. This asserts the BYTES independently of the
+/// helper round-trip, which could otherwise agree on the wrong layout.
+#[test]
+fn object_id_wire_layout_is_replid_then_big_endian_globcnt() {
+    let id = object_id_from_parts(0x49b5, 42);
+    let bytes = id.to_le_bytes();
+    assert_eq!(
+        &bytes[..2],
+        &[0xb5, 0x49],
+        "ReplicaId is the first two little-endian bytes"
+    );
+    assert_eq!(
+        &bytes[2..],
+        &[0x00, 0x00, 0x00, 0x00, 0x00, 0x2a],
+        "GlobalCounter is the last six bytes, big-endian"
+    );
+    assert_eq!(replid_from_object_id(id), 0x49b5);
+    assert_eq!(gid_from_object_id(id), 42);
+
+    // The gateway's own folder ids carry REPLID first and round-trip their
+    // GlobalCounter through LongTermID-style composition.
+    let fid = folder_id_from_backend("ROOT");
+    assert_eq!(replid_from_object_id(fid), REPLID);
+    assert_eq!(&fid.to_le_bytes()[..2], &REPLID.to_le_bytes());
+    let counter = 0x0000_1234_5678_9abc;
+    assert_eq!(gid_from_object_id(object_id_from_gid(counter)), counter);
 }

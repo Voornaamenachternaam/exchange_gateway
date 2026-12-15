@@ -20,6 +20,8 @@
 //! consults the same store first, keeping the trio coherent.
 
 use axum::{http::StatusCode, response::Response};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use secrecy::SecretString;
 use serde_json::json;
 use std::collections::VecDeque;
@@ -2414,23 +2416,274 @@ pub(crate) async fn handle_get_message_tracking_report(_auth: &AuthContext) -> R
 }
 
 pub(crate) async fn handle_upload_items(_auth: &AuthContext) -> Response {
-    // UploadItems is a streaming operation Classic Outlook does not use
-    // interactively; it is only exercised by mailbox-migration tooling.
+    // UploadItems imports an item's exported XML blob into a target folder.
+    // Faithful import (including attachment content and every item property)
+    // is not implementable over JMAP without risking data loss, and the
+    // supported clients (Classic Outlook, Outlook Android) do not use this
+    // migration-only operation. Fail closed with a truthful error rather than
+    // acknowledging an import that did not happen.
     operation_error_response(
         &EwsAction::UploadItems,
         "ErrorNotSupported",
-        "UploadItems streaming is not supported; use CreateItem for new messages",
+        "UploadItems is not supported; use CreateItem to create messages",
         StatusCode::OK,
     )
 }
 
-pub(crate) async fn handle_export_items(_auth: &AuthContext) -> Response {
-    operation_error_response(
-        &EwsAction::ExportItems,
-        "ErrorNotSupported",
-        "ExportItems streaming is not supported; use GetItem for message retrieval",
-        StatusCode::OK,
-    )
+/// ExportItems bounds: a request may name at most `MAX_EXPORT_ITEMS` items,
+/// each item's rendered XML may be at most `MAX_EXPORT_ITEM_BYTES`, and the
+/// base64 `Data` across the whole response is capped so one request cannot
+/// allocate unbounded memory.
+pub(crate) const MAX_EXPORT_ITEMS: usize = 100;
+pub(crate) const MAX_EXPORT_ITEM_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_EXPORT_TOTAL_ENCODED_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ExportBudget {
+    Fits,
+    ItemTooLarge,
+    TotalExceeded,
+}
+
+/// Decide whether an item of `rendered_len` bytes fits, given the base64 bytes
+/// already accumulated in this response.
+pub(crate) fn export_budget(rendered_len: usize, encoded_total: usize) -> ExportBudget {
+    if rendered_len > MAX_EXPORT_ITEM_BYTES {
+        return ExportBudget::ItemTooLarge;
+    }
+    let encoded = rendered_len.div_ceil(3).saturating_mul(4);
+    if encoded_total.saturating_add(encoded) > MAX_EXPORT_TOTAL_ENCODED_BYTES {
+        return ExportBudget::TotalExceeded;
+    }
+    ExportBudget::Fits
+}
+
+/// The per-item MIME download cap given the raw bytes already fetched. `None`
+/// when the aggregate export budget is exhausted (report a per-item size error
+/// WITHOUT downloading a blob that would only be discarded), else
+/// `min(max_mime, remaining)`.
+pub(crate) fn export_fetch_cap(fetched_raw_total: usize, max_mime: usize) -> Option<usize> {
+    let remaining = MAX_EXPORT_TOTAL_ENCODED_BYTES.saturating_sub(fetched_raw_total);
+    (remaining > 0).then(|| remaining.min(max_mime))
+}
+
+/// `ExportItems` ([MS-OXWSBTRF] §3.1.4.1): export the requested items as
+/// base64-encoded EWS item XML. Only email items are exportable — the gateway
+/// has no exported-XML form for calendar/contact items, so those ids yield a
+/// per-item `ErrorItemNotFound` instead of a fabricated success. A backend
+/// failure aborts the whole response with `ErrorServerBusy` (retryable) rather
+/// than silently omitting the item, which would corrupt a migration.
+pub(crate) async fn handle_export_items(
+    state: &Arc<AppState>,
+    auth: &AuthContext,
+    body: &str,
+) -> Response {
+    let ids = all_attrs(body, Some("ItemIds"), "ItemId", "Id");
+    if ids.is_empty() {
+        return operation_error_response(
+            &EwsAction::ExportItems,
+            "ErrorInvalidRequest",
+            "ExportItems requires at least one ItemId",
+            StatusCode::OK,
+        );
+    }
+    if ids.len() > MAX_EXPORT_ITEMS {
+        return operation_error_response(
+            &EwsAction::ExportItems,
+            "ErrorInvalidRequest",
+            "ExportItems supports at most 100 items per request",
+            StatusCode::OK,
+        );
+    }
+    let Some(jmap) = state
+        .jmap_client
+        .clone()
+        .filter(|_| state.cfg.email_enabled)
+    else {
+        return operation_error_response(
+            &EwsAction::ExportItems,
+            "ErrorNotSupported",
+            "Email is not enabled on this server",
+            StatusCode::OK,
+        );
+    };
+    let account_id = match jmap.get_account_id(&auth.username, &auth.password).await {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::error!(error = %e, "ExportItems: JMAP account lookup failed");
+            return operation_error_response(
+                &EwsAction::ExportItems,
+                "ErrorServerBusy",
+                "Failed to reach the mail backend",
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
+        }
+    };
+
+    let mut messages = String::new();
+    let mut encoded_total: usize = 0;
+    let mut fetched_raw_total: usize = 0;
+    for id in &ids {
+        let Some(jmap_id) = crate::email::jmap_id_from_email_server_id(id) else {
+            let _ = write!(
+                messages,
+                "<m:ExportItemsResponseMessage ResponseClass=\"Error\"><m:MessageText>Item is not an email message</m:MessageText><m:ResponseCode>ErrorItemNotFound</m:ResponseCode><m:ItemId Id=\"{}\"/></m:ExportItemsResponseMessage>",
+                xml_escape(id)
+            );
+            continue;
+        };
+        match jmap
+            .get_email_strict(&account_id, jmap_id, &auth.username, &auth.password, true)
+            .await
+        {
+            Ok(Some(email)) => {
+                let server_id = crate::email::email_server_id_from_jmap_id(jmap_id);
+                let change_key = server_id.clone();
+                // Fetch the raw RFC 5322 message so the export carries the
+                // attachment bytes: the item XML alone is metadata-only
+                // ([MS-OXWSMSG] surfaces `<t:Attachments>` names/sizes, not
+                // content), so an attachment-less export would lose data. The
+                // fetch is bounded by the REMAINING aggregate budget BEFORE the
+                // download, so 100 over-budget items cannot each pull a full
+                // MIME blob just to be discarded; a too-large message is
+                // reported per item, a backend failure aborts the whole response.
+                let Some(fetch_cap) =
+                    export_fetch_cap(fetched_raw_total, state.cfg.max_mime_data_bytes())
+                else {
+                    let _ = write!(
+                        messages,
+                        "<m:ExportItemsResponseMessage ResponseClass=\"Error\"><m:MessageText>Item is too large to export</m:MessageText><m:ResponseCode>ErrorMessageSizeExceeded</m:ResponseCode><m:ItemId Id=\"{}\"/></m:ExportItemsResponseMessage>",
+                        xml_escape(id)
+                    );
+                    continue;
+                };
+                let mime = match crate::ews::fetch_message_mime_bounded(
+                    state,
+                    auth,
+                    &account_id,
+                    &email,
+                    fetch_cap,
+                )
+                .await
+                {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let blob_err = e.downcast_ref::<crate::jmap::BlobFetchError>();
+                        let too_large = matches!(
+                            blob_err,
+                            Some(crate::jmap::BlobFetchError::TooLarge { .. })
+                                | Some(crate::jmap::BlobFetchError::RangeTooLarge { .. })
+                        );
+                        if too_large {
+                            // A chunked download with no Content-Length reads
+                            // THROUGH the cap before failing: charge the bytes
+                            // actually consumed so N over-budget items cannot each
+                            // re-read the full cap without spending the aggregate
+                            // budget. A header-only rejection consumed no body
+                            // (`consumed` = 0), so it is charged nothing.
+                            if let Some(crate::jmap::BlobFetchError::TooLarge {
+                                consumed, ..
+                            }) = blob_err
+                            {
+                                fetched_raw_total = fetched_raw_total.saturating_add(
+                                    usize::try_from(*consumed).unwrap_or(usize::MAX),
+                                );
+                            }
+                            let _ = write!(
+                                messages,
+                                "<m:ExportItemsResponseMessage ResponseClass=\"Error\"><m:MessageText>Item is too large to export</m:MessageText><m:ResponseCode>ErrorMessageSizeExceeded</m:ResponseCode><m:ItemId Id=\"{}\"/></m:ExportItemsResponseMessage>",
+                                xml_escape(id)
+                            );
+                            continue;
+                        }
+                        tracing::warn!(error = %e, item_id = %id, "ExportItems: MIME fetch failed");
+                        return operation_error_response(
+                            &EwsAction::ExportItems,
+                            "ErrorServerBusy",
+                            "Failed to read an item from the mail backend",
+                            StatusCode::SERVICE_UNAVAILABLE,
+                        );
+                    }
+                };
+                // Bound the TOTAL raw bytes fetched across the request so a
+                // request naming many large items cannot allocate unbounded
+                // memory before the per-response base64 budget is checked.
+                if fetched_raw_total.saturating_add(mime.len()) > MAX_EXPORT_TOTAL_ENCODED_BYTES {
+                    let _ = write!(
+                        messages,
+                        "<m:ExportItemsResponseMessage ResponseClass=\"Error\"><m:MessageText>Item is too large to export</m:MessageText><m:ResponseCode>ErrorMessageSizeExceeded</m:ResponseCode><m:ItemId Id=\"{}\"/></m:ExportItemsResponseMessage>",
+                        xml_escape(id)
+                    );
+                    continue;
+                }
+                fetched_raw_total = fetched_raw_total.saturating_add(mime.len());
+                // Reject an oversized render BEFORE building it: XML escaping can
+                // expand a value up to 6x, so a check on the finished buffer does
+                // not bound that buffer.
+                if crate::email::ews_message_xml_upper_bound(
+                    &email,
+                    &server_id,
+                    &change_key,
+                    mime.len(),
+                ) > MAX_EXPORT_ITEM_BYTES
+                {
+                    let _ = write!(
+                        messages,
+                        "<m:ExportItemsResponseMessage ResponseClass=\"Error\"><m:MessageText>Item is too large to export</m:MessageText><m:ResponseCode>ErrorMessageSizeExceeded</m:ResponseCode><m:ItemId Id=\"{}\"/></m:ExportItemsResponseMessage>",
+                        xml_escape(id)
+                    );
+                    continue;
+                }
+                let item_xml = crate::email::render_jmap_email_as_ews_message_with_mime(
+                    &email,
+                    &server_id,
+                    &change_key,
+                    Some(&mime),
+                );
+                // Defense in depth: the actual render must still fit the budget.
+                let budget = export_budget(item_xml.len(), encoded_total);
+                if budget != ExportBudget::Fits {
+                    let _ = write!(
+                        messages,
+                        "<m:ExportItemsResponseMessage ResponseClass=\"Error\"><m:MessageText>Item is too large to export</m:MessageText><m:ResponseCode>ErrorMessageSizeExceeded</m:ResponseCode><m:ItemId Id=\"{}\"/></m:ExportItemsResponseMessage>",
+                        xml_escape(id)
+                    );
+                    continue;
+                }
+                encoded_total =
+                    encoded_total.saturating_add(item_xml.len().div_ceil(3).saturating_mul(4));
+                let data = STANDARD.encode(item_xml.as_bytes());
+                let _ = write!(
+                    messages,
+                    "<m:ExportItemsResponseMessage ResponseClass=\"Success\"><m:ResponseCode>NoError</m:ResponseCode><m:ItemId Id=\"{}\" ChangeKey=\"{}\"/><m:Data>{}</m:Data></m:ExportItemsResponseMessage>",
+                    xml_escape(id),
+                    xml_escape(&change_key),
+                    data
+                );
+            }
+            Ok(None) => {
+                let _ = write!(
+                    messages,
+                    "<m:ExportItemsResponseMessage ResponseClass=\"Error\"><m:MessageText>Item does not exist</m:MessageText><m:ResponseCode>ErrorItemNotFound</m:ResponseCode><m:ItemId Id=\"{}\"/></m:ExportItemsResponseMessage>",
+                    xml_escape(id)
+                );
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, item_id = %id, "ExportItems: email fetch failed");
+                return operation_error_response(
+                    &EwsAction::ExportItems,
+                    "ErrorServerBusy",
+                    "Failed to read an item from the mail backend",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                );
+            }
+        }
+    }
+
+    soap_ok(format!(
+        r#"<m:ExportItemsResponse xmlns:m="{}" xmlns:t="{}"><m:ResponseMessages>{}</m:ResponseMessages></m:ExportItemsResponse>"#,
+        EWS_MSG_NS, EWS_TYPE_NS, messages
+    ))
 }
 
 // ---------------------------------------------------------------------------

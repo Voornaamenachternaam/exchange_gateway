@@ -265,14 +265,27 @@ fn resolve_resource_url_treats_leading_slash_href_as_absolute_path() {
         .expect("resolve");
     assert_eq!(joined, "http://dav.example.com/dav/cal/u/Tasks/x.ics");
 
-    // An absolute URL passes through unchanged.
+    // An absolute URL on a FOREIGN origin is refused before any credential is
+    // attached — discovery may hand one back, but the user's Basic credentials
+    // must never leave the configured origin.
+    assert!(
+        client
+            .resolve_resource_url(
+                "/dav/cal/u/Tasks/",
+                Some("http://other.example.com/cal/y.ics"),
+            )
+            .is_err(),
+        "a foreign-origin absolute href must be refused"
+    );
+
+    // A SAME-origin absolute URL passes through unchanged.
     let absolute = client
         .resolve_resource_url(
             "/dav/cal/u/Tasks/",
-            Some("http://other.example.com/cal/y.ics"),
+            Some("http://dav.example.com/cal/y.ics"),
         )
         .expect("resolve");
-    assert_eq!(absolute, "http://other.example.com/cal/y.ics");
+    assert_eq!(absolute, "http://dav.example.com/cal/y.ics");
 }
 
 async fn spawn_propfind_stub(status: axum::http::StatusCode) -> String {
@@ -305,6 +318,29 @@ async fn spawn_any_status_stub(status: axum::http::StatusCode) -> String {
         Response::builder()
             .status(status)
             .body(axum::body::Body::empty())
+            .unwrap()
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let app = axum::Router::new().fallback(any(handler));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    base
+}
+
+/// A stub that answers EVERY path with `status` and a fixed `body`, so the
+/// multistatus-validation paths can be driven with an arbitrary payload.
+async fn spawn_status_body_stub(status: axum::http::StatusCode, body: &'static str) -> String {
+    use axum::response::Response;
+    use axum::routing::any;
+
+    let handler = move || async move {
+        Response::builder()
+            .status(status)
+            .header("content-type", "application/xml")
+            .body(axum::body::Body::from(body))
             .unwrap()
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -357,6 +393,48 @@ async fn mkcalendar_207_is_a_creation_failure() {
             .unwrap(),
         "a 405 MKCALENDAR means the collection already existed"
     );
+}
+
+/// RFC 4918 §13: a calendar-query 207 must BE a DAV multistatus. A 207 with an
+/// EMPTY body parses as zero items, which the Tasks/Notes reconcile reads as
+/// "every mirror row was deleted remotely" and tombstones the whole
+/// collection. The main and etag-only REPORT attempts share the validation.
+#[tokio::test]
+async fn calendar_query_rejects_an_empty_207_body() {
+    use axum::http::StatusCode;
+
+    let empty =
+        CaldavClient::new_from_base(&spawn_status_body_stub(StatusCode::MULTI_STATUS, "").await)
+            .unwrap();
+    assert!(
+        empty
+            .query_calendar_components("/cal/u/Tasks/", "VTODO", "u", "pw")
+            .await
+            .is_err(),
+        "an empty 207 body is not an authoritative empty inventory"
+    );
+    assert!(
+        empty
+            .query_calendar_etags("/cal/u/Tasks/", "VTODO", "u", "pw")
+            .await
+            .is_err(),
+        "the etag-only path must validate the multistatus too"
+    );
+
+    // A genuinely empty multistatus IS a valid empty inventory.
+    let valid = CaldavClient::new_from_base(
+        &spawn_status_body_stub(
+            StatusCode::MULTI_STATUS,
+            r#"<D:multistatus xmlns:D="DAV:"/>"#,
+        )
+        .await,
+    )
+    .unwrap();
+    let items = valid
+        .query_calendar_etags("/cal/u/Tasks/", "VTODO", "u", "pw")
+        .await
+        .unwrap();
+    assert!(items.is_empty(), "an empty multistatus yields zero items");
 }
 
 #[tokio::test]
@@ -568,4 +646,165 @@ fn test_multistatus_delete_confirmed_matrix() {
     ));
     assert!(!multistatus_delete_confirmed("<D:multistatus"));
     assert!(!multistatus_delete_confirmed(""));
+}
+
+/// An error page LARGER than the preview cap must still yield its first bytes
+/// for the log: `read_body_bounded` would fail on it (empty preview), while
+/// `read_body_prefix` keeps the prefix and discards the rest.
+#[tokio::test]
+async fn oversized_error_page_yields_a_prefix_preview() {
+    use axum::routing::any;
+
+    let body: String = "x".repeat(10_000);
+    let handler = move || {
+        let body = body.clone();
+        async move {
+            axum::response::Response::builder()
+                .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+                .body(axum::body::Body::from(body))
+                .unwrap()
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = axum::Router::new().fallback(any(handler));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let resp = reqwest::get(format!("http://127.0.0.1:{port}/"))
+        .await
+        .unwrap();
+    let preview = super::read_body_prefix(resp, 64).await;
+    assert_eq!(preview.len(), 64, "the preview is capped, not empty");
+    assert!(preview.chars().all(|c| c == 'x'));
+}
+
+/// The oversize error is a TYPED marker so `query_calendar_components` can
+/// distinguish "this response is too big" from other failures and fall back to
+/// the etag-only inventory instead of failing the collection.
+#[test]
+fn caldav_body_too_large_is_a_typed_downcastable_error() {
+    let err = anyhow::Error::new(super::CalDavBodyTooLarge { limit: 32 });
+    assert!(
+        err.downcast_ref::<super::CalDavBodyTooLarge>().is_some(),
+        "the oversize error must be identifiable by type"
+    );
+    assert!(err.to_string().contains("32-byte ceiling"));
+}
+
+/// The etag-only inventory the fallback relies on parses to items with no
+/// `calendar-data`, so the caller GETs each resource under the per-resource
+/// ceiling.
+#[test]
+fn etag_only_multistatus_parses_without_calendar_data() {
+    let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>/dav/cal/u/Tasks/a.ics</D:href>
+    <D:propstat>
+      <D:prop><D:getetag>"e1"</D:getetag></D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>"#;
+    let items = super::parse_calendar_query_items(xml, "https://dav/cal/u/Tasks/")
+        .expect("etag-only multistatus parses");
+    assert_eq!(items.len(), 1);
+    assert!(items[0].ics.is_none(), "no calendar-data is present");
+    assert!(items[0].etag.is_some(), "the etag is retained");
+}
+
+/// Every CalDAV request attaches the user's Basic credentials, so an href
+/// outside the configured origin must be refused before it is requested.
+#[test]
+fn absolute_url_rejects_a_foreign_origin() {
+    let client = super::CaldavClient::new_from_base("https://dav.example.com/dav/cal").unwrap();
+    assert!(
+        client
+            .absolute_url("https://evil.example.com/dav/cal/u/x.ics")
+            .is_err(),
+        "an absolute href on another host must be refused"
+    );
+    assert!(
+        client
+            .absolute_url("https://dav.example.com:444/dav/cal/u/x.ics")
+            .is_err(),
+        "a different port is a different origin"
+    );
+    assert!(
+        client
+            .absolute_url("https://dav.example.com/dav/cal/u/x.ics")
+            .is_ok(),
+        "a same-origin absolute href is accepted"
+    );
+    assert!(
+        client.absolute_url("/dav/cal/u/x.ics").is_ok(),
+        "a same-origin absolute path is accepted"
+    );
+    assert!(
+        client.absolute_url("x.ics").is_ok(),
+        "a relative reference resolves within the base"
+    );
+}
+
+/// A discovery href on a FOREIGN origin is never adopted (its path could
+/// share a stored folder's path, but we must not attach credentials to it),
+/// yet it must still count as SEEN so destructive reconciliation treats the
+/// folder as ambiguous (retain), never as confirmed-absent (prune).
+#[test]
+fn rejected_foreign_href_is_seen_but_not_confirmed() {
+    let body = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:response>
+    <D:href>https://evil.example.com/dav/cal/user/x/</D:href>
+    <D:propstat>
+      <D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype></D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>"#;
+    let (confirmed, all_seen) =
+        parse_calendar_collection_hrefs(body, "https://dav.example.com/dav/cal/user/");
+    assert!(
+        confirmed.is_empty(),
+        "a foreign-origin href is never confirmed as a calendar"
+    );
+    assert_eq!(
+        all_seen.len(),
+        1,
+        "but it stays SEEN so reconciliation retains the folder"
+    );
+}
+
+/// A discovery response can list the SAME normalized collection more than
+/// once. Charging it twice makes the caller's row budget see the collection a
+/// second time with a zero allowance (spurious `CalendarTableTooLarge`), so
+/// the confirmed list is deduplicated by normalized path.
+#[test]
+fn calendar_discovery_dedups_a_repeated_collection() {
+    let body = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:response>
+    <D:href>/dav/cal/user/cal/</D:href>
+    <D:propstat>
+      <D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype></D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/dav/cal/user/cal/</D:href>
+    <D:propstat>
+      <D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype></D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>"#;
+    let (confirmed, _) =
+        parse_calendar_collection_hrefs(body, "https://dav.example.com/dav/cal/user/");
+    assert_eq!(
+        confirmed,
+        vec!["https://dav.example.com/dav/cal/user/cal/".to_string()],
+        "a repeated collection is confirmed once"
+    );
 }

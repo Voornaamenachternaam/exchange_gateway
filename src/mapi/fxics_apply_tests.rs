@@ -59,6 +59,8 @@ fn destination() -> Handle {
         parent_backend_id: "inbox".to_string(),
         kind: FolderKind::Mail,
         state: FxDestinationState::Staging,
+        is_synchronization: false,
+        sync: Default::default(),
     }
 }
 
