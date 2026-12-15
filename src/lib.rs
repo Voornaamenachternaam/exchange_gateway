@@ -10,6 +10,7 @@ pub mod contacts;
 pub mod delegate_ews;
 pub mod directory;
 pub mod eas;
+pub mod eas_cert;
 pub mod eas_folders;
 pub mod eas_sync_options;
 pub mod ecp;
