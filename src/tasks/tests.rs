@@ -905,3 +905,92 @@ fn resource_filename_is_url_safe() {
     assert!(resource_filename("task/../../etc").ends_with(".ics"));
     assert!(resource_filename("").ends_with(".ics"));
 }
+
+/// A CalDAV stub whose MKCALENDAR succeeds, whose `calendar-query` REPORT
+/// lists one resource with a CHANGED etag and no inline data (forcing a
+/// targeted GET), and whose GET answers 500.
+async fn spawn_caldav_report_then_get_500() -> String {
+    use axum::http::StatusCode;
+    use axum::response::Response;
+    use axum::routing::any;
+
+    const REPORT_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:response>
+    <D:href>/cal/u@example.com/Tasks/x.ics</D:href>
+    <D:propstat>
+      <D:prop><D:getetag>"new-etag"</D:getetag></D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>"#;
+
+    let handler = move |method: axum::http::Method| async move {
+        let (status, body) = match method.as_str() {
+            "MKCALENDAR" => (StatusCode::CREATED, String::new()),
+            "REPORT" => (StatusCode::MULTI_STATUS, REPORT_BODY.to_string()),
+            "GET" => (StatusCode::INTERNAL_SERVER_ERROR, String::new()),
+            _ => (StatusCode::OK, String::new()),
+        };
+        Response::builder()
+            .status(status)
+            .body(axum::body::Body::from(body))
+            .expect("stub response")
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let base = format!("http://127.0.0.1:{port}");
+    let app = axum::Router::new().fallback(any(handler));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    base
+}
+
+/// Finding #17: a targeted resource GET that FAILS (not 404) must fail the
+/// whole reconcile closed — never acknowledge a stale mirror — and must NOT
+/// delete the row (no silent data loss on a transient backend error).
+#[tokio::test]
+async fn reconcile_tasks_fails_closed_when_a_resource_get_fails() {
+    let base = spawn_caldav_report_then_get_500().await;
+    let storage = crate::storage::Storage::new("sqlite::memory:")
+        .await
+        .expect("in-memory storage");
+    storage.init_schema().await.expect("schema init");
+    let cfg = crate::config::Config {
+        caldav_base: base,
+        hmac_secret: secrecy::SecretString::from("a".repeat(32)),
+        ..Default::default()
+    };
+    let state = Arc::new(crate::models::AppState::new(cfg, Arc::new(storage)));
+    state
+        .storage
+        .upsert_task(
+            "u@example.com",
+            "task-x",
+            &crate::storage::TaskFields {
+                subject: Some("Original"),
+                caldav_href: Some("/cal/u@example.com/Tasks/x.ics"),
+                etag: Some("old-etag"),
+                uid: Some("x"),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("seed");
+
+    let result = crate::tasks::reconcile_tasks(&state, "u@example.com", "pw").await;
+    assert!(
+        result.is_err(),
+        "a resource GET 500 must fail the reconcile, not acknowledge a partial one"
+    );
+    let rows = state
+        .storage
+        .get_all_tasks_for_owner("u@example.com")
+        .await
+        .expect("rows");
+    assert_eq!(rows.len(), 1, "a failed GET must not delete the row");
+    assert_eq!(rows[0].server_id, "task-x");
+}

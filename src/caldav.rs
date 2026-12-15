@@ -112,6 +112,78 @@ pub struct CalendarCollectionProps {
     pub display_name_verified: bool,
 }
 
+/// Largest CalDAV response body the gateway will decode. A REPORT/
+/// addressbook-query answer is untrusted input; reading it with
+/// `Response::text()` would buffer an unbounded body before any parse.
+pub const MAX_CALDAV_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Largest error-page preview retained for a log/error message.
+const CALDAV_ERROR_PREVIEW_BYTES: usize = 4 * 1024;
+
+/// A response body exceeded [`MAX_CALDAV_BODY_BYTES`]. Typed so a caller can
+/// distinguish "this one response is too big" from other failures — e.g. a
+/// `calendar-query` REPORT whose AGGREGATE `calendar-data` overflows the
+/// ceiling can fall back to an etag-only inventory + per-resource GETs instead
+/// of failing the whole collection.
+#[derive(Debug)]
+pub struct CalDavBodyTooLarge {
+    /// The ceiling that was exceeded.
+    pub limit: usize,
+}
+
+impl std::fmt::Display for CalDavBodyTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "CalDAV response body exceeds the {}-byte ceiling",
+            self.limit
+        )
+    }
+}
+impl std::error::Error for CalDavBodyTooLarge {}
+
+/// Read a response body with a hard byte ceiling, failing closed before the
+/// buffer can grow past `limit`.
+async fn read_body_bounded(mut resp: reqwest::Response, limit: usize) -> anyhow::Result<String> {
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > limit {
+            return Err(anyhow::Error::new(CalDavBodyTooLarge { limit }));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf)
+        .map_err(|e| anyhow::anyhow!("CalDAV response body is not valid UTF-8: {e}"))
+}
+
+/// Read up to `limit` bytes of a response body for an error/log preview,
+/// stopping as soon as the prefix is complete. Unlike [`read_body_bounded`], a
+/// body LARGER than `limit` is not an error: the first `limit` bytes are kept
+/// and the rest discarded, so an oversized error page still yields its
+/// explanation instead of an empty string. This is only for diagnostics — a
+/// successful response body still goes through the hard `read_body_bounded`
+/// ceiling.
+async fn read_body_prefix(mut resp: reqwest::Response, limit: usize) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let remaining = limit.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if chunk.len() >= remaining {
+                    buf.extend_from_slice(&chunk[..remaining]);
+                    break;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 impl CaldavClient {
     pub fn new(cfg: &Config) -> Result<Self> {
         let client = reqwest::Client::builder()
@@ -245,7 +317,7 @@ impl CaldavClient {
                 resp.status()
             ));
         }
-        Ok(resp.text().await?)
+        read_body_bounded(resp, MAX_CALDAV_BODY_BYTES).await
     }
 
     pub async fn find_user_calendars(&self, username: &str, password: &str) -> Result<Vec<String>> {
@@ -296,7 +368,7 @@ impl CaldavClient {
 
         let status = resp.status();
         if !status.is_success() && status != reqwest::StatusCode::MULTI_STATUS {
-            let body_preview = resp.text().await.unwrap_or_default();
+            let body_preview = read_body_prefix(resp, CALDAV_ERROR_PREVIEW_BYTES).await;
             tracing::error!(
                 "caldav: PROPFIND on {} returned status {}: {}",
                 home_url,
@@ -314,7 +386,7 @@ impl CaldavClient {
             ));
         }
 
-        let body = match resp.text().await {
+        let body = match read_body_bounded(resp, MAX_CALDAV_BODY_BYTES).await {
             Ok(b) => b,
             Err(e) => {
                 tracing::error!(
@@ -469,7 +541,7 @@ impl CaldavClient {
             // was NOT created. Reporting success would map a nonexistent
             // collection into `folder_map`.
             207 => {
-                let body_preview = resp.text().await.unwrap_or_default();
+                let body_preview = read_body_prefix(resp, CALDAV_ERROR_PREVIEW_BYTES).await;
                 Err(anyhow!(
                     "MKCALENDAR {} returned 207 Multi-Status (creation rejected): {}",
                     url,
@@ -483,7 +555,7 @@ impl CaldavClient {
             // 301/302 redirects: resolve like a browser would be wrong; treat
             // as an error unless the later query succeeds.
             _ => {
-                let body_preview = resp.text().await.unwrap_or_default();
+                let body_preview = read_body_prefix(resp, CALDAV_ERROR_PREVIEW_BYTES).await;
                 Err(anyhow!(
                     "MKCALENDAR {} returned {}: {}",
                     url,
@@ -523,8 +595,38 @@ impl CaldavClient {
   </C:filter>
 </C:calendar-query>"#
         );
-        self.report_calendar_query(collection_href, &report, username, password)
+        match self
+            .report_calendar_query(collection_href, &report, username, password)
             .await
+        {
+            Ok(body) => Ok(body),
+            Err(e) if e.downcast_ref::<CalDavBodyTooLarge>().is_some() => {
+                // A collection whose AGGREGATE calendar-data overflows the body
+                // ceiling cannot be read in one REPORT. Fall back to the small
+                // etag-only inventory; the caller then GETs each resource under
+                // the same ceiling, so a large collection still reconciles
+                // instead of failing on every retry.
+                tracing::warn!(
+                    collection = %collection_href,
+                    "calendar-query calendar-data exceeds the body ceiling; \
+                     falling back to etag-only inventory + per-resource GETs"
+                );
+                let etag_report = format!(
+                    r#"<?xml version="1.0" encoding="utf-8" ?>
+<C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:prop><D:getetag/></D:prop>
+  <C:filter>
+    <C:comp-filter name="VCALENDAR">
+      <C:comp-filter name="{component}"/>
+    </C:comp-filter>
+  </C:filter>
+</C:calendar-query>"#
+                );
+                self.report_calendar_query(collection_href, &etag_report, username, password)
+                    .await
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// The etag-only twin of [`Self::query_calendar_components`]: the REPORT
@@ -566,9 +668,13 @@ impl CaldavClient {
         username: &str,
         password: &str,
     ) -> Result<String> {
+        // Defence in depth: never attach the user's Basic credentials to a
+        // collection outside the configured CalDAV origin, even if a stored
+        // href slipped past discovery validation.
+        let url = self.absolute_url(collection_href)?;
         let resp = self
             .client
-            .request(reqwest::Method::from_bytes(b"REPORT")?, collection_href)
+            .request(reqwest::Method::from_bytes(b"REPORT")?, &url)
             .basic_auth(username, Some(password))
             .header("Content-Type", "application/xml; charset=utf-8")
             .header("Depth", "1")
@@ -587,7 +693,7 @@ impl CaldavClient {
         // as an empty inventory, which reconcile misread as "every mirror row
         // was deleted remotely" and tombstone the whole collection.
         if status != reqwest::StatusCode::MULTI_STATUS {
-            let body_preview = resp.text().await.unwrap_or_default();
+            let body_preview = read_body_prefix(resp, CALDAV_ERROR_PREVIEW_BYTES).await;
             return Err(anyhow!(
                 "calendar-query REPORT on {} returned {} (expected 207 Multi-Status): {}",
                 collection_href,
@@ -599,7 +705,19 @@ impl CaldavClient {
                 }
             ));
         }
-        Ok(resp.text().await?)
+        let body = read_body_bounded(resp, MAX_CALDAV_BODY_BYTES).await?;
+        // The body must BE a DAV multistatus (RFC 4918 §13). A 207 with an
+        // empty or non-DAV body is NOT an authoritative empty inventory: the
+        // reconcile sweeps read an empty result as "every mirror row was
+        // deleted remotely" and tombstone the collection. A genuinely empty
+        // `<multistatus/>` still passes (it HAS the root).
+        if !body_has_multistatus_root(&body) {
+            return Err(anyhow!(
+                "calendar-query REPORT on {} returned a body that is not a DAV multistatus",
+                collection_href
+            ));
+        }
+        Ok(body)
     }
 
     /// The user's Tasks collection href (`/{cal}/{user}/Tasks/`).
@@ -671,9 +789,11 @@ impl CaldavClient {
         // the body's `<D:propstat>`. A rejected displayname is a failure, not a
         // silent success.
         if status.as_u16() == 207 {
-            let body = resp.text().await.map_err(|e| {
-                anyhow!("PROPPATCH displayname response body could not be read: {e}")
-            })?;
+            let body = read_body_bounded(resp, MAX_CALDAV_BODY_BYTES)
+                .await
+                .map_err(|e| {
+                    anyhow!("PROPPATCH displayname response body could not be read: {e}")
+                })?;
             if !multistatus_displayname_ok(&body) {
                 return Err(anyhow!(
                     "PROPPATCH displayname rejected: {}",
@@ -709,7 +829,7 @@ impl CaldavClient {
         }
         if !resp.status().is_success() {
             let status = resp.status();
-            let body_preview = resp.text().await.unwrap_or_default();
+            let body_preview = read_body_prefix(resp, CALDAV_ERROR_PREVIEW_BYTES).await;
             return Err(anyhow!(
                 "GET {} returned {}: {}",
                 url,
@@ -726,7 +846,10 @@ impl CaldavClient {
             .get(ETAG)
             .and_then(|v| v.to_str().ok())
             .map(normalize_etag_to_internal);
-        Ok(Some((resp.text().await?, etag)))
+        Ok(Some((
+            read_body_bounded(resp, MAX_CALDAV_BODY_BYTES).await?,
+            etag,
+        )))
     }
 
     /// Verify a calendar COLLECTION at `collection_href` with a `Depth: 0`
@@ -768,7 +891,7 @@ impl CaldavClient {
         }
         let status = resp.status();
         if !status.is_success() && status != reqwest::StatusCode::MULTI_STATUS {
-            let body_preview = resp.text().await.unwrap_or_default();
+            let body_preview = read_body_prefix(resp, CALDAV_ERROR_PREVIEW_BYTES).await;
             return Err(anyhow!(
                 "PROPFIND {} returned {}: {}",
                 url,
@@ -780,7 +903,7 @@ impl CaldavClient {
                 }
             ));
         }
-        let body = resp.text().await?;
+        let body = read_body_bounded(resp, MAX_CALDAV_BODY_BYTES).await?;
         let multistatus: Multistatus = quick_xml::de::from_str(&body).map_err(|e| {
             anyhow!(
                 "PROPFIND {} returned an unparseable multistatus: {}",
@@ -830,7 +953,7 @@ impl CaldavClient {
         }
         if !resp.status().is_success() {
             let status = resp.status();
-            let body_preview = resp.text().await.unwrap_or_default();
+            let body_preview = read_body_prefix(resp, CALDAV_ERROR_PREVIEW_BYTES).await;
             return Err(anyhow!(
                 "DELETE {} returned {}: {}",
                 url,
@@ -850,8 +973,7 @@ impl CaldavClient {
         // status fails closed so the caller does not drop the mapping or journal
         // a delete for a collection that is still present.
         if resp.status().as_u16() == 207 {
-            let body = resp
-                .text()
+            let body = read_body_bounded(resp, MAX_CALDAV_BODY_BYTES)
                 .await
                 .map_err(|e| anyhow!("DELETE {} 207 body could not be read: {}", url, e))?;
             if !multistatus_delete_confirmed(&body) {
@@ -893,9 +1015,12 @@ impl CaldavClient {
             end = end
         );
 
+        // Resolve against the configured base and refuse a collection outside
+        // that origin BEFORE attaching the user's Basic credentials.
+        let url = self.absolute_url(collection_href)?;
         let resp = match self
             .client
-            .request(reqwest::Method::from_bytes(b"REPORT")?, collection_href)
+            .request(reqwest::Method::from_bytes(b"REPORT")?, &url)
             .basic_auth(username, Some(password))
             .header("Content-Type", "application/xml; charset=utf-8")
             .header("Depth", "1")
@@ -920,7 +1045,7 @@ impl CaldavClient {
         // NOT a snapshot: returning its body would parse as "no events" and the
         // caller's deletion sweep would tombstone every event it holds.
         if status != reqwest::StatusCode::MULTI_STATUS {
-            let body_preview = resp.text().await.unwrap_or_default();
+            let body_preview = read_body_prefix(resp, CALDAV_ERROR_PREVIEW_BYTES).await;
             tracing::error!(
                 "caldav: REPORT on {} returned status {}: {}",
                 collection_href,
@@ -942,7 +1067,7 @@ impl CaldavClient {
             ));
         }
 
-        let body = match resp.text().await {
+        let body = match read_body_bounded(resp, MAX_CALDAV_BODY_BYTES).await {
             Ok(b) => b,
             Err(e) => {
                 tracing::error!(
@@ -990,7 +1115,7 @@ impl CaldavClient {
             .get(ETAG)
             .and_then(|v| v.to_str().ok())
             .map(normalize_etag_to_internal);
-        Ok((resp.text().await?, etag))
+        Ok((read_body_bounded(resp, MAX_CALDAV_BODY_BYTES).await?, etag))
     }
 
     /// Fetch the current server-side ETag for a CalDAV resource via PROPFIND.
@@ -1019,7 +1144,7 @@ impl CaldavClient {
         if !resp.status().is_success() && resp.status().as_u16() != 207 {
             return Ok(None);
         }
-        let body = resp.text().await?;
+        let body = read_body_bounded(resp, MAX_CALDAV_BODY_BYTES).await?;
         Ok(parse_etag_from_multistatus(&body))
     }
 
@@ -1053,7 +1178,7 @@ impl CaldavClient {
         let status = resp.status();
 
         if !status.is_success() {
-            let body_preview = resp.text().await.unwrap_or_default();
+            let body_preview = read_body_prefix(resp, CALDAV_ERROR_PREVIEW_BYTES).await;
             return Err(anyhow!("CalDAV MOVE failed: {} - {}", status, body_preview));
         }
 
@@ -1246,11 +1371,23 @@ impl CaldavClient {
     }
 
     pub(crate) fn absolute_url(&self, href: &str) -> Result<String> {
-        if href.starts_with("http://") || href.starts_with("https://") {
-            return Ok(href.to_string());
-        }
         let base = reqwest::Url::parse(&self.base)?;
-        Ok(base.join(href)?.to_string())
+        let target = if href.starts_with("http://") || href.starts_with("https://") {
+            reqwest::Url::parse(href)?
+        } else {
+            base.join(href)?
+        };
+        // Every CalDAV request attaches the user's Basic credentials, and
+        // discovery may hand back an ABSOLUTE href. Never adopt a collection or
+        // resource outside the configured base origin (scheme/host/port).
+        if !same_caldav_origin(&base, &target) {
+            return Err(anyhow!(
+                "CalDAV href {} is outside the configured origin {}",
+                target,
+                base
+            ));
+        }
+        Ok(target.to_string())
     }
 
     fn resolve_resource_url(
@@ -1396,6 +1533,19 @@ impl Propstat {
     }
 }
 
+/// Whether `href` shares `base`'s origin (scheme, host, effective port).
+///
+/// Discovery may return an ABSOLUTE href (`https://elsewhere/…`), and
+/// `Url::join` would adopt it verbatim. Every CalDAV request attaches the
+/// user's Basic credentials, so a collection href outside the configured base
+/// origin must never be adopted or requested. Relative references and absolute
+/// references that resolve within the base origin are accepted.
+fn same_caldav_origin(base: &reqwest::Url, href: &reqwest::Url) -> bool {
+    base.scheme() == href.scheme()
+        && base.host_str() == href.host_str()
+        && base.port_or_known_default() == href.port_or_known_default()
+}
+
 /// Returns `(confirmed_calendars, all_seen_hrefs)`.
 ///
 /// `confirmed_calendars` are hrefs with authoritative evidence they are
@@ -1428,14 +1578,37 @@ fn parse_calendar_collection_hrefs(xml_body: &str, home_url: &str) -> (Vec<Strin
         .unwrap_or_else(|| home_url.trim_end_matches('/').to_string());
 
     let mut confirmed: Vec<String> = Vec::new();
+    let mut confirmed_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut all_seen: Vec<String> = Vec::new();
 
     for r in multistatus.responses {
-        let href = home_url_parsed
-            .as_ref()
-            .and_then(|u| u.join(&r.href).ok())
-            .map(|u| u.to_string())
-            .unwrap_or(r.href);
+        // Resolve the reference against the home URL and REJECT anything that
+        // escapes the configured origin: an absolute `https://elsewhere/…`
+        // href from a compromised discovery response must not be adopted (a
+        // later request would attach the user's credentials to it).
+        let resolved = match home_url_parsed.as_ref() {
+            Some(base) => match base.join(&r.href) {
+                Ok(u) if same_caldav_origin(base, &u) => Some(u),
+                Ok(_) => {
+                    tracing::warn!(
+                        href = %r.href,
+                        "caldav: discovery href outside the configured origin ignored"
+                    );
+                    // A foreign-origin href is NEVER adopted or requested (we
+                    // must not attach the user's credentials to it), but its
+                    // normalized path must still count as SEEN so destructive
+                    // reconciliation treats a matching stored folder as
+                    // *ambiguous* (retain), never as confirmed-absent (prune).
+                    // Dropping it here would let a foreign href that shares a
+                    // stored folder's path delete that folder.
+                    all_seen.push(r.href.clone());
+                    continue;
+                }
+                Err(_) => None,
+            },
+            None => None,
+        };
+        let href = resolved.map(|u| u.to_string()).unwrap_or(r.href);
 
         let path = reqwest::Url::parse(&href)
             .ok()
@@ -1455,7 +1628,10 @@ fn parse_calendar_collection_hrefs(xml_body: &str, home_url: &str) -> (Vec<Strin
                 && ps.prop.resourcetype.calendar.is_some()
                 && ps.prop.resourcetype.collection.is_some()
         });
-        if is_calendar {
+        // A discovery response may list the SAME normalized collection twice;
+        // pushing it twice makes the caller charge the row budget twice (the
+        // second parse sees a zero-row allowance and reports "too large").
+        if is_calendar && confirmed_paths.insert(path) {
             confirmed.push(href);
         }
     }

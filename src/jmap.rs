@@ -373,7 +373,14 @@ pub enum BlobFetchError {
     /// Transport failure, backend 5xx, or a failed session lookup.
     Server(anyhow::Error),
     /// The whole item exceeds the per-request budget (no range requested).
-    TooLarge { total: u64, limit: usize },
+    /// `consumed` is the number of body bytes actually read from the network
+    /// before the cap tripped (`0` for a `Content-Length`-only rejection, which
+    /// reads no body), so a caller with an aggregate budget can charge them.
+    TooLarge {
+        total: u64,
+        limit: usize,
+        consumed: u64,
+    },
     /// The requested byte range exceeds the per-request window budget.
     RangeTooLarge { requested: u64, limit: usize },
     /// The requested range starts at or after the end of the item.
@@ -387,7 +394,7 @@ impl std::fmt::Display for BlobFetchError {
             Self::NotFound(msg) => write!(f, "{msg}"),
             Self::AccessDenied(msg) => write!(f, "{msg}"),
             Self::Server(e) => write!(f, "{e}"),
-            Self::TooLarge { total, limit } => write!(
+            Self::TooLarge { total, limit, .. } => write!(
                 f,
                 "JMAP blob too large: {total} bytes exceeds the {limit}-byte budget"
             ),
@@ -1700,6 +1707,11 @@ pub struct JmapClient {
     /// identity set changes rarely, so it is cached per account for
     /// [`IDENTITY_CACHE_TTL`] to avoid a round-trip on every send.
     identity_cache: IdentityCache,
+    /// Hard ceiling on one JMAP response body (see
+    /// [`MAX_API_RESPONSE_BYTES`]). The body is read incrementally and the
+    /// decode is refused once the ceiling is crossed, so a hostile or
+    /// malfunctioning backend cannot drive an unbounded allocation.
+    max_response_bytes: usize,
 }
 
 /// Per-account `Identity/get` cache: `username:accountId` → (fetched-at, list).
@@ -2064,6 +2076,94 @@ fn non_empty_not_created(data: &Value) -> Option<&Value> {
         .filter(|v| v.as_object().is_none_or(|o| !o.is_empty()))
 }
 
+/// A JMAP API response body that crossed [`MAX_API_RESPONSE_BYTES`]. Distinct
+/// from [`MessageTooLarge`] (which is about the REQUEST the gateway sent) so a
+/// log line says which side of the call was oversized.
+#[derive(Debug)]
+pub struct ApiResponseTooLarge {
+    pub size: usize,
+    pub limit: usize,
+}
+
+impl std::fmt::Display for ApiResponseTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "JMAP response body of {} bytes exceeds the gateway ceiling of {} bytes",
+            self.size, self.limit
+        )
+    }
+}
+
+impl std::error::Error for ApiResponseTooLarge {}
+
+/// Ceiling on one JMAP API response body. A `Mailbox/query` walk or an
+/// `Email/get` page is bounded by the request, but the RESPONSE is authored by
+/// the backend; `resp.json()`/`resp.text()` previously buffered whatever it
+/// sent. 64 MiB is far above any page the gateway requests.
+pub const MAX_API_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Classify an oversized response body. For a submission (where a 2xx may have
+/// been applied) an oversized body is an UNKNOWN outcome, not a plain read
+/// failure: returning `ApiResponseTooLarge` would let the caller treat the send
+/// as never-applied and retry it (a duplicate). Keep `ApiResponseTooLarge` for
+/// ordinary reads.
+fn oversized_response_error(
+    size: usize,
+    limit: usize,
+    unconfirmed_on_transport: bool,
+) -> anyhow::Error {
+    if unconfirmed_on_transport {
+        anyhow::Error::new(SubmissionUnconfirmed(format!(
+            "JMAP response body exceeded {limit} bytes ({size} bytes) after a submission (the batch may have been applied)"
+        )))
+    } else {
+        anyhow::Error::new(ApiResponseTooLarge { size, limit })
+    }
+}
+
+/// Read a response body with a hard ceiling, incrementally.
+async fn read_body_bounded(
+    mut resp: reqwest::Response,
+    limit: usize,
+    unconfirmed_on_transport: bool,
+) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len > limit as u64
+    {
+        return Err(oversized_response_error(
+            usize::try_from(len).unwrap_or(usize::MAX),
+            limit,
+            unconfirmed_on_transport,
+        ));
+    }
+    let mut body: Vec<u8> = Vec::with_capacity(
+        resp.content_length()
+            .and_then(|l| usize::try_from(l).ok())
+            .unwrap_or(0)
+            .min(limit),
+    );
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        if unconfirmed_on_transport {
+            anyhow::Error::new(SubmissionUnconfirmed(format!(
+                "JMAP response body could not be read (the batch may have been applied): {e}"
+            )))
+        } else {
+            anyhow!("JMAP response body could not be read: {}", e)
+        }
+    })? {
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err(oversized_response_error(
+                body.len().saturating_add(chunk.len()),
+                limit,
+                unconfirmed_on_transport,
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 impl JmapClient {
     /// Standard Email/get property list (RFC 8621 §4.1.3) covering everything
     /// the gateway needs to render EWS/EAS: the metadata used by SyncFolderItems
@@ -2152,6 +2252,7 @@ impl JmapClient {
             health_probes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             request_permits: Arc::new(tokio::sync::Semaphore::new(DEFAULT_MAX_CONCURRENT_REQUESTS)),
             identity_cache: Arc::new(DashMap::new()),
+            max_response_bytes: MAX_API_RESPONSE_BYTES,
         })
     }
 
@@ -2164,6 +2265,12 @@ impl JmapClient {
     /// `AppState` with `GATEWAY_JMAP_MAX_CONCURRENT_REQUESTS`.
     pub fn with_concurrency_limit(mut self, max: usize) -> Self {
         self.request_permits = Arc::new(tokio::sync::Semaphore::new(max.max(1)));
+        self
+    }
+
+    /// Override the response-body ceiling (tests drive a small one).
+    pub fn with_max_response_bytes(mut self, max: usize) -> Self {
+        self.max_response_bytes = max.max(1024);
         self
     }
 
@@ -2473,6 +2580,7 @@ impl JmapClient {
             return Err(BlobFetchError::TooLarge {
                 total: len,
                 limit: max_bytes,
+                consumed: 0,
             });
         }
         if let (Some(len), Some(r)) = (content_length, &range) {
@@ -2519,6 +2627,7 @@ impl JmapClient {
                         return Err(BlobFetchError::TooLarge {
                             total: chunk_end,
                             limit: max_bytes,
+                            consumed: chunk_end,
                         });
                     }
                 }
@@ -2913,9 +3022,15 @@ impl JmapClient {
                 }
             })?;
 
+        let limit = self.max_response_bytes;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            // The error body is for the log/message only; a truncated or
+            // oversized one must not fail the call differently.
+            let body = read_body_bounded(resp, limit, false)
+                .await
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_else(|e| format!("<unreadable body: {e}>"));
             if unconfirmed_on_transport && status.is_server_error() {
                 return Err(anyhow::Error::new(SubmissionUnconfirmed(format!(
                     "JMAP submission returned {status} (the batch may have been applied): {body}"
@@ -2924,7 +3039,8 @@ impl JmapClient {
             return Err(anyhow!("JMAP API call returned {}: {}", status, body));
         }
 
-        resp.json::<JmapResponse>().await.map_err(|e| {
+        let body = read_body_bounded(resp, limit, unconfirmed_on_transport).await?;
+        serde_json::from_slice::<JmapResponse>(&body).map_err(|e| {
             if unconfirmed_on_transport {
                 anyhow::Error::new(SubmissionUnconfirmed(format!(
                     "JMAP submission response could not be decoded (the batch may have been applied): {e}"
@@ -3502,6 +3618,81 @@ impl JmapClient {
         Err(anyhow!("Email/query returned no method response"))
     }
 
+    /// Query message ids AND the total match count (RFC 8621 §5.5
+    /// `calculateTotal`), FAIL-CLOSED: a response missing `ids` (or `total`, or
+    /// containing a non-string id) is a typed `Err`, never an empty page. Find
+    /// uses this to build a result snapshot whose pinned `Total` never exceeds
+    /// the ids it can actually serve (a server-capped page must not advertise
+    /// rows a continuation can never reach).
+    pub async fn query_email_ids_total(
+        &self,
+        params: QueryEmailsParams<'_>,
+    ) -> Result<(Vec<String>, u64, Option<String>)> {
+        let session = self.get_session(params.username, params.password).await?;
+        let api_url = &session.api_url;
+
+        let filter_val = params.filter.unwrap_or_else(|| json!({}));
+        let sort_val = params
+            .sort
+            .unwrap_or_else(|| vec![json!({"property": "receivedAt", "isAscending": false})]);
+        let mut args = json!({
+            "accountId": params.account_id,
+            "filter": filter_val,
+            "sort": sort_val,
+            "position": params.position,
+            "limit": params.limit,
+            "calculateTotal": true,
+        });
+        if let Some(anchor) = params.anchor {
+            args["anchor"] = json!(anchor);
+            args["anchorOffset"] = json!(params.anchor_offset);
+        }
+        let method_calls = vec![("Email/query", args, "q0")];
+
+        let response = self
+            .api_call(
+                api_url,
+                &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+                method_calls,
+                params.username,
+                params.password,
+            )
+            .await?;
+
+        for (method, data, _) in response.method_responses {
+            if method == "Email/query" {
+                let ids_val = data
+                    .get("ids")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| anyhow!("Email/query response is missing its `ids` array"))?;
+                let ids: Vec<String> = ids_val
+                    .iter()
+                    .map(|x| {
+                        x.as_str()
+                            .map(String::from)
+                            .ok_or_else(|| anyhow!("Email/query `ids` had a non-string element"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let total = data.get("total").and_then(|v| v.as_u64()).ok_or_else(|| {
+                    anyhow!("Email/query response is missing its `total` (calculateTotal)")
+                })?;
+                // The `queryState` lets a multi-page caller detect that the
+                // result set changed between pages (RFC 8620 §5.5), which would
+                // otherwise let a numeric-offset page skip or repeat a row.
+                let query_state = data
+                    .get("queryState")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                return Ok((ids, total, query_state));
+            }
+            if method == "error" {
+                return Err(anyhow!("Email/query failed: {data}"));
+            }
+        }
+
+        Err(anyhow!("Email/query returned no method response"))
+    }
+
     /// Fetch one `Thread` (RFC 8621 §4.2) and return its member email ids.
     ///
     /// This is the STANDARD way to enumerate a conversation: `Email/query`'s
@@ -3608,7 +3799,6 @@ impl JmapClient {
             return Ok(Vec::new());
         }
         let session = self.get_session(username, password).await?;
-        let api_url = &session.api_url;
 
         let props = properties.unwrap_or_else(|| json!(Self::MAIL_PROPERTIES));
 
@@ -3621,51 +3811,99 @@ impl JmapClient {
         let max = session_max_objects_in_get(&session);
 
         let mut emails = Vec::with_capacity(ids.len());
-        for chunk in chunk_ids(ids, max) {
-            let mut arguments = json!({
-                "accountId": account_id,
-                "ids": chunk,
-                "properties": props,
-                "bodyProperties": ["partId", "blobId", "size", "type", "charset", "value"],
-            });
-            if fetch_bodies {
-                // RFC 8621 §4.4.1: without these arguments the server returns
-                // no body values at all — delta Sync and ItemOperations, which
-                // fetch through this method rather than query_emails, would
-                // render empty bodies. Both flags mirror query_emails so
-                // Type 1 (plain) and Type 2 (HTML) bodies resolve natively.
-                arguments["fetchTextBodyValues"] = json!(true);
-                arguments["fetchHTMLBodyValues"] = json!(true);
-            }
-            let method_calls = vec![("Email/get", arguments, "g0")];
-
-            let response = self
-                .api_call(
-                    api_url,
-                    &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
-                    method_calls,
+        // A batch can ALSO exceed the gateway's response-body ceiling even
+        // when it respects `maxObjectsInGet`: a page of large bodies (100
+        // messages × 700 KiB text) is >64 MiB. A `requestTooLarge`-style
+        // failure must not fail the whole delta, so an oversized batch is
+        // split in half and retried; a single id that still exceeds the
+        // ceiling is a genuine oversize message and propagates.
+        let mut stack: Vec<Vec<String>> = chunk_ids(ids, max)
+            .into_iter()
+            .map(|chunk| chunk.to_vec())
+            .collect();
+        stack.reverse();
+        while let Some(batch) = stack.pop() {
+            match self
+                .get_emails_batch(
+                    &session,
+                    account_id,
+                    &batch,
+                    &props,
+                    fetch_bodies,
                     username,
                     password,
                 )
-                .await?;
-
-            let mut found = false;
-            for (method, data, _) in response.method_responses {
-                if method == "Email/get" {
-                    found = true;
-                    let list: Vec<JmapEmail> = data
-                        .get("list")
-                        .and_then(|v| serde_json::from_value(v.clone()).ok())
-                        .unwrap_or_default();
-                    emails.extend(list);
+                .await
+            {
+                Ok(list) => emails.extend(list),
+                Err(e) if e.downcast_ref::<ApiResponseTooLarge>().is_some() && batch.len() > 1 => {
+                    let mut left = batch;
+                    let right = left.split_off(left.len() / 2);
+                    stack.push(right);
+                    stack.push(left);
                 }
-            }
-            if !found {
-                return Err(anyhow!("Unexpected JMAP response structure for Email/get"));
+                Err(e) => return Err(e),
             }
         }
 
         Ok(emails)
+    }
+
+    /// One `Email/get` batch (already sized to `maxObjectsInGet`), returning
+    /// the decoded list. Split out so [`Self::get_emails`] can retry an
+    /// oversized batch in smaller pieces.
+    #[allow(clippy::too_many_arguments)]
+    async fn get_emails_batch(
+        &self,
+        session: &JmapSession,
+        account_id: &str,
+        chunk: &[String],
+        props: &Value,
+        fetch_bodies: bool,
+        username: &str,
+        password: &SecretString,
+    ) -> Result<Vec<JmapEmail>> {
+        let api_url = &session.api_url;
+        let mut arguments = json!({
+            "accountId": account_id,
+            "ids": chunk,
+            "properties": props,
+            "bodyProperties": ["partId", "blobId", "size", "type", "charset", "value"],
+        });
+        if fetch_bodies {
+            // RFC 8621 §4.4.1: without these arguments the server returns
+            // no body values at all — delta Sync and ItemOperations, which
+            // fetch through this method rather than query_emails, would
+            // render empty bodies. Both flags mirror query_emails so
+            // Type 1 (plain) and Type 2 (HTML) bodies resolve natively.
+            arguments["fetchTextBodyValues"] = json!(true);
+            arguments["fetchHTMLBodyValues"] = json!(true);
+        }
+        let method_calls = vec![("Email/get", arguments, "g0")];
+
+        let response = self
+            .api_call(
+                api_url,
+                &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+                method_calls,
+                username,
+                password,
+            )
+            .await?;
+
+        let mut found = false;
+        let mut list = Vec::new();
+        for (method, data, _) in response.method_responses {
+            if method == "Email/get" {
+                found = true;
+                let mut decoded = decode_email_get_list(&data)?;
+                list.append(&mut decoded);
+            }
+        }
+        if !found {
+            return Err(anyhow!("Unexpected JMAP response structure for Email/get"));
+        }
+        Ok(list)
     }
 
     /// Get a single email by ID. `fetch_bodies` selects the RFC 8621 §4.4.1
@@ -3690,6 +3928,87 @@ impl JmapClient {
             )
             .await?;
         Ok(emails.into_iter().next())
+    }
+
+    /// Get ONE email, FAIL-CLOSED on a backend response that does not account
+    /// for the id.
+    ///
+    /// [`Self::get_email`] returns `Ok(None)` whenever the `Email/get` list has
+    /// no row, which conflates an EXPLICIT `notFound` (the message is gone) with
+    /// a row the typed decode dropped or an id the response omitted entirely. A
+    /// caller that reports "not found" for the latter makes a client skip a live
+    /// item. This variant returns `Ok(None)` ONLY for an explicit `notFound`; an
+    /// id that is neither in `list` nor in `notFound` is a typed `Err` (the
+    /// caller answers a retryable server error).
+    pub async fn get_email_strict(
+        &self,
+        account_id: &str,
+        email_id: &str,
+        username: &str,
+        password: &SecretString,
+        fetch_bodies: bool,
+    ) -> Result<Option<JmapEmail>> {
+        let session = self.get_session(username, password).await?;
+        let api_url = &session.api_url;
+        let mut arguments = json!({
+            "accountId": account_id,
+            "ids": [email_id],
+            "properties": json!(Self::MAIL_PROPERTIES),
+            "bodyProperties": ["partId", "blobId", "size", "type", "charset", "value"],
+        });
+        if fetch_bodies {
+            arguments["fetchTextBodyValues"] = json!(true);
+            arguments["fetchHTMLBodyValues"] = json!(true);
+        }
+        let response = self
+            .api_call(
+                api_url,
+                &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+                vec![("Email/get", arguments, "g0")],
+                username,
+                password,
+            )
+            .await?;
+        for (method, data, _) in response.method_responses {
+            if method == "Email/get" {
+                let in_list = data
+                    .get("list")
+                    .and_then(|l| l.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .any(|e| e.get("id").and_then(|v| v.as_str()) == Some(email_id))
+                    })
+                    .unwrap_or(false);
+                let not_found = data
+                    .get("notFound")
+                    .and_then(|l| l.as_array())
+                    .map(|a| a.iter().any(|v| v.as_str() == Some(email_id)))
+                    .unwrap_or(false);
+                if not_found && !in_list {
+                    return Ok(None);
+                }
+                let decoded = decode_email_get_list(&data)?;
+                // Return ONLY the requested id's row: a backend that returns
+                // extra rows (or a different row) must not make us report the
+                // wrong message. Select by id, never "the last row".
+                return match decoded
+                    .into_iter()
+                    .find(|e| e.id.as_deref() == Some(email_id))
+                {
+                    Some(email) => Ok(Some(email)),
+                    // Listed but dropped by the typed decode, a different id, or
+                    // absent from both `list` and `notFound`: a live item could
+                    // still exist, so fail closed instead of reporting it missing.
+                    None => Err(anyhow!(
+                        "Email/get did not return a usable row for the requested id (neither in `list` nor in `notFound`)"
+                    )),
+                };
+            }
+            if method == "error" {
+                return Err(anyhow!("Email/get failed: {data}"));
+            }
+        }
+        Err(anyhow!("Email/get returned no method response"))
     }
 
     /// Authoritative membership of ONE message in ONE mailbox.
@@ -7267,6 +7586,13 @@ impl JmapClient {
 
     /// Page size for [`Self::query_all_mailboxes`]'s `Mailbox/query` walk.
     const MAILBOX_QUERY_PAGE: u64 = 500;
+    /// Hard ceiling on a `Mailbox/query` walk. The walk stops at the server's
+    /// `total` (or a short page); these bounds only stop a server that lies
+    /// about `total` or ignores `position` from growing the result without
+    /// limit. 10,000 matches the gateway's directory/OAB account ceiling.
+    const MAX_MAILBOXES: usize = 10_000;
+    /// `MAX_MAILBOXES` at the smallest legal page still fits in 10,000 pages.
+    const MAX_MAILBOX_QUERY_PAGES: u64 = 10_000;
 
     /// Objects per `Email/get` / `Email/import` call on the copy path, kept
     /// within the RFC 8620 §2 minimum `maxObjectsInGet`/`maxObjectsInSet`.
@@ -7295,6 +7621,8 @@ impl JmapClient {
 
         let mut all: Vec<JmapMailbox> = Vec::new();
         let mut position: u64 = 0;
+        let mut pages: u64 = 0;
+        let mut previous_ids: Option<Vec<String>> = None;
         // RFC 8620 §5.5: a server MAY apply a lower `limit` than requested, and
         // the back-referenced `Mailbox/get` is subject to `maxObjectsInGet`
         // (§5.3) — result references become ordinary arguments before method
@@ -7354,16 +7682,28 @@ impl JmapClient {
             let mut page_len: u64 = 0;
             let mut total: Option<u64> = None;
             let mut saw_get = false;
+            let mut page_ids: Vec<String> = Vec::new();
+            // The mailboxes `Mailbox/get` returned for THIS page. Verified to
+            // match `page_ids` exactly before it is appended, so a get that drops
+            // (or invents) an id cannot produce an inventory that silently omits
+            // a live mailbox (which `reconcile_deferred_folder_prunes` would then
+            // prune).
+            let mut page_list: Vec<JmapMailbox> = Vec::new();
             for (method, data, _) in response.method_responses {
                 if method == "error" {
                     return Err(anyhow!("Mailbox/query returned method error: {}", data));
                 }
                 if method == "Mailbox/query" {
-                    page_len = data
+                    page_ids = data
                         .get("ids")
                         .and_then(|v| v.as_array())
-                        .map(|a| a.len() as u64)
-                        .unwrap_or(0);
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    page_len = page_ids.len() as u64;
                     total = data.get("total").and_then(|v| v.as_u64());
                     // RFC 8620 §5.5: the query state must not change across the
                     // walk, or the pages are not a single consistent result set.
@@ -7393,7 +7733,7 @@ impl JmapClient {
                     let list_value = data.get("list").ok_or_else(|| {
                         anyhow!("Mailbox/get response is missing its `list` array")
                     })?;
-                    let mut list: Vec<JmapMailbox> = serde_json::from_value(list_value.clone())
+                    let list: Vec<JmapMailbox> = serde_json::from_value(list_value.clone())
                         .map_err(|e| {
                             anyhow!("Mailbox/get returned an undecodable mailbox list: {e}")
                         })?;
@@ -7408,7 +7748,7 @@ impl JmapClient {
                             "Mailbox/get returned a mailbox without a usable id"
                         ));
                     }
-                    all.append(&mut list);
+                    page_list = list;
                 }
             }
             if !saw_get {
@@ -7416,6 +7756,30 @@ impl JmapClient {
                     "Unexpected JMAP response structure for Mailbox/get"
                 ));
             }
+            // Strict per-page accounting: `Mailbox/get` MUST return exactly the
+            // ids this page's `Mailbox/query` named. A shorter list (a dropped
+            // live mailbox) or a different id set would make `all` omit a mailbox
+            // the walk never re-queries, so the inventory would be incomplete yet
+            // treated as authoritative.
+            if page_list.len() != page_ids.len() {
+                return Err(anyhow!(
+                    "Mailbox/get returned {} mailboxes for a {}-id Mailbox/query page",
+                    page_list.len(),
+                    page_ids.len()
+                ));
+            }
+            {
+                let returned: std::collections::HashSet<&str> =
+                    page_list.iter().filter_map(|m| m.id.as_deref()).collect();
+                let queried: std::collections::HashSet<&str> =
+                    page_ids.iter().map(String::as_str).collect();
+                if returned != queried {
+                    return Err(anyhow!(
+                        "Mailbox/get returned a different id set than the Mailbox/query page"
+                    ));
+                }
+            }
+            all.extend(page_list);
             // A zero-length page means the walk is complete. Otherwise advance
             // by the page's actual length and stop once the requested `total`
             // (calculateTotal) is reached. Using the server's own `total` rather
@@ -7425,7 +7789,29 @@ impl JmapClient {
             if page_len == 0 {
                 break;
             }
+            // A hostile or broken server that ignores `position` (or lies about
+            // `total`) must not grow this walk without bound: the page content
+            // has to change, and the walk has a hard page/row ceiling.
+            pages = pages.saturating_add(1);
+            if previous_ids.as_deref() == Some(page_ids.as_slice()) {
+                return Err(anyhow!(
+                    "Mailbox/query returned the same page twice; refusing a non-progressing walk"
+                ));
+            }
+            previous_ids = Some(page_ids);
+            if pages > Self::MAX_MAILBOX_QUERY_PAGES {
+                return Err(anyhow!(
+                    "Mailbox/query walk exceeded {} pages",
+                    Self::MAX_MAILBOX_QUERY_PAGES
+                ));
+            }
             position += page_len;
+            if all.len() > Self::MAX_MAILBOXES {
+                return Err(anyhow!(
+                    "Mailbox/query returned more than {} mailboxes",
+                    Self::MAX_MAILBOXES
+                ));
+            }
             match total {
                 Some(t) => {
                     if all.len() as u64 >= t {
@@ -7445,6 +7831,21 @@ impl JmapClient {
             }
         }
 
+        // A duplicate id across pages would double-count a mailbox and is a sign
+        // the walk is not a single consistent result set; refuse it rather than
+        // publish an inventory with a repeated entry.
+        {
+            let mut seen: std::collections::HashSet<&str> =
+                std::collections::HashSet::with_capacity(all.len());
+            if all
+                .iter()
+                .any(|m| m.id.as_deref().is_some_and(|id| !seen.insert(id)))
+            {
+                return Err(anyhow!(
+                    "Mailbox/query walk returned a duplicate mailbox id; refusing a non-authoritative inventory"
+                ));
+            }
+        }
         let total = all.len() as u64;
         Ok(MailboxListResult {
             mailboxes: all,
@@ -10297,3 +10698,15 @@ fn copy_import_entry(source: &Value, mailbox_ids: Value) -> Result<Value> {
 mod junk_tests;
 #[cfg(test)]
 mod tests;
+
+/// Decode an `Email/get` response's `list` array FAIL-CLOSED: a missing or
+/// malformed `list` is an error, never an empty batch (which a split retry
+/// would otherwise treat as "these ids were not delivered" and silently drop).
+/// A valid empty list (`[]`) decodes to an empty vec and succeeds.
+fn decode_email_get_list(data: &Value) -> Result<Vec<JmapEmail>> {
+    let list_value = data
+        .get("list")
+        .ok_or_else(|| anyhow!("Email/get response missing 'list'"))?;
+    serde_json::from_value(list_value.clone())
+        .map_err(|e| anyhow!("Email/get 'list' decode failed: {e}"))
+}

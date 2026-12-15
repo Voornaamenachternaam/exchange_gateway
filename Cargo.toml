@@ -35,7 +35,6 @@ tower-http = { version = "^0.7.1", features = ["trace", "cors", "limit", "timeou
 tower = { version = "^0.5.3", default-features = false }
 parking_lot = { version = "^0.13.0", features = ["send_guard"] }
 futures-util = "^0.3.34"
-headers = "^0.4.2"
 tokio-util = { version = "^0.7.20", features = ["codec", "io", "compat", "rt"] }
 tokio-stream = { version = "^0.1.19", features = ["sync", "net"] }
 secrecy = { version = "^0.10.3", features = ["serde"] }
@@ -68,10 +67,18 @@ sqlx = { version = "^0.8.6", features = ["runtime-tokio-rustls", "sqlite", "chro
 lettre = { version = "^0.11.26", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
 prometheus = "^0.14.0"
 governor = "^0.10.4"
-mail-parser = "^1.0.4"
+mail-parser = "^1.0.5"
 cms = { version = "^0.3.0-rc.2", default-features = false }
 x509-cert = "^0.3.1"
 der = "^0.8.3"
+# EAS `ValidateCert` ([MS-ASCMD] §2.2.1.22): real X.509 chain validation.
+# `rustls-webpki` (already compiled transitively by `rustls`/`reqwest`) performs
+# signature, validity, basic-constraint and trust-anchor verification;
+# `rustls-native-certs` loads the OS trust store; `rustls-pki-types` supplies
+# the DER/UnixTime types they share. All three are already in Cargo.lock.
+rustls-webpki = { version = "^0.103", default-features = false, features = ["std", "ring"] }
+rustls-native-certs = "^0.8"
+rustls-pki-types = "^1"
 
 [dev-dependencies]
 proptest = "^1.12.0"

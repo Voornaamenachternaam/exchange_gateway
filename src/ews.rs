@@ -149,13 +149,6 @@ pub(crate) enum EwsAction {
 }
 
 impl EwsAction {
-    /// Returns true if this action may include `IncludeMimeContent` in requests.
-    /// The gateway does not validate MIME content; if the element is present,
-    /// it is ignored. The method name is retained for historical compatibility.
-    const fn requires_mime_validation(&self) -> bool {
-        matches!(self, EwsAction::FindItem | EwsAction::SyncFolderItems)
-    }
-
     pub(crate) const fn response_message_name(&self) -> &'static str {
         match self {
             EwsAction::GetFolder => "GetFolderResponseMessage",
@@ -230,7 +223,7 @@ impl EwsAction {
     }
 }
 
-fn validate_schema(action: &EwsAction, xml: &str) -> Result<(), &'static str> {
+fn validate_schema(_action: &EwsAction, xml: &str) -> Result<(), &'static str> {
     if !xml.contains("Envelope") || !xml.contains("Body") {
         return Err("Missing SOAP Envelope or Body");
     }
@@ -238,15 +231,10 @@ fn validate_schema(action: &EwsAction, xml: &str) -> Result<(), &'static str> {
         return Err("Missing EWS messages namespace");
     }
 
-    // Note: IncludeMimeContent is allowed but will be ignored. We don't include
-    // MIME content in responses to keep payloads small. This is acceptable per
-    // MS-OXWSCORE which allows servers to omit optional elements.
-    if action.requires_mime_validation() && xml.contains("IncludeMimeContent") {
-        tracing::debug!(
-            action = ?action,
-            "Client requested IncludeMimeContent; it will be ignored"
-        );
-    }
+    // `IncludeMimeContent` ([MS-OXWSMSG] §2.2.4.1) is honored by the GetItem and
+    // FindItem handlers, which fetch the full RFC 5322 source from the JMAP Blob
+    // endpoint and render `<t:MimeContent>`. It is optional there, so a client
+    // that omits it gets the metadata-only shape.
 
     Ok(())
 }
@@ -266,6 +254,20 @@ pub(crate) fn operation_error_response(
             "GetUserPhoto"
         } else {
             "SetUserPhoto"
+        };
+        return direct_response_error(name, code, Some(message), status);
+    }
+    // `InstallApp`/`UninstallApp` responses likewise carry `ResponseClass` and a
+    // direct `<ResponseCode>` child on the operation response element itself
+    // ([MS-OXWSCEXT] §3.1.4.5.1.2 / §3.1.4.6.1.2; the §4.4/§4.6 examples show
+    // `<InstallAppResponse ResponseClass="Success"><ResponseCode>NoError`). There
+    // is NO `<ResponseMessages>` wrapper and NO `InstallAppResponseMessage` type,
+    // so the generic wrapper below would be off-schema for them.
+    if matches!(action, EwsAction::InstallApp | EwsAction::UninstallApp) {
+        let name = if matches!(action, EwsAction::InstallApp) {
+            "InstallApp"
+        } else {
+            "UninstallApp"
         };
         return direct_response_error(name, code, Some(message), status);
     }
@@ -489,7 +491,9 @@ pub async fn handle(
             crate::ews_folder_ops::handle_delete_user_configuration(&state, &auth, &body).await
         }
         EwsAction::UploadItems => crate::ews_folder_ops::handle_upload_items(&auth).await,
-        EwsAction::ExportItems => crate::ews_folder_ops::handle_export_items(&auth).await,
+        EwsAction::ExportItems => {
+            crate::ews_folder_ops::handle_export_items(&state, &auth, &body).await
+        }
     }
 }
 
@@ -3077,11 +3081,13 @@ async fn handle_find_email_item(
         }
         Err(e) => {
             tracing::error!(error = %e, "Failed to fetch emails from JMAP for FindItem");
+            // A backend outage is retryable; do not report it as a permanent
+            // 500 that makes the client stop retrying.
             operation_error_response(
                 &EwsAction::FindItem,
-                "ErrorInternalServerError",
-                "Failed to fetch email items",
-                StatusCode::INTERNAL_SERVER_ERROR,
+                "ErrorServerBusy",
+                "Failed to fetch email items from the mail backend",
+                StatusCode::SERVICE_UNAVAILABLE,
             )
         }
     }
@@ -4391,11 +4397,34 @@ fn include_mime_content_requested(body: &str) -> bool {
 /// endpoint. Fails closed when the backend cannot produce the whole blob:
 /// a partial `<t:MimeContent>` would corrupt every client that saves or
 /// forwards the message.
-async fn fetch_message_mime(
+pub(crate) async fn fetch_message_mime(
     state: &Arc<AppState>,
     auth: &AuthContext,
     account_id: &str,
     email: &crate::jmap::JmapEmail,
+) -> anyhow::Result<Vec<u8>> {
+    fetch_message_mime_bounded(
+        state,
+        auth,
+        account_id,
+        email,
+        state.cfg.max_mime_data_bytes(),
+    )
+    .await
+}
+
+/// Like [`fetch_message_mime`] but with an explicit `max_bytes` cap, so a caller
+/// with a REMAINING aggregate budget (ExportItems) bounds the download BEFORE it
+/// happens instead of downloading a blob and discarding it for being over
+/// budget. `download_blob_range` rejects a blob whose `Content-Length` exceeds
+/// `max_bytes` (and aborts a stream that crosses it) with `BlobFetchError::
+/// TooLarge`, so no more than `max_bytes` raw bytes are ever read.
+pub(crate) async fn fetch_message_mime_bounded(
+    state: &Arc<AppState>,
+    auth: &AuthContext,
+    account_id: &str,
+    email: &crate::jmap::JmapEmail,
+    max_bytes: usize,
 ) -> anyhow::Result<Vec<u8>> {
     let jmap = state
         .jmap_client
@@ -4412,7 +4441,7 @@ async fn fetch_message_mime(
             &auth.username,
             &auth.password,
             None,
-            state.cfg.max_mime_data_bytes(),
+            max_bytes,
         )
         .await?;
     if !fetch.complete {
@@ -4451,11 +4480,13 @@ async fn handle_get_email_item(
         Ok(id) => id,
         Err(e) => {
             tracing::error!(error = %e, "Failed to get JMAP account ID for GetItem email");
+            // A backend outage is retryable; a 500 would read as a permanent
+            // server fault and make the client give up on the item.
             return operation_error_response(
                 &EwsAction::GetItem,
-                "ErrorInternalServerError",
-                "Failed to get email account",
-                StatusCode::INTERNAL_SERVER_ERROR,
+                "ErrorServerBusy",
+                "Failed to reach the mail backend",
+                StatusCode::SERVICE_UNAVAILABLE,
             );
         }
     };
@@ -4514,12 +4545,15 @@ async fn handle_get_email_item(
             StatusCode::OK,
         ),
         Err(e) => {
+            // Distinguish "the backend failed" from "the item is gone": a
+            // transient JMAP error must not be reported as ItemNotFound, or the
+            // client deletes its local copy of a message that still exists.
             tracing::warn!(error = %e, item_id = %item_id, "Failed to fetch email from JMAP for GetItem");
             operation_error_response(
                 &EwsAction::GetItem,
-                "ErrorItemNotFound",
-                "Requested email item does not exist",
-                StatusCode::OK,
+                "ErrorServerBusy",
+                "Failed to read the message from the mail backend",
+                StatusCode::SERVICE_UNAVAILABLE,
             )
         }
     }
@@ -13006,31 +13040,26 @@ async fn handle_get_app_marketplace_url() -> Response {
 }
 
 async fn handle_install_app() -> Response {
-    let inner = format!(
-        r#"<m:InstallAppResponse xmlns:m="{}" xmlns:t="{}">
-<m:ResponseMessages>
-<m:InstallAppResponseMessage ResponseClass="Success">
-<m:ResponseCode>NoError</m:ResponseCode>
-</m:InstallAppResponseMessage>
-</m:ResponseMessages>
-</m:InstallAppResponse>"#,
-        EWS_MSG_NS, EWS_TYPE_NS
-    );
-    soap_ok(inner)
+    // No add-in store is configured, and the gateway cannot install a mail app.
+    // Reporting Success here would be a false success: the client would believe
+    // the add-in was installed when nothing changed.
+    operation_error_response(
+        &EwsAction::InstallApp,
+        "ErrorNotSupported",
+        "Mail app installation is not supported by the gateway",
+        StatusCode::OK,
+    )
 }
 
 async fn handle_uninstall_app() -> Response {
-    let inner = format!(
-        r#"<m:UninstallAppResponse xmlns:m="{}" xmlns:t="{}">
-<m:ResponseMessages>
-<m:UninstallAppResponseMessage ResponseClass="Success">
-<m:ResponseCode>NoError</m:ResponseCode>
-</m:UninstallAppResponseMessage>
-</m:ResponseMessages>
-</m:UninstallAppResponse>"#,
-        EWS_MSG_NS, EWS_TYPE_NS
-    );
-    soap_ok(inner)
+    // Symmetric with InstallApp: nothing is ever installed, so nothing can be
+    // removed. A Success here would falsely claim a state change.
+    operation_error_response(
+        &EwsAction::UninstallApp,
+        "ErrorNotSupported",
+        "Mail app removal is not supported by the gateway",
+        StatusCode::OK,
+    )
 }
 
 /// Handle EWS GetClientAccessToken (MS-OXWSCORE §3.1.4.35).

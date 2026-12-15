@@ -34,7 +34,7 @@
 //   OOF manager writes), so the two writers never clobber each other.
 
 use crate::mapi::data::{PropertyTag, PropertyType, PropertyValue, TaggedPropertyValue};
-use crate::mapi::restrict::SRestriction;
+use crate::mapi::restrict::{FuzzyLevel, SRestriction};
 use crate::mapi::rops::{Buf, DecodeError};
 use std::fmt::Write as _;
 
@@ -339,17 +339,236 @@ pub fn strip_generated(script: &str) -> String {
     strip_rules_block(script)
 }
 
-/// Render the full script: existing non-rule content + the freshly
-/// generated rules section. `resolve_folder` maps a MAPI folder id (the
-/// 64-bit hash derived from the backend mailbox id) back to the JMAP
-/// mailbox id used by Sieve `fileinto`. The returned rule list carries the
-/// re-derived `ST_ERROR` bits so the caller can persist them.
+/// True when `line` contains a `;` outside a quoted string and outside a `#`
+/// line comment (a Sieve statement ends at an unquoted semicolon).
+fn line_has_unquoted_semicolon(line: &str) -> bool {
+    let mut in_quote = false;
+    let mut escaped = false;
+    for c in line.chars() {
+        if in_quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_quote = false;
+            }
+        } else {
+            match c {
+                '"' => in_quote = true,
+                '#' => return false, // rest of the line is a comment
+                ';' => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// True when `chars[i..]` is the bare multi-line-string token `text:` (RFC
+/// 5228 §2.4.2): not inside a larger identifier and followed by whitespace or
+/// end of line.
+fn is_bare_text_colon(chars: &[char], i: usize) -> bool {
+    const TOKEN: &[char] = &['t', 'e', 'x', 't', ':'];
+    if chars.len() < i + TOKEN.len() || &chars[i..i + TOKEN.len()] != TOKEN {
+        return false;
+    }
+    if i > 0 && (chars[i - 1].is_alphanumeric() || chars[i - 1] == '_') {
+        return false;
+    }
+    match chars.get(i + TOKEN.len()) {
+        None => true,
+        Some(c) => c.is_whitespace(),
+    }
+}
+
+/// Advance the multi-line-string / block-comment lexical state across one
+/// preserved line, so a `require`-looking line inside either is not mistaken
+/// for a top-level declaration (and stripped from a vacation reply body).
+fn advance_sieve_lexical_state(
+    line: &str,
+    in_block_comment: &mut bool,
+    in_multiline_string: &mut bool,
+) {
+    if *in_multiline_string {
+        // A multi-line string ends at a line that is exactly "." (RFC 5228
+        // §2.4.2); a leading ".." is an unstuffed literal dot.
+        if line.trim_end() == "." {
+            *in_multiline_string = false;
+        }
+        return;
+    }
+    if *in_block_comment {
+        if line.contains("*/") {
+            *in_block_comment = false;
+        }
+        return;
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let mut in_quote = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '"' => in_quote = true,
+            '#' => return,
+            '/' if chars.get(i + 1) == Some(&'*') => {
+                // A block comment may open and close on the same line. Search
+                // the char slice for the closing `*/` (no per-comment String
+                // copy, and char indices stay consistent).
+                let mut j = i + 2;
+                let mut closed = false;
+                while j + 1 < chars.len() {
+                    if chars[j] == '*' && chars[j + 1] == '/' {
+                        j += 2;
+                        closed = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                if closed {
+                    i = j;
+                    continue;
+                }
+                *in_block_comment = true;
+                return;
+            }
+            't' if is_bare_text_colon(&chars, i) => {
+                // `text:` opens a multi-line string whose body starts on the
+                // next line; the current line is the header.
+                *in_multiline_string = true;
+                return;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// Split the top-level `require` statement(s) out of `script`, returning the
+/// remaining script text and the extension names those statements declared.
+/// RFC 5228 §3.2 requires every `require` to precede all executable commands,
+/// so `render_script` re-emits ONE merged `require` at the very top; a base
+/// script that already declared extensions (e.g. the OOF `vacation` script)
+/// keeps them instead of losing them.
+/// Collect the quoted string operands of a `require` statement, stopping at the
+/// terminating unquoted `;` and ignoring `#` comments, so a quoted word in a
+/// trailing comment is never mistaken for a Sieve capability.
+fn require_operands(acc: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = acc.chars().peekable();
+    let mut cur = String::new();
+    let mut in_quote = false;
+    let mut escaped = false;
+    while let Some(c) = chars.next() {
+        if in_quote {
+            if escaped {
+                cur.push(c);
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_quote = false;
+                out.push(std::mem::take(&mut cur));
+            } else {
+                cur.push(c);
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_quote = true;
+                cur.clear();
+            }
+            '#' => {
+                for n in chars.by_ref() {
+                    if n == '\n' {
+                        break;
+                    }
+                }
+            }
+            ';' => break,
+            _ => {}
+        }
+    }
+    out
+}
+
+fn take_require_extensions(script: &str) -> (String, Vec<String>) {
+    let mut kept: Vec<String> = Vec::new();
+    let mut exts: Vec<String> = Vec::new();
+    let mut in_require = false;
+    let mut acc = String::new();
+    let mut saw_semicolon = false;
+    let mut in_block_comment = false;
+    let mut in_multiline_string = false;
+    for line in script.lines() {
+        // A `require`-looking line inside a multi-line string or a block
+        // comment is DATA, not a declaration: preserve it verbatim.
+        if in_multiline_string || in_block_comment {
+            kept.push(line.to_string());
+            advance_sieve_lexical_state(line, &mut in_block_comment, &mut in_multiline_string);
+            continue;
+        }
+        let trimmed = line.trim_start();
+        let starts_require = !in_require
+            && trimmed.starts_with("require")
+            && trimmed[7..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace() || c == '[' || c == '"');
+        if in_require || starts_require {
+            in_require = true;
+            acc.push_str(line);
+            acc.push('\n');
+            // Inspect only the NEW line for the terminator; the accumulated
+            // text was already scanned, so the walk stays linear in the input.
+            if line_has_unquoted_semicolon(line) {
+                saw_semicolon = true;
+            }
+            if saw_semicolon {
+                exts.extend(require_operands(&acc));
+                in_require = false;
+                saw_semicolon = false;
+                acc.clear();
+            }
+            continue;
+        }
+        kept.push(line.to_string());
+        advance_sieve_lexical_state(line, &mut in_block_comment, &mut in_multiline_string);
+    }
+    // A `require` with no terminating `;` is malformed Sieve; keep the text
+    // verbatim rather than silently deleting the user's words.
+    if !acc.is_empty() {
+        kept.push(acc.trim_end_matches('\n').to_string());
+    }
+    (kept.join("\n"), exts)
+}
+
+/// Render the full script: existing non-rule content + the freshly generated
+/// rules section. `resolve_folder` maps a MAPI folder id (the 64-bit hash
+/// derived from the backend mailbox id) back to the JMAP mailbox id used by
+/// Sieve `fileinto`. The returned rule list carries the re-derived `ST_ERROR`
+/// bits so the caller can persist them.
 pub fn render_script(
     existing_script: &str,
     rules: &[StoredRule],
     resolve_folder: &dyn Fn(u64) -> Option<String>,
 ) -> (String, Vec<StoredRule>) {
     let base = strip_rules_block(existing_script);
+    let (base, base_requires) = take_require_extensions(&base);
     // Sort by sequence ascending (§2.2.1.3.1.2: evaluation order).
     let mut ordered: Vec<StoredRule> = rules.to_vec();
     ordered.sort_by_key(|r| r.sequence);
@@ -376,11 +595,26 @@ pub fn render_script(
         rendered_rules.push(r);
     }
 
-    let mut out = base;
+    // Merge the gateway's required extensions with the base script's own and
+    // emit ONE `require` at the very top: RFC 5228 §3.2 requires every
+    // `require` to precede all executable commands, and the base script may
+    // already contain commands (e.g. a `vacation` action).
+    let mut all_requires: Vec<String> = base_requires;
+    all_requires.extend(requires.into_iter().map(str::to_string));
+    all_requires.sort();
+    all_requires.dedup();
+
+    let mut out = String::new();
+    if !all_requires.is_empty() {
+        let quoted: Vec<String> = all_requires.iter().map(|c| format!("\"{c}\"")).collect();
+        let _ = writeln!(out, "require [{}];", quoted.join(","));
+    }
+    let base = base.trim_end_matches('\n');
+    if !base.is_empty() {
+        out.push_str(base);
+        out.push('\n');
+    }
     if !rendered_rules.is_empty() {
-        if !out.is_empty() {
-            out.push('\n');
-        }
         out.push_str(BLOCK_BEGIN);
         out.push('\n');
         for line in rules_to_block(&rendered_rules) {
@@ -389,12 +623,6 @@ pub fn render_script(
         }
         out.push_str(BLOCK_GENERATED);
         out.push('\n');
-        if !requires.is_empty() {
-            requires.sort_unstable();
-            requires.dedup();
-            let quoted: Vec<String> = requires.iter().map(|c| format!("\"{c}\"")).collect();
-            let _ = writeln!(out, "require [{}];", quoted.join(","));
-        }
         for line in &body {
             out.push_str(line);
             out.push('\n');
@@ -421,12 +649,15 @@ fn sieve_quote(s: &str) -> String {
 /// Translate a MAPI `SRestriction` to a Sieve test expression (`allof` /
 /// `anyof` / `not` / header tests). Returns `None` when any node is not
 /// expressible; the caller then marks the rule ST_ERROR rather than
-/// running a partial (wrong) condition.
-fn sieve_test(r: &SRestriction) -> Option<String> {
+/// running a partial (wrong) condition. Every Sieve extension the rendered
+/// test depends on is pushed onto `reqs` (RFC 5228 §3.2: a script that uses an
+/// extension without `require`-ing it is rejected as a whole, which would stop
+/// EVERY rule in the script from running).
+fn sieve_test(r: &SRestriction, reqs: &mut Vec<&'static str>) -> Option<String> {
     use crate::mapi::restrict::{FuzzyLevel, RelOp};
     match r {
         SRestriction::And(children) => {
-            let tests: Option<Vec<String>> = children.iter().map(sieve_test).collect();
+            let tests: Option<Vec<String>> = children.iter().map(|c| sieve_test(c, reqs)).collect();
             let tests = tests?;
             match tests.len() {
                 0 => Some("true".to_string()),
@@ -435,7 +666,7 @@ fn sieve_test(r: &SRestriction) -> Option<String> {
             }
         }
         SRestriction::Or(children) => {
-            let tests: Option<Vec<String>> = children.iter().map(sieve_test).collect();
+            let tests: Option<Vec<String>> = children.iter().map(|c| sieve_test(c, reqs)).collect();
             let tests = tests?;
             match tests.len() {
                 0 => Some("true".to_string()),
@@ -443,7 +674,7 @@ fn sieve_test(r: &SRestriction) -> Option<String> {
                 _ => Some(format!("anyof({})", tests.join(", "))),
             }
         }
-        SRestriction::Not(inner) => Some(format!("not ({})", sieve_test(inner)?)),
+        SRestriction::Not(inner) => Some(format!("not ({})", sieve_test(inner, reqs)?)),
         SRestriction::Content {
             fuzzy_level,
             content_tag,
@@ -451,28 +682,61 @@ fn sieve_test(r: &SRestriction) -> Option<String> {
             ..
         } => {
             let header = match content_tag.property_id {
-                0x0037 => "Subject",                              // PR_SUBJECT
-                0x0C1A | 0x0C1F | 0x5D01 => "From",               // sender name/smtp
-                0x0E04 => "To",                                   // PR_DISPLAY_TO
-                0x0E03 => "Cc",                                   // PR_DISPLAY_CC
+                0x0037 => "Subject",                                   // PR_SUBJECT
+                0x0C1A | 0x0C1F | 0x5D01 => "From",                    // sender name/smtp
+                0x0E04 => "To",                                        // PR_DISPLAY_TO
+                0x0E03 => "Cc",                                        // PR_DISPLAY_CC
                 0x0076 | 0x0C1E => "To", // intended/the RCPT representative
-                0x1000 => return body_test(fuzzy_level.0, value), // PR_BODY
+                0x1000 => return body_test(*fuzzy_level, value, reqs), // PR_BODY
                 _ => return None,
             };
             let needle = match value {
                 PropertyValue::String(s) | PropertyValue::String8(s) => s.clone(),
                 _ => return None,
             };
-            let fl = fuzzy_level.0;
-            let expr = if fl & FuzzyLevel::FL_PREFIX != 0 {
-                format!("header :matches \"{header}\" \"{}*\"", sieve_quote(&needle))
-            } else if fl & FuzzyLevel::FL_SUBSTRING != 0 || fl & 0x0000_0003 == 0x0000_0003 {
-                format!("header :contains \"{header}\" \"{}\"", sieve_quote(&needle))
+            // FL_IGNORENONSPACE/FL_LOOSE fold combining marks (`café` matches
+            // `cafe`). No Sieve comparator does that, so an octet/casemap test
+            // would silently select a DIFFERENT set than MAPI; mark the rule
+            // ST_ERROR instead of clearing it as if translated faithfully.
+            if crate::mapi::restrict::fuzzy_ignore_nonspace(*fuzzy_level) {
+                return None;
+            }
+            // MAPI FL_IGNORECASE folds UNICODE case; Sieve's default
+            // `i;ascii-casemap` folds only ASCII (RFC 5228 §2.7.3), so a
+            // non-ASCII ignore-case value would select a different set of
+            // messages. Refuse it instead of over/under-matching.
+            let ignore_case =
+                fuzzy_level.high & (FuzzyLevel::FL_IGNORECASE | FuzzyLevel::FL_LOOSE) != 0;
+            if ignore_case && !needle.is_ascii() {
+                return None;
+            }
+            // MAPI is case-SENSITIVE unless FL_IGNORECASE/FL_LOOSE is set;
+            // Sieve's default comparator folds ASCII case, so a case-sensitive
+            // restriction needs the octet comparator or it over-matches.
+            let cmp = sieve_comparator(*fuzzy_level);
+            let fl = fuzzy_level.low;
+            // `FuzzyLevelLow` is exactly one of FULLSTRING (0), SUBSTRING (1)
+            // or PREFIX (2) ([MS-OXCDATA] §2.12.4.1). Any other value (for
+            // example 3) is undefined; rendering it as a prefix/substring
+            // filter would fire on mail MAPI does not select, so it becomes
+            // ST_ERROR instead.
+            let expr = if fl == FuzzyLevel::FL_PREFIX {
+                format!(
+                    "header :matches{cmp} \"{header}\" \"{}\"",
+                    sieve_glob_literal(&needle)
+                )
+            } else if fl == FuzzyLevel::FL_SUBSTRING {
+                format!(
+                    "header :contains{cmp} \"{header}\" \"{}\"",
+                    sieve_quote(&needle)
+                )
             } else if fl == FuzzyLevel::FL_FULLSTRING {
-                format!("header :is \"{header}\" \"{}\"", sieve_quote(&needle))
+                format!("header :is{cmp} \"{header}\" \"{}\"", sieve_quote(&needle))
             } else {
-                // Unknown fuzzy bits: substring is the safest superset match.
-                format!("header :contains \"{header}\" \"{}\"", sieve_quote(&needle))
+                // Unknown fuzzy bits: the rule cannot be represented faithfully
+                // (a broader substring match would fire on mail MAPI does not
+                // select), so it becomes ST_ERROR instead of half-firing.
+                return None;
             };
             Some(expr)
         }
@@ -493,7 +757,12 @@ fn sieve_test(r: &SRestriction) -> Option<String> {
                 PropertyValue::String(s) | PropertyValue::String8(s) => s.clone(),
                 _ => return None,
             };
-            Some(format!("header :is \"{header}\" \"{}\"", sieve_quote(&s)))
+            // A Property equality is case-sensitive in MAPI; `:is` alone uses
+            // the case-insensitive default comparator.
+            Some(format!(
+                "header :is :comparator \"i;octet\" \"{header}\" \"{}\"",
+                sieve_quote(&s)
+            ))
         }
         SRestriction::Exist { tag, .. } => {
             // "Exists" on subject/from: header presence test.
@@ -511,13 +780,80 @@ fn sieve_test(r: &SRestriction) -> Option<String> {
     }
 }
 
-fn body_test(fl: u16, value: &PropertyValue) -> Option<String> {
+fn body_test(
+    fl: FuzzyLevel,
+    value: &PropertyValue,
+    reqs: &mut Vec<&'static str>,
+) -> Option<String> {
+    // FL_IGNORENONSPACE/FL_LOOSE fold combining marks; no Sieve comparator
+    // reproduces that, so the rule cannot be translated faithfully.
+    if crate::mapi::restrict::fuzzy_ignore_nonspace(fl) {
+        return None;
+    }
+    // The `body` extension is required for ANY `body` test (RFC 5228 §3.2);
+    // omitting it makes the backend reject the whole script.
+    reqs.push("body");
     let needle = match value {
         PropertyValue::String(s) | PropertyValue::String8(s) => s.clone(),
         _ => return None,
     };
-    let _ = fl; // body has no Sieve :is/:matches variants worth distinguishing
-    Some(format!("body :contains \"{}\"", sieve_quote(&needle)))
+    // Same Unicode-case-folding caveat as a header test: `i;ascii-casemap`
+    // cannot faithfully reproduce a non-ASCII FL_IGNORECASE match.
+    let ignore_case = fl.high & (FuzzyLevel::FL_IGNORECASE | FuzzyLevel::FL_LOOSE) != 0;
+    if ignore_case && !needle.is_ascii() {
+        return None;
+    }
+    // Body matching honours the SAME three modes as a header test; always
+    // translating to `:contains` made a FULLSTRING body filter fire on every
+    // message whose body merely mentioned the phrase.
+    let cmp = sieve_comparator(fl);
+    let low = fl.low;
+    // Only FULLSTRING/SUBSTRING/PREFIX are defined ([MS-OXCDATA] §2.12.4.1);
+    // any other value becomes ST_ERROR rather than a broader body filter.
+    if low == FuzzyLevel::FL_PREFIX {
+        Some(format!(
+            "body :matches{cmp} \"{}\"",
+            sieve_glob_literal(&needle)
+        ))
+    } else if low == FuzzyLevel::FL_SUBSTRING {
+        Some(format!("body :contains{cmp} \"{}\"", sieve_quote(&needle)))
+    } else if low == FuzzyLevel::FL_FULLSTRING {
+        Some(format!("body :is{cmp} \"{}\"", sieve_quote(&needle)))
+    } else {
+        None
+    }
+}
+
+/// Sieve comparator clause matching MAPI's case sensitivity. An empty string
+/// means "use the default" (case-insensitive).
+///
+/// The default `i;ascii-casemap` folds only A-Z/a-z, while MAPI's
+/// `FL_IGNORECASE` may fold non-ASCII too. That is a CONSERVATIVE under-match:
+/// a message MAPI would match but Sieve does not is left in place (never
+/// discarded or mis-filed), so the divergence cannot cause data loss. A
+/// non-ASCII NEEDLE is refused outright (ST_ERROR) because there the
+/// direction is ambiguous.
+fn sieve_comparator(fl: FuzzyLevel) -> &'static str {
+    let ignore = fl.high & (FuzzyLevel::FL_IGNORECASE | FuzzyLevel::FL_LOOSE) != 0;
+    if ignore {
+        ""
+    } else {
+        " :comparator \"i;octet\""
+    }
+}
+
+/// Quote `s` as a Sieve string literal after escaping the `:matches` glob
+/// metacharacters, then append the wildcard for a prefix test.
+fn sieve_glob_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 1);
+    for c in s.chars() {
+        if matches!(c, '\\' | '*' | '?') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('*');
+    sieve_quote(&out)
 }
 
 /// One decoded ActionBlock (MS-OXORULE §2.2.5.1), minus the fields we
@@ -635,19 +971,35 @@ fn sieve_for_rule(
         return Err(rule.state & !ST_ERROR);
     }
     let mut cur = Buf::new(&rule.condition);
+    // Extensions the rendered TEST uses (e.g. `body`) plus the ones the
+    // actions add below; `render_script` emits them as one `require` list.
+    let mut reqs: Vec<&'static str> = Vec::new();
     let condition = if rule.condition.is_empty() {
         // No condition: the spec treats an absent restriction as "always".
         Some("true".to_string())
     } else {
         let rst = SRestriction::decode(&mut cur).map_err(|_| rule.state | ST_ERROR)?;
-        Some(sieve_test(&rst).ok_or(rule.state | ST_ERROR)?)
+        Some(sieve_test(&rst, &mut reqs).ok_or(rule.state | ST_ERROR)?)
     };
     let Some(cond) = condition else {
         return Err(rule.state | ST_ERROR);
     };
     let actions = decode_rule_actions(&rule.actions).map_err(|_| rule.state | ST_ERROR)?;
+    // A `body` test with the default `:text` transform matches EVERY text part
+    // of the message, not only the value MAPI reads as PR_BODY ([MS-OXORULE]
+    // body conditions). Pairing it with Delete (`discard`) could permanently
+    // discard a message whose PR_BODY does not match but a secondary text part
+    // does; pairing it with Move (`fileinto`) files such a message into a
+    // folder MAPI would have left it out of. Both are refused (ST_ERROR) rather
+    // than risk data loss / misfiling; Classic Outlook still evaluates locally.
+    if reqs.contains(&"body")
+        && actions
+            .iter()
+            .any(|a| matches!(a, RuleAction::Delete | RuleAction::Move { .. }))
+    {
+        return Err(rule.state | ST_ERROR);
+    }
     let mut cmds: Vec<String> = Vec::new();
-    let mut reqs: Vec<&'static str> = Vec::new();
     for a in &actions {
         match a {
             RuleAction::Move { dest_folder_id } => {
