@@ -147,7 +147,11 @@ pub fn parse_request(xml: &str) -> Option<ParsedValidateCert> {
     use quick_xml::events::Event;
 
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    // Do NOT trim per text event: XML text content is the concatenation of all
+    // text/CDATA/entity children, so `<CheckCRL>0 <!--c-->1</CheckCRL>` has the
+    // value `0 1` (invalid), not `01`. The assembled value is trimmed ONCE below
+    // before the integer parse, and certificate base64 strips whitespace itself.
+    reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
 
     let mut out = ParsedValidateCert::default();
@@ -165,6 +169,10 @@ pub fn parse_request(xml: &str) -> Option<ParsedValidateCert> {
     // to a character. Either way the value is treated as undecodable/invalid.
     let mut text_invalid = false;
     let mut check_crl_text: Option<String> = None;
+    // A second `<CheckCRL>` (either spelling) is a protocol error: MS-ASCMD
+    // §2.2.3.26 permits at most one, and letting a later flag replace an earlier
+    // one could downgrade `CheckCRL=1` to `0` (skipping revocation).
+    let mut check_crl_seen = false;
     let mut total_certs = 0usize;
     // Element depth (the ValidateCert root is depth 1) and the depth of the
     // currently open certificate container, used to require that <Certificate>
@@ -207,9 +215,10 @@ pub fn parse_request(xml: &str) -> Option<ParsedValidateCert> {
                     // it `CheckCRL`. Accept both. `CheckCRL` is a direct child of
                     // the ValidateCert root.
                     "CheckCRL" | "CheckCrl" => {
-                        if depth != 2 {
+                        if depth != 2 || check_crl_seen {
                             return None;
                         }
+                        check_crl_seen = true;
                         capture = Some(2);
                         text_buf.clear();
                         text_invalid = false;
@@ -235,9 +244,10 @@ pub fn parse_request(xml: &str) -> Option<ParsedValidateCert> {
                     }
                 }
                 "CheckCRL" | "CheckCrl" => {
-                    if depth != 2 {
+                    if depth != 2 || check_crl_seen {
                         return None;
                     }
+                    check_crl_seen = true;
                     // Present but empty: not a valid xs:integer.
                     check_crl_text = Some(String::new());
                 }
@@ -618,6 +628,18 @@ fn read_bounded(path: &str, max: usize) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Trust anchors loaded for ValidateCert, plus whether the load was PARTIAL.
+///
+/// `partial` is true when the OS store returned some roots but at least one file
+/// failed to load. The set is usable now, but the cache reloads it after a
+/// bounded deadline so a recovered store can supply the missing root without a
+/// process restart (and a permanently unparsable file does not make every load
+/// fail).
+pub struct LoadedAnchors {
+    pub anchors: Vec<CertificateDer<'static>>,
+    pub partial: bool,
+}
+
 /// Load trusted CA certificates from `bundle_path` when set, otherwise from the
 /// operating system's trust store.
 ///
@@ -628,7 +650,7 @@ fn read_bounded(path: &str, max: usize) -> std::io::Result<Vec<u8>> {
 /// than validating against an unintended trust set. A bundle that reads but
 /// contains no certificate yields `Ok(empty)` (fail-closed: every chain is
 /// reported untrusted), matching a deliberate "trust nothing" configuration.
-pub fn load_trust_anchors(bundle_path: &str) -> std::io::Result<Vec<CertificateDer<'static>>> {
+pub fn load_trust_anchors(bundle_path: &str) -> std::io::Result<LoadedAnchors> {
     // Only a GENUINELY empty value selects the OS store. A whitespace-only
     // path is a (mis)configured bundle that must be attempted (and fail to open
     // → typed Err → Status 17) rather than silently evaluated against OS roots
@@ -643,10 +665,18 @@ pub fn load_trust_anchors(bundle_path: &str) -> std::io::Result<Vec<CertificateD
                  ValidateCert will report every chain as untrusted"
             );
         }
-        return Ok(anchors);
+        // A bundle is one file: it is either fully parsed or a load error, never
+        // "partial".
+        return Ok(LoadedAnchors {
+            anchors,
+            partial: false,
+        });
     }
     let result = rustls_native_certs::load_native_certs();
-    resolve_native_anchors(result.certs, result.errors.len())
+    let errors = result.errors.len();
+    let anchors = resolve_native_anchors(result.certs, errors)?;
+    let partial = !anchors.is_empty() && errors > 0;
+    Ok(LoadedAnchors { anchors, partial })
 }
 
 /// Classify the outcome of `rustls_native_certs::load_native_certs`.

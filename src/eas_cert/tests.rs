@@ -654,6 +654,42 @@ fn check_crl_outside_root_is_protocol_error() {
 }
 
 #[test]
+fn check_crl_split_by_a_comment_is_not_silently_joined() {
+    // The XML text content of `0 <!--c-->1` is `0 1` (an invalid xs:integer);
+    // per-event trimming must not turn it into `01` and accept it.
+    let xml = format!(
+        r#"<ValidateCert xmlns="ValidateCert:"><Certificates><Certificate>{LEAF_B64}</Certificate></Certificates><CheckCRL>0 <!--c-->1</CheckCRL></ValidateCert>"#
+    );
+    assert!(
+        parse_request(&xml).is_none(),
+        "`0 1` across a comment is not a valid integer"
+    );
+}
+
+#[test]
+fn check_crl_whitespace_around_the_value_is_trimmed_once() {
+    // Trimming the assembled value keeps a valid padded integer valid.
+    let xml = format!(
+        r#"<ValidateCert xmlns="ValidateCert:"><Certificates><Certificate>{LEAF_B64}</Certificate></Certificates><CheckCRL> 1 </CheckCRL></ValidateCert>"#
+    );
+    assert!(parse_request(&xml).expect("request parses").check_crl);
+}
+
+#[test]
+fn duplicate_check_crl_is_protocol_error() {
+    // [MS-ASCMD] §2.2.3.26 permits at most one CheckCRL; a second (even the
+    // other spelling) must be rejected, never silently replace the first (which
+    // could downgrade `1` to `0` and skip revocation).
+    let xml = format!(
+        r#"<ValidateCert xmlns="ValidateCert:"><Certificates><Certificate>{LEAF_B64}</Certificate></Certificates><CheckCRL>1</CheckCRL><CheckCrl>0</CheckCrl></ValidateCert>"#
+    );
+    assert!(
+        parse_request(&xml).is_none(),
+        "duplicate CheckCRL must be a protocol error"
+    );
+}
+
+#[test]
 fn unparseable_leaf_fails_closed() {
     // DER that x509-cert cannot parse: the KeyUsage cannot be read, so the
     // verdict must be Malformed (fail closed), never Allowed.

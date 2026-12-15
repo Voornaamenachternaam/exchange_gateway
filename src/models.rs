@@ -26,7 +26,30 @@ use std::time::Duration;
 #[derive(Default)]
 struct SmimeAnchorCache {
     loaded: Option<Arc<Vec<rustls_pki_types::CertificateDer<'static>>>>,
+    /// When `loaded` came from a PARTIAL OS store load (some roots loaded, some
+    /// files failed), the instant it was loaded. After `PARTIAL_RETRY` the store
+    /// is reloaded so a recovered file can supply the missing root without a
+    /// process restart; a permanently unparsable file keeps the usable subset.
+    partial_since: Option<std::time::Instant>,
     last_failure: Option<std::time::Instant>,
+}
+
+/// Whether a failed trust-anchor load is still inside its retry backoff window.
+fn smime_backoff_active(
+    last_failure: Option<std::time::Instant>,
+    now: std::time::Instant,
+    backoff: Duration,
+) -> bool {
+    last_failure.is_some_and(|t| now.saturating_duration_since(t) < backoff)
+}
+
+/// Whether a PARTIAL trust-anchor load has aged past its reload deadline.
+fn smime_partial_stale(
+    partial_since: Option<std::time::Instant>,
+    now: std::time::Instant,
+    retry: Duration,
+) -> bool {
+    partial_since.is_some_and(|t| now.saturating_duration_since(t) >= retry)
 }
 
 #[derive(Clone)]
@@ -112,6 +135,12 @@ pub struct AppState {
     /// legal only for a `<SearchId>` the client already used ([MS-ASCMD]
     /// §2.2.3.160). Capacity- and TTL-bounded so it cannot grow without limit.
     pub find_searches: moka::sync::Cache<String, crate::eas::FindSnapshot>,
+    /// Per-key high-water mark of the newest Find snapshot ticket ever PUBLISHED.
+    /// It outlives an invalidated/evicted `find_searches` entry so a request that
+    /// STARTED earlier can never publish after a later one whose entry is gone.
+    /// Bounded by entry count and TTL (a stale mark only ever rejects a genuinely
+    /// older publish).
+    pub find_publish_floor: moka::sync::Cache<String, u64>,
 }
 
 /// Weight budget for `AppState::find_searches` (64 MiB of retained snapshots,
@@ -469,6 +498,10 @@ impl AppState {
                 })
                 .time_to_live(Duration::from_secs(3600))
                 .build(),
+            find_publish_floor: moka::sync::Cache::builder()
+                .max_capacity(4096)
+                .time_to_live(Duration::from_secs(3600))
+                .build(),
         }
     }
 
@@ -482,24 +515,31 @@ impl AppState {
         &self,
     ) -> anyhow::Result<Arc<Vec<rustls_pki_types::CertificateDer<'static>>>> {
         const RETRY_BACKOFF: Duration = Duration::from_secs(30);
+        // A partial OS store load (some roots, some failed files) is reloaded
+        // after this deadline so a recovered store can supply the missing root
+        // without a restart. A complete load (bundle, or an error-free OS store)
+        // is cached for the process lifetime.
+        const PARTIAL_RETRY: Duration = Duration::from_secs(300);
+        let now = std::time::Instant::now();
         let mut cache = self.smime_trust_anchors.lock();
-        if let Some(anchors) = &cache.loaded {
+        let loaded_fresh =
+            cache.loaded.is_some() && !smime_partial_stale(cache.partial_since, now, PARTIAL_RETRY);
+        if loaded_fresh && let Some(anchors) = &cache.loaded {
             return Ok(Arc::clone(anchors));
         }
-        if let Some(failed_at) = cache.last_failure
-            && failed_at.elapsed() < RETRY_BACKOFF
-        {
+        if smime_backoff_active(cache.last_failure, now, RETRY_BACKOFF) {
             anyhow::bail!("S/MIME trust anchors unavailable; retry after the backoff window");
         }
         match crate::eas_cert::load_trust_anchors(&self.cfg.smime_ca_bundle) {
-            Ok(anchors) => {
-                let anchors = Arc::new(anchors);
+            Ok(loaded) => {
+                let anchors = Arc::new(loaded.anchors);
                 cache.loaded = Some(Arc::clone(&anchors));
+                cache.partial_since = loaded.partial.then_some(now);
                 cache.last_failure = None;
                 Ok(anchors)
             }
             Err(e) => {
-                cache.last_failure = Some(std::time::Instant::now());
+                cache.last_failure = Some(now);
                 Err(anyhow::anyhow!(
                     "failed to load the S/MIME trust anchors: {e}"
                 ))

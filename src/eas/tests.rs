@@ -12191,7 +12191,10 @@ fn jmap_find_filter_maps_kql_property_prefixes() {
         Some(serde_json::json!({"text": "plain words"}))
     );
     assert_eq!(super::jmap_find_filter("   ", None), None);
+    // An incomplete restriction is a protocol error (status 2), not "no
+    // restriction"; the test helper flattens the error to `None`.
     assert_eq!(super::jmap_find_filter("subject:", None), None);
+    assert_eq!(super::build_find_filter("subject:", &[]), Err(()));
 }
 
 #[test]
@@ -12291,6 +12294,7 @@ fn truncate_chars_respects_char_boundaries() {
 struct FindStub2 {
     base: String,
     fail_query: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    fail_get: std::sync::Arc<std::sync::atomic::AtomicBool>,
     existing: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     mailboxes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
@@ -12309,6 +12313,7 @@ async fn spawn_find_stub2(initial: Vec<String>) -> FindStub2 {
         base: String,
         existing: StdArc<Mutex<Vec<String>>>,
         fail_query: StdArc<AtomicBool>,
+        fail_get: StdArc<AtomicBool>,
         mailboxes: StdArc<Mutex<Vec<String>>>,
     }
 
@@ -12354,6 +12359,9 @@ async fn spawn_find_stub2(initial: Vec<String>) -> FindStub2 {
                             cid
                         ])
                     }
+                }
+                "Email/get" if ctl.fail_get.load(Ordering::SeqCst) => {
+                    json!(["error", {"type": "serverFail"}, cid])
                 }
                 "Email/get" => {
                     let requested: Vec<String> = args
@@ -12414,11 +12422,13 @@ async fn spawn_find_stub2(initial: Vec<String>) -> FindStub2 {
     let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let existing = StdArc::new(Mutex::new(initial));
     let fail_query = StdArc::new(AtomicBool::new(false));
+    let fail_get = StdArc::new(AtomicBool::new(false));
     let mailboxes = StdArc::new(Mutex::new(Vec::new()));
     let ctl = Ctl {
         base: base.clone(),
         existing: existing.clone(),
         fail_query: fail_query.clone(),
+        fail_get: fail_get.clone(),
         mailboxes: mailboxes.clone(),
     };
     let app = axum::Router::new()
@@ -12431,6 +12441,7 @@ async fn spawn_find_stub2(initial: Vec<String>) -> FindStub2 {
     FindStub2 {
         base,
         fail_query,
+        fail_get,
         existing,
         mailboxes,
     }
@@ -12448,6 +12459,7 @@ fn find_snapshot(
         total: (ids.len() + rows.len()) as u64,
         ids,
         rows,
+        scope_ids: Vec::new(),
     }
 }
 
@@ -12485,6 +12497,320 @@ fn find_snapshot_publish_is_generation_ordered() {
             "a newer publish must win"
         );
     });
+}
+
+#[test]
+fn find_publish_floor_blocks_an_older_publish_after_invalidation() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let state = find_state("http://127.0.0.1:1").await;
+        let key = super::find_search_key("u", "S");
+        assert!(super::publish_find_snapshot(
+            &state,
+            &key,
+            find_snapshot(false, 5, vec!["new".into()], vec![]),
+        ));
+        // A later request invalidates the stored snapshot (a row vanished).
+        assert!(super::invalidate_find_snapshot_if_ticket(&state, &key, 5));
+        assert!(state.find_searches.get(&key).is_none());
+        // An earlier-started publish must STILL be refused: the high-water mark
+        // outlives the invalidated entry, so it cannot resurrect a stale search.
+        assert!(!super::publish_find_snapshot(
+            &state,
+            &key,
+            find_snapshot(false, 3, vec!["old".into()], vec![]),
+        ));
+        assert!(
+            state.find_searches.get(&key).is_none(),
+            "an older publish must not resurrect the invalidated snapshot"
+        );
+        // A genuinely newer publish is still accepted.
+        assert!(super::publish_find_snapshot(
+            &state,
+            &key,
+            find_snapshot(false, 9, vec!["newer".into()], vec![]),
+        ));
+        assert_eq!(
+            state.find_searches.get(&key).expect("snapshot").ids,
+            vec!["newer".to_string()]
+        );
+    });
+}
+
+#[test]
+fn invalidate_find_snapshot_only_drops_the_matching_generation() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let state = find_state("http://127.0.0.1:1").await;
+        let key = super::find_search_key("u", "S");
+        super::publish_find_snapshot(
+            &state,
+            &key,
+            find_snapshot(false, 5, vec!["keep".into()], vec![]),
+        );
+        // A continuation of an OLDER snapshot (ticket 3) that fails must not drop
+        // the newer stored snapshot (ticket 5).
+        assert!(!super::invalidate_find_snapshot_if_ticket(&state, &key, 3));
+        assert_eq!(
+            state.find_searches.get(&key).expect("snapshot").ids,
+            vec!["keep".to_string()],
+            "a mismatched invalidate must not drop a newer snapshot"
+        );
+        // The matching ticket does drop it.
+        assert!(super::invalidate_find_snapshot_if_ticket(&state, &key, 5));
+        assert!(state.find_searches.get(&key).is_none());
+    });
+}
+
+#[test]
+fn find_gal_window_defaults_to_100_without_range() {
+    // A GAL search with no `<Range>` returns the GAL default of 100, not the
+    // Mailbox default of 512 ([MS-ASCMD] §2.2.1.2).
+    let no_range = r#"<Find xmlns="Find:"><ExecuteSearch><GalSearchCriterion><Query>ann</Query></GalSearchCriterion></ExecuteSearch></Find>"#;
+    let req = super::parse_find_request(no_range).expect("valid");
+    assert!(req.is_gal);
+    assert!(!req.range_present);
+    assert_eq!(super::find_gal_window(&req), 100);
+
+    let with_range = r#"<Find xmlns="Find:"><ExecuteSearch><GalSearchCriterion><Query>ann</Query><Options><Range>0-9</Range></Options></GalSearchCriterion></ExecuteSearch></Find>"#;
+    let req = super::parse_find_request(with_range).expect("valid");
+    assert!(req.range_present);
+    assert_eq!(super::find_gal_window(&req), 10);
+}
+
+#[test]
+fn first_active_mailbox_in_scope_ignores_folders_outside_the_scope() {
+    let email = crate::jmap::JmapEmail {
+        id: Some("m".into()),
+        mailbox_ids: Some(std::collections::HashMap::from([
+            ("aaa".to_string(), true),  // sorts first but OUTSIDE the scope
+            ("zzz".to_string(), true),  // in scope
+            ("mmm".to_string(), false), // in scope but inactive
+        ])),
+        ..Default::default()
+    };
+    let scope: std::collections::HashSet<String> =
+        ["zzz".to_string(), "mmm".to_string()].into_iter().collect();
+    assert_eq!(
+        super::first_active_mailbox_in_scope(&email, &scope),
+        Some("zzz".to_string()),
+        "must pick the in-scope active mailbox, not the globally-first folder"
+    );
+    let only_inactive: std::collections::HashSet<String> =
+        ["mmm".to_string()].into_iter().collect();
+    assert_eq!(
+        super::first_active_mailbox_in_scope(&email, &only_inactive),
+        None
+    );
+}
+
+#[test]
+fn render_find_mailbox_row_prefers_an_in_scope_collection() {
+    let email = crate::jmap::JmapEmail {
+        id: Some("m".into()),
+        mailbox_ids: Some(std::collections::HashMap::from([
+            ("aaa".to_string(), true), // outside the scope, sorts first
+            ("zzz".to_string(), true), // in scope
+        ])),
+        ..Default::default()
+    };
+    let req = super::parse_find_request(
+        r#"<Find xmlns="Find:"><ExecuteSearch><MailBoxSearchCriterion><Query><FreeText>x</FreeText></Query><CollectionId>root</CollectionId><Options><DeepTraversal/></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#,
+    )
+    .expect("valid");
+    let scope: std::collections::HashSet<String> = ["root".to_string(), "zzz".to_string()]
+        .into_iter()
+        .collect();
+    let row = super::render_find_mailbox_row(&email, &req, None, Some(&scope)).expect("row");
+    assert!(
+        row.contains("<airsync:CollectionId>zzz</airsync:CollectionId>"),
+        "must report the in-scope folder, got: {row}"
+    );
+    assert!(
+        !row.contains(">aaa<"),
+        "must not report an out-of-scope folder, got: {row}"
+    );
+    // Without a scope (defensive) the row falls back to the scoped ROOT, never
+    // an unrelated folder that merely sorts first.
+    let row = super::render_find_mailbox_row(&email, &req, None, None).expect("row");
+    assert!(
+        row.contains("<airsync:CollectionId>root</airsync:CollectionId>"),
+        "a missing scope must fall back to the scoped root, got: {row}"
+    );
+    assert!(
+        !row.contains(">aaa<"),
+        "must never report an out-of-scope folder, got: {row}"
+    );
+}
+
+/// A JMAP stub whose `Email/query` returns a DIFFERENT `queryState` on each
+/// page, so a multi-page snapshot build can detect the result set changing.
+async fn spawn_query_state_stub() -> String {
+    use axum::routing::{get, post};
+    use serde_json::{Value, json};
+
+    #[derive(Clone)]
+    struct Ctl {
+        base: String,
+    }
+
+    async fn session(axum::Extension(ctl): axum::Extension<Ctl>) -> axum::Json<Value> {
+        axum::Json(json!({
+            "apiUrl": ctl.base,
+            "downloadUrl": format!("{}/download/{{accountId}}/{{blobId}}", ctl.base),
+            "uploadUrl": format!("{}/upload/{{accountId}}", ctl.base),
+            "eventSourceUrl": format!("{}/eventsource", ctl.base),
+            "state": "s",
+            "username": "u",
+            "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+            "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+            "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500}}
+        }))
+    }
+
+    async fn api(axum::Extension(_ctl): axum::Extension<Ctl>, body: String) -> axum::Json<Value> {
+        let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let mut responses = Vec::new();
+        for call in req
+            .get("methodCalls")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+            let args = call.get(1).cloned().unwrap_or(Value::Null);
+            let cid = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
+            let result = if name == "Email/query" {
+                let position = args.get("position").and_then(|v| v.as_u64()).unwrap_or(0);
+                let (ids, state) = if position == 0 {
+                    (vec!["a", "b"], "s0")
+                } else {
+                    (vec!["c", "d"], "s1")
+                };
+                json!({"accountId": "a", "ids": ids, "total": 4, "queryState": state})
+            } else {
+                json!({"accountId": "a"})
+            };
+            responses.push(json!([name, result, cid]));
+        }
+        axum::Json(json!({"methodResponses": responses, "sessionState": "s"}))
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let app = axum::Router::new()
+        .route("/session", get(session))
+        .route("/", post(api))
+        .layer(axum::Extension(Ctl { base: base.clone() }));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    base
+}
+
+#[tokio::test]
+async fn fetch_find_ids_rejects_a_query_that_changes_between_pages() {
+    let base = spawn_query_state_stub().await;
+    let state = find_state(&base).await;
+    let client = state.jmap_client.clone().expect("jmap client");
+    let pw = SecretString::from("pw");
+    // cap > the first page size forces a second page whose `queryState` differs.
+    let result = super::fetch_find_ids(&client, "a", None, "u", &pw, 10).await;
+    assert!(
+        result.is_err(),
+        "a queryState change between pages must fail closed, not commit a partial snapshot"
+    );
+}
+
+#[tokio::test]
+async fn find_first_page_fetch_failure_publishes_no_snapshot() {
+    // A first-page Email/get failure must answer 111 and publish NOTHING, so the
+    // client never later continues a snapshot whose first page it never received.
+    let stub = spawn_find_stub2(vec!["a".into(), "b".into()]).await;
+    *stub.mailboxes.lock().unwrap() = vec!["mbx".into()];
+    stub.fail_get
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let state = find_state(&stub.base).await;
+    let key = super::find_search_key("u", "S");
+    let body = r#"<Find xmlns="Find:"><ExecuteSearch><MailBoxSearchCriterion><Query><FreeText>x</FreeText></Query><CollectionId>mbx</CollectionId></MailBoxSearchCriterion><SearchId>S</SearchId></ExecuteSearch></Find>"#;
+    let req = super::parse_find_request(body).expect("valid");
+    let resp = super::handle_find_mailbox(
+        &state,
+        "u",
+        &SecretString::from("pw"),
+        &req,
+        None,
+        Some(key.clone()),
+        &Wbxml::new(),
+        false,
+        "req-find",
+    )
+    .await;
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(
+        text.contains("111"),
+        "a first-page fetch failure must answer status 111, got: {text}"
+    );
+    assert!(
+        state.find_searches.get(&key).is_none(),
+        "a failed first page must not publish a continuation snapshot"
+    );
+}
+
+#[tokio::test]
+async fn find_unknown_folder_replaces_the_stale_snapshot_with_empty() {
+    // A scoped search whose folder no longer resolves must REPLACE any stale
+    // snapshot for the SearchId with an empty one, so a later non-zero Range
+    // cannot continue the deleted folder's old rows.
+    let stub = spawn_find_stub2(vec!["a".into(), "b".into()]).await;
+    *stub.mailboxes.lock().unwrap() = vec!["mbx".into()];
+    let state = find_state(&stub.base).await;
+    let key = super::find_search_key("u", "S");
+    let scoped = |cid: &str| {
+        format!(
+            r#"<Find xmlns="Find:"><ExecuteSearch><MailBoxSearchCriterion><Query><FreeText>x</FreeText></Query><CollectionId>{cid}</CollectionId></MailBoxSearchCriterion><SearchId>S</SearchId></ExecuteSearch></Find>"#
+        )
+    };
+    // 1) A live folder primes a NON-empty snapshot.
+    let req = super::parse_find_request(&scoped("mbx")).expect("valid");
+    let _ = super::handle_find_mailbox(
+        &state,
+        "u",
+        &SecretString::from("pw"),
+        &req,
+        None,
+        Some(key.clone()),
+        &Wbxml::new(),
+        false,
+        "req-find",
+    )
+    .await;
+    assert_eq!(
+        state.find_searches.get(&key).expect("snapshot").ids,
+        vec!["a".to_string(), "b".to_string()]
+    );
+    // 2) The folder is gone: an unknown CollectionId replaces the stale
+    //    snapshot with an EMPTY one.
+    *stub.mailboxes.lock().unwrap() = Vec::new();
+    let req = super::parse_find_request(&scoped("ghost")).expect("valid");
+    let _ = super::handle_find_mailbox(
+        &state,
+        "u",
+        &SecretString::from("pw"),
+        &req,
+        None,
+        Some(key.clone()),
+        &Wbxml::new(),
+        false,
+        "req-find",
+    )
+    .await;
+    let snap = state.find_searches.get(&key).expect("snapshot");
+    assert!(snap.ids.is_empty(), "the stale rows must be dropped");
+    assert_eq!(snap.total, 0);
 }
 
 #[tokio::test]
@@ -12703,6 +13029,65 @@ fn kql_boolean_operators_translate_to_jmap_filters() {
 }
 
 #[test]
+fn kql_not_inside_and_or_is_translated() {
+    // A `NOT` operand of AND/OR must be translated as a NOT condition, not
+    // searched for as the literal text "NOT from:bob".
+    assert_eq!(
+        super::jmap_find_filter("subject:alpha AND NOT from:bob", None),
+        Some(serde_json::json!({
+            "operator":"AND",
+            "conditions":[
+                {"subject":"alpha"},
+                {"operator":"NOT","conditions":[{"from":"bob"}]}
+            ]
+        }))
+    );
+    assert_eq!(
+        super::jmap_find_filter("subject:alpha OR NOT from:bob", None),
+        Some(serde_json::json!({
+            "operator":"OR",
+            "conditions":[
+                {"subject":"alpha"},
+                {"operator":"NOT","conditions":[{"from":"bob"}]}
+            ]
+        }))
+    );
+}
+
+#[test]
+fn kql_incomplete_restriction_and_bare_operator_are_rejected() {
+    // A property restriction with no value must be a protocol error, never a
+    // silent "no restriction" (which would broaden the search).
+    assert_eq!(super::build_find_filter("subject:", &[]), Err(()));
+    assert_eq!(super::build_find_filter("from:", &[]), Err(()));
+    assert_eq!(super::build_find_filter("body:   ", &[]), Err(()));
+    // A bare boolean keyword is not a meaningful text search.
+    assert_eq!(super::build_find_filter("AND", &[]), Err(()));
+    assert_eq!(super::build_find_filter("NOT", &[]), Err(()));
+    // A valid restriction still works.
+    assert_eq!(
+        super::jmap_find_filter("subject:hi", None),
+        Some(serde_json::json!({"subject":"hi"}))
+    );
+}
+
+#[test]
+fn kql_deep_not_nesting_is_rejected_without_overflow() {
+    // 10,000 nested NOTs would recurse far past the stack; the depth cap must
+    // reject it as a protocol error instead of overflowing.
+    let deep = "NOT ".repeat(10_000) + "x";
+    assert_eq!(super::build_find_filter(&deep, &[]), Err(()));
+    // A modest nesting still translates.
+    assert_eq!(
+        super::jmap_find_filter("NOT NOT spam", None),
+        Some(serde_json::json!({
+            "operator":"NOT",
+            "conditions":[{"operator":"NOT","conditions":[{"text":"spam"}]}]
+        }))
+    );
+}
+
+#[test]
 fn build_find_filter_scopes_to_a_mailbox_set() {
     let two = vec!["a".to_string(), "b".to_string()];
     assert_eq!(
@@ -12839,6 +13224,39 @@ async fn find_deep_traversal_includes_descendant_mailboxes() {
         .await
         .expect("ok");
     assert_eq!(ids, vec!["inbox".to_string()]);
+}
+
+#[tokio::test]
+async fn find_deep_traversal_rejects_an_incomplete_hierarchy() {
+    // A descendant whose parent is not in the listing means the hierarchy is
+    // partial: "Search Underlying Folders" would silently omit mailboxes, so it
+    // must fail closed instead of returning Status 1 with a subset.
+    let base = spawn_mailbox_tree_stub(vec![
+        ("inbox", None),
+        ("sub1", Some("inbox")),
+        ("orphan", Some("missing-parent")),
+    ])
+    .await;
+    let state = find_state(&base).await;
+    let client = state.jmap_client.clone().expect("jmap client");
+    let pw = SecretString::from("pw");
+    assert!(
+        super::find_scope_mailboxes(&client, Some("inbox"), true, "u", &pw)
+            .await
+            .is_err(),
+        "an incomplete hierarchy must fail closed, not omit descendants"
+    );
+
+    // A scoped mailbox that is absent from the hierarchy is equally incomplete.
+    let base = spawn_mailbox_tree_stub(vec![("inbox", None)]).await;
+    let state = find_state(&base).await;
+    let client = state.jmap_client.clone().expect("jmap client");
+    assert!(
+        super::find_scope_mailboxes(&client, Some("ghost"), true, "u", &pw)
+            .await
+            .is_err(),
+        "a scoped mailbox missing from the hierarchy must fail closed"
+    );
 }
 
 #[test]

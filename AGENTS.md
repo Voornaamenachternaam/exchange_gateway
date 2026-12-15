@@ -1938,8 +1938,10 @@ All 22 unresolved CodeRabbit threads (all `resolved=false`, `outdated=false`)
 plus the Sonar S3776 complexity finding were re-checked against the source;
 22 fixed, 0 refuted. No comment replies (resolve via code/push).
 - `src/eas_cert.rs` (ValidateCert, [MS-ASCMD] §2.2.1.22):
-  - a WHITESPACE-only `GATEWAY_SMIME_CA_BUNDLE` is treated as EMPTY (OS store)
-    only when it trims to empty — a spaces-only path is never a literal file (F2).
+  - only a GENUINELY empty `GATEWAY_SMIME_CA_BUNDLE` selects the OS store; a
+    whitespace-only value is a literal path and, if it does not exist, fails
+    closed (Status 17) rather than falling back to OS roots the operator did not
+    select (F2).
   - `parse_request` tracks `depth`/`container_depth`: `<Certificates>` /
     `<CertificateChain>` MUST be direct children of the root (depth 2) and
     `<Certificate>` MUST be a direct child of a container, so a nested
@@ -1981,6 +1983,34 @@ plus the Sonar S3776 complexity finding were re-checked against the source;
   - `<DeepTraversal/>` (F44) widens a scoped search to the folder's descendant
     subtree (mailbox hierarchy, ≤1000 folders); each result reports its ACTUAL
     folder as `CollectionId`, a plain scoped search keeps the requested folder.
+- **Find round-4 hardening:**
+  - KQL is depth-bounded (`MAX_KQL_NOT_DEPTH` = 32): a hostile `NOT NOT …`
+    answers `Status 2`, never a stack overflow. `kql_condition` returns
+    `Result<Option<Value>, ()>`: an incomplete property restriction
+    (`subject:`/`from:`/`to:`/`body:` with no value) or a bare `NOT`/`AND`/`OR`
+    is `Err` (`Status 2`) instead of a silent "no restriction" that broadened
+    the search; a `NOT` operand of `AND`/`OR` is a `NOT` condition, not literal
+    text.
+  - `find_scope_mailboxes` FAILS CLOSED (`Status 111`) when a DeepTraversal
+    mailbox listing is incomplete (a mailbox without an id, a dangling parent,
+    or the scoped id absent) instead of silently omitting descendants.
+  - GAL Find with no `<Range>` uses the GAL default of 100 entries
+    (`GAL_DEFAULT_WINDOW`), not the Mailbox 512 (`FindRequest.range_present`).
+  - The continuation snapshot is published ONLY after the first page is ready
+    (a failed first page publishes nothing); a removed/unknown scoped folder
+    replaces the snapshot with an EMPTY one (a later non-zero Range cannot
+    continue stale rows); `publish_find_snapshot` returns whether it COMMITTED
+    (a losing first page answers `Status 111`); the per-key `find_publish_floor`
+    moka cache outlives an invalidated/evicted `find_searches` entry so an
+    earlier-started request can never resurrect a stale snapshot; a failed
+    continuation invalidates only its OWN generation
+    (`invalidate_find_snapshot_if_ticket`/`_below`), never a newer one.
+  - `JmapClient::query_email_ids_total` also returns `queryState`; `fetch_find_ids`
+    rejects the whole list (`Status 111`) when it changes between pages, so a
+    message moved mid-build cannot skip/repeat a row.
+  - A DeepTraversal result reports an IN-SCOPE mailbox as its `CollectionId`
+    (`FindSnapshot.scope_ids` + `first_active_mailbox_in_scope`), never an
+    unrelated folder that merely sorts first.
 - `src/jmap.rs`: `BlobFetchError::TooLarge` carries `consumed` (bytes read before
   the cap) and is matched with `..` everywhere (F2); `get_email_strict` (and
   `get_email`) return the row whose id equals the REQUESTED id, never
@@ -1997,8 +2027,12 @@ plus the Sonar S3776 complexity finding were re-checked against the source;
 Tests: `src/eas/tests.rs` (Find generation ordering, GAL-store mismatch,
 missing-row restart, one-snapshot pages, fail-closed snapshot, raw-id
 resolution, unknown collection, address bound, retained bytes; updated range
-tests) + `src/eas/junk_tests.rs` (hostile Range now Status 2, no clamp) +
+tests; round-4: KQL depth/incomplete-restriction/NOT-in-AND-OR, DeepTraversal
+incomplete-hierarchy, GAL default window, unknown-folder empty snapshot,
+first-page fetch failure publishes nothing, queryState-change rejection,
+in-scope CollectionId) + `src/eas/junk_tests.rs` (hostile Range now Status 2,
+no clamp) +
 `src/jmap/tests.rs` (get_email_strict selects requested; chunked TooLarge
 reports consumed) + `src/email/tests.rs` (identifier-counted bound) +
 `src/eas_cert/tests.rs` (leading-zero/`+1`/char-ref CheckCRL, size-cap
-boundary). ROADMAP item 12 documents the Find round-3 behavior.
+boundary). ROADMAP item 12 documents the Find round-3/round-4 behavior.

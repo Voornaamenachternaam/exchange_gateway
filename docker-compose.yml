@@ -332,9 +332,10 @@ services:
       # OPTIONAL trust-anchor bundle (a PEM file of CA certificates) used to
       # validate S/MIME certificate chains for EAS ValidateCert
       # ([MS-ASCMD] §2.2.1.22). Left COMMENTED OUT by default: an unset value
-      # uses the OS trust store, and this keeps an empty environment variable
-      # from silently clearing a bundle set in a mounted TOML config
-      # (GATEWAY_CONFIG). Uncomment to point at a private bundle, e.g.:
+      # PRESERVES a bundle set in a mounted TOML config (GATEWAY_CONFIG), and the
+      # OS trust store is used only when the effective value is empty. This keeps
+      # an empty environment variable from silently clearing a TOML bundle.
+      # Uncomment to point at a private bundle, e.g.:
       # - GATEWAY_SMIME_CA_BUNDLE=/etc/exchange-gateway/smime-ca.pem
       # Or uncomment the EMPTY form to override TOML and force the OS store:
       # - GATEWAY_SMIME_CA_BUNDLE=

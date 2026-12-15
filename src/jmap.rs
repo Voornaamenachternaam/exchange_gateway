@@ -3627,7 +3627,7 @@ impl JmapClient {
     pub async fn query_email_ids_total(
         &self,
         params: QueryEmailsParams<'_>,
-    ) -> Result<(Vec<String>, u64)> {
+    ) -> Result<(Vec<String>, u64, Option<String>)> {
         let session = self.get_session(params.username, params.password).await?;
         let api_url = &session.api_url;
 
@@ -3676,7 +3676,14 @@ impl JmapClient {
                 let total = data.get("total").and_then(|v| v.as_u64()).ok_or_else(|| {
                     anyhow!("Email/query response is missing its `total` (calculateTotal)")
                 })?;
-                return Ok((ids, total));
+                // The `queryState` lets a multi-page caller detect that the
+                // result set changed between pages (RFC 8620 §5.5), which would
+                // otherwise let a numeric-offset page skip or repeat a row.
+                let query_state = data
+                    .get("queryState")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                return Ok((ids, total, query_state));
             }
             if method == "error" {
                 return Err(anyhow!("Email/query failed: {data}"));
