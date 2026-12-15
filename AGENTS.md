@@ -1878,16 +1878,21 @@ release build warning-free.
   findings audited against the source; all 11 concurred and fixed (none
   refuted), no comment replies (resolve via code/push). Delivered hardening:
   (1) **Find pagination pins a snapshot** (`FindSnapshot` in `eas.rs`;
-  `AppState::find_searches` is now `Cache<String, FindSnapshot>` capped 256, was
-  `Cache<String, ()>` at 10k). A NEW search (Range 0) records the full bounded
-  ordered id list (`MAX_FIND_SNAPSHOT_IDS` 2048) or the pre-rendered GAL rows
-  (`MAX_FIND_SNAPSHOT_GAL` 256); a CONTINUATION (known SearchId, Range start > 0)
-  serves its window from that snapshot (`get_emails` by id, reordered) and NEVER
-  re-runs `Email/query`, so a concurrent delete/insert cannot shift a numeric
-  offset and skip/repeat rows, and `<Total>` stays pinned. If the snapshot id
-  query fails the key is LEFT ABSENT, so the next continuation answers status 4
-  and re-primes (never a partial snapshot). A result set larger than the cap
-  serves its first cap rows then a deeper page is empty — bounded by design.
+  `AppState::find_searches` is a `Cache<String, FindSnapshot>` WEIGHTED BY RETAINED
+  BYTES (64 MiB budget), not an entry count). A NEW search (Range 0) records the
+  full bounded ordered id list (`MAX_FIND_SNAPSHOT_IDS` 2048) or the pre-rendered
+  GAL rows (`MAX_FIND_SNAPSHOT_GAL` = `MAX_FIND_RANGE_INDEX + 1` = 1,000, the most
+  a single legal `<Range>` can address, so every legal GAL Range is servable); a
+  CONTINUATION (known SearchId, Range start > 0) serves its window from that
+  snapshot (`get_emails` by id, reordered) and NEVER re-runs `Email/query`, so a
+  concurrent delete/insert cannot shift a numeric offset and skip/repeat rows, and
+  `<Total>` stays pinned. A failed FIRST search (Range 0 with no prior snapshot)
+  leaves the key ABSENT, so the next continuation answers status 4 and re-primes
+  (never a partial snapshot); a failed Range-0 REFRESH of an EXISTING SearchId
+  answers status 111 and RETAINS the prior snapshot (the client's last successful
+  view — it retries Range 0, it does not continue a failed refresh). A result set
+  larger than the cap serves its first cap rows then a deeper page is empty —
+  bounded by design.
   `handle_find_mailbox` is 9 args → `#[allow(clippy::too_many_arguments)]`.
   (2) Find `<Range>` end is `start.saturating_add(shown-1)` (`find_response_range`)
   so a `usize::MAX` start with one row cannot overflow-panic.
@@ -2036,3 +2041,70 @@ no clamp) +
 reports consumed) + `src/email/tests.rs` (identifier-counted bound) +
 `src/eas_cert/tests.rs` (leading-zero/`+1`/char-ref CheckCRL, size-cap
 boundary). ROADMAP item 12 documents the Find round-3/round-4 behavior.
+
+- PR #2124 post-`3aac250` review triage (comments posted after that commit,
+  including outside-diff-range findings): every comment audited against the
+  source; the still-relevant ones fixed. Delivered:
+  (1) **`ValidateCert` hardening** (`src/eas_cert.rs`): a repeated
+  `<Certificates>`/`<CertificateChain>` (open or self-closing) is a protocol
+  error, not a silent accumulation; an UNCLOSED element at EOF (e.g. a truncated
+  `<CheckCRL>1`) is rejected instead of being read as "flag absent" (which
+  validated with `CheckCRL=0`); a malformed block in a CONFIGURED PEM bundle
+  (unterminated/empty/invalid-base64/oversized DER, or non-UTF-8) is a typed
+  LOAD error (`Status 17`) instead of a silently-dropped entry published as a
+  complete anchor set (an empty file with no block is still `Ok(empty)`); and a
+  chain intermediate whose KeyUsage forbids `keyCertSign` is rejected `Status 9`
+  (webpki ignores KeyUsage, so the path is re-verified with such intermediates
+  EXCLUDED — a valid alternate path keeps the success, otherwise the only path
+  relied on a CA not valid for signing). Residual (documented): an intermediate
+  `x509-cert` cannot parse at all (non-conforming long serial) is KEPT, not
+  excluded, because it cannot be proven to lack `keyCertSign` and dropping it
+  could break a chain webpki validated.
+  (2) **EAS `Find` hardening** (`src/eas.rs`): the synthetic Outbox
+  (`CollectionId` "6") resolves to `Ok(None)` BEFORE the live raw-id lookup (a
+  transient backend failure there would abort an otherwise-applicable Sync batch
+  with `Status 5`); a duplicated `MailBoxSearchCriterion`/`GALSearchCriterion` is
+  a protocol error (`maxOccurs="1"`, [MS-ASCMD] §6.7); `NOT` binds to the single
+  following operand ([MS-KQL] §2.1.13) so `NOT a OR b` is `(NOT a) OR b`; an
+  unquoted `(`/`)` is a protocol error (the splitter has no nesting, so a
+  parenthesized group would be mis-split); the GAL snapshot retains
+  `MAX_FIND_RANGE_INDEX + 1` (1,000) rows so every legal `<Range>` (endpoint ≤
+  999) is servable and a 257-match directory reports 257 (not a truncated 256);
+  a scoped continuation whose message has MOVED out of the scoped folder (or out
+  of every DeepTraversal in-scope mailbox) restarts at Range 0 (Status 4)
+  instead of echoing a folder it left; `fetch_find_ids` requires a `queryState`
+  whenever another page is needed (a mid-walk change is detected, not silently
+  skipped) and treats an EMPTY page before the reported `total` as an
+  inconsistent result set (retry, not a short committed snapshot); and the Find
+  START ticket is taken in `handle_find` BEFORE any backend work (so it reflects
+  request START order, not account-lookup completion). The per-key publish floor
+  is now held by an RAII `FindActiveGuard` and removed only when the last
+  in-flight search for that key finishes, so it is bounded by CONCURRENT Find
+  operations and capacity pressure can never evict the ordering record an older
+  in-flight request needs (`find_publish_floor` is a `DashMap`, not an evicting
+  cache).
+  (3) **EWS fidelity** (`src/ews.rs`, `src/email.rs`):
+  `InstallApp`/`UninstallApp` errors now carry `ResponseClass` + a direct
+  `<ResponseCode>` on the operation response element itself ([MS-OXWSCEXT]
+  §3.1.4.5.1.2 / §3.1.4.6.1.2 — no `<ResponseMessages>` wrapper, no
+  `*ResponseMessage` type); the ExportItems pre-render guard
+  (`ews_message_xml_upper_bound`) now counts the EXACT `xml_escape` expansion per
+  byte (`xml_escaped_len`) instead of 6× the whole source, so a legitimate ~2 MiB
+  ASCII item is no longer falsely rejected as oversized (the post-render
+  `export_budget` check still bounds the real buffer).
+  (4) **`query_all_mailboxes` strict accounting** (`src/jmap.rs`): each
+  `Mailbox/get` page must return EXACTLY the ids its `Mailbox/query` page named
+  (same count AND same set), and no id may repeat across the walk — a dropped or
+  invented id fails the walk instead of publishing an inventory that silently
+  omits a live mailbox (which `reconcile_deferred_folder_prunes` would then
+  prune).
+  Tests added: `eas_cert/tests.rs` (intermediate-without-keyCertSign → Status 9 +
+  control, duplicate containers, truncated `CheckCRL`, malformed PEM block);
+  `eas/tests.rs` (Outbox no-backend, duplicate criteria, NOT precedence, paren
+  rejection, floor-retained-while-in-flight, 257-match GAL); `email/tests.rs`
+  (`xml_escaped_len` matches `xml_escape`, no 6× factor); `ews/tests.rs`
+  (InstallApp/UninstallApp direct shape); `jmap/tests.rs` (get-drops-id rejected).
+  UNTESTED by a deterministic interleaving: the START-ticket-before-lookup
+  ordering (enforced by code order; the floor-retention path is tested, the
+  two-concurrent-request ordering is not). See ROADMAP.md row 12 for the
+  documented residuals.

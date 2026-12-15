@@ -12741,6 +12741,7 @@ async fn find_first_page_fetch_failure_publishes_no_snapshot() {
         &req,
         None,
         Some(key.clone()),
+        super::FIND_SEARCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         &Wbxml::new(),
         false,
         "req-find",
@@ -12783,6 +12784,7 @@ async fn find_unknown_folder_replaces_the_stale_snapshot_with_empty() {
         &req,
         None,
         Some(key.clone()),
+        super::FIND_SEARCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         &Wbxml::new(),
         false,
         "req-find",
@@ -12803,6 +12805,7 @@ async fn find_unknown_folder_replaces_the_stale_snapshot_with_empty() {
         &req,
         None,
         Some(key.clone()),
+        super::FIND_SEARCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         &Wbxml::new(),
         false,
         "req-find",
@@ -13288,4 +13291,247 @@ fn join_eas_addresses_bounds_the_output() {
         "the joined address list must be bounded, got {}",
         out.len()
     );
+}
+
+// ---------------------------------------------------------------------------
+// PR #2124 post-`3aac250` review hardening.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn resolve_email_mailbox_id_outbox_does_not_touch_backend() {
+    // The synthetic Outbox (CollectionId "6") has no JMAP mailbox. It must
+    // resolve to `Ok(None)` WITHOUT a live raw-id lookup: the JMAP base here is
+    // unreachable, so a backend call would surface as `Err`.
+    let state = find_state("http://127.0.0.1:1").await;
+    let jmap = state.jmap_client.clone().expect("jmap client");
+    let out =
+        super::resolve_email_mailbox_id(&state, &jmap, "a", "u", &SecretString::from("pw"), "6")
+            .await
+            .expect("the Outbox must resolve without a backend error");
+    assert_eq!(out, None);
+}
+
+#[test]
+fn parse_find_rejects_duplicate_criteria() {
+    let two_mailbox = r#"<Find xmlns="Find:"><ExecuteSearch><MailBoxSearchCriterion><Query><FreeText>a</FreeText></Query></MailBoxSearchCriterion><MailBoxSearchCriterion><Query><FreeText>b</FreeText></Query></MailBoxSearchCriterion></ExecuteSearch></Find>"#;
+    assert!(
+        super::parse_find_request(two_mailbox).is_err(),
+        "two MailBoxSearchCriterion must be a protocol error"
+    );
+    let two_gal = r#"<Find xmlns="Find:"><ExecuteSearch><GALSearchCriterion><Query>a</Query></GALSearchCriterion><GALSearchCriterion><Query>b</Query></GALSearchCriterion></ExecuteSearch></Find>"#;
+    assert!(super::parse_find_request(two_gal).is_err());
+}
+
+#[test]
+fn kql_not_binds_tighter_than_or() {
+    // `NOT a OR b` is `(NOT a) OR b` ([MS-KQL] §2.1.13), NOT `NOT (a OR b)`.
+    let cond = super::kql_condition("NOT subject:alpha OR from:bob")
+        .expect("translatable")
+        .expect("non-empty");
+    assert_eq!(cond["operator"], "OR");
+    let conds = cond["conditions"].as_array().expect("conditions");
+    assert_eq!(conds.len(), 2);
+    assert_eq!(conds[0]["operator"], "NOT");
+    assert_eq!(conds[0]["conditions"][0]["subject"], "alpha");
+    assert_eq!(conds[1]["from"], "bob");
+}
+
+#[test]
+fn kql_rejects_unquoted_parentheses() {
+    // Parenthesized grouping is unsupported; an unquoted `(`/`)` is a protocol
+    // error rather than a silently mis-split query.
+    assert!(super::kql_condition("subject:(a OR b)").is_err());
+    assert!(super::kql_condition("(subject:a)").is_err());
+    // A quoted literal parenthesis is preserved as text.
+    assert!(super::kql_condition("\"(paren)\"").is_ok());
+}
+
+#[tokio::test]
+async fn find_publish_floor_is_retained_while_a_search_is_in_flight() {
+    let state = find_state("http://127.0.0.1:1").await;
+    let key = super::find_search_key("u", "S");
+    // Two in-flight NEW searches for the same key (an older and a newer ticket).
+    let (guard_old, t_old) = super::begin_find_search(&state, key.clone());
+    let (guard_new, t_new) = super::begin_find_search(&state, key.clone());
+    assert!(t_new > t_old, "tickets are monotonic");
+    assert!(super::publish_find_snapshot(
+        &state,
+        &key,
+        find_snapshot(false, t_new, vec!["new".into()], vec![]),
+    ));
+    // The newer search finishes; the older is STILL in flight, so the floor must
+    // survive (the older publish must be refused).
+    drop(guard_new);
+    assert!(
+        state.find_publish_floor.contains_key(&key),
+        "the floor must be retained while an older search is in flight"
+    );
+    assert!(
+        !super::publish_find_snapshot(
+            &state,
+            &key,
+            find_snapshot(false, t_old, vec!["old".into()], vec![]),
+        ),
+        "an older publish must be refused while the floor is held"
+    );
+    // With no in-flight search left, the floor is dropped (bounded by active
+    // operations, not an evicting capacity).
+    drop(guard_old);
+    assert!(!state.find_publish_floor.contains_key(&key));
+}
+
+#[derive(Clone)]
+struct ManyContactsDir {
+    n: usize,
+}
+
+impl crate::directory::DirectoryLookup for ManyContactsDir {
+    fn search_blocking(
+        &self,
+        _query: &str,
+        limit: Option<usize>,
+    ) -> Result<crate::directory::SearchResult, crate::directory::DirectoryError> {
+        let mut contacts: Vec<crate::directory::Contact> = (0..self.n)
+            .map(|i| crate::directory::Contact {
+                display_name: format!("User {i}"),
+                email: format!("user{i}@example.com"),
+                title: None,
+                office: None,
+                phone: None,
+                department: None,
+                company: None,
+                last_modified: None,
+            })
+            .collect();
+        let total = contacts.len();
+        if let Some(l) = limit {
+            contacts.truncate(l);
+        }
+        Ok(crate::directory::SearchResult {
+            contacts,
+            distribution_lists: Vec::new(),
+            is_truncated: false,
+            total_estimate: total,
+        })
+    }
+    fn resolve_email_blocking(
+        &self,
+        _email: &str,
+    ) -> Result<Option<crate::directory::Contact>, crate::directory::DirectoryError> {
+        Ok(None)
+    }
+    fn expand_dl_blocking(
+        &self,
+        _email: &str,
+    ) -> Result<Vec<crate::directory::Contact>, crate::directory::DirectoryError> {
+        Ok(Vec::new())
+    }
+    fn is_available(&self) -> bool {
+        true
+    }
+}
+
+async fn find_state_with_directory(
+    base: &str,
+    dir: Arc<dyn crate::directory::DirectoryLookup>,
+) -> Arc<AppState> {
+    let storage = crate::storage::Storage::new("sqlite::memory:")
+        .await
+        .unwrap();
+    storage.init_schema().await.unwrap();
+    let cfg = crate::config::Config {
+        jmap_base: base.to_string(),
+        email_enabled: true,
+        mail_domain: "example.com".to_string(),
+        hmac_secret: SecretString::from("a".repeat(32)),
+        ..Default::default()
+    };
+    let mut st = crate::models::AppState::new(cfg, Arc::new(storage));
+    st.directory = Some(dir);
+    Arc::new(st)
+}
+
+#[tokio::test]
+async fn gal_find_serves_the_257th_match_with_true_total() {
+    // 257 matches with an explicit Range 0-256: the 257th row must be served and
+    // Total must be the true match count (not a truncated 256).
+    let dir: Arc<dyn crate::directory::DirectoryLookup> = Arc::new(ManyContactsDir { n: 257 });
+    let state = find_state_with_directory("http://127.0.0.1:1", dir).await;
+    let key = super::find_search_key("u", "S");
+    let body = r#"<Find xmlns="Find:"><ExecuteSearch><GalSearchCriterion><Query>a</Query><Options><Range>0-256</Range></Options></GalSearchCriterion><SearchId>S</SearchId></ExecuteSearch></Find>"#;
+    let req = super::parse_find_request(body).expect("valid");
+    let generation = super::FIND_SEARCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let resp = super::handle_find_gal(
+        &state,
+        &req,
+        None,
+        Some(key),
+        generation,
+        &Wbxml::new(),
+        false,
+        "req-gal",
+    )
+    .await;
+    let text = find_body_text(resp).await;
+    assert_eq!(
+        text.matches("<Result>").count(),
+        257,
+        "the 257th GAL match must be served: {text}"
+    );
+    assert!(
+        text.contains("<Total>257</Total>"),
+        "Total must be the true match count: {text}"
+    );
+}
+
+#[test]
+fn email_still_in_find_scope_uses_active_membership() {
+    // A scoped Find continuation must not report a message under a folder it has
+    // LEFT: the decision reads the message's CURRENT active mailbox membership.
+    let scope: std::collections::HashSet<String> =
+        std::collections::HashSet::from(["mbx".to_string()]);
+    let in_scope: crate::jmap::JmapEmail = serde_json::from_value(serde_json::json!(
+        {"id": "e1", "mailboxIds": {"mbx": true}}
+    ))
+    .expect("email");
+    let moved: crate::jmap::JmapEmail = serde_json::from_value(serde_json::json!(
+        {"id": "e2", "mailboxIds": {"other": true}}
+    ))
+    .expect("email");
+    let unknown: crate::jmap::JmapEmail =
+        serde_json::from_value(serde_json::json!({"id": "e3"})).expect("email");
+    // Plain scoped search: exact active membership of the requested folder.
+    assert!(super::email_still_in_find_scope(
+        &in_scope,
+        "mbx",
+        false,
+        Some(&scope)
+    ));
+    assert!(!super::email_still_in_find_scope(
+        &moved,
+        "mbx",
+        false,
+        Some(&scope)
+    ));
+    // DeepTraversal: ANY active in-scope mailbox counts.
+    assert!(super::email_still_in_find_scope(
+        &in_scope,
+        "mbx",
+        true,
+        Some(&scope)
+    ));
+    assert!(!super::email_still_in_find_scope(
+        &moved,
+        "mbx",
+        true,
+        Some(&scope)
+    ));
+    // Unknown membership is treated as out of scope, so the continuation
+    // re-primes at Range 0 (a safe re-fetch) rather than echoing a stale folder.
+    assert!(!super::email_still_in_find_scope(
+        &unknown,
+        "mbx",
+        false,
+        Some(&scope)
+    ));
 }

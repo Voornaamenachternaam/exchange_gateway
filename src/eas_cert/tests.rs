@@ -31,6 +31,17 @@ const NOSIGN_CA_B64: &str = "MIIDOTCCAiGgAwIBAgIUbR72h0QbfV/EVJvnqhg2ZX9VE8kwDQY
 /// digitalSignature / nonRepudiation), so it is not valid for S/MIME signing.
 const NOSIGN_LEAF_B64: &str = "MIIDizCCAnOgAwIBAgIUEaCVNhJwr4IXh61y7HQhYyKdSOUwDQYJKoZIhvcNAQELBQAwJDETMBEGA1UEAwwKS1UgVGVzdCBDQTENMAsGA1UECgwEVGVzdDAeFw0yNjEyMTQxNjM0NDZaFw0yODEyMTMxNjM0NDZaMEMxDzANBgNVBAMMBk5vU2lnbjENMAsGA1UECgwEVGVzdDEhMB8GCSqGSIb3DQEJARYSbm9zaWduQGV4YW1wbGUuY29tMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsy3RycuVYTHkbcmkFPwUozcqg5BKXg+4V15UJ7cAT9yYVpMFYyAQ58CJEJrWS5sZaMcwDHPDNZPZnlRAToMqrp9bIddx4i3n+8SeqqsuVuWdeNw+vmysHQODtFctyBuy9oWWjGvRgeyK1Hzy2VCmZqmebA6H0f9Zh2wimCFwql9MZy8SyKnrW5Y8lIvN9KG0g1p5fS16xmEJzjpROy4kDKgKmfh8TPkz11YQPSYKZ7hSjEcXLL/YD/bScfPGZPm8gqxjnGufhJfysXahUrPX1u1KWffbAlZ0gPZtXHuue3zBEzSyXhJl7CsnSpbUePm1o/HwicHSB4DjzT6WiMtlCwIDAQABo4GVMIGSMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgUgMBMGA1UdJQQMMAoGCCsGAQUFBwMEMB0GA1UdEQQWMBSBEm5vc2lnbkBleGFtcGxlLmNvbTAdBgNVHQ4EFgQUJqE4U/P4FzNmm6ePXmsyvjT5A7AwHwYDVR0jBBgwFoAU0dafHNYw1saRQ3KFuph9pvl35UEwDQYJKoZIhvcNAQELBQADggEBAM1Gv1MnXoPxM/QNxI5HYcl/cIlj2PsFtfZhGBdJbcb2GlzfvZBFWU82TKJS/iW0VPVYDNGNEEjLz40jycRKtE3mU9fSl3G/Eq7vW+NQ/NkTmdcwGTQkpyxuyufBL1XBPki4lo6aTYRzFoOTMNilOE7d4P4GtGCe1HuBRGS2ewNw6CC0sPuAp4faol2ra0att3U+SYfBiXPEg1JDHgP4IelhS7Fc7T492nJCXghnQ6xGB/yD3StRgXo5hck8HkSa5fhGdQ9QUmfREZwqqOEQm4Cw2+6c7OGnJe4GqAVFJ7bEs19/AQucILGzyymEq2kPxPPEEqG7bi3spWJz5FH1F4U=";
 
+/// A trust root for the "intermediate KeyUsage forbids keyCertSign" fixtures.
+const BADKU_ROOT_B64: &str = "MIIDOTCCAiGgAwIBAgIUPT90kECJB4bCxFLPt8hGNC/zN+cwDQYJKoZIhvcNAQELBQAwJDETMBEGA1UEAwwKS1UgUm9vdCBDQTENMAsGA1UECgwEVGVzdDAeFw0yNjEyMTUyMDMzNDNaFw0zNjEyMTIyMDMzNDNaMCQxEzARBgNVBAMMCktVIFJvb3QgQ0ExDTALBgNVBAoMBFRlc3QwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCGqJM6BM/0TURNPF1O8xc1s/i9P8WZT7SJI4pqwFNygqV6ToEQ6CUEnOYIEZqmoK/Tm/lG7r4lPR2R0zpm2OWSJ1yRT1tAE5GOtYJXse/u+5wsvCQH6WLwMxQfS9XnQCYY8I3dg15huMxX0lMMDthyzaHB108K71SQ5/ZhfazdQvTmcGWWJeRynMSzdCDXKr6hlXM41ECZyz1koH2OgIkvyze0GyHPiSvZjFZr9JqDrh06eBOtyj+oKzw2w7pcAu2iC72nUTSaKD5YfqvjuJqzqv68wUYU3iORU0cwAXkR8n9cOzvyda7NdYqaeQCYgOj6kJtcZHvQ4/H/ted/PjgZAgMBAAGjYzBhMB0GA1UdDgQWBBQxMgHBpb8q0Hwa+8wg/jwqJMnnsDAfBgNVHSMEGDAWgBQxMgHBpb8q0Hwa+8wg/jwqJMnnsDAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjANBgkqhkiG9w0BAQsFAAOCAQEAWibd8yeD0eHH1Fanc2M4B4TmSEhY7VgySoN457HsUW56laPrhkrZUOjh5fEn1JUdSnvgqc0CP0y9sMwskS1Skay7wxJk6Fd2Fpb57RdCi1cfUW6OG3CPABLDjORdo1E2opoExDnE3b1j72vU0jcNPjNCMHkiyVnQaTpgKROVcKY2Y0M8unKDHAcf2l0SXUKy2vBK8yg2ozmEP7R3F4GQ5J83EjwuE2dCaUVHsWq5OWVtrs0Q1cTPnkDDmuZplzxlf02EoDGDbB6YZYzT8zFiOwx0zUlMiD9xtIZCw51bcIdEnXU7kYZlNcFLoTLHEsdAwNadLgCbqhnhdcDbYPOuOg==";
+
+/// A CA (BasicConstraints cA=TRUE) whose KeyUsage is `digitalSignature` ONLY,
+/// i.e. it does NOT permit `keyCertSign`. webpki (which ignores KeyUsage) would
+/// accept it as a signer; the gateway must reject a path that relies on it.
+const BADKU_INT_B64: &str = "MIIDRTCCAi2gAwIBAgIUb1c4utqBXfyS+rryhpen6RVdt38wDQYJKoZIhvcNAQELBQAwJDETMBEGA1UEAwwKS1UgUm9vdCBDQTENMAsGA1UECgwEVGVzdDAeFw0yNjEyMTUyMDMzNDNaFw0zNjEyMTIyMDMzNDNaMDAxHzAdBgNVBAMMFkJhZCBLVSBJbnRlcm1lZGlhdGUgQ0ExDTALBgNVBAoMBFRlc3QwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDaMz6kuBVJt9ANZT/nGWaMdXfbio/EMNyjMw4mhe71sMmFJTYMVRAaaR3uIYHYKS1trffc45L3tYlNCq6lCSOiTf1Rzl/qhW1hxEOwFSj+jUrCjX3+4a6sm7g9RUSaah4rng8uyoUdEDEdEiMZtOk5JgCnaklAwjM0E3+UvWxE3h2D/L9Jg5NfXMERO2ZvrO8td/Jo/2luWol6bx9AwXLk5WFHfQbdOxr3xlup+SGnv49GEt/tD1EOI7lXq8EFM4PWPCvxbn2V5sm7UDJ6jl1E1Vp8H347dpb3afZQzx5S1fFTCjBhyEAtHDw9Y5QZeDM1LD6XjUD6/eRmeFOCing1AgMBAAGjYzBhMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgeAMB0GA1UdDgQWBBTH6D14aUFcyKTREbliGBNire0TeTAfBgNVHSMEGDAWgBQxMgHBpb8q0Hwa+8wg/jwqJMnnsDANBgkqhkiG9w0BAQsFAAOCAQEAAB1tDrVrUcWmKx8qs5Kb9nj8xB4RO0iwHR8/Vd1YgeFvxmU2do9alfWlty8Zg9gCwBouBWx/W3zY3k4v2VNHbvVIpYsJbu6kGSnI2xfgN4VFvsJcawgDPzVCLG0aNR7dzXH40FZMR5fPWY8nPa9ewjcfogKJwi8DgZIZu/cmpZmOXK8+aD55AnaA2zPyAG+1zcR0DVd8A0otBRkM/v/YXx4kKJjwd0x2pOWWJG0y6DlPjAcUykT9+7NcWbQYnw3TNNdRqFyfPIn50f82G2VUHSDj68D6T2pwKASFTVndynbUtx9dt7ptAhO66sgrXu9LETah1xn1zoBiu83tMj5B+A==";
+
+/// emailProtection leaf signed by [`BADKU_INT_B64`] (a valid signing leaf).
+const BADKU_LEAF_B64: &str = "MIIDmjCCAoKgAwIBAgIUXuydnvhj0V4FbOoQnqm0zJCE+E0wDQYJKoZIhvcNAQELBQAwMDEfMB0GA1UEAwwWQmFkIEtVIEludGVybWVkaWF0ZSBDQTENMAsGA1UECgwEVGVzdDAeFw0yNjEyMTUyMDMzNDNaFw0zNjEyMTIyMDMzNDNaMEUxEDAOBgNVBAMMB0JhZGxlYWYxDTALBgNVBAoMBFRlc3QxIjAgBgkqhkiG9w0BCQEWE2JhZGxlYWZAZXhhbXBsZS5jb20wggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCiiyFkVVyD4HLO+GxhZeIH/9frL8N7TYLGS1O9G1xNwAovYc5yFvhQiluZa4yVjgs4wPcaGctQn3r5mMdKOSlb7LIzT89nCH6JmQG4lSMWkJH/SboVppZu43NRX8yoRQny9E1XuIidhMH/ha1nZEhukBacMlRLAguDfwrmXf8DXNv2Ylmd43eqTpuDSZJtoJ1C5hI5xCrueVJqzSI877pGQ1hGIj3mcijQ06cxAqSRQGIHeTr2nUwUIzA9noEjc2DBOVoVBvjcbxD0wU/zBRY+DAQZqZmma6o6ReZOdGNw0rd8hm50m3tHkvLWetc+hrXTRliCbwXpA+Rp6ZasbGd3AgMBAAGjgZYwgZMwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCBaAwEwYDVR0lBAwwCgYIKwYBBQUHAwQwHgYDVR0RBBcwFYETYmFkbGVhZkBleGFtcGxlLmNvbTAdBgNVHQ4EFgQUCnfXAduoKnwEwONfADPMGtULXwowHwYDVR0jBBgwFoAUx+g9eGlBXMik0RG5YhgTYq3tE3kwDQYJKoZIhvcNAQELBQADggEBAAfGaF7h9zbBKOqRhi29YFFq87M9QAQG/7bHdeFWrAt/dmqw6gGqKfgAKMNSN0h/DZCuWRkCiD7Z5+oKAVmzitLbpw8nG1R/iw5WLlxRieuWuPqgmwQ7KSBtjNtvwHiXE/vbj2mrguDQvcQE+0CSwokC+jOpjXAgCufvbPnQtM5R/XzfNYn33KbuhpyYb7zNCQBabYI4+eaz1DItq+VTSQwef/LldkpFkxapWIH8mXpBqW8GKwUn/nYI9NVYg4VbF0uHEUQBedrXa58Noqt9rid/FilmoRLNt1XmW40gf8xOsJKDhd7b5UjaOIVQyy172u41xcIKUQpgdS/u0gZeRvQ=";
+
 fn der(b64: &str) -> Vec<u8> {
     base64::engine::general_purpose::STANDARD
         .decode(b64)
@@ -260,13 +271,93 @@ fn pem_bundle_parses_every_certificate() {
     let pem = format!(
         "-----BEGIN CERTIFICATE-----\n{ROOT_B64}\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\n{INT_B64}\n-----END CERTIFICATE-----\n"
     );
-    let anchors = parse_pem_certificates(pem.as_bytes());
+    let anchors = parse_pem_certificates(pem.as_bytes()).expect("valid bundle");
     assert_eq!(anchors.len(), 2);
 }
 
 #[test]
 fn empty_pem_bundle_yields_no_anchors() {
-    assert!(parse_pem_certificates(b"no certificates here").is_empty());
+    // A file with NO certificate block is an intentional "trust nothing"
+    // bundle: Ok(empty), distinct from a malformed block (an Err).
+    assert!(
+        parse_pem_certificates(b"no certificates here")
+            .expect("empty bundle is Ok")
+            .is_empty()
+    );
+}
+
+#[test]
+fn malformed_pem_block_is_a_load_error() {
+    // A configured bundle with a block that cannot be decoded must FAIL the
+    // load (Status 17), never silently drop the entry and publish a "complete"
+    // set that hides the missing anchor.
+    let bad = format!("-----BEGIN CERTIFICATE-----\n{ROOT_B64}\n"); // no END
+    assert!(parse_pem_certificates(bad.as_bytes()).is_err());
+    let empty_block = "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n";
+    assert!(parse_pem_certificates(empty_block.as_bytes()).is_err());
+    let bad_b64 = "-----BEGIN CERTIFICATE-----\n!!!notbase64!!!\n-----END CERTIFICATE-----\n";
+    assert!(parse_pem_certificates(bad_b64.as_bytes()).is_err());
+    // A non-UTF-8 (e.g. DER) file is a misconfigured PEM path: Err.
+    assert!(parse_pem_certificates(&[0xff, 0xfe, 0x00]).is_err());
+}
+
+#[test]
+fn intermediate_without_key_cert_sign_is_invalid_purpose() {
+    // The intermediate is cA=TRUE but its KeyUsage is digitalSignature only (no
+    // keyCertSign). webpki ignores KeyUsage and would accept it as a signer; the
+    // gateway must reject a path that relies on it as Status 9 (a chain
+    // certificate used for what it is not valid for, §2.2.3.177.18).
+    let xml = request_xml(&[BADKU_LEAF_B64], &[BADKU_INT_B64], None);
+    let parsed = parse_request(&xml).expect("request parses");
+    let out = validate(&parsed, &[anchor(BADKU_ROOT_B64)], now());
+    assert_eq!(
+        out.cert_statuses,
+        vec![9],
+        "an intermediate whose KeyUsage forbids keyCertSign is Status 9"
+    );
+}
+
+#[test]
+fn intermediate_with_key_cert_sign_still_succeeds() {
+    // Control: the normal INT fixture permits keyCertSign, so the re-verification
+    // excludes nothing and the leaf is a plain success.
+    let xml = request_xml(&[LEAF_B64], &[INT_B64], None);
+    let parsed = parse_request(&xml).expect("request parses");
+    let out = validate(&parsed, &[anchor(ROOT_B64)], now());
+    assert_eq!(out.cert_statuses, vec![1]);
+}
+
+#[test]
+fn duplicate_certificate_containers_are_protocol_errors() {
+    let dup_certificates = format!(
+        r#"<ValidateCert xmlns="ValidateCert:"><Certificates><Certificate>{LEAF_B64}</Certificate></Certificates><Certificates><Certificate>{LEAF_B64}</Certificate></Certificates></ValidateCert>"#
+    );
+    assert!(parse_request(&dup_certificates).is_none());
+    let dup_chain = format!(
+        r#"<ValidateCert xmlns="ValidateCert:"><CertificateChain><Certificate>{INT_B64}</Certificate></CertificateChain><CertificateChain><Certificate>{INT_B64}</Certificate></CertificateChain><Certificates><Certificate>{LEAF_B64}</Certificate></Certificates></ValidateCert>"#
+    );
+    assert!(parse_request(&dup_chain).is_none());
+    // A self-closing container counts as the one occurrence, so a following real
+    // container is a duplicate.
+    let self_closing_then_real = format!(
+        r#"<ValidateCert xmlns="ValidateCert:"><Certificates/><Certificates><Certificate>{LEAF_B64}</Certificate></Certificates></ValidateCert>"#
+    );
+    assert!(parse_request(&self_closing_then_real).is_none());
+}
+
+#[test]
+fn truncated_check_crl_is_a_protocol_error() {
+    // An UNCLOSED element reaches EOF with its capture pending; accepting it
+    // would treat a truncated `CheckCRL=1` as "absent" (validating with 0).
+    let truncated = format!(
+        r#"<ValidateCert xmlns="ValidateCert:"><Certificates><Certificate>{LEAF_B64}</Certificate></Certificates><CheckCRL>1"#
+    );
+    assert!(parse_request(&truncated).is_none());
+    // A truncated document with the root left open is likewise rejected.
+    let truncated_root = format!(
+        r#"<ValidateCert xmlns="ValidateCert:"><Certificates><Certificate>{LEAF_B64}</Certificate></Certificates>"#
+    );
+    assert!(parse_request(&truncated_root).is_none());
 }
 
 #[test]

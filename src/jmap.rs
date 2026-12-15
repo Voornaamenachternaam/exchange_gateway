@@ -7683,6 +7683,12 @@ impl JmapClient {
             let mut total: Option<u64> = None;
             let mut saw_get = false;
             let mut page_ids: Vec<String> = Vec::new();
+            // The mailboxes `Mailbox/get` returned for THIS page. Verified to
+            // match `page_ids` exactly before it is appended, so a get that drops
+            // (or invents) an id cannot produce an inventory that silently omits
+            // a live mailbox (which `reconcile_deferred_folder_prunes` would then
+            // prune).
+            let mut page_list: Vec<JmapMailbox> = Vec::new();
             for (method, data, _) in response.method_responses {
                 if method == "error" {
                     return Err(anyhow!("Mailbox/query returned method error: {}", data));
@@ -7727,7 +7733,7 @@ impl JmapClient {
                     let list_value = data.get("list").ok_or_else(|| {
                         anyhow!("Mailbox/get response is missing its `list` array")
                     })?;
-                    let mut list: Vec<JmapMailbox> = serde_json::from_value(list_value.clone())
+                    let list: Vec<JmapMailbox> = serde_json::from_value(list_value.clone())
                         .map_err(|e| {
                             anyhow!("Mailbox/get returned an undecodable mailbox list: {e}")
                         })?;
@@ -7742,7 +7748,7 @@ impl JmapClient {
                             "Mailbox/get returned a mailbox without a usable id"
                         ));
                     }
-                    all.append(&mut list);
+                    page_list = list;
                 }
             }
             if !saw_get {
@@ -7750,6 +7756,30 @@ impl JmapClient {
                     "Unexpected JMAP response structure for Mailbox/get"
                 ));
             }
+            // Strict per-page accounting: `Mailbox/get` MUST return exactly the
+            // ids this page's `Mailbox/query` named. A shorter list (a dropped
+            // live mailbox) or a different id set would make `all` omit a mailbox
+            // the walk never re-queries, so the inventory would be incomplete yet
+            // treated as authoritative.
+            if page_list.len() != page_ids.len() {
+                return Err(anyhow!(
+                    "Mailbox/get returned {} mailboxes for a {}-id Mailbox/query page",
+                    page_list.len(),
+                    page_ids.len()
+                ));
+            }
+            {
+                let returned: std::collections::HashSet<&str> =
+                    page_list.iter().filter_map(|m| m.id.as_deref()).collect();
+                let queried: std::collections::HashSet<&str> =
+                    page_ids.iter().map(String::as_str).collect();
+                if returned != queried {
+                    return Err(anyhow!(
+                        "Mailbox/get returned a different id set than the Mailbox/query page"
+                    ));
+                }
+            }
+            all.extend(page_list);
             // A zero-length page means the walk is complete. Otherwise advance
             // by the page's actual length and stop once the requested `total`
             // (calculateTotal) is reached. Using the server's own `total` rather
@@ -7801,6 +7831,21 @@ impl JmapClient {
             }
         }
 
+        // A duplicate id across pages would double-count a mailbox and is a sign
+        // the walk is not a single consistent result set; refuse it rather than
+        // publish an inventory with a repeated entry.
+        {
+            let mut seen: std::collections::HashSet<&str> =
+                std::collections::HashSet::with_capacity(all.len());
+            if all
+                .iter()
+                .any(|m| m.id.as_deref().is_some_and(|id| !seen.insert(id)))
+            {
+                return Err(anyhow!(
+                    "Mailbox/query walk returned a duplicate mailbox id; refusing a non-authoritative inventory"
+                ));
+            }
+        }
         let total = all.len() as u64;
         Ok(MailboxListResult {
             mailboxes: all,

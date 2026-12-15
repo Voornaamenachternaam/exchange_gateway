@@ -60,6 +60,9 @@ const STATUS_BAD_CHAIN: u8 = 5;
 const STATUS_NOT_FOR_SIGNING: u8 = 6;
 const STATUS_EXPIRED: u8 = 7;
 const STATUS_INCONSISTENT_VALIDITY: u8 = 8;
+/// A certificate in the chain is used for something it is not valid for
+/// ([MS-ASCMD] §2.2.3.177.18): a CA whose KeyUsage forbids `keyCertSign`.
+const STATUS_CERT_INVALID_PURPOSE: u8 = 9;
 const STATUS_BAD_CERT_FORMAT: u8 = 10;
 const STATUS_CERT_MISUSED: u8 = 11;
 const STATUS_REVOKED: u8 = 13;
@@ -173,6 +176,12 @@ pub fn parse_request(xml: &str) -> Option<ParsedValidateCert> {
     // §2.2.3.26 permits at most one, and letting a later flag replace an earlier
     // one could downgrade `CheckCRL=1` to `0` (skipping revocation).
     let mut check_crl_seen = false;
+    // MS-ASCMD §6.47 / the §2.2.1.22 schema permit exactly one `<Certificates>`
+    // and at most one `<CertificateChain>`. A repeated container is a protocol
+    // error, never a silent accumulation (a second `<Certificates>` after the
+    // first closed would otherwise append to the same list).
+    let mut certificates_seen = false;
+    let mut chain_seen = false;
     let mut total_certs = 0usize;
     // Element depth (the ValidateCert root is depth 1) and the depth of the
     // currently open certificate container, used to require that <Certificate>
@@ -187,17 +196,20 @@ pub fn parse_request(xml: &str) -> Option<ParsedValidateCert> {
                 match e.local_name().as_ref() {
                     "Certificates" => {
                         // A certificate container MUST be a direct child of the
-                        // ValidateCert root ([MS-ASCMD] §2.2.1.22 schema).
-                        if depth != 2 {
+                        // ValidateCert root ([MS-ASCMD] §2.2.1.22 schema), and
+                        // only ONE is allowed.
+                        if depth != 2 || certificates_seen {
                             return None;
                         }
+                        certificates_seen = true;
                         in_certificates = true;
                         container_depth = Some(depth);
                     }
                     "CertificateChain" => {
-                        if depth != 2 {
+                        if depth != 2 || chain_seen {
                             return None;
                         }
+                        chain_seen = true;
                         in_chain = true;
                         container_depth = Some(depth);
                     }
@@ -230,6 +242,22 @@ pub fn parse_request(xml: &str) -> Option<ParsedValidateCert> {
             // not an absent one: count it so the client still gets a per-cert
             // status instead of a silent omission.
             Ok(Event::Empty(e)) => match e.local_name().as_ref() {
+                // A self-closing container still COUNTS as the one permitted
+                // occurrence, so a second container (open or empty) is rejected.
+                // An `Empty` event does not change `depth`, so a root child is at
+                // depth 1 here (the root `Start` took depth to 1).
+                "Certificates" => {
+                    if depth != 1 || certificates_seen {
+                        return None;
+                    }
+                    certificates_seen = true;
+                }
+                "CertificateChain" => {
+                    if depth != 1 || chain_seen {
+                        return None;
+                    }
+                    chain_seen = true;
+                }
                 "Certificate" => {
                     if container_depth != Some(depth) {
                         return None;
@@ -347,7 +375,18 @@ pub fn parse_request(xml: &str) -> Option<ParsedValidateCert> {
                 }
                 depth = depth.saturating_sub(1);
             }
-            Ok(Event::Eof) => break,
+            Ok(Event::Eof) => {
+                // quick-xml does not reject an UNCLOSED element at EOF: a
+                // truncated `<CheckCRL>1` (or any open element) reaches EOF with
+                // its capture pending. Accept EOF only when every element is
+                // closed (depth back to 0) and no capture is in flight, so a
+                // truncated request is a protocol error, not a silent "flag
+                // absent" that would validate with `CheckCRL=0`.
+                if depth != 0 || capture.is_some() {
+                    return None;
+                }
+                break;
+            }
             Err(_) => return None,
             _ => {}
         }
@@ -496,6 +535,79 @@ fn classify_key_usage(value: &[u8]) -> KeyUsageVerdict {
     }
 }
 
+/// Whether an intermediate certificate MAY act as a CA: a KeyUsage extension,
+/// when present, must permit `keyCertSign` (RFC 5280 §4.2.1.3 / §6.1.4(n)).
+///
+/// `rustls-webpki` deliberately ignores the KeyUsage BIT STRING (it relies on
+/// `BasicConstraints.cA` alone), so a `cA=true` intermediate whose KeyUsage
+/// omits `keyCertSign` would otherwise be accepted as a certificate signer and
+/// let a signing-capable leaf reach `Status 1`. A certificate `x509-cert` cannot
+/// parse at all returns `true`: we cannot PROVE it lacks `keyCertSign`, and
+/// dropping it could break a chain webpki validated (a non-conforming long
+/// serial is the usual reason `x509-cert` rejects but webpki accepts). A
+/// certificate that decodes with a KeyUsage extension lacking `keyCertSign` (or
+/// whose KeyUsage value cannot be decoded) returns `false`.
+fn intermediate_ku_allows_ca(der: &[u8]) -> bool {
+    use der::Decode;
+    use x509_cert::ext::pkix::KeyUsage as X509KeyUsage;
+
+    // id-ce-keyUsage (RFC 5280 §4.2.1.3).
+    const OID_KEY_USAGE: der::oid::ObjectIdentifier =
+        der::oid::ObjectIdentifier::new_unwrap("2.5.29.15");
+
+    let Ok(cert) = x509_cert::Certificate::from_der(der) else {
+        return true;
+    };
+    let Some(extensions) = cert.tbs_certificate().extensions() else {
+        return true;
+    };
+    for ext in extensions.iter() {
+        if ext.extn_id != OID_KEY_USAGE {
+            continue;
+        }
+        return match X509KeyUsage::from_der(ext.extn_value.as_bytes()) {
+            Ok(ku) => ku.key_cert_sign(),
+            // A KeyUsage value we cannot decode cannot be shown to permit
+            // keyCertSign: treat it as forbidding (fail closed).
+            Err(_) => false,
+        };
+    }
+    true
+}
+
+/// Whether a path still validates when the intermediates whose KeyUsage forbids
+/// `keyCertSign` are EXCLUDED. `true` means either every supplied intermediate
+/// may act as a CA, or a valid path exists that does not rely on a forbidden
+/// one; `false` means the only path webpki found needed a CA that is not valid
+/// for signing certificates (Status 9, [MS-ASCMD] §2.2.3.177.18).
+fn verified_without_forbidden_intermediates(
+    end_entity: &EndEntityCert<'_>,
+    trust_anchors: &[TrustAnchor<'_>],
+    intermediates: &[CertificateDer<'_>],
+    now: UnixTime,
+) -> bool {
+    let filtered: Vec<CertificateDer<'_>> = intermediates
+        .iter()
+        .filter(|c| intermediate_ku_allows_ca(c.as_ref()))
+        .cloned()
+        .collect();
+    if filtered.len() == intermediates.len() {
+        // Nothing was excluded; the original verify already succeeded.
+        return true;
+    }
+    end_entity
+        .verify_for_usage(
+            webpki::ALL_VERIFICATION_ALGS,
+            trust_anchors,
+            &filtered,
+            now,
+            KeyUsage::required_if_present(EKU_EMAIL_PROTECTION),
+            None,
+            None,
+        )
+        .is_ok()
+}
+
 /// Validate every end-entity certificate in `parsed` against `anchors` at `now`.
 ///
 /// `anchors` are DER-encoded trusted CA certificates (the operator-configured
@@ -557,24 +669,37 @@ pub fn validate(
             None,
         );
         let status = match result {
-            Ok(_) => match key_usage_verdict(der) {
-                // Status 6: the certificate is not valid for signing email
-                // messages ([MS-ASCMD] §2.2.3.177.18).
-                KeyUsageVerdict::Forbidden => STATUS_NOT_FOR_SIGNING,
-                // Status 10: a KeyUsage extension we cannot decode is a
-                // malformed certificate — reject it rather than let a tampered
-                // leaf pass as a signer (webpki does not decode a leaf's KU).
-                KeyUsageVerdict::Malformed => STATUS_BAD_CERT_FORMAT,
-                KeyUsageVerdict::Allowed => {
-                    if parsed.check_crl {
-                        // CheckCRL=1: MUST NOT ignore an unverifiable revocation
-                        // status, and we have no revocation source.
-                        STATUS_REVOCATION_UNKNOWN
-                    } else {
-                        STATUS_SUCCESS
+            Ok(_) => {
+                // RFC 5280 §6.1.4(n): every CA on the path with a KeyUsage
+                // extension must permit keyCertSign. webpki ignores KeyUsage, so
+                // re-check that a valid path exists that does not rely on an
+                // intermediate whose KeyUsage forbids it. A valid alternate path
+                // keeps the success; otherwise the only path needed a CA that is
+                // not valid for signing certificates (Status 9).
+                if !verified_without_forbidden_intermediates(
+                    &end_entity,
+                    &trust_anchors,
+                    &intermediates,
+                    now,
+                ) {
+                    STATUS_CERT_INVALID_PURPOSE
+                } else {
+                    match key_usage_verdict(der) {
+                        KeyUsageVerdict::Forbidden => STATUS_NOT_FOR_SIGNING,
+                        KeyUsageVerdict::Malformed => STATUS_BAD_CERT_FORMAT,
+                        KeyUsageVerdict::Allowed => {
+                            if parsed.check_crl {
+                                // CheckCRL=1: MUST NOT ignore an unverifiable
+                                // revocation status, and we have no revocation
+                                // source.
+                                STATUS_REVOCATION_UNKNOWN
+                            } else {
+                                STATUS_SUCCESS
+                            }
+                        }
                     }
                 }
-            },
+            }
             Err(e) => map_webpki_error(&e),
         };
         cert_statuses.push(status);
@@ -657,7 +782,7 @@ pub fn load_trust_anchors(bundle_path: &str) -> std::io::Result<LoadedAnchors> {
     // the operator did not select.
     if !bundle_path.is_empty() {
         let bytes = read_bounded(bundle_path, MAX_CA_BUNDLE_BYTES)?;
-        let anchors = parse_pem_certificates(&bytes);
+        let anchors = parse_pem_certificates(&bytes)?;
         if anchors.is_empty() {
             tracing::warn!(
                 path = %bundle_path,
@@ -705,31 +830,60 @@ fn resolve_native_anchors(
 }
 
 /// Extract every `-----BEGIN CERTIFICATE-----` block from a PEM bundle.
-fn parse_pem_certificates(bytes: &[u8]) -> Vec<CertificateDer<'static>> {
+///
+/// A configured bundle is an EXPLICIT trust policy, so a malformed block is a
+/// typed load error, never a silently-dropped entry: dropping one bad block
+/// would publish the remaining roots as a COMPLETE set (`partial=false`) and
+/// permanently hide the missing anchor. A file with NO certificate block at all
+/// is an intentional "trust nothing" bundle (`Ok(empty)`); an empty PEM block,
+/// unterminated block, invalid base64, oversized or empty DER, or non-UTF-8
+/// content is `Err`.
+fn parse_pem_certificates(bytes: &[u8]) -> std::io::Result<Vec<CertificateDer<'static>>> {
     use base64::Engine;
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return Vec::new();
-    };
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the CA bundle is not valid UTF-8 (PEM expected)",
+        )
+    })?;
     let mut out = Vec::new();
     let mut rest = text;
     while let Some(begin) = rest.find("-----BEGIN CERTIFICATE-----") {
         let after = &rest[begin + "-----BEGIN CERTIFICATE-----".len()..];
-        let Some(end) = after.find("-----END CERTIFICATE-----") else {
-            break;
-        };
+        let end = after.find("-----END CERTIFICATE-----").ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the CA bundle has an unterminated PEM certificate block",
+            )
+        })?;
         let body: String = after[..end]
             .chars()
             .filter(|c| !c.is_whitespace())
             .collect();
-        if let Ok(der) = base64::engine::general_purpose::STANDARD.decode(body.as_bytes())
-            && !der.is_empty()
-            && der.len() <= MAX_CERT_BYTES
-        {
-            out.push(CertificateDer::from(der));
+        if body.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the CA bundle has an empty PEM certificate block",
+            ));
         }
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(body.as_bytes())
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "the CA bundle has a PEM block with invalid base64",
+                )
+            })?;
+        if der.is_empty() || der.len() > MAX_CERT_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the CA bundle has a PEM block whose DER is empty or oversized",
+            ));
+        }
+        out.push(CertificateDer::from(der));
         rest = &after[end + "-----END CERTIFICATE-----".len()..];
     }
-    out
+    Ok(out)
 }
 
 /// Build a [`UnixTime`] for "now" without a panic path.

@@ -506,16 +506,32 @@ fn render_jmap_email_as_ews_message_inner(
     )
 }
 
+/// The exact number of bytes `xml_escape` emits for `s`: each of the five XML
+/// metacharacters expands (`&`→`&amp;` 5, `<`/`>`→`&lt;`/`&gt;` 4,
+/// `"`/`'`→`&quot;`/`&apos;` 6) and every other byte passes through unchanged.
+/// Used to bound a render without multiplying a whole body by the worst case.
+pub(crate) fn xml_escaped_len(s: &str) -> usize {
+    s.bytes()
+        .map(|b| match b {
+            b'&' => 5,
+            b'<' | b'>' => 4,
+            b'"' | b'\'' => 6,
+            _ => 1,
+        })
+        .fold(0usize, usize::saturating_add)
+}
+
 /// Upper bound on the size of the XML
 /// [`render_jmap_email_as_ews_message_with_mime`] produces for `email`, given a
 /// MIME payload of `mime_len` bytes.
 ///
-/// Every dynamic string is written through `xml_escape`, which expands one byte
-/// to at most six (`&quot;`/`&apos;`), so `6 × (sum of source lengths)` plus a
-/// fixed per-element overhead bounds the escaped portion; the MIME is base64
-/// (`ceil(n/3)*4`) and is never escaped. Callers use this to reject an oversized
-/// render BEFORE building it (e.g. ExportItems): a size check placed after a
-/// buffer is built does not bound that buffer.
+/// The escaped portion is counted EXACTLY: [`xml_escaped_len`] sums each byte's
+/// real `xml_escape` expansion (`&amp;`/`&lt;`/`&gt;`/`&quot;`/`&apos;`), so a
+/// large ASCII body is not multiplied by a worst-case 6× factor and falsely
+/// rejected as oversized. A fixed per-element markup allowance plus the header
+/// markup and the base64 MIME (`ceil(n/3)*4`) complete the bound. Callers use
+/// this to reject an oversized render BEFORE building it (e.g. ExportItems): a
+/// size check placed after a buffer is built does not bound that buffer.
 pub fn ews_message_xml_upper_bound(
     email: &JmapEmail,
     server_id: &str,
@@ -523,7 +539,7 @@ pub fn ews_message_xml_upper_bound(
     mime_len: usize,
 ) -> usize {
     fn add(src: &mut usize, elems: &mut usize, s: &str) {
-        *src = src.saturating_add(s.len());
+        *src = src.saturating_add(xml_escaped_len(s));
         *elems += 1;
     }
 
@@ -613,8 +629,7 @@ pub fn ews_message_xml_upper_bound(
         }
     }
     let base64 = mime_len.div_ceil(3).saturating_mul(4);
-    src.saturating_mul(6)
-        .saturating_add(elems.saturating_mul(64))
+    src.saturating_add(elems.saturating_mul(64))
         .saturating_add(header_markup)
         .saturating_add(base64)
         .saturating_add(1024)

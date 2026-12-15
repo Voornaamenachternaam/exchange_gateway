@@ -2272,12 +2272,22 @@ async fn resolve_email_mailbox_id(
     // until a manual re-prime.
     match state.storage.get_folder(owner, collection_id).await {
         Ok(Some(row)) if row.backend_kind == "jmap" => return Ok(Some(row.backend_id)),
-        Ok(_) => {}
+        // A mapped NON-mail folder (a CalDAV calendar collection) has no email
+        // mailbox; resolve it without a backend lookup.
+        Ok(Some(_)) => return Ok(None),
+        Ok(None) => {}
         Err(e) => {
             return Err(anyhow::anyhow!(
                 "failed to resolve folder {collection_id} for email sync: {e}"
             ));
         }
+    }
+    // The synthetic Outbox (CollectionId "6") has no JMAP mailbox. Short-circuit
+    // it BEFORE the live raw-id lookup below: that lookup is a backend call, and
+    // a transient failure there would abort an otherwise-applicable Sync batch
+    // (Status 5) instead of resolving the collection to "no mailbox".
+    if collection_id == "6" {
+        return Ok(None);
     }
     match crate::email::eas_collection_id_to_mailbox_role(collection_id) {
         Some(role) => {
@@ -6846,6 +6856,18 @@ fn find_element<'a, 'input>(
 fn parse_find_request(xml: &str) -> Result<FindRequest, FindParseError> {
     let doc = roxmltree::Document::parse(xml).map_err(|_| FindParseError::Invalid)?;
     let root = doc.root_element();
+    // The schema permits at most ONE criterion of each kind ([MS-ASCMD] §6.7
+    // `<xs:choice>`; each element is `maxOccurs="1"`). `find_element` returns
+    // only the FIRST match, so two `MailBoxSearchCriterion` (or two GAL)
+    // siblings would otherwise be silently accepted and searched as the first.
+    let criterion_count = |name: &str| {
+        root.descendants()
+            .filter(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case(name))
+            .count()
+    };
+    if criterion_count("MailBoxSearchCriterion") > 1 || criterion_count("GALSearchCriterion") > 1 {
+        return Err(FindParseError::Invalid);
+    }
     let mailbox = find_element(root, "MailBoxSearchCriterion");
     let gal = find_element(root, "GALSearchCriterion");
     let (criterion, is_gal) = match (mailbox, gal) {
@@ -7029,14 +7051,17 @@ fn kql_condition_depth(query: &str, depth: usize) -> Result<Option<serde_json::V
     if q.is_empty() {
         return Ok(None);
     }
-    if let Some(rest) = strip_leading_kql_keyword(q, "NOT") {
-        let Some(inner) = kql_condition_depth(rest, depth + 1)? else {
-            return Err(());
-        };
-        return Ok(Some(
-            serde_json::json!({"operator": "NOT", "conditions": [inner]}),
-        ));
+    // Parenthesized grouping is NOT supported: the top-level splitter does not
+    // track parenthesis nesting, so `subject:(a OR b)` would be mis-split into a
+    // different query (an OR between a subject value `(a` and a text value `b)`)
+    // and answered with success for the wrong search. Reject unquoted
+    // parentheses as a protocol error; quoted literal parentheses are preserved.
+    if has_unquoted_paren(q) {
+        return Err(());
     }
+    // Split OR (lowest precedence) and AND BEFORE handling a leading NOT, so
+    // `NOT a OR b` parses as `(NOT a) OR b` (NOT binds to the single following
+    // operand, [MS-KQL] §2.1.13), not `NOT (a OR b)`.
     let or_parts = split_kql_top_level(q, "OR");
     let and_parts = split_kql_top_level(q, "AND");
     if or_parts.len() > 1 && and_parts.len() > 1 {
@@ -7049,7 +7074,31 @@ fn kql_condition_depth(query: &str, depth: usize) -> Result<Option<serde_json::V
     if and_parts.len() > 1 {
         return combine_kql_depth(and_parts, "AND", depth + 1);
     }
+    // No top-level AND/OR remains, so a leading NOT negates exactly this term.
+    if let Some(rest) = strip_leading_kql_keyword(q, "NOT") {
+        let Some(inner) = kql_condition_depth(rest, depth + 1)? else {
+            return Err(());
+        };
+        return Ok(Some(
+            serde_json::json!({"operator": "NOT", "conditions": [inner]}),
+        ));
+    }
     kql_condition_strict(q)
+}
+
+/// Whether `q` contains an unquoted `(` or `)` (outside a double-quoted span).
+/// Byte-wise is correct: the ASCII delimiters never occur inside a multi-byte
+/// UTF-8 sequence.
+fn has_unquoted_paren(q: &str) -> bool {
+    let mut in_quote = false;
+    for b in q.bytes() {
+        match b {
+            b'"' => in_quote = !in_quote,
+            b'(' | b')' if !in_quote => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Combine `parts` with `op`, translating EACH operand as a full condition so a
@@ -7501,7 +7550,14 @@ impl FindSnapshot {
 /// unbounded memory.
 const MAX_FIND_SNAPSHOT_IDS: usize = 2048;
 /// Maximum pre-rendered GAL rows retained per active GAL Find search.
-const MAX_FIND_SNAPSHOT_GAL: usize = 256;
+///
+/// A Find `<Range>` endpoint may be at most `MAX_FIND_RANGE_INDEX` (999,
+/// [MS-ASCMD] §2.2.3.143.1), so a single legal Range can address at most 1,000
+/// entries (0..999). Retaining that many rows lets EVERY legal Range be served
+/// from the snapshot, so a directory with e.g. 257 matches returns its 257th row
+/// instead of reporting a complete 256-row result. Memory stays bounded: the
+/// Find cache is weighted by RETAINED BYTES (64 MiB), not by this count.
+const MAX_FIND_SNAPSHOT_GAL: usize = MAX_FIND_RANGE_INDEX + 1;
 /// Maximum `Email/query` pages fetched to build one Find id snapshot. Bounds
 /// the work against a server that clamps `limit` far below the request; a
 /// deeper result set is truncated to what this many pages yield (and `Total`
@@ -7550,8 +7606,31 @@ async fn handle_find(
     // request re-runs the search and refreshes the snapshot.
     let continuation = existing.filter(|s| s.is_gal == req.is_gal && req.range_start > 0);
 
+    // Take the START ticket BEFORE any backend work (including the JMAP account
+    // lookup inside the handlers) so a request that STARTED earlier cannot
+    // receive a LARGER ticket merely because a later request's account lookup
+    // completed first. The RAII guard holds the key's publish floor while this
+    // search is in flight, so capacity pressure can never evict the ordering
+    // record an older in-flight request still needs.
+    let find_op = if continuation.is_none() {
+        key.as_ref().map(|k| begin_find_search(state, k.clone()))
+    } else {
+        None
+    };
+    let generation = find_op.as_ref().map(|(_, t)| *t).unwrap_or(0);
+
     if req.is_gal {
-        return handle_find_gal(state, &req, continuation, key, wbxml, as_wbxml, request_id).await;
+        return handle_find_gal(
+            state,
+            &req,
+            continuation,
+            key,
+            generation,
+            wbxml,
+            as_wbxml,
+            request_id,
+        )
+        .await;
     }
     handle_find_mailbox(
         state,
@@ -7560,6 +7639,7 @@ async fn handle_find(
         &req,
         continuation,
         key,
+        generation,
         wbxml,
         as_wbxml,
         request_id,
@@ -7687,6 +7767,28 @@ fn first_active_mailbox_in_scope(
     best.map(str::to_string)
 }
 
+/// Whether `email` still belongs to the scoped Find: for a plain scoped search
+/// it must be an ACTIVE member of `cid`; for a DeepTraversal search it must be an
+/// active member of some in-scope mailbox (`scope`). Used by a continuation to
+/// refuse to report a message that has moved out of every eligible folder under
+/// a folder it has left.
+fn email_still_in_find_scope(
+    email: &crate::jmap::JmapEmail,
+    cid: &str,
+    deep: bool,
+    scope: Option<&HashSet<String>>,
+) -> bool {
+    if deep {
+        scope.is_some_and(|s| first_active_mailbox_in_scope(email, s).is_some())
+    } else {
+        email
+            .mailbox_ids
+            .as_ref()
+            .and_then(|ids| ids.get(cid))
+            .is_some_and(|active| *active)
+    }
+}
+
 /// The unscoped CollectionId map (JMAP mailbox id -> EAS CollectionId). `None`
 /// for a scoped search, or when the bounded mailbox walk fails (the row then
 /// falls back to the raw mailbox id, still a valid opaque CollectionId).
@@ -7737,13 +7839,60 @@ fn find_publish_guard() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// RAII lease for an in-flight NEW Find search. It holds the key's publish floor
+/// until the LAST in-flight search for that key finishes: dropping it decrements
+/// the per-key active count and, at zero, removes both the count and the floor.
+/// This bounds the floor map by CONCURRENT Find operations, not by an arbitrary
+/// capacity, so eviction can never drop the high-water mark an older in-flight
+/// request still needs. Dropping the floor at zero is safe: Find tickets are
+/// globally monotonic, so every later search has a strictly HIGHER ticket and
+/// cannot be admitted by an absent floor.
+struct FindActiveGuard {
+    state: Arc<AppState>,
+    key: String,
+}
+
+impl Drop for FindActiveGuard {
+    fn drop(&mut self) {
+        let _guard = find_publish_guard();
+        let remove = match self.state.find_active_searches.get_mut(&self.key) {
+            Some(mut n) => {
+                *n = n.saturating_sub(1);
+                *n == 0
+            }
+            None => false,
+        };
+        if remove {
+            self.state.find_active_searches.remove(&self.key);
+            self.state.find_publish_floor.remove(&self.key);
+        }
+    }
+}
+
+/// Register an in-flight NEW Find search for `key` and take its START ticket,
+/// under the publish lock so the active count and the ticket are ordered with
+/// publish/invalidate. The ticket is taken here — before any backend work — so
+/// it reflects request START order, not backend-completion order.
+fn begin_find_search(state: &Arc<AppState>, key: String) -> (FindActiveGuard, u64) {
+    let _guard = find_publish_guard();
+    *state.find_active_searches.entry(key.clone()).or_insert(0) += 1;
+    let ticket = FIND_SEARCH_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    (
+        FindActiveGuard {
+            state: state.clone(),
+            key,
+        },
+        ticket,
+    )
+}
+
 /// Publish a Find snapshot only when it is newer than BOTH the stored snapshot
 /// and the per-key high-water mark, so a request that STARTED earlier can never
 /// overwrite a result that started later — even if that later entry was already
 /// invalidated or evicted. Returns whether the snapshot was committed.
 fn publish_find_snapshot(state: &Arc<AppState>, key: &str, snapshot: FindSnapshot) -> bool {
     let _guard = find_publish_guard();
-    let floor = state.find_publish_floor.get(key).unwrap_or(0);
+    let floor = state.find_publish_floor.get(key).map(|r| *r).unwrap_or(0);
     let stored = state
         .find_searches
         .get(key)
@@ -7838,13 +7987,33 @@ async fn fetch_find_ids(
         {
             anyhow::bail!("Find snapshot: the Email/query result changed between pages");
         }
+        if page.is_empty() {
+            // An EMPTY page before the reported `total` means the result set
+            // changed under us (a matching id was skipped): publishing the short
+            // list would hide it from every continuation. Retry instead. An
+            // empty first page with `total == 0` is a valid empty result.
+            if total != 0 && (ids.len() as u64) < total {
+                anyhow::bail!(
+                    "Find snapshot: Email/query returned an empty page before the reported total"
+                );
+            }
+            break;
+        }
+        // If more pages are still needed, the result set MUST be pinned by a
+        // `queryState` we can compare: a page without one cannot be checked for a
+        // mid-walk change, so a moved message could be silently skipped.
+        let page_end = position.saturating_add(page.len() as u64);
+        let need_more =
+            page_end < total && ids.len() + page.len() < cap && pages < MAX_FIND_ID_PAGES;
+        if need_more && page_state.is_none() {
+            anyhow::bail!(
+                "Find snapshot: Email/query page is missing queryState while more pages are needed"
+            );
+        }
         if query_state.is_none() {
             query_state = page_state;
         }
-        if page.is_empty() {
-            break;
-        }
-        position = position.saturating_add(page.len() as u64);
+        position = page_end;
         ids.extend(page);
         if ids.len() as u64 >= total {
             break;
@@ -7865,6 +8034,7 @@ async fn handle_find_mailbox(
     req: &FindRequest,
     continuation: Option<FindSnapshot>,
     search_key: Option<String>,
+    generation: u64,
     wbxml: &Wbxml,
     as_wbxml: bool,
     request_id: &str,
@@ -7940,6 +8110,33 @@ async fn handle_find_mailbox(
                             request_id,
                         );
                     }
+                    // A scoped continuation must not report a row under a folder
+                    // it has LEFT: `get_emails` returns the CURRENT email by id, so
+                    // a message that moved out of the scoped folder (or out of
+                    // every in-scope mailbox for a DeepTraversal search) between
+                    // pages is still fetchable. Reporting it under the requested
+                    // folder (or the root) would name the wrong folder; restart at
+                    // Range 0 instead, like the vanished-row path above.
+                    if let Some(cid) = req.collection_id.as_deref()
+                        && !ordered.iter().all(|e| {
+                            email_still_in_find_scope(
+                                e,
+                                cid,
+                                req.deep_traversal,
+                                scope_set.as_ref(),
+                            )
+                        })
+                    {
+                        if let Some(k) = search_key.as_deref() {
+                            invalidate_find_snapshot_if_ticket(state, k, snap.generation_ticket);
+                        }
+                        return xml_or_wbxml_response(
+                            wbxml,
+                            as_wbxml,
+                            &render_find_range_zero("Mailbox"),
+                            request_id,
+                        );
+                    }
                     let eas_map = find_mailbox_eas_map(&jmap, owner, password, req).await;
                     render_find_mailbox_rows(
                         &ordered,
@@ -7965,9 +8162,8 @@ async fn handle_find_mailbox(
         return xml_or_wbxml_response(wbxml, as_wbxml, &body, request_id);
     }
 
-    // Take the START ticket BEFORE any backend work so a slower, earlier-started
-    // request can never overwrite the snapshot a later request publishes.
-    let generation = FIND_SEARCH_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    // The START ticket was taken by `handle_find` BEFORE any backend work (so it
+    // reflects request START order); `generation` is that ticket.
     // New search: resolve the folder scope (EAS CollectionId -> JMAP mailbox).
     // A system folder's EAS id ("2".."12") is NOT a JMAP mailbox id, so filtering
     // with it would return nothing; resolve through the same mapper Sync and
@@ -8182,11 +8378,13 @@ fn first_active_mailbox(email: &crate::jmap::JmapEmail) -> Option<String> {
 /// `<gal:*>` property children ([MS-ASCMD] §2.2.3.9.1). A `continuation` serves
 /// the requested window from the immutable snapshot; otherwise a new search runs
 /// the directory query and records the snapshot.
+#[allow(clippy::too_many_arguments)]
 async fn handle_find_gal(
     state: &Arc<AppState>,
     req: &FindRequest,
     continuation: Option<FindSnapshot>,
     search_key: Option<String>,
+    generation: u64,
     wbxml: &Wbxml,
     as_wbxml: bool,
     request_id: &str,
@@ -8215,7 +8413,7 @@ async fn handle_find_gal(
         return xml_or_wbxml_response(wbxml, as_wbxml, &body, request_id);
     }
 
-    let generation = FIND_SEARCH_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    // The START ticket was taken by `handle_find` before any backend work.
     let query = req.query.clone();
     let search = match tokio::task::spawn_blocking(move || {
         directory.search_blocking(&query, Some(MAX_FIND_SNAPSHOT_GAL))
@@ -8272,10 +8470,14 @@ async fn handle_find_gal(
             xml_escape(&contact.email)
         ));
     }
-    // `Total` is the number of rows this snapshot can actually serve (the
-    // directory scan is capped at MAX_FIND_SNAPSHOT_GAL), so a Range the client
-    // derives from it is always reachable. A deeper GAL is a bounded result set,
-    // not a `Total` that advertises rows no page can return.
+    // `Total` is the number of rows this snapshot can actually serve. The
+    // snapshot retains up to `MAX_FIND_SNAPSHOT_GAL` (1,000) rows, which is the
+    // most a single legal `<Range>` can address (`0..999`, [MS-ASCMD]
+    // §2.2.3.143.1), so every Range the client derives is reachable. A directory
+    // with more than 1,000 matches reports `Total` 1,000: the remaining matches
+    // lie beyond the largest legal Range index and cannot be requested by any
+    // conforming client (a protocol bound, not a gateway truncation of reachable
+    // rows).
     let total = rows.len() as u64;
     if let Some(sid_key) = search_key.as_deref() {
         let committed = publish_find_snapshot(

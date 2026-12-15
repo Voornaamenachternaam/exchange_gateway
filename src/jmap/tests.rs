@@ -5232,3 +5232,52 @@ async fn get_email_strict_selects_the_requested_row_not_the_last() {
         "must return the REQUESTED row, not the last row in `list`"
     );
 }
+
+#[tokio::test]
+async fn query_all_mailboxes_rejects_a_get_that_drops_an_id() {
+    // A `Mailbox/get` that returns FEWER mailboxes than the query page named
+    // would silently omit a live mailbox from the "authoritative" inventory
+    // (which `reconcile_deferred_folder_prunes` would then prune). The walk must
+    // fail instead of returning an incomplete set.
+    use axum::routing::{get, post};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let session_base = base.clone();
+    let app = axum::Router::new()
+        .route(
+            "/session",
+            get(move || {
+                let b = session_base.clone();
+                async move {
+                    let mut s = session_json(&b);
+                    s["primaryAccounts"] = json!({ "urn:ietf:params:jmap:mail": "a" });
+                    axum::Json(s)
+                }
+            }),
+        )
+        .route(
+            "/",
+            post(|| async {
+                axum::Json(json!({
+                    "methodResponses": [
+                        ["Mailbox/query", {"accountId":"a","ids":["mb-0","mb-1"],"total":2,"position":0}, "mq0"],
+                        ["Mailbox/get", {"accountId":"a","list":[{"id":"mb-0","name":"x","parentId":Value::Null}]}, "mg0"],
+                    ],
+                    "sessionState": "s"
+                }))
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = JmapClient::new(&base).unwrap();
+    let pw = SecretString::from("pw");
+    let err = client
+        .query_all_mailboxes("u", &pw)
+        .await
+        .expect_err("a Mailbox/get that drops an id must fail the walk");
+    assert!(
+        err.to_string().contains("Mailbox/get returned"),
+        "the dropped-id mismatch surfaces as a typed walk error, got: {err}"
+    );
+}

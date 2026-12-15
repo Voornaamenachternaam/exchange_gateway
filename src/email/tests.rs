@@ -1369,3 +1369,39 @@ fn ews_message_xml_upper_bound_counts_item_identifiers() {
         rendered.len()
     );
 }
+
+#[test]
+fn xml_escaped_len_matches_xml_escape_output() {
+    // Pin `xml_escaped_len` to the ACTUAL `xml_escape` expansion so the ExportItems
+    // pre-render bound stays exact if quick-xml's escape set ever changes.
+    for s in ["a&b<c>d\"e'f", "plain text", "ünïcode", "", "&&&&"] {
+        assert_eq!(
+            crate::email::xml_escaped_len(s),
+            super::xml_escape(s).len(),
+            "xml_escaped_len must equal xml_escape output length for {s:?}"
+        );
+    }
+}
+
+#[test]
+fn ews_message_xml_upper_bound_does_not_apply_a_six_x_factor_to_plain_text() {
+    // A large ASCII body has almost no XML metacharacters. The bound must be the
+    // EXACT escaped length (not 6x the source), so a legitimate ~2 MiB item is
+    // not falsely rejected as oversized by the ExportItems pre-render guard.
+    let big = "a".repeat(2 * 1024 * 1024);
+    let email = JmapEmail {
+        subject: Some(big.clone()),
+        ..Default::default()
+    };
+    let bound = ews_message_xml_upper_bound(&email, "em-1", "ck-1", 0);
+    let actual = render_jmap_email_as_ews_message_with_mime(&email, "em-1", "ck-1", None).len();
+    assert!(
+        bound >= actual,
+        "upper bound {bound} must be >= the actual render {actual}"
+    );
+    assert!(
+        bound < big.len() * 3,
+        "the bound must not apply a 6x factor to plain ASCII: bound {bound}, source {}",
+        big.len()
+    );
+}

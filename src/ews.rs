@@ -257,6 +257,20 @@ pub(crate) fn operation_error_response(
         };
         return direct_response_error(name, code, Some(message), status);
     }
+    // `InstallApp`/`UninstallApp` responses likewise carry `ResponseClass` and a
+    // direct `<ResponseCode>` child on the operation response element itself
+    // ([MS-OXWSCEXT] §3.1.4.5.1.2 / §3.1.4.6.1.2; the §4.4/§4.6 examples show
+    // `<InstallAppResponse ResponseClass="Success"><ResponseCode>NoError`). There
+    // is NO `<ResponseMessages>` wrapper and NO `InstallAppResponseMessage` type,
+    // so the generic wrapper below would be off-schema for them.
+    if matches!(action, EwsAction::InstallApp | EwsAction::UninstallApp) {
+        let name = if matches!(action, EwsAction::InstallApp) {
+            "InstallApp"
+        } else {
+            "UninstallApp"
+        };
+        return direct_response_error(name, code, Some(message), status);
+    }
     let resp_msg = action.response_message_name();
     let inner = format!(
         r#"<m:{resp_msg} ResponseClass="Error" xmlns:m="{msg_ns}" xmlns:t="{type_ns}"><m:MessageText>{}</m:MessageText><m:ResponseCode>{}</m:ResponseCode><m:DescriptiveLinkKey>0</m:DescriptiveLinkKey></m:{resp_msg}>"#,

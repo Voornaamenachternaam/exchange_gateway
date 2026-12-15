@@ -6382,16 +6382,36 @@ async fn get_user_photo_contact_lookup_failure_is_retryable() {
 #[tokio::test]
 async fn install_and_uninstall_app_report_truthful_unsupported() {
     // No add-in store is configured: reporting Success would falsely claim a
-    // state change. Both operations must answer a typed error instead.
+    // state change. Both operations must answer a typed error instead. Per
+    // [MS-OXWSCEXT] §3.1.4.5.1.2 / §3.1.4.6.1.2 the ResponseClass and a direct
+    // <ResponseCode> child live on the operation response element ITSELF — there
+    // is no <ResponseMessages> wrapper and no `*ResponseMessage` type.
     let install = response_body(super::handle_install_app().await).await;
     assert!(
         install.contains("ResponseClass=\"Error\"") && install.contains("ErrorNotSupported"),
         "InstallApp must not report success, got: {install}"
     );
+    assert!(
+        install.contains(r#"<m:InstallAppResponse "#) && install.contains("<m:ResponseCode>"),
+        "InstallAppResponse must carry ResponseClass + a direct ResponseCode: {install}"
+    );
+    assert!(
+        !install.contains("<m:ResponseMessages>") && !install.contains("InstallAppResponseMessage"),
+        "InstallApp has no ResponseMessages wrapper / *ResponseMessage type: {install}"
+    );
     let uninstall = response_body(super::handle_uninstall_app().await).await;
     assert!(
         uninstall.contains("ResponseClass=\"Error\"") && uninstall.contains("ErrorNotSupported"),
         "UninstallApp must not report success, got: {uninstall}"
+    );
+    assert!(
+        uninstall.contains(r#"<m:UninstallAppResponse "#) && uninstall.contains("<m:ResponseCode>"),
+        "UninstallAppResponse must carry ResponseClass + a direct ResponseCode: {uninstall}"
+    );
+    assert!(
+        !uninstall.contains("<m:ResponseMessages>")
+            && !uninstall.contains("UninstallAppResponseMessage"),
+        "UninstallApp has no ResponseMessages wrapper / *ResponseMessage type: {uninstall}"
     );
 }
 

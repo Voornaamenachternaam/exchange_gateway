@@ -138,9 +138,17 @@ pub struct AppState {
     /// Per-key high-water mark of the newest Find snapshot ticket ever PUBLISHED.
     /// It outlives an invalidated/evicted `find_searches` entry so a request that
     /// STARTED earlier can never publish after a later one whose entry is gone.
-    /// Bounded by entry count and TTL (a stale mark only ever rejects a genuinely
-    /// older publish).
-    pub find_publish_floor: moka::sync::Cache<String, u64>,
+    /// The map is bounded by ACTIVE operations, not by an arbitrary capacity: an
+    /// entry is removed only when the last in-flight Find for its key finishes
+    /// (see `find_active_searches`), so capacity pressure can never evict the
+    /// ordering record an older in-flight request still needs.
+    pub find_publish_floor: dashmap::DashMap<String, u64>,
+    /// Number of in-flight NEW Find searches per key. A key's publish floor is
+    /// retained while this is non-zero, so an older-started request can never
+    /// lose the high-water mark it must be compared against (moka capacity
+    /// eviction previously could drop it). Removed when the count returns to 0,
+    /// which bounds the maps by concurrent Find operations.
+    pub find_active_searches: dashmap::DashMap<String, usize>,
 }
 
 /// Weight budget for `AppState::find_searches` (64 MiB of retained snapshots,
@@ -498,10 +506,8 @@ impl AppState {
                 })
                 .time_to_live(Duration::from_secs(3600))
                 .build(),
-            find_publish_floor: moka::sync::Cache::builder()
-                .max_capacity(4096)
-                .time_to_live(Duration::from_secs(3600))
-                .build(),
+            find_publish_floor: dashmap::DashMap::new(),
+            find_active_searches: dashmap::DashMap::new(),
         }
     }
 
