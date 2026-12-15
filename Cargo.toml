@@ -71,6 +71,14 @@ mail-parser = "^1.0.4"
 cms = { version = "^0.3.0-rc.2", default-features = false }
 x509-cert = "^0.3.1"
 der = "^0.8.3"
+# EAS `ValidateCert` ([MS-ASCMD] §2.2.1.22): real X.509 chain validation.
+# `rustls-webpki` (already compiled transitively by `rustls`/`reqwest`) performs
+# signature, validity, basic-constraint and trust-anchor verification;
+# `rustls-native-certs` loads the OS trust store; `rustls-pki-types` supplies
+# the DER/UnixTime types they share. All three are already in Cargo.lock.
+rustls-webpki = { version = "^0.103", default-features = false, features = ["std", "ring"] }
+rustls-native-certs = "^0.8"
+rustls-pki-types = "^1"
 
 [dev-dependencies]
 proptest = "^1.12.0"

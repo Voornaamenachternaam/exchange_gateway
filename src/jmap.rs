@@ -373,7 +373,14 @@ pub enum BlobFetchError {
     /// Transport failure, backend 5xx, or a failed session lookup.
     Server(anyhow::Error),
     /// The whole item exceeds the per-request budget (no range requested).
-    TooLarge { total: u64, limit: usize },
+    /// `consumed` is the number of body bytes actually read from the network
+    /// before the cap tripped (`0` for a `Content-Length`-only rejection, which
+    /// reads no body), so a caller with an aggregate budget can charge them.
+    TooLarge {
+        total: u64,
+        limit: usize,
+        consumed: u64,
+    },
     /// The requested byte range exceeds the per-request window budget.
     RangeTooLarge { requested: u64, limit: usize },
     /// The requested range starts at or after the end of the item.
@@ -387,7 +394,7 @@ impl std::fmt::Display for BlobFetchError {
             Self::NotFound(msg) => write!(f, "{msg}"),
             Self::AccessDenied(msg) => write!(f, "{msg}"),
             Self::Server(e) => write!(f, "{e}"),
-            Self::TooLarge { total, limit } => write!(
+            Self::TooLarge { total, limit, .. } => write!(
                 f,
                 "JMAP blob too large: {total} bytes exceeds the {limit}-byte budget"
             ),
@@ -2573,6 +2580,7 @@ impl JmapClient {
             return Err(BlobFetchError::TooLarge {
                 total: len,
                 limit: max_bytes,
+                consumed: 0,
             });
         }
         if let (Some(len), Some(r)) = (content_length, &range) {
@@ -2619,6 +2627,7 @@ impl JmapClient {
                         return Err(BlobFetchError::TooLarge {
                             total: chunk_end,
                             limit: max_bytes,
+                            consumed: chunk_end,
                         });
                     }
                 }
@@ -3609,6 +3618,81 @@ impl JmapClient {
         Err(anyhow!("Email/query returned no method response"))
     }
 
+    /// Query message ids AND the total match count (RFC 8621 §5.5
+    /// `calculateTotal`), FAIL-CLOSED: a response missing `ids` (or `total`, or
+    /// containing a non-string id) is a typed `Err`, never an empty page. Find
+    /// uses this to build a result snapshot whose pinned `Total` never exceeds
+    /// the ids it can actually serve (a server-capped page must not advertise
+    /// rows a continuation can never reach).
+    pub async fn query_email_ids_total(
+        &self,
+        params: QueryEmailsParams<'_>,
+    ) -> Result<(Vec<String>, u64, Option<String>)> {
+        let session = self.get_session(params.username, params.password).await?;
+        let api_url = &session.api_url;
+
+        let filter_val = params.filter.unwrap_or_else(|| json!({}));
+        let sort_val = params
+            .sort
+            .unwrap_or_else(|| vec![json!({"property": "receivedAt", "isAscending": false})]);
+        let mut args = json!({
+            "accountId": params.account_id,
+            "filter": filter_val,
+            "sort": sort_val,
+            "position": params.position,
+            "limit": params.limit,
+            "calculateTotal": true,
+        });
+        if let Some(anchor) = params.anchor {
+            args["anchor"] = json!(anchor);
+            args["anchorOffset"] = json!(params.anchor_offset);
+        }
+        let method_calls = vec![("Email/query", args, "q0")];
+
+        let response = self
+            .api_call(
+                api_url,
+                &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+                method_calls,
+                params.username,
+                params.password,
+            )
+            .await?;
+
+        for (method, data, _) in response.method_responses {
+            if method == "Email/query" {
+                let ids_val = data
+                    .get("ids")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| anyhow!("Email/query response is missing its `ids` array"))?;
+                let ids: Vec<String> = ids_val
+                    .iter()
+                    .map(|x| {
+                        x.as_str()
+                            .map(String::from)
+                            .ok_or_else(|| anyhow!("Email/query `ids` had a non-string element"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let total = data.get("total").and_then(|v| v.as_u64()).ok_or_else(|| {
+                    anyhow!("Email/query response is missing its `total` (calculateTotal)")
+                })?;
+                // The `queryState` lets a multi-page caller detect that the
+                // result set changed between pages (RFC 8620 §5.5), which would
+                // otherwise let a numeric-offset page skip or repeat a row.
+                let query_state = data
+                    .get("queryState")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                return Ok((ids, total, query_state));
+            }
+            if method == "error" {
+                return Err(anyhow!("Email/query failed: {data}"));
+            }
+        }
+
+        Err(anyhow!("Email/query returned no method response"))
+    }
+
     /// Fetch one `Thread` (RFC 8621 §4.2) and return its member email ids.
     ///
     /// This is the STANDARD way to enumerate a conversation: `Email/query`'s
@@ -3844,6 +3928,87 @@ impl JmapClient {
             )
             .await?;
         Ok(emails.into_iter().next())
+    }
+
+    /// Get ONE email, FAIL-CLOSED on a backend response that does not account
+    /// for the id.
+    ///
+    /// [`Self::get_email`] returns `Ok(None)` whenever the `Email/get` list has
+    /// no row, which conflates an EXPLICIT `notFound` (the message is gone) with
+    /// a row the typed decode dropped or an id the response omitted entirely. A
+    /// caller that reports "not found" for the latter makes a client skip a live
+    /// item. This variant returns `Ok(None)` ONLY for an explicit `notFound`; an
+    /// id that is neither in `list` nor in `notFound` is a typed `Err` (the
+    /// caller answers a retryable server error).
+    pub async fn get_email_strict(
+        &self,
+        account_id: &str,
+        email_id: &str,
+        username: &str,
+        password: &SecretString,
+        fetch_bodies: bool,
+    ) -> Result<Option<JmapEmail>> {
+        let session = self.get_session(username, password).await?;
+        let api_url = &session.api_url;
+        let mut arguments = json!({
+            "accountId": account_id,
+            "ids": [email_id],
+            "properties": json!(Self::MAIL_PROPERTIES),
+            "bodyProperties": ["partId", "blobId", "size", "type", "charset", "value"],
+        });
+        if fetch_bodies {
+            arguments["fetchTextBodyValues"] = json!(true);
+            arguments["fetchHTMLBodyValues"] = json!(true);
+        }
+        let response = self
+            .api_call(
+                api_url,
+                &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+                vec![("Email/get", arguments, "g0")],
+                username,
+                password,
+            )
+            .await?;
+        for (method, data, _) in response.method_responses {
+            if method == "Email/get" {
+                let in_list = data
+                    .get("list")
+                    .and_then(|l| l.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .any(|e| e.get("id").and_then(|v| v.as_str()) == Some(email_id))
+                    })
+                    .unwrap_or(false);
+                let not_found = data
+                    .get("notFound")
+                    .and_then(|l| l.as_array())
+                    .map(|a| a.iter().any(|v| v.as_str() == Some(email_id)))
+                    .unwrap_or(false);
+                if not_found && !in_list {
+                    return Ok(None);
+                }
+                let decoded = decode_email_get_list(&data)?;
+                // Return ONLY the requested id's row: a backend that returns
+                // extra rows (or a different row) must not make us report the
+                // wrong message. Select by id, never "the last row".
+                return match decoded
+                    .into_iter()
+                    .find(|e| e.id.as_deref() == Some(email_id))
+                {
+                    Some(email) => Ok(Some(email)),
+                    // Listed but dropped by the typed decode, a different id, or
+                    // absent from both `list` and `notFound`: a live item could
+                    // still exist, so fail closed instead of reporting it missing.
+                    None => Err(anyhow!(
+                        "Email/get did not return a usable row for the requested id (neither in `list` nor in `notFound`)"
+                    )),
+                };
+            }
+            if method == "error" {
+                return Err(anyhow!("Email/get failed: {data}"));
+            }
+        }
+        Err(anyhow!("Email/get returned no method response"))
     }
 
     /// Authoritative membership of ONE message in ONE mailbox.
@@ -7518,6 +7683,12 @@ impl JmapClient {
             let mut total: Option<u64> = None;
             let mut saw_get = false;
             let mut page_ids: Vec<String> = Vec::new();
+            // The mailboxes `Mailbox/get` returned for THIS page. Verified to
+            // match `page_ids` exactly before it is appended, so a get that drops
+            // (or invents) an id cannot produce an inventory that silently omits
+            // a live mailbox (which `reconcile_deferred_folder_prunes` would then
+            // prune).
+            let mut page_list: Vec<JmapMailbox> = Vec::new();
             for (method, data, _) in response.method_responses {
                 if method == "error" {
                     return Err(anyhow!("Mailbox/query returned method error: {}", data));
@@ -7562,7 +7733,7 @@ impl JmapClient {
                     let list_value = data.get("list").ok_or_else(|| {
                         anyhow!("Mailbox/get response is missing its `list` array")
                     })?;
-                    let mut list: Vec<JmapMailbox> = serde_json::from_value(list_value.clone())
+                    let list: Vec<JmapMailbox> = serde_json::from_value(list_value.clone())
                         .map_err(|e| {
                             anyhow!("Mailbox/get returned an undecodable mailbox list: {e}")
                         })?;
@@ -7577,7 +7748,7 @@ impl JmapClient {
                             "Mailbox/get returned a mailbox without a usable id"
                         ));
                     }
-                    all.append(&mut list);
+                    page_list = list;
                 }
             }
             if !saw_get {
@@ -7585,6 +7756,30 @@ impl JmapClient {
                     "Unexpected JMAP response structure for Mailbox/get"
                 ));
             }
+            // Strict per-page accounting: `Mailbox/get` MUST return exactly the
+            // ids this page's `Mailbox/query` named. A shorter list (a dropped
+            // live mailbox) or a different id set would make `all` omit a mailbox
+            // the walk never re-queries, so the inventory would be incomplete yet
+            // treated as authoritative.
+            if page_list.len() != page_ids.len() {
+                return Err(anyhow!(
+                    "Mailbox/get returned {} mailboxes for a {}-id Mailbox/query page",
+                    page_list.len(),
+                    page_ids.len()
+                ));
+            }
+            {
+                let returned: std::collections::HashSet<&str> =
+                    page_list.iter().filter_map(|m| m.id.as_deref()).collect();
+                let queried: std::collections::HashSet<&str> =
+                    page_ids.iter().map(String::as_str).collect();
+                if returned != queried {
+                    return Err(anyhow!(
+                        "Mailbox/get returned a different id set than the Mailbox/query page"
+                    ));
+                }
+            }
+            all.extend(page_list);
             // A zero-length page means the walk is complete. Otherwise advance
             // by the page's actual length and stop once the requested `total`
             // (calculateTotal) is reached. Using the server's own `total` rather
@@ -7636,6 +7831,21 @@ impl JmapClient {
             }
         }
 
+        // A duplicate id across pages would double-count a mailbox and is a sign
+        // the walk is not a single consistent result set; refuse it rather than
+        // publish an inventory with a repeated entry.
+        {
+            let mut seen: std::collections::HashSet<&str> =
+                std::collections::HashSet::with_capacity(all.len());
+            if all
+                .iter()
+                .any(|m| m.id.as_deref().is_some_and(|id| !seen.insert(id)))
+            {
+                return Err(anyhow!(
+                    "Mailbox/query walk returned a duplicate mailbox id; refusing a non-authoritative inventory"
+                ));
+            }
+        }
         let total = all.len() as u64;
         Ok(MailboxListResult {
             mailboxes: all,

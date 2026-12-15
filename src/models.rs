@@ -19,6 +19,39 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Trust-anchor cache for EAS `ValidateCert`: the last SUCCESSFUL load plus the
+/// time of the last failed attempt (for bounded retry backoff). A failed load is
+/// never cached as a success, so a transient bundle-mount outage recovers on a
+/// later request instead of pinning the gateway to the fallback for its lifetime.
+#[derive(Default)]
+struct SmimeAnchorCache {
+    loaded: Option<Arc<Vec<rustls_pki_types::CertificateDer<'static>>>>,
+    /// When `loaded` came from a PARTIAL OS store load (some roots loaded, some
+    /// files failed), the instant it was loaded. After `PARTIAL_RETRY` the store
+    /// is reloaded so a recovered file can supply the missing root without a
+    /// process restart; a permanently unparsable file keeps the usable subset.
+    partial_since: Option<std::time::Instant>,
+    last_failure: Option<std::time::Instant>,
+}
+
+/// Whether a failed trust-anchor load is still inside its retry backoff window.
+fn smime_backoff_active(
+    last_failure: Option<std::time::Instant>,
+    now: std::time::Instant,
+    backoff: Duration,
+) -> bool {
+    last_failure.is_some_and(|t| now.saturating_duration_since(t) < backoff)
+}
+
+/// Whether a PARTIAL trust-anchor load has aged past its reload deadline.
+fn smime_partial_stale(
+    partial_since: Option<std::time::Instant>,
+    now: std::time::Instant,
+    retry: Duration,
+) -> bool {
+    partial_since.is_some_and(|t| now.saturating_duration_since(t) >= retry)
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub cfg: Config,
@@ -90,7 +123,37 @@ pub struct AppState {
     /// order as the other per-user state); entries are left in place so the lock
     /// identity is stable across requests.
     pub ews_delta_locks: Arc<dashmap::DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Lazily-loaded trusted CA certificates for EAS `ValidateCert`
+    /// ([MS-ASCMD] §2.2.1.22). Loaded on the first `ValidateCert` request so
+    /// startup — and the many tests that never exercise the command — do not pay
+    /// to parse the OS trust store. Loaded from `GATEWAY_SMIME_CA_BUNDLE` when
+    /// set, otherwise from the operating system store. Only a SUCCESSFUL load is
+    /// cached; a failure is retried after a bounded backoff.
+    smime_trust_anchors: Arc<parking_lot::Mutex<SmimeAnchorCache>>,
+    /// Active EAS `Find` searches keyed by `owner + U+001F + SearchId`, used to
+    /// validate pagination: a non-zero `<Range>` start is a continuation and is
+    /// legal only for a `<SearchId>` the client already used ([MS-ASCMD]
+    /// §2.2.3.160). Capacity- and TTL-bounded so it cannot grow without limit.
+    pub find_searches: moka::sync::Cache<String, crate::eas::FindSnapshot>,
+    /// Per-key high-water mark of the newest Find snapshot ticket ever PUBLISHED.
+    /// It outlives an invalidated/evicted `find_searches` entry so a request that
+    /// STARTED earlier can never publish after a later one whose entry is gone.
+    /// The map is bounded by ACTIVE operations, not by an arbitrary capacity: an
+    /// entry is removed only when the last in-flight Find for its key finishes
+    /// (see `find_active_searches`), so capacity pressure can never evict the
+    /// ordering record an older in-flight request still needs.
+    pub find_publish_floor: dashmap::DashMap<String, u64>,
+    /// Number of in-flight NEW Find searches per key. A key's publish floor is
+    /// retained while this is non-zero, so an older-started request can never
+    /// lose the high-water mark it must be compared against (moka capacity
+    /// eviction previously could drop it). Removed when the count returns to 0,
+    /// which bounds the maps by concurrent Find operations.
+    pub find_active_searches: dashmap::DashMap<String, usize>,
 }
+
+/// Weight budget for `AppState::find_searches` (64 MiB of retained snapshots,
+/// charged by each entry's `FindSnapshot::retained_bytes`).
+const FIND_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 impl AppState {
     pub fn new(cfg: Config, storage: Arc<Storage>) -> Self {
@@ -425,6 +488,68 @@ impl AppState {
             push_registry,
             jmap_calendar_write_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             ews_delta_locks: Arc::new(dashmap::DashMap::new()),
+            smime_trust_anchors: Arc::new(parking_lot::Mutex::new(SmimeAnchorCache::default())),
+            find_searches: moka::sync::Cache::builder()
+                // Bound the cache by RETAINED BYTES, not entry count: each
+                // snapshot holds up to 2048 ids or 256 pre-rendered GAL rows, so
+                // a count cap alone (256 entries) would pin tens of MiB the
+                // count cannot see. The weigher charges the key, the snapshot's
+                // retained bytes and a per-entry overhead against a 64 MiB
+                // budget.
+                .max_capacity(FIND_CACHE_MAX_BYTES)
+                .weigher(|key: &String, value: &crate::eas::FindSnapshot| -> u32 {
+                    let bytes = key
+                        .len()
+                        .saturating_add(value.retained_bytes())
+                        .saturating_add(128);
+                    u32::try_from(bytes).unwrap_or(u32::MAX)
+                })
+                .time_to_live(Duration::from_secs(3600))
+                .build(),
+            find_publish_floor: dashmap::DashMap::new(),
+            find_active_searches: dashmap::DashMap::new(),
+        }
+    }
+
+    /// The trusted CA certificates used by EAS `ValidateCert`, loaded lazily and
+    /// cached only after a SUCCESSFUL load. A configured-but-unreadable bundle is
+    /// a typed error (the caller answers ValidateCert global `Status 17`), never
+    /// a silent OS-store fallback; a failed load is retried only after
+    /// `RETRY_BACKOFF` so a dead mount is not hammered on every request. An empty
+    /// anchor set means no chain can be trusted (fail-closed).
+    pub fn smime_trust_anchors(
+        &self,
+    ) -> anyhow::Result<Arc<Vec<rustls_pki_types::CertificateDer<'static>>>> {
+        const RETRY_BACKOFF: Duration = Duration::from_secs(30);
+        // A partial OS store load (some roots, some failed files) is reloaded
+        // after this deadline so a recovered store can supply the missing root
+        // without a restart. A complete load (bundle, or an error-free OS store)
+        // is cached for the process lifetime.
+        const PARTIAL_RETRY: Duration = Duration::from_secs(300);
+        let now = std::time::Instant::now();
+        let mut cache = self.smime_trust_anchors.lock();
+        let loaded_fresh =
+            cache.loaded.is_some() && !smime_partial_stale(cache.partial_since, now, PARTIAL_RETRY);
+        if loaded_fresh && let Some(anchors) = &cache.loaded {
+            return Ok(Arc::clone(anchors));
+        }
+        if smime_backoff_active(cache.last_failure, now, RETRY_BACKOFF) {
+            anyhow::bail!("S/MIME trust anchors unavailable; retry after the backoff window");
+        }
+        match crate::eas_cert::load_trust_anchors(&self.cfg.smime_ca_bundle) {
+            Ok(loaded) => {
+                let anchors = Arc::new(loaded.anchors);
+                cache.loaded = Some(Arc::clone(&anchors));
+                cache.partial_since = loaded.partial.then_some(now);
+                cache.last_failure = None;
+                Ok(anchors)
+            }
+            Err(e) => {
+                cache.last_failure = Some(now);
+                Err(anyhow::anyhow!(
+                    "failed to load the S/MIME trust anchors: {e}"
+                ))
+            }
         }
     }
 

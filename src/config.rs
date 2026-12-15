@@ -98,6 +98,12 @@ const ENV_MAPI_OIDC_ISSUER: &str = "GATEWAY_MAPI_OIDC_ISSUER";
 const ENV_MAPI_OIDC_AUDIENCE: &str = "GATEWAY_MAPI_OIDC_AUDIENCE";
 const ENV_MAPI_ORG: &str = "GATEWAY_MAPI_ORG";
 const ENV_SMIME_CERT_STORE_DIR: &str = "GATEWAY_SMIME_CERT_STORE_DIR";
+/// Path to a PEM bundle of trusted CA certificates used by EAS `ValidateCert`
+/// ([MS-ASCMD] §2.2.1.22). Empty means "use the operating system trust store"
+/// (the image ships `ca-certificates`). A configured bundle that cannot be read
+/// is a server error (ValidateCert global Status 17, retried after a backoff),
+/// never a silent fallback to the system store.
+const ENV_SMIME_CA_BUNDLE: &str = "GATEWAY_SMIME_CA_BUNDLE";
 /// ROADMAP P0 item 6 — ceiling for a FULL-TABLE MAPI operation (Restrict,
 /// SortTable, FindRow, FastTransfer) that must materialise every row of a
 /// folder. Normal `RopQueryRows` paging is bounded by a small window and is
@@ -416,6 +422,11 @@ pub struct Config {
     /// via `GATEWAY_SMIME_CERT_STORE_DIR`.
     #[serde(default)]
     pub smime_cert_store_dir: String,
+    /// PEM bundle of trusted CA certificates for EAS `ValidateCert`
+    /// ([MS-ASCMD] §2.2.1.22). Empty means "use the OS trust store".
+    /// Configurable via `GATEWAY_SMIME_CA_BUNDLE`.
+    #[serde(default)]
+    pub smime_ca_bundle: String,
 }
 
 fn default_server_version() -> String {
@@ -624,7 +635,7 @@ impl Config {
                 .map_err(|e| anyhow::anyhow!("Failed to parse config TOML at '{}': {}", path, e))?
         };
 
-        apply_environment_overrides(&mut cfg);
+        apply_environment_overrides(&mut cfg)?;
         cfg.finalize();
 
         if cfg.gateway_host.is_empty() {
@@ -1019,7 +1030,25 @@ fn apply_env_usize(cfg: &mut Config, env_name: &str, setter: impl FnOnce(&mut Co
     }
 }
 
-fn apply_environment_overrides(cfg: &mut Config) {
+/// Resolve the `GATEWAY_SMIME_CA_BUNDLE` override from the process environment.
+/// Absent keeps `current` (the TOML/default value); present (even empty) wins.
+/// A non-Unicode value is a hard error (fail closed) — treating it as unset
+/// would silently validate against a trust set the operator did not select.
+fn smime_ca_bundle_override(
+    current: String,
+    env: Result<String, std::env::VarError>,
+) -> anyhow::Result<String> {
+    match env {
+        Ok(v) => Ok(v),
+        Err(std::env::VarError::NotPresent) => Ok(current),
+        Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!(
+            "{ENV_SMIME_CA_BUNDLE} is set to a value that is not valid Unicode; \
+             use a UTF-8 bundle path or unset it"
+        ),
+    }
+}
+
+fn apply_environment_overrides(cfg: &mut Config) -> anyhow::Result<()> {
     apply_env_string(cfg, get_env_with_fallback(ENV_BIND, None), |c, v| {
         c.bind = v
     });
@@ -1445,6 +1474,18 @@ fn apply_environment_overrides(cfg: &mut Config) {
             c.smime_cert_store_dir = v;
         },
     );
+    // GATEWAY_SMIME_CA_BUNDLE: an explicitly empty value is meaningful (it
+    // selects the OS trust store), so distinguish "unset" (keep the TOML/default
+    // value) from "set but empty" (clear it). `get_env_with_fallback` drops
+    // empty values, which would otherwise make a TOML-configured bundle
+    // impossible to override with an empty environment variable.
+    // A non-Unicode value (env vars are raw bytes on Linux) must NOT be treated
+    // as unset: that would silently fall through to a TOML/OS trust set the
+    // operator did not select. Reject it so `Config::load` fails closed.
+    cfg.smime_ca_bundle = smime_ca_bundle_override(
+        std::mem::take(&mut cfg.smime_ca_bundle),
+        std::env::var(ENV_SMIME_CA_BUNDLE),
+    )?;
     // Audit §2f.1 — contents-table row bounds (formerly a hard 200-row cap).
     apply_env_usize(cfg, ENV_MAPI_MAX_CONTENTS_ROWS, |c, v| {
         c.mapi_max_contents_rows = v;
@@ -1576,6 +1617,7 @@ fn apply_environment_overrides(cfg: &mut Config) {
     apply_env_usize(cfg, ENV_MAPI_MAX_BODY_BYTES, |c, v| {
         c.mapi_max_body_bytes = v;
     });
+    Ok(())
 }
 
 fn extract_host_from_caldav(url_str: &str) -> Option<String> {
@@ -1831,6 +1873,7 @@ impl Default for Config {
             server_version: default_server_version(),
             server_exchange_version: default_server_exchange_version(),
             smime_cert_store_dir: String::new(),
+            smime_ca_bundle: String::new(),
         }
     }
 }

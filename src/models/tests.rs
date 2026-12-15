@@ -281,3 +281,37 @@ async fn zero_rate_limit_configuration_does_not_panic() {
     let state = state_for(cfg).await;
     assert!(state.rate_limiter.is_some(), "rate limiting stays enabled");
 }
+
+// PR #2124 round-4 (finding #7): the trust-anchor retry gate must be exercised
+// at the boundary with a controlled clock, not only through the loader's return
+// value. These pure helpers carry the cache's timing decisions.
+#[test]
+fn smime_retry_gate_skips_just_before_and_retries_at_the_deadline() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let backoff = Duration::from_secs(30);
+    // 29s ago → still inside the backoff → skip the reload.
+    let t29 = now.checked_sub(Duration::from_secs(29)).expect("instant");
+    assert!(super::smime_backoff_active(Some(t29), now, backoff));
+    // Exactly 30s ago → the backoff has elapsed → retry.
+    let t30 = now.checked_sub(Duration::from_secs(30)).expect("instant");
+    assert!(!super::smime_backoff_active(Some(t30), now, backoff));
+    // No prior failure → not active.
+    assert!(!super::smime_backoff_active(None, now, backoff));
+}
+
+#[test]
+fn smime_partial_load_is_reloaded_after_the_deadline() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let retry = Duration::from_secs(300);
+    // 299s ago → still fresh → serve the cached partial set.
+    let t299 = now.checked_sub(Duration::from_secs(299)).expect("instant");
+    assert!(!super::smime_partial_stale(Some(t299), now, retry));
+    // At the 300s deadline → stale → reload so a recovered store can supply the
+    // missing root.
+    let t300 = now.checked_sub(Duration::from_secs(300)).expect("instant");
+    assert!(super::smime_partial_stale(Some(t300), now, retry));
+    // A complete load (no partial marker) is never stale.
+    assert!(!super::smime_partial_stale(None, now, retry));
+}

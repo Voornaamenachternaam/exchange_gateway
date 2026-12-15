@@ -329,6 +329,20 @@ services:
       # "PKCS#7" (.p7b/.p7c) files imported at startup. Leave empty to serve
       # only harvested certificates.
       - GATEWAY_SMIME_CERT_STORE_DIR=
+      # OPTIONAL trust-anchor bundle (a PEM file of CA certificates) used to
+      # validate S/MIME certificate chains for EAS ValidateCert
+      # ([MS-ASCMD] §2.2.1.22). Left COMMENTED OUT by default: an unset value
+      # PRESERVES a bundle set in a mounted TOML config (GATEWAY_CONFIG), and the
+      # OS trust store is used only when the effective value is empty. This keeps
+      # an empty environment variable from silently clearing a TOML bundle.
+      # Uncomment to point at a private bundle, e.g.:
+      # - GATEWAY_SMIME_CA_BUNDLE=/etc/exchange-gateway/smime-ca.pem
+      # Or uncomment the EMPTY form to override TOML and force the OS store:
+      # - GATEWAY_SMIME_CA_BUNDLE=
+      # NOTE the path is INSIDE the container (mount it read-only), the process
+      # runs as UID 10001 and must be able to read it, and the first successful
+      # load is CACHED — restart the gateway after replacing the bundle so the
+      # new roots take effect.
 
     ports:
       # Loopback only: host-run cloudflared reaches the container via
