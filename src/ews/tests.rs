@@ -2487,6 +2487,48 @@ async fn contacts_find_item_fails_retryably_on_jmap_outage() {
     );
 }
 
+/// A GetItem whose JMAP backend is unreachable must fail retryably, not as
+/// `ErrorItemNotFound`: a false "gone" makes the client drop a message that
+/// still exists on the server.
+#[tokio::test]
+async fn get_item_backend_outage_is_server_busy_not_item_not_found() {
+    let cfg = crate::config::Config {
+        jmap_base: "http://127.0.0.1:1".to_string(),
+        email_enabled: true,
+        mail_domain: "example.com".to_string(),
+        hmac_secret: SecretString::from("a".repeat(32)),
+        ..Default::default()
+    };
+    let storage = crate::storage::Storage::new("sqlite::memory:")
+        .await
+        .expect("storage");
+    storage.init_schema().await.expect("schema");
+    let state = Arc::new(crate::models::AppState::new(cfg, Arc::new(storage)));
+    let auth = AuthContext {
+        username: "user@example.com".to_string(),
+        password: SecretString::from("pw"),
+    };
+
+    let body = r#"<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+  <soap:Body>
+    <m:GetItem xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"
+               xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types">
+      <m:ItemShape><t:BaseShape>Default</t:BaseShape></m:ItemShape>
+      <m:ItemIds><t:ItemId Id="em-does-not-matter"/></m:ItemIds>
+    </m:GetItem>
+  </soap:Body>
+</soap:Envelope>"#;
+    let text = response_body(handle_get_item(&state, &auth, body).await).await;
+    assert!(
+        text.contains("ErrorServerBusy"),
+        "a JMAP outage must be retryable, got: {text}"
+    );
+    assert!(
+        !text.contains("ErrorItemNotFound"),
+        "a backend outage must not masquerade as a missing item, got: {text}"
+    );
+}
+
 // ---- AUDIT3.MD #3: EWS contacts SyncFolderItems -------------------------
 
 fn sync_contacts_request(sync_state: Option<&str>) -> String {
@@ -6334,5 +6376,545 @@ async fn get_user_photo_contact_lookup_failure_is_retryable() {
     assert!(
         !text.contains("<m:HasChanged>false</m:HasChanged>"),
         "{text}"
+    );
+}
+
+#[tokio::test]
+async fn install_and_uninstall_app_report_truthful_unsupported() {
+    // No add-in store is configured: reporting Success would falsely claim a
+    // state change. Both operations must answer a typed error instead. Per
+    // [MS-OXWSCEXT] §3.1.4.5.1.2 / §3.1.4.6.1.2 the ResponseClass and a direct
+    // <ResponseCode> child live on the operation response element ITSELF — there
+    // is no <ResponseMessages> wrapper and no `*ResponseMessage` type.
+    let install = response_body(super::handle_install_app().await).await;
+    assert!(
+        install.contains("ResponseClass=\"Error\"") && install.contains("ErrorNotSupported"),
+        "InstallApp must not report success, got: {install}"
+    );
+    assert!(
+        install.contains(r#"<m:InstallAppResponse "#) && install.contains("<m:ResponseCode>"),
+        "InstallAppResponse must carry ResponseClass + a direct ResponseCode: {install}"
+    );
+    assert!(
+        !install.contains("<m:ResponseMessages>") && !install.contains("InstallAppResponseMessage"),
+        "InstallApp has no ResponseMessages wrapper / *ResponseMessage type: {install}"
+    );
+    let uninstall = response_body(super::handle_uninstall_app().await).await;
+    assert!(
+        uninstall.contains("ResponseClass=\"Error\"") && uninstall.contains("ErrorNotSupported"),
+        "UninstallApp must not report success, got: {uninstall}"
+    );
+    assert!(
+        uninstall.contains(r#"<m:UninstallAppResponse "#) && uninstall.contains("<m:ResponseCode>"),
+        "UninstallAppResponse must carry ResponseClass + a direct ResponseCode: {uninstall}"
+    );
+    assert!(
+        !uninstall.contains("<m:ResponseMessages>")
+            && !uninstall.contains("UninstallAppResponseMessage"),
+        "UninstallApp has no ResponseMessages wrapper / *ResponseMessage type: {uninstall}"
+    );
+}
+
+#[tokio::test]
+async fn upload_items_reports_truthful_unsupported() {
+    let auth = meeting_auth();
+    let text = response_body(crate::ews_folder_ops::handle_upload_items(&auth).await).await;
+    assert!(
+        text.contains("ResponseClass=\"Error\"") && text.contains("ErrorNotSupported"),
+        "UploadItems must not report success, got: {text}"
+    );
+}
+
+#[tokio::test]
+async fn export_items_without_ids_is_invalid_request() {
+    let state = meeting_test_state().await;
+    let auth = meeting_auth();
+    let body = r#"<m:ExportItems xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><m:ItemIds/></m:ExportItems>"#;
+    let text =
+        response_body(crate::ews_folder_ops::handle_export_items(&state, &auth, body).await).await;
+    assert!(
+        text.contains("ErrorInvalidRequest"),
+        "an empty ItemIds must be a request error, got: {text}"
+    );
+}
+
+#[tokio::test]
+async fn export_items_fails_closed_when_backend_is_unreachable() {
+    // The backend is unreachable (127.0.0.1:1). ExportItems must not fabricate
+    // an empty/successful export — a migration that silently drops items is
+    // worse than a retryable error.
+    let state = meeting_test_state().await;
+    let auth = meeting_auth();
+    let body = r#"<m:ExportItems xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><m:ItemIds><t:ItemId Id="em-abc"/></m:ItemIds></m:ExportItems>"#;
+    let text =
+        response_body(crate::ews_folder_ops::handle_export_items(&state, &auth, body).await).await;
+    assert!(
+        text.contains("ErrorServerBusy"),
+        "a backend outage must be retryable, got: {text}"
+    );
+    assert!(
+        !text.contains("ResponseClass=\"Success\""),
+        "a failed export must not report success, got: {text}"
+    );
+}
+
+#[test]
+fn export_budget_boundaries() {
+    use crate::ews_folder_ops::{
+        ExportBudget, MAX_EXPORT_ITEM_BYTES, MAX_EXPORT_TOTAL_ENCODED_BYTES, export_budget,
+    };
+    assert_eq!(export_budget(0, 0), ExportBudget::Fits);
+    // Per-item ceiling: exactly at the cap fits, one byte past is too large.
+    assert_eq!(export_budget(MAX_EXPORT_ITEM_BYTES, 0), ExportBudget::Fits);
+    assert_eq!(
+        export_budget(MAX_EXPORT_ITEM_BYTES + 1, 0),
+        ExportBudget::ItemTooLarge
+    );
+    // Total ceiling: 3 bytes encode to 4 base64 bytes.
+    let four = 4;
+    assert_eq!(
+        export_budget(3, MAX_EXPORT_TOTAL_ENCODED_BYTES - four),
+        ExportBudget::Fits
+    );
+    assert_eq!(
+        export_budget(3, MAX_EXPORT_TOTAL_ENCODED_BYTES - four + 1),
+        ExportBudget::TotalExceeded
+    );
+}
+
+#[tokio::test]
+async fn export_items_rejects_more_than_the_item_cap() {
+    let state = meeting_test_state().await;
+    let auth = meeting_auth();
+    let mut ids = String::new();
+    for n in 0..=crate::ews_folder_ops::MAX_EXPORT_ITEMS {
+        let _ = std::fmt::Write::write_fmt(&mut ids, format_args!("<t:ItemId Id=\"em-{n}\"/>"));
+    }
+    let body = format!(
+        r#"<m:ExportItems xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><m:ItemIds>{ids}</m:ItemIds></m:ExportItems>"#
+    );
+    let text =
+        response_body(crate::ews_folder_ops::handle_export_items(&state, &auth, &body).await).await;
+    assert!(
+        text.contains("ErrorInvalidRequest"),
+        "a request above the item cap must be rejected, got: {text}"
+    );
+}
+
+/// A successful ExportItems must carry the raw RFC 5322 message (including
+/// attachment bytes) in the item XML's `<t:MimeContent>`, and use the messages
+/// namespace `m:ItemId` (not the types namespace `t:ItemId`). Without the MIME
+/// the export is metadata-only and a later UploadItems loses attachments.
+#[tokio::test]
+async fn export_items_carries_the_raw_mime_and_uses_the_messages_item_id() {
+    use axum::routing::{get, post};
+    use base64::Engine;
+    use serde_json::{Value, json};
+    use std::sync::Arc as StdArc;
+
+    const MIME: &[u8] = b"Subject: hello\r\nFrom: s@example.com\r\n\r\nBody\r\n";
+
+    #[derive(Clone)]
+    struct Ctl {
+        base: String,
+    }
+
+    async fn session(axum::Extension(ctl): axum::Extension<Ctl>) -> axum::Json<Value> {
+        axum::Json(json!({
+            "apiUrl": ctl.base,
+            "downloadUrl": format!("{}/download/{{accountId}}/{{blobId}}", ctl.base),
+            "uploadUrl": format!("{}/upload/{{accountId}}", ctl.base),
+            "eventSourceUrl": format!("{}/eventsource", ctl.base),
+            "state": "s",
+            "username": "u",
+            "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+            "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+            "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500}}
+        }))
+    }
+
+    async fn api(body: String) -> axum::response::Response {
+        let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let mut responses = Vec::new();
+        for call in req
+            .get("methodCalls")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+            let cid = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
+            let result = match name {
+                "Email/get" => {
+                    // Echo the REQUESTED ids (a faithful Email/get); a fixed id
+                    // would make `get_email_strict`'s requested-id selection
+                    // report every other id as absent.
+                    let requested: Vec<String> = call
+                        .get(1)
+                        .and_then(|a| a.get("ids"))
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_else(|| vec!["m1".to_string()]);
+                    let list: Vec<Value> = requested
+                        .iter()
+                        .map(|id| {
+                            json!({
+                                "id": id,
+                                "blobId": "b1",
+                                "threadId": "t1",
+                                "mailboxIds": {"mbx-inbox": true},
+                                "keywords": {},
+                                "subject": "hello",
+                                "from": [{"name": "S", "email": "s@example.com"}],
+                                "to": [{"name": "R", "email": "r@example.com"}],
+                                "receivedAt": "2026-11-10T12:00:00Z",
+                                "sentAt": "2026-11-10T12:00:00Z",
+                                "size": 10,
+                                "preview": "hi",
+                                "hasAttachment": false
+                            })
+                        })
+                        .collect();
+                    json!({"accountId": "a", "state": "S1", "list": list})
+                }
+                _ => json!({"accountId": "a"}),
+            };
+            responses.push(json!([name, result, cid]));
+        }
+        let resp = json!({"methodResponses": responses, "sessionState": "s"});
+        axum::response::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(serde_json::to_vec(&resp).unwrap()))
+            .unwrap()
+    }
+
+    async fn download() -> axum::response::Response {
+        axum::response::Response::builder()
+            .status(200)
+            .header("content-type", "message/rfc822")
+            .body(axum::body::Body::from(MIME))
+            .unwrap()
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let ctl = Ctl { base: base.clone() };
+    let app = axum::Router::new()
+        .route("/session", get(session))
+        .route("/", post(api))
+        .route("/download/{account}/{blob}", get(download))
+        .layer(axum::Extension(ctl));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let storage = crate::storage::Storage::new("sqlite::memory:")
+        .await
+        .unwrap();
+    storage.init_schema().await.unwrap();
+    let cfg = crate::config::Config {
+        jmap_base: base.clone(),
+        email_enabled: true,
+        mail_domain: "example.com".to_string(),
+        hmac_secret: SecretString::from("a".repeat(32)),
+        ..Default::default()
+    };
+    let state = StdArc::new(crate::models::AppState::new(cfg, StdArc::new(storage)));
+
+    let body = r#"<m:ExportItems xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><m:ItemIds><t:ItemId Id="em-m1"/></m:ItemIds></m:ExportItems>"#;
+    let text = response_body(
+        crate::ews_folder_ops::handle_export_items(&state, &meeting_auth(), body).await,
+    )
+    .await;
+    assert!(
+        text.contains("ResponseClass=\"Success\""),
+        "a served item must export successfully, got: {text}"
+    );
+    assert!(
+        text.contains("<m:ItemId Id=\"em-m1\""),
+        "the ItemId must be in the messages namespace (m:), got: {text}"
+    );
+    assert!(
+        !text.contains("<t:ItemId Id=\"em-m1\""),
+        "the ItemId must NOT be in the types namespace, got: {text}"
+    );
+
+    // Decode the outer base64 (<m:Data> = base64(item XML)) and assert the raw
+    // MIME is carried (base64) in <t:MimeContent>.
+    let data_start = text.find("<m:Data>").expect("Data element") + "<m:Data>".len();
+    let data_end = text[data_start..]
+        .find("</m:Data>")
+        .map(|i| data_start + i)
+        .expect("Data close");
+    let item_xml = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(&text[data_start..data_end])
+            .expect("outer base64 decodes"),
+    )
+    .expect("item XML utf8");
+    let mime_b64 = base64::engine::general_purpose::STANDARD.encode(MIME);
+    assert!(
+        item_xml.contains(&mime_b64),
+        "the export must carry the raw MIME bytes (base64) in MimeContent; item XML: {item_xml}"
+    );
+
+    // At the cap (MAX_EXPORT_ITEMS = 100) every item exports successfully; the
+    // 101-item rejection is covered by export_items_rejects_more_than_the_item_cap.
+    let mut ids = String::new();
+    for n in 0..crate::ews_folder_ops::MAX_EXPORT_ITEMS {
+        let _ = std::fmt::Write::write_fmt(&mut ids, format_args!("<t:ItemId Id=\"em-m{n}\"/>"));
+    }
+    let body = format!(
+        r#"<m:ExportItems xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><m:ItemIds>{ids}</m:ItemIds></m:ExportItems>"#
+    );
+    let text = response_body(
+        crate::ews_folder_ops::handle_export_items(&state, &meeting_auth(), &body).await,
+    )
+    .await;
+    assert_eq!(
+        text.matches("ResponseClass=\"Success\"").count(),
+        crate::ews_folder_ops::MAX_EXPORT_ITEMS,
+        "all items must export successfully at the cap"
+    );
+    assert!(
+        !text.contains("ResponseClass=\"Error\""),
+        "a full at-cap export must not contain per-item errors"
+    );
+}
+
+/// ExportItems must distinguish an EXPLICIT `notFound` (the item is gone →
+/// per-item `ErrorItemNotFound`) from a response that does not account for the
+/// id (a live item could still exist → retryable `ErrorServerBusy`). The old
+/// `get_email` collapsed both to `Ok(None)` and reported the latter as missing,
+/// which makes an export client skip a live item.
+#[tokio::test]
+async fn export_items_distinguishes_explicit_not_found_from_unaccounted() {
+    use axum::routing::{get, post};
+    use serde_json::{Value, json};
+    use std::sync::Arc as StdArc;
+
+    #[derive(Clone)]
+    struct Ctl {
+        base: String,
+    }
+
+    async fn session(axum::Extension(ctl): axum::Extension<Ctl>) -> axum::Json<Value> {
+        axum::Json(json!({
+            "apiUrl": ctl.base,
+            "downloadUrl": format!("{}/download/{{accountId}}/{{blobId}}", ctl.base),
+            "uploadUrl": format!("{}/upload/{{accountId}}", ctl.base),
+            "eventSourceUrl": format!("{}/eventsource", ctl.base),
+            "state": "s",
+            "username": "u",
+            "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+            "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+            "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500}}
+        }))
+    }
+
+    async fn api(body: String) -> axum::response::Response {
+        let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let mut responses = Vec::new();
+        for call in req
+            .get("methodCalls")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+            let cid = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
+            let id = call
+                .get(1)
+                .and_then(|a| a.get("ids"))
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let result = match name {
+                "Email/get" => match id {
+                    // Explicit absence: listed in notFound.
+                    "m-missing" => {
+                        json!({"accountId": "a", "state": "S1", "list": [], "notFound": ["m-missing"]})
+                    }
+                    // Unaccounted: empty list AND no notFound.
+                    "m-ghost" => json!({"accountId": "a", "state": "S1", "list": []}),
+                    // A live, decodable row.
+                    _ => json!({"accountId": "a", "state": "S1", "list": [{
+                        "id": "m1", "blobId": "b1", "threadId": "t1",
+                        "mailboxIds": {"mbx-inbox": true}, "keywords": {},
+                        "subject": "hello", "from": [{"name": "S", "email": "s@example.com"}],
+                        "to": [{"name": "R", "email": "r@example.com"}],
+                        "receivedAt": "2026-11-10T12:00:00Z", "sentAt": "2026-11-10T12:00:00Z",
+                        "size": 10, "preview": "hi", "hasAttachment": false
+                    }]}),
+                },
+                _ => json!({"accountId": "a"}),
+            };
+            responses.push(json!([name, result, cid]));
+        }
+        let resp = json!({"methodResponses": responses, "sessionState": "s"});
+        axum::response::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(serde_json::to_vec(&resp).unwrap()))
+            .unwrap()
+    }
+
+    async fn download() -> axum::response::Response {
+        axum::response::Response::builder()
+            .status(200)
+            .header("content-type", "message/rfc822")
+            .body(axum::body::Body::from(
+                b"Subject: hi\r\n\r\nBody\r\n".as_slice(),
+            ))
+            .unwrap()
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let ctl = Ctl { base: base.clone() };
+    let app = axum::Router::new()
+        .route("/session", get(session))
+        .route("/", post(api))
+        .route("/download/{account}/{blob}", get(download))
+        .layer(axum::Extension(ctl));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let storage = crate::storage::Storage::new("sqlite::memory:")
+        .await
+        .unwrap();
+    storage.init_schema().await.unwrap();
+    let cfg = crate::config::Config {
+        jmap_base: base.clone(),
+        email_enabled: true,
+        mail_domain: "example.com".to_string(),
+        hmac_secret: SecretString::from("a".repeat(32)),
+        ..Default::default()
+    };
+    let state = StdArc::new(crate::models::AppState::new(cfg, StdArc::new(storage)));
+
+    let export = |id: &str| {
+        format!(
+            r#"<m:ExportItems xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><m:ItemIds><t:ItemId Id="{id}"/></m:ItemIds></m:ExportItems>"#
+        )
+    };
+
+    // Explicit notFound → per-item ErrorItemNotFound.
+    let text = response_body(
+        crate::ews_folder_ops::handle_export_items(
+            &state,
+            &meeting_auth(),
+            &export("em-m-missing"),
+        )
+        .await,
+    )
+    .await;
+    assert!(
+        text.contains("ErrorItemNotFound"),
+        "an explicit notFound must be a per-item missing result, got: {text}"
+    );
+
+    // Unaccounted id (no list row, no notFound) → retryable server error.
+    let text = response_body(
+        crate::ews_folder_ops::handle_export_items(&state, &meeting_auth(), &export("em-m-ghost"))
+            .await,
+    )
+    .await;
+    assert!(
+        text.contains("ErrorServerBusy"),
+        "an unaccounted id must fail closed retryable, got: {text}"
+    );
+    assert!(
+        !text.contains("ErrorItemNotFound"),
+        "an unaccounted id must NOT be reported as missing, got: {text}"
+    );
+
+    // Control: a live row still exports successfully.
+    let text = response_body(
+        crate::ews_folder_ops::handle_export_items(&state, &meeting_auth(), &export("em-m1")).await,
+    )
+    .await;
+    assert!(
+        text.contains("ResponseClass=\"Success\""),
+        "a live row must export, got: {text}"
+    );
+}
+
+/// The aggregate export budget caps the MIME download BEFORE it happens: when
+/// the budget is exhausted the cap is `None`, so the handler reports a per-item
+/// size error without fetching a blob it would only discard.
+#[test]
+fn export_fetch_cap_stops_before_downloading_when_budget_is_exhausted() {
+    use crate::ews_folder_ops::{MAX_EXPORT_TOTAL_ENCODED_BYTES, export_fetch_cap};
+    const MAX_MIME: usize = 34 * 1024 * 1024;
+    // Fresh budget: the cap is the per-message MIME max.
+    assert_eq!(export_fetch_cap(0, MAX_MIME), Some(MAX_MIME));
+    // Partly used: the cap is the REMAINING budget when it is smaller.
+    assert_eq!(
+        export_fetch_cap(MAX_EXPORT_TOTAL_ENCODED_BYTES - 10, MAX_MIME),
+        Some(10)
+    );
+    // Exhausted (or over): None → do not download.
+    assert_eq!(
+        export_fetch_cap(MAX_EXPORT_TOTAL_ENCODED_BYTES, MAX_MIME),
+        None
+    );
+    assert_eq!(
+        export_fetch_cap(MAX_EXPORT_TOTAL_ENCODED_BYTES + 1, MAX_MIME),
+        None
+    );
+}
+
+/// `ews_message_xml_upper_bound` must bound the ACTUAL render (the guard is only
+/// valid if it is never below the true size), including when a value expands
+/// under XML escaping.
+#[test]
+fn ews_message_xml_upper_bound_covers_the_render() {
+    use crate::email::{ews_message_xml_upper_bound, render_jmap_email_as_ews_message_with_mime};
+    use crate::jmap::{JmapEmail, JmapEmailAddress};
+
+    let email = JmapEmail {
+        id: Some("m1".to_string()),
+        blob_id: Some("b1".to_string()),
+        thread_id: Some("t1".to_string()),
+        mailbox_ids: None,
+        keywords: None,
+        subject: Some("<&>\"'".repeat(50)),
+        from: Some(vec![JmapEmailAddress {
+            name: Some("<&>".to_string()),
+            email: Some("s@example.com".to_string()),
+        }]),
+        to: None,
+        cc: None,
+        bcc: None,
+        received_at: Some("2026-11-10T12:00:00Z".to_string()),
+        sent_at: Some("2026-11-10T12:00:00Z".to_string()),
+        size: Some(10),
+        preview: Some("<&>".repeat(100)),
+        has_attachment: Some(false),
+        body_values: None,
+        text_body: None,
+        html_body: None,
+        attachments: None,
+        message_id: None,
+        in_reply_to: None,
+        references: None,
+        header_raw: Some("<&>".repeat(100)),
+        ..Default::default()
+    };
+    let mime = vec![b'x'; 4096];
+    let rendered = render_jmap_email_as_ews_message_with_mime(&email, "em-m1", "ck", Some(&mime));
+    let bound = ews_message_xml_upper_bound(&email, "em-m1", "ck", mime.len());
+    assert!(
+        bound >= rendered.len(),
+        "the bound ({bound}) must cover the render ({}); otherwise the pre-render guard is unsound",
+        rendered.len()
     );
 }

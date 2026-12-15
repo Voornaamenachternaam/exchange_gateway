@@ -7,9 +7,35 @@ use super::{
     ENV_MAPI_MAX_COMPOSE_BYTES, ENV_MAX_PING_HEARTBEAT, ENV_REQUIRE_HTTPS_HEADER,
     ENV_TRUSTED_PROXY_HEADER, MAX_MAPI_BODY_BYTES_CEILING, SecretString, apply_env_string,
     apply_environment_overrides, derived_max_body_bytes, get_env_with_fallback, get_secret_env,
-    is_placeholder_host,
+    is_placeholder_host, smime_ca_bundle_override,
 };
 use temp_env::with_var;
+
+#[cfg(unix)]
+#[test]
+fn test_smime_ca_bundle_override_rejects_non_unicode() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    // Absent keeps the current (TOML/default) value.
+    assert_eq!(
+        smime_ca_bundle_override("/toml.pem".to_string(), Err(std::env::VarError::NotPresent))
+            .expect("absent is not an error"),
+        "/toml.pem"
+    );
+    // Present (even empty) wins.
+    assert_eq!(
+        smime_ca_bundle_override("/toml.pem".to_string(), Ok(String::new())).expect("present wins"),
+        ""
+    );
+    // A non-Unicode value is a hard error, never treated as unset (which would
+    // silently fall back to the TOML/OS trust set).
+    let bad = OsString::from_vec(vec![0x66, 0xff, 0xfe]);
+    let err = smime_ca_bundle_override(
+        "/toml.pem".to_string(),
+        Err(std::env::VarError::NotUnicode(bad)),
+    );
+    assert!(err.is_err(), "a non-Unicode override must fail closed");
+}
 
 #[test]
 fn test_auth_warm_path_env_overrides_apply() {
@@ -18,7 +44,7 @@ fn test_auth_warm_path_env_overrides_apply() {
         with_var(ENV_AUTH_BACKEND_FAILURE_THRESHOLD, Some("3"), || {
             with_var(ENV_AUTH_BACKEND_MAX_BACKOFF_SECS, Some("90"), || {
                 let mut cfg = Config::default();
-                apply_environment_overrides(&mut cfg);
+                apply_environment_overrides(&mut cfg).expect("env overrides");
                 assert_eq!(cfg.auth_probe_min_interval_ms, 250);
                 assert_eq!(cfg.auth_backend_failure_threshold, 3);
                 assert_eq!(cfg.auth_backend_max_backoff_secs, 90);
@@ -32,7 +58,7 @@ fn test_auth_warm_path_env_rejects_invalid_values() {
     // A non-numeric value is ignored (default retained), never panicking.
     with_var(ENV_AUTH_PROBE_MIN_INTERVAL_MS, Some("not-a-number"), || {
         let mut cfg = Config::default();
-        apply_environment_overrides(&mut cfg);
+        apply_environment_overrides(&mut cfg).expect("env overrides");
         assert_eq!(
             cfg.auth_probe_min_interval_ms,
             DEFAULT_AUTH_PROBE_MIN_INTERVAL_MS
@@ -46,12 +72,12 @@ fn test_eas_require_policy_key_env_override() {
     assert!(!Config::default().eas_require_policy_key);
     with_var(ENV_EAS_REQUIRE_POLICY_KEY, Some("1"), || {
         let mut cfg = Config::default();
-        apply_environment_overrides(&mut cfg);
+        apply_environment_overrides(&mut cfg).expect("env overrides");
         assert!(cfg.eas_require_policy_key);
     });
     with_var(ENV_EAS_REQUIRE_POLICY_KEY, Some("false"), || {
         let mut cfg = Config::default();
-        apply_environment_overrides(&mut cfg);
+        apply_environment_overrides(&mut cfg).expect("env overrides");
         assert!(!cfg.eas_require_policy_key);
     });
 }
@@ -94,7 +120,7 @@ fn test_server_version_env_override_applies_and_validates() {
             Some("Exchange2010_SP2"),
             || {
                 let mut cfg = Config::default();
-                apply_environment_overrides(&mut cfg);
+                apply_environment_overrides(&mut cfg).expect("env overrides");
                 assert_eq!(cfg.server_version, "14.1.100.10");
                 assert_eq!(cfg.server_exchange_version, "Exchange2010_SP2");
                 let info = cfg
@@ -113,7 +139,7 @@ fn test_server_version_env_override_rejects_invalid_version() {
     // (the exact fail-closed path validate() calls at startup).
     with_var("GATEWAY_SERVER_VERSION", Some("15.2.NaN.45"), || {
         let mut cfg = Config::default();
-        apply_environment_overrides(&mut cfg);
+        apply_environment_overrides(&mut cfg).expect("env overrides");
         let err = cfg
             .server_version_info()
             .expect_err("non-numeric version segment must fail");
@@ -134,7 +160,7 @@ fn test_server_version_env_override_rejects_unknown_schema_token() {
             Some("Exchange2099"),
             || {
                 let mut cfg = Config::default();
-                apply_environment_overrides(&mut cfg);
+                apply_environment_overrides(&mut cfg).expect("env overrides");
                 let err = cfg
                     .server_version_info()
                     .expect_err("unknown EWS schema token must fail");
@@ -324,7 +350,7 @@ fn test_max_ping_heartbeat_env_override_applies_and_validates() {
             hmac_secret: SecretString::from("a".repeat(32)),
             ..Default::default()
         };
-        apply_environment_overrides(&mut cfg);
+        apply_environment_overrides(&mut cfg).expect("env overrides");
         assert_eq!(cfg.max_ping_heartbeat_secs, Some(80));
         assert!(cfg.validate().is_ok());
     });
@@ -334,7 +360,7 @@ fn test_max_ping_heartbeat_env_override_applies_and_validates() {
 fn test_max_ping_heartbeat_invalid_env_falls_back_to_unset() {
     with_var(ENV_MAX_PING_HEARTBEAT, Some("not-a-number"), || {
         let mut cfg = Config::default();
-        apply_environment_overrides(&mut cfg);
+        apply_environment_overrides(&mut cfg).expect("env overrides");
         assert_eq!(cfg.max_ping_heartbeat_secs, None);
     });
 }
@@ -488,7 +514,7 @@ fn test_jmap_url_allow_insecure_http_accepts_plaintext() {
 fn test_auth_cache_negative_ttl_env_override_applies() {
     with_var(ENV_AUTH_CACHE_NEGATIVE_TTL_SECS, Some("45"), || {
         let mut cfg = Config::default();
-        apply_environment_overrides(&mut cfg);
+        apply_environment_overrides(&mut cfg).expect("env overrides");
         assert_eq!(cfg.auth_cache_negative_ttl_secs, 45);
     });
 }
@@ -500,7 +526,7 @@ fn test_auth_cache_negative_ttl_invalid_env_falls_back_to_default() {
         Some("not-a-number"),
         || {
             let mut cfg = Config::default();
-            apply_environment_overrides(&mut cfg);
+            apply_environment_overrides(&mut cfg).expect("env overrides");
             assert_eq!(
                 cfg.auth_cache_negative_ttl_secs,
                 DEFAULT_AUTH_CACHE_NEGATIVE_TTL_SECS
@@ -602,7 +628,7 @@ fn body_timeout_and_proxy_env_overrides_apply() {
                 with_var(ENV_TRUSTED_PROXY_HEADER, Some("X-Forwarded-Ssl"), || {
                     with_var(ENV_LOG_REDACT_QUERY, Some("false"), || {
                         let mut cfg = Config::default();
-                        apply_environment_overrides(&mut cfg);
+                        apply_environment_overrides(&mut cfg).expect("env overrides");
                         assert_eq!(cfg.body_timeout_secs, 45);
                         assert_eq!(cfg.body_timeout_large_secs, 450);
                         assert!(!cfg.require_https_header);
@@ -625,7 +651,7 @@ fn test_mapi_max_compose_bytes_env_override_and_floor() {
     );
     with_var(ENV_MAPI_MAX_COMPOSE_BYTES, Some("104857600"), || {
         let mut cfg = Config::default();
-        apply_environment_overrides(&mut cfg);
+        apply_environment_overrides(&mut cfg).expect("env overrides");
         assert_eq!(cfg.mapi_max_compose_bytes, 104_857_600);
         assert_eq!(cfg.mapi_max_compose_bytes(), 104_857_600);
     });
