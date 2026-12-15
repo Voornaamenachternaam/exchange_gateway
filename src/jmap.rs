@@ -373,7 +373,14 @@ pub enum BlobFetchError {
     /// Transport failure, backend 5xx, or a failed session lookup.
     Server(anyhow::Error),
     /// The whole item exceeds the per-request budget (no range requested).
-    TooLarge { total: u64, limit: usize },
+    /// `consumed` is the number of body bytes actually read from the network
+    /// before the cap tripped (`0` for a `Content-Length`-only rejection, which
+    /// reads no body), so a caller with an aggregate budget can charge them.
+    TooLarge {
+        total: u64,
+        limit: usize,
+        consumed: u64,
+    },
     /// The requested byte range exceeds the per-request window budget.
     RangeTooLarge { requested: u64, limit: usize },
     /// The requested range starts at or after the end of the item.
@@ -387,7 +394,7 @@ impl std::fmt::Display for BlobFetchError {
             Self::NotFound(msg) => write!(f, "{msg}"),
             Self::AccessDenied(msg) => write!(f, "{msg}"),
             Self::Server(e) => write!(f, "{e}"),
-            Self::TooLarge { total, limit } => write!(
+            Self::TooLarge { total, limit, .. } => write!(
                 f,
                 "JMAP blob too large: {total} bytes exceeds the {limit}-byte budget"
             ),
@@ -2573,6 +2580,7 @@ impl JmapClient {
             return Err(BlobFetchError::TooLarge {
                 total: len,
                 limit: max_bytes,
+                consumed: 0,
             });
         }
         if let (Some(len), Some(r)) = (content_length, &range) {
@@ -2619,6 +2627,7 @@ impl JmapClient {
                         return Err(BlobFetchError::TooLarge {
                             total: chunk_end,
                             limit: max_bytes,
+                            consumed: chunk_end,
                         });
                     }
                 }
@@ -3609,6 +3618,74 @@ impl JmapClient {
         Err(anyhow!("Email/query returned no method response"))
     }
 
+    /// Query message ids AND the total match count (RFC 8621 §5.5
+    /// `calculateTotal`), FAIL-CLOSED: a response missing `ids` (or `total`, or
+    /// containing a non-string id) is a typed `Err`, never an empty page. Find
+    /// uses this to build a result snapshot whose pinned `Total` never exceeds
+    /// the ids it can actually serve (a server-capped page must not advertise
+    /// rows a continuation can never reach).
+    pub async fn query_email_ids_total(
+        &self,
+        params: QueryEmailsParams<'_>,
+    ) -> Result<(Vec<String>, u64)> {
+        let session = self.get_session(params.username, params.password).await?;
+        let api_url = &session.api_url;
+
+        let filter_val = params.filter.unwrap_or_else(|| json!({}));
+        let sort_val = params
+            .sort
+            .unwrap_or_else(|| vec![json!({"property": "receivedAt", "isAscending": false})]);
+        let mut args = json!({
+            "accountId": params.account_id,
+            "filter": filter_val,
+            "sort": sort_val,
+            "position": params.position,
+            "limit": params.limit,
+            "calculateTotal": true,
+        });
+        if let Some(anchor) = params.anchor {
+            args["anchor"] = json!(anchor);
+            args["anchorOffset"] = json!(params.anchor_offset);
+        }
+        let method_calls = vec![("Email/query", args, "q0")];
+
+        let response = self
+            .api_call(
+                api_url,
+                &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+                method_calls,
+                params.username,
+                params.password,
+            )
+            .await?;
+
+        for (method, data, _) in response.method_responses {
+            if method == "Email/query" {
+                let ids_val = data
+                    .get("ids")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| anyhow!("Email/query response is missing its `ids` array"))?;
+                let ids: Vec<String> = ids_val
+                    .iter()
+                    .map(|x| {
+                        x.as_str()
+                            .map(String::from)
+                            .ok_or_else(|| anyhow!("Email/query `ids` had a non-string element"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let total = data.get("total").and_then(|v| v.as_u64()).ok_or_else(|| {
+                    anyhow!("Email/query response is missing its `total` (calculateTotal)")
+                })?;
+                return Ok((ids, total));
+            }
+            if method == "error" {
+                return Err(anyhow!("Email/query failed: {data}"));
+            }
+        }
+
+        Err(anyhow!("Email/query returned no method response"))
+    }
+
     /// Fetch one `Thread` (RFC 8621 §4.2) and return its member email ids.
     ///
     /// This is the STANDARD way to enumerate a conversation: `Email/query`'s
@@ -3903,12 +3980,18 @@ impl JmapClient {
                 if not_found && !in_list {
                     return Ok(None);
                 }
-                let mut decoded = decode_email_get_list(&data)?;
-                return match decoded.pop() {
+                let decoded = decode_email_get_list(&data)?;
+                // Return ONLY the requested id's row: a backend that returns
+                // extra rows (or a different row) must not make us report the
+                // wrong message. Select by id, never "the last row".
+                return match decoded
+                    .into_iter()
+                    .find(|e| e.id.as_deref() == Some(email_id))
+                {
                     Some(email) => Ok(Some(email)),
-                    // Listed but dropped by the typed decode, or absent from
-                    // both `list` and `notFound`: a live item could still exist,
-                    // so fail closed instead of reporting it missing.
+                    // Listed but dropped by the typed decode, a different id, or
+                    // absent from both `list` and `notFound`: a live item could
+                    // still exist, so fail closed instead of reporting it missing.
                     None => Err(anyhow!(
                         "Email/get did not return a usable row for the requested id (neither in `list` nor in `notFound`)"
                     )),

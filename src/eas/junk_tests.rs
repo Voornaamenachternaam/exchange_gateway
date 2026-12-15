@@ -7,8 +7,7 @@
 //! body it returns must be a well-formed XML/WBXML document.
 
 use super::{
-    BASE64, Engine, MAX_FIND_WINDOW, Wbxml, command_grammar, handle, parse_find_request,
-    parse_inclusive_range,
+    BASE64, Engine, Wbxml, command_grammar, handle, parse_find_request, parse_inclusive_range,
 };
 
 use std::collections::HashMap;
@@ -373,32 +372,40 @@ fn find_range_never_overflows_on_hostile_values() {
     );
     assert_eq!(parse_inclusive_range("10-5"), None);
 
+    // A Range whose end is far above the spec's 999 limit is a protocol error
+    // (no silent clamp); the raw parser still never overflows.
     let hostile_end = format!(
         r#"<Find xmlns="Find:"><ExecuteSearch><MailBoxSearchCriterion><Query><FreeText>x</FreeText></Query><Options><Range>0-{}</Range></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#,
         usize::MAX
     );
-    let req = parse_find_request(&hostile_end).expect("valid request");
-    assert_eq!(req.range_end, MAX_FIND_WINDOW - 1);
+    assert_eq!(
+        parse_find_request(&hostile_end),
+        Err(super::FindParseError::Invalid),
+        "a Range above the spec limit is a protocol error, never a clamp"
+    );
 
-    // A hostile START parses (the parser keeps the requested offset so a
-    // continuation can page) but the handler's gate rejects it when no SearchId
-    // is known, so it never reaches the backend.
+    // A hostile START is likewise rejected (>999), and the gate still refuses a
+    // non-zero start with no known SearchId (defense in depth).
     let hostile_start = format!(
         r#"<Find xmlns="Find:"><ExecuteSearch><MailBoxSearchCriterion><Query><FreeText>x</FreeText></Query><Options><Range>{}-{}</Range></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#,
         usize::MAX - 1,
         usize::MAX
     );
-    let req = parse_find_request(&hostile_start).expect("parses");
-    assert_eq!(req.range_start, usize::MAX - 1);
+    assert_eq!(
+        parse_find_request(&hostile_start),
+        Err(super::FindParseError::Invalid)
+    );
     assert!(
-        !super::find_range_start_allowed(req.range_start, false),
+        !super::find_range_start_allowed(usize::MAX - 1, false),
         "a non-zero start with no known SearchId must be rejected (status 4)"
     );
 
-    // An inverted range is ignored and the default window applies.
+    // A PRESENT inverted range is a protocol error (not a silent default).
     let inverted = r#"<Find xmlns="Find:"><ExecuteSearch><MailBoxSearchCriterion><Query><FreeText>x</FreeText></Query><Options><Range>10-5</Range></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#;
-    let req = parse_find_request(inverted).expect("valid request");
-    assert_eq!(req.range_end, MAX_FIND_WINDOW - 1);
+    assert_eq!(
+        parse_find_request(inverted),
+        Err(super::FindParseError::Invalid)
+    );
 }
 
 #[test]

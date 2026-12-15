@@ -2568,11 +2568,27 @@ pub(crate) async fn handle_export_items(
                 {
                     Ok(m) => m,
                     Err(e) => {
-                        if matches!(
-                            e.downcast_ref::<crate::jmap::BlobFetchError>(),
+                        let blob_err = e.downcast_ref::<crate::jmap::BlobFetchError>();
+                        let too_large = matches!(
+                            blob_err,
                             Some(crate::jmap::BlobFetchError::TooLarge { .. })
                                 | Some(crate::jmap::BlobFetchError::RangeTooLarge { .. })
-                        ) {
+                        );
+                        if too_large {
+                            // A chunked download with no Content-Length reads
+                            // THROUGH the cap before failing: charge the bytes
+                            // actually consumed so N over-budget items cannot each
+                            // re-read the full cap without spending the aggregate
+                            // budget. A header-only rejection consumed no body
+                            // (`consumed` = 0), so it is charged nothing.
+                            if let Some(crate::jmap::BlobFetchError::TooLarge {
+                                consumed, ..
+                            }) = blob_err
+                            {
+                                fetched_raw_total = fetched_raw_total.saturating_add(
+                                    usize::try_from(*consumed).unwrap_or(usize::MAX),
+                                );
+                            }
                             let _ = write!(
                                 messages,
                                 "<m:ExportItemsResponseMessage ResponseClass=\"Error\"><m:MessageText>Item is too large to export</m:MessageText><m:ResponseCode>ErrorMessageSizeExceeded</m:ResponseCode><m:ItemId Id=\"{}\"/></m:ExportItemsResponseMessage>",
@@ -2604,8 +2620,12 @@ pub(crate) async fn handle_export_items(
                 // Reject an oversized render BEFORE building it: XML escaping can
                 // expand a value up to 6x, so a check on the finished buffer does
                 // not bound that buffer.
-                if crate::email::ews_message_xml_upper_bound(&email, mime.len())
-                    > MAX_EXPORT_ITEM_BYTES
+                if crate::email::ews_message_xml_upper_bound(
+                    &email,
+                    &server_id,
+                    &change_key,
+                    mime.len(),
+                ) > MAX_EXPORT_ITEM_BYTES
                 {
                     let _ = write!(
                         messages,

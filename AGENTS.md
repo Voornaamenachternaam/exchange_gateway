@@ -1806,7 +1806,9 @@ release build warning-free.
   every `webpki::Error` to §2.2.3.177.18 per-certificate codes. Revocation is
   fail-closed: no CRL/OCSP fetcher (an attacker-supplied CRL DP would be SSRF),
   so `CheckCRL=0` tolerates an unknown status (Status 1) while `CheckCRL=1`
-  reports Status 14 — never a fabricated success. Trust anchors load lazily
+  reports Status 14 — never a fabricated success. IMPORTANT: `Status 1` with
+  `CheckCRL=0` means only that the chain validates; it does NOT establish that
+  the certificate is unrevoked (no revocation source is consulted). Trust anchors load lazily
   from `GATEWAY_SMIME_CA_BUNDLE` (PEM) or the OS store; an empty anchor set
   reports every chain untrusted. Hardening (post-review re-audit): a
   `<Certificates>` entry whose base64/DER is malformed — including a
@@ -1930,3 +1932,73 @@ release build warning-free.
   + 8 + 1 + 8 + 1 doc), `cargo clippy --all-targets -D warnings` 0, the
   never-crash lints 0, rustfmt clean on every touched file, release build
   warning-free.
+
+## PR #2124 round-3 review triage — EAS surface + EWS fidelity (2026-12-15)
+All 22 unresolved CodeRabbit threads (all `resolved=false`, `outdated=false`)
+plus the Sonar S3776 complexity finding were re-checked against the source;
+22 fixed, 0 refuted. No comment replies (resolve via code/push).
+- `src/eas_cert.rs` (ValidateCert, [MS-ASCMD] §2.2.1.22):
+  - a WHITESPACE-only `GATEWAY_SMIME_CA_BUNDLE` is treated as EMPTY (OS store)
+    only when it trims to empty — a spaces-only path is never a literal file (F2).
+  - `parse_request` tracks `depth`/`container_depth`: `<Certificates>` /
+    `<CertificateChain>` MUST be direct children of the root (depth 2) and
+    `<Certificate>` MUST be a direct child of a container, so a nested
+    look-alike element cannot smuggle a certificate (F3).
+  - `CheckCRL` is parsed as an XML-Schema `integer` ([MS-ASDTYPE] §2.6): optional
+    sign, leading zeros (`01`==1) and char refs (`&#49;`==1) accepted; an empty
+    lexical form and any magnitude other than 0/1 rejected — without an integer
+    parse, so a long digit string cannot overflow (F4).
+  - KeyUsage decode verdicts map to statuses (Forbidden→not-for-signing,
+    Malformed→bad-cert-format) (F5); a `spawn_blocking` join failure answers
+    global Status 17 (server error), never Status 2 (F6).
+- `src/eas.rs` Find ([MS-ASCMD] §2.2.3.143.1 / §2.2.3.153.2):
+  - a PRESENT-but-invalid `<Range>` (malformed, or an endpoint above 999) is
+    `Status 2`; the default window applies ONLY when `<Range>` is absent (F7).
+  - each Find address field is bounded (`FIND_ADDRESS_MAX`) BEFORE the temporary
+    `format!` allocation (F10).
+  - a continuation requires the snapshot to belong to the SAME store (`is_gal`),
+    so a GAL SearchId cannot continue a Mailbox search (F11).
+  - a snapshot row that can no longer be served invalidates the snapshot and
+    restarts (`Status 4`) instead of a compacted page (F12).
+  - a scoped Find resolves a live raw JMAP mailbox id (the value unscoped Find
+    advertises) via `query_all_mailboxes` membership; unknown/synthetic/non-mail
+    ids stay empty (F13).
+  - the first page and the snapshot come from ONE paged `Email/query` id list
+    (`JmapClient::query_email_ids_total`, `calculateTotal`, fail-closed), so a
+    concurrent insert/delete cannot shift positions; the snapshot is committed
+    only when the list was read (failure → retryable Status 111); `<Total>` is
+    the number of ids actually served (F14/F15/F17); GAL `<Total>` is the row
+    count retained (F18).
+  - snapshot publication is generation-ordered (`FIND_SEARCH_SEQ` START ticket +
+    compare-and-insert under a `std::sync::Mutex`), so a request that STARTED
+    earlier cannot overwrite a newer snapshot (F16).
+  - the Find cache is weighted by RETAINED BYTES (`FindSnapshot::retained_bytes`,
+    `FIND_CACHE_MAX_BYTES` = 64 MiB) not entry count (F22).
+  - the KQL query is TRANSLATED (F43): top-level `AND`/`OR` → a JMAP
+    `FilterOperator`, a leading `NOT` → `NOT`, property terms → subject/from/
+    to/body, a bare term → text; mixed `AND`/`OR` without parentheses (or an
+    empty operand) is untranslatable → `Status 2`; a quoted operator is literal.
+  - `<DeepTraversal/>` (F44) widens a scoped search to the folder's descendant
+    subtree (mailbox hierarchy, ≤1000 folders); each result reports its ACTUAL
+    folder as `CollectionId`, a plain scoped search keeps the requested folder.
+- `src/jmap.rs`: `BlobFetchError::TooLarge` carries `consumed` (bytes read before
+  the cap) and is matched with `..` everywhere (F2); `get_email_strict` (and
+  `get_email`) return the row whose id equals the REQUESTED id, never
+  `list.pop()` (F21).
+- `src/ews_folder_ops.rs`: ExportItems charges the bytes actually consumed on a
+  chunked over-budget item so N over-budget items cannot each re-read the cap
+  (F20); the render guard passes the item's server_id/change_key (F19).
+- `src/email.rs`: `ews_message_xml_upper_bound` takes `server_id`/`change_key` and
+  counts them (ItemId Id once, ChangeKey once + ConversationId ChangeKey when a
+  thread exists) (F19).
+- `docker-compose.yml`: `GATEWAY_SMIME_CA_BUNDLE` is COMMENTED OUT by default so
+  an empty env var cannot clear a bundle set in a mounted TOML config; the empty
+  form stays available (commented) to override TOML and select the OS store (F1).
+Tests: `src/eas/tests.rs` (Find generation ordering, GAL-store mismatch,
+missing-row restart, one-snapshot pages, fail-closed snapshot, raw-id
+resolution, unknown collection, address bound, retained bytes; updated range
+tests) + `src/eas/junk_tests.rs` (hostile Range now Status 2, no clamp) +
+`src/jmap/tests.rs` (get_email_strict selects requested; chunked TooLarge
+reports consumed) + `src/email/tests.rs` (identifier-counted bound) +
+`src/eas_cert/tests.rs` (leading-zero/`+1`/char-ref CheckCRL, size-cap
+boundary). ROADMAP item 12 documents the Find round-3 behavior.

@@ -114,6 +114,10 @@ pub struct AppState {
     pub find_searches: moka::sync::Cache<String, crate::eas::FindSnapshot>,
 }
 
+/// Weight budget for `AppState::find_searches` (64 MiB of retained snapshots,
+/// charged by each entry's `FindSnapshot::retained_bytes`).
+const FIND_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
 impl AppState {
     pub fn new(cfg: Config, storage: Arc<Storage>) -> Self {
         let max_attachment_bytes = cfg.max_attachment_bytes();
@@ -449,10 +453,20 @@ impl AppState {
             ews_delta_locks: Arc::new(dashmap::DashMap::new()),
             smime_trust_anchors: Arc::new(parking_lot::Mutex::new(SmimeAnchorCache::default())),
             find_searches: moka::sync::Cache::builder()
-                // Each entry holds a bounded result snapshot (<= 2048 ids / 256
-                // GAL rows), so 256 concurrent searches caps the pinned memory
-                // (~<= 21 MB of mailbox ids or ~<= 32 MB of GAL rows worst case).
-                .max_capacity(256)
+                // Bound the cache by RETAINED BYTES, not entry count: each
+                // snapshot holds up to 2048 ids or 256 pre-rendered GAL rows, so
+                // a count cap alone (256 entries) would pin tens of MiB the
+                // count cannot see. The weigher charges the key, the snapshot's
+                // retained bytes and a per-entry overhead against a 64 MiB
+                // budget.
+                .max_capacity(FIND_CACHE_MAX_BYTES)
+                .weigher(|key: &String, value: &crate::eas::FindSnapshot| -> u32 {
+                    let bytes = key
+                        .len()
+                        .saturating_add(value.retained_bytes())
+                        .saturating_add(128);
+                    u32::try_from(bytes).unwrap_or(u32::MAX)
+                })
                 .time_to_live(Duration::from_secs(3600))
                 .build(),
         }

@@ -1233,7 +1233,9 @@ async fn download_blob_range_rejects_whole_item_over_cap_via_content_length() {
         err,
         super::BlobFetchError::TooLarge {
             total: 6_000_000,
-            limit: 1024
+            limit: 1024,
+            // Header-only rejection (Content-Length present): no body read.
+            consumed: 0,
         }
     ));
 }
@@ -1247,7 +1249,14 @@ async fn download_blob_range_aborts_chunked_item_over_cap_mid_stream() {
         .download_blob_range("a", "chunked-6000000", "u", &pw, None, 272_144)
         .await
         .expect_err("chunked oversized item must abort mid-stream");
-    assert!(matches!(err, super::BlobFetchError::TooLarge { .. }));
+    let consumed = match err {
+        super::BlobFetchError::TooLarge { consumed, .. } => consumed,
+        other => panic!("expected TooLarge, got {other:?}"),
+    };
+    assert!(
+        consumed > 0,
+        "a chunked rejection must report the bytes actually read so a caller can charge them"
+    );
 }
 
 #[tokio::test]
@@ -5146,5 +5155,80 @@ fn email_get_list_decode_fails_closed() {
             .expect("a valid empty list is Ok")
             .len(),
         0
+    );
+}
+
+#[tokio::test]
+async fn get_email_strict_selects_the_requested_row_not_the_last() {
+    use axum::routing::{get, post};
+
+    #[derive(Clone)]
+    struct Ctl {
+        base: String,
+    }
+    async fn session(axum::Extension(ctl): axum::Extension<Ctl>) -> axum::Json<Value> {
+        axum::Json(json!({
+            "apiUrl": ctl.base,
+            "downloadUrl": format!("{}/download/{{accountId}}/{{blobId}}", ctl.base),
+            "uploadUrl": format!("{}/upload/{{accountId}}", ctl.base),
+            "eventSourceUrl": format!("{}/eventsource", ctl.base),
+            "state": "s",
+            "username": "u",
+            "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+            "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+            "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500}}
+        }))
+    }
+    async fn api(body: String) -> axum::response::Response {
+        let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let mut responses = Vec::new();
+        for call in req
+            .get("methodCalls")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+            let cid = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
+            let result = if name == "Email/get" {
+                // Hostile backend: the OTHER row first, the requested row LAST.
+                json!({"accountId": "a", "state": "S", "list": [
+                    {"id": "B", "threadId": "t", "mailboxIds": {"mbx": true}, "keywords": {}, "subject": "b", "receivedAt": "2026-11-10T12:00:00Z", "preview": "p", "hasAttachment": false},
+                    {"id": "A", "threadId": "t", "mailboxIds": {"mbx": true}, "keywords": {}, "subject": "a", "receivedAt": "2026-11-10T12:00:00Z", "preview": "p", "hasAttachment": false}
+                ]})
+            } else {
+                json!({"accountId": "a"})
+            };
+            responses.push(json!([name, result, cid]));
+        }
+        let resp = json!({"methodResponses": responses, "sessionState": "s"});
+        axum::response::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(serde_json::to_vec(&resp).unwrap()))
+            .unwrap()
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let app = axum::Router::new()
+        .route("/session", get(session))
+        .route("/", post(api))
+        .layer(axum::Extension(Ctl { base: base.clone() }));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = JmapClient::new(&base).unwrap();
+    let pw = SecretString::from("pw");
+    let email = client
+        .get_email_strict("a", "A", "u", &pw, false)
+        .await
+        .expect("ok")
+        .expect("some");
+    assert_eq!(
+        email.id.as_deref(),
+        Some("A"),
+        "must return the REQUESTED row, not the last row in `list`"
     );
 }

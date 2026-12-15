@@ -580,3 +580,92 @@ fn der_size_cap_is_enforced_at_the_boundary() {
     let over = base64::engine::general_purpose::STANDARD.encode(vec![0u8; MAX_CERT_BYTES + 1]);
     assert!(super::decode_cert_base64(&over).is_none());
 }
+
+#[test]
+fn check_crl_leading_zero_denotes_true() {
+    // xs:integer: "01" == 1 (leading zeros are a valid lexical form).
+    let xml = request_xml(&[LEAF_B64], &[INT_B64], Some("01"));
+    let parsed = parse_request(&xml).expect("request parses");
+    assert!(parsed.check_crl);
+    let out = validate(&parsed, &[anchor(ROOT_B64)], now());
+    assert_eq!(out.cert_statuses, vec![14]);
+}
+
+#[test]
+fn check_crl_plus_one_and_negative_zero() {
+    assert!(
+        parse_request(&request_xml(&[LEAF_B64], &[INT_B64], Some("+1")))
+            .expect("request parses")
+            .check_crl
+    );
+    assert!(
+        !parse_request(&request_xml(&[LEAF_B64], &[INT_B64], Some("-0")))
+            .expect("request parses")
+            .check_crl
+    );
+}
+
+#[test]
+fn check_crl_empty_is_protocol_error() {
+    // A present but empty element has no xs:integer lexical form.
+    let xml = format!(
+        r#"<ValidateCert xmlns="ValidateCert:"><Certificates><Certificate>{LEAF_B64}</Certificate></Certificates><CheckCRL></CheckCRL></ValidateCert>"#
+    );
+    assert!(parse_request(&xml).is_none());
+}
+
+#[test]
+fn check_crl_self_closing_is_protocol_error() {
+    let xml = format!(
+        r#"<ValidateCert xmlns="ValidateCert:"><Certificates><Certificate>{LEAF_B64}</Certificate></Certificates><CheckCRL/></ValidateCert>"#
+    );
+    assert!(parse_request(&xml).is_none());
+}
+
+#[test]
+fn check_crl_boolean_literal_is_protocol_error() {
+    // "true" is a boolean, not the declared integer type.
+    let xml = request_xml(&[LEAF_B64], &[INT_B64], Some("true"));
+    assert!(parse_request(&xml).is_none());
+}
+
+#[test]
+fn certificate_outside_container_is_protocol_error() {
+    let xml = format!(
+        r#"<ValidateCert xmlns="ValidateCert:"><Certificate>{LEAF_B64}</Certificate></ValidateCert>"#
+    );
+    assert!(parse_request(&xml).is_none());
+}
+
+#[test]
+fn nested_certificate_is_protocol_error() {
+    let xml = format!(
+        r#"<ValidateCert xmlns="ValidateCert:"><Certificates><Unexpected><Certificate>{LEAF_B64}</Certificate></Unexpected></Certificates></ValidateCert>"#
+    );
+    assert!(parse_request(&xml).is_none());
+}
+
+#[test]
+fn check_crl_outside_root_is_protocol_error() {
+    let xml = format!(
+        r#"<ValidateCert xmlns="ValidateCert:"><Certificates><CheckCRL>1</CheckCRL><Certificate>{LEAF_B64}</Certificate></Certificates></ValidateCert>"#
+    );
+    assert!(parse_request(&xml).is_none());
+}
+
+#[test]
+fn unparseable_leaf_fails_closed() {
+    // DER that x509-cert cannot parse: the KeyUsage cannot be read, so the
+    // verdict must be Malformed (fail closed), never Allowed.
+    assert_eq!(
+        key_usage_verdict(&[0xde, 0xad, 0xbe, 0xef]),
+        KeyUsageVerdict::Malformed
+    );
+}
+
+#[test]
+fn whitespace_only_bundle_path_is_not_the_os_store() {
+    // A whitespace-only path must be attempted as a file (and fail), not
+    // silently treated as "unset" → OS roots.
+    assert!(load_trust_anchors("   ").is_err());
+}

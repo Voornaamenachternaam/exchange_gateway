@@ -12120,8 +12120,9 @@ fn parse_find_request_rejects_both_criteria() {
 #[test]
 fn parse_find_request_bounds_the_window_span() {
     // A single response never spans more than MAX_FIND_WINDOW rows even when the
-    // requested Range is wider; a continuation may still start beyond it.
-    let xml = r#"<Find xmlns="Find:"><SearchId>s</SearchId><ExecuteSearch><MailBoxSearchCriterion><Options><Range>100-100000</Range></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#;
+    // requested Range is wider; a continuation may still start beyond it. The
+    // endpoints stay within the spec's 0 <= m <= n <= 999.
+    let xml = r#"<Find xmlns="Find:"><SearchId>s</SearchId><ExecuteSearch><MailBoxSearchCriterion><Options><Range>100-999</Range></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#;
     let req = super::parse_find_request(xml).expect("valid");
     assert_eq!(req.range_start, 100);
     assert_eq!(req.range_end, 100 + super::MAX_FIND_WINDOW - 1);
@@ -12138,9 +12139,40 @@ fn parse_find_request_rejects_a_missing_criterion() {
 }
 
 #[test]
-fn parse_find_request_clamps_a_hostile_range() {
-    let xml = r#"<Find xmlns="Find:"><ExecuteSearch><MailBoxSearchCriterion><Options><Range>0-100000</Range></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#;
+fn parse_find_request_clamps_a_valid_wide_range() {
+    // 0-999 is the widest legal window; the response span is still capped.
+    let xml = r#"<Find xmlns="Find:"><ExecuteSearch><MailBoxSearchCriterion><Options><Range>0-999</Range></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#;
     let req = super::parse_find_request(xml).expect("valid request");
+    assert_eq!(req.range_end, super::MAX_FIND_WINDOW - 1);
+}
+
+#[test]
+fn parse_find_request_rejects_a_range_above_the_spec_limit() {
+    // [MS-ASCMD] §2.2.3.143.1: 0 <= m <= n <= 999. A larger endpoint is a
+    // protocol error, not a silently clamped range.
+    let xml = r#"<Find xmlns="Find:"><ExecuteSearch><MailBoxSearchCriterion><Options><Range>0-100000</Range></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#;
+    assert_eq!(
+        super::parse_find_request(xml),
+        Err(super::FindParseError::Invalid)
+    );
+}
+
+#[test]
+fn parse_find_request_rejects_a_present_but_invalid_range() {
+    // A PRESENT `9-3` (n < m) is a protocol error; it must NOT fall back to the
+    // default range (which would run a new search and overwrite the snapshot).
+    let xml = r#"<Find xmlns="Find:"><ExecuteSearch><MailBoxSearchCriterion><Options><Range>9-3</Range></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#;
+    assert_eq!(
+        super::parse_find_request(xml),
+        Err(super::FindParseError::Invalid)
+    );
+}
+
+#[test]
+fn parse_find_request_defaults_only_when_range_is_absent() {
+    let xml = r#"<Find xmlns="Find:"><ExecuteSearch><MailBoxSearchCriterion><Query><FreeText>x</FreeText></Query></MailBoxSearchCriterion></ExecuteSearch></Find>"#;
+    let req = super::parse_find_request(xml).expect("valid");
+    assert_eq!(req.range_start, 0);
     assert_eq!(req.range_end, super::MAX_FIND_WINDOW - 1);
 }
 
@@ -12249,4 +12281,593 @@ fn truncate_chars_respects_char_boundaries() {
     assert_eq!(super::truncate_chars("aé", 2), "a");
     assert_eq!(super::truncate_chars("aé", 3), "aé");
     assert_eq!(super::truncate_chars("", 10), "");
+}
+
+// ---------------------------------------------------------------------------
+// Find snapshot hardening (PR #2124 round-3): store scoping, missing-row
+// invalidation, fail-closed snapshot build, one-query page+snapshot, ordering.
+// ---------------------------------------------------------------------------
+
+struct FindStub2 {
+    base: String,
+    fail_query: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    existing: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    mailboxes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+/// A Find stub whose `Email/query` can be made to FAIL and whose `Email/get`
+/// returns only ids that still exist, so a row deleted between pages is
+/// observable.
+async fn spawn_find_stub2(initial: Vec<String>) -> FindStub2 {
+    use axum::routing::{get, post};
+    use serde_json::{Value, json};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc as StdArc, Mutex};
+
+    #[derive(Clone)]
+    struct Ctl {
+        base: String,
+        existing: StdArc<Mutex<Vec<String>>>,
+        fail_query: StdArc<AtomicBool>,
+        mailboxes: StdArc<Mutex<Vec<String>>>,
+    }
+
+    async fn session(axum::Extension(ctl): axum::Extension<Ctl>) -> axum::Json<Value> {
+        axum::Json(json!({
+            "apiUrl": ctl.base,
+            "downloadUrl": format!("{}/download/{{accountId}}/{{blobId}}", ctl.base),
+            "uploadUrl": format!("{}/upload/{{accountId}}", ctl.base),
+            "eventSourceUrl": format!("{}/eventsource", ctl.base),
+            "state": "s",
+            "username": "u",
+            "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+            "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+            "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500}}
+        }))
+    }
+
+    async fn api(
+        axum::Extension(ctl): axum::Extension<Ctl>,
+        body: String,
+    ) -> axum::response::Response {
+        use std::sync::atomic::Ordering;
+        let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let mut responses = Vec::new();
+        for call in req
+            .get("methodCalls")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+            let args = call.get(1).cloned().unwrap_or(Value::Null);
+            let cid = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
+            let response = match name {
+                "Email/query" => {
+                    if ctl.fail_query.load(Ordering::SeqCst) {
+                        json!(["error", {"type": "serverFail"}, cid])
+                    } else {
+                        let ids = ctl.existing.lock().map(|v| v.clone()).unwrap_or_default();
+                        json!([
+                            name,
+                            {"accountId": "a", "ids": ids, "total": ids.len(), "queryState": "s"},
+                            cid
+                        ])
+                    }
+                }
+                "Email/get" => {
+                    let requested: Vec<String> = args
+                        .get("ids")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let existing = ctl.existing.lock().map(|v| v.clone()).unwrap_or_default();
+                    let list: Vec<Value> = requested
+                        .iter()
+                        .filter(|id| existing.contains(id))
+                        .map(|id| {
+                            json!({
+                                "id": id,
+                                "blobId": format!("blob-{id}"),
+                                "threadId": "t",
+                                "mailboxIds": {"mbx": true},
+                                "keywords": {},
+                                "subject": format!("subject-{id}"),
+                                "from": [{"name": "S", "email": "s@example.com"}],
+                                "receivedAt": "2026-11-10T12:00:00Z",
+                                "preview": "p",
+                                "hasAttachment": false
+                            })
+                        })
+                        .collect();
+                    json!([name, {"accountId": "a", "state": "S", "list": list}, cid])
+                }
+                "Mailbox/query" => {
+                    let ids = ctl.mailboxes.lock().map(|v| v.clone()).unwrap_or_default();
+                    json!([name, {"accountId": "a", "ids": ids, "total": ids.len(), "queryState": "s"}, cid])
+                }
+                "Mailbox/get" => {
+                    let ids = ctl.mailboxes.lock().map(|v| v.clone()).unwrap_or_default();
+                    let list: Vec<Value> = ids
+                        .iter()
+                        .map(|id| json!({"id": id, "name": id, "parentId": null, "role": null, "totalEmails": 0, "unreadEmails": 0}))
+                        .collect();
+                    json!([name, {"accountId": "a", "state": "s", "list": list}, cid])
+                }
+                _ => json!([name, {"accountId": "a"}, cid]),
+            };
+            responses.push(response);
+        }
+        let resp = json!({"methodResponses": responses, "sessionState": "s"});
+        axum::response::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(serde_json::to_vec(&resp).unwrap()))
+            .unwrap()
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let existing = StdArc::new(Mutex::new(initial));
+    let fail_query = StdArc::new(AtomicBool::new(false));
+    let mailboxes = StdArc::new(Mutex::new(Vec::new()));
+    let ctl = Ctl {
+        base: base.clone(),
+        existing: existing.clone(),
+        fail_query: fail_query.clone(),
+        mailboxes: mailboxes.clone(),
+    };
+    let app = axum::Router::new()
+        .route("/session", get(session))
+        .route("/", post(api))
+        .layer(axum::Extension(ctl));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    FindStub2 {
+        base,
+        fail_query,
+        existing,
+        mailboxes,
+    }
+}
+
+fn find_snapshot(
+    is_gal: bool,
+    ticket: u64,
+    ids: Vec<String>,
+    rows: Vec<String>,
+) -> super::FindSnapshot {
+    super::FindSnapshot {
+        is_gal,
+        generation_ticket: ticket,
+        total: (ids.len() + rows.len()) as u64,
+        ids,
+        rows,
+    }
+}
+
+#[test]
+fn find_snapshot_publish_is_generation_ordered() {
+    // A request that STARTED earlier (lower ticket) must never overwrite a
+    // result that started later (higher ticket), regardless of completion order.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let state = find_state("http://127.0.0.1:1").await;
+        let key = super::find_search_key("u", "S");
+        super::publish_find_snapshot(
+            &state,
+            &key,
+            find_snapshot(false, 5, vec!["new".into()], vec![]),
+        );
+        super::publish_find_snapshot(
+            &state,
+            &key,
+            find_snapshot(false, 3, vec!["old".into()], vec![]),
+        );
+        assert_eq!(
+            state.find_searches.get(&key).expect("snapshot").ids,
+            vec!["new".to_string()],
+            "an earlier-started publish must not overwrite a newer snapshot"
+        );
+        super::publish_find_snapshot(
+            &state,
+            &key,
+            find_snapshot(false, 9, vec!["newer".into()], vec![]),
+        );
+        assert_eq!(
+            state.find_searches.get(&key).expect("snapshot").ids,
+            vec!["newer".to_string()],
+            "a newer publish must win"
+        );
+    });
+}
+
+#[tokio::test]
+async fn find_mailbox_continuation_rejects_a_gal_store_snapshot() {
+    // A GAL snapshot makes the SearchId "known", but a Mailbox request must not
+    // be admitted as its continuation: it is `StartWithRangeZero` (status 4).
+    let state = find_state("http://127.0.0.1:1").await;
+    let key = super::find_search_key("u", "S");
+    state.find_searches.insert(
+        key,
+        find_snapshot(true, 1, vec![], vec!["<Result/>".into()]),
+    );
+    let password = SecretString::from("pw");
+    let wbxml = Wbxml::new();
+    let xml = find_mailbox_xml(Some("S"), "1-1");
+    let body =
+        find_body_text(super::handle_find(&state, "u", &password, &xml, &wbxml, false, "r").await)
+            .await;
+    assert!(
+        body.contains("<Status>4</Status>"),
+        "a Mailbox continuation over a GAL snapshot must be status 4: {body}"
+    );
+}
+
+#[tokio::test]
+async fn find_continuation_missing_row_restarts_instead_of_compacting() {
+    let stub = spawn_find_stub2(vec!["a".into(), "b".into(), "c".into()]).await;
+    let state = find_state(&stub.base).await;
+    let password = SecretString::from("pw");
+    let wbxml = Wbxml::new();
+
+    let xml = find_mailbox_xml(Some("S"), "0-0");
+    let body =
+        find_body_text(super::handle_find(&state, "u", &password, &xml, &wbxml, false, "r1").await)
+            .await;
+    assert!(body.contains("em-a"), "page 1 is a: {body}");
+    assert!(body.contains("<Total>3</Total>"), "total is 3: {body}");
+
+    // "b" is deleted between pages.
+    stub.existing.lock().unwrap().retain(|id| id != "b");
+
+    let xml = find_mailbox_xml(Some("S"), "1-1");
+    let body =
+        find_body_text(super::handle_find(&state, "u", &password, &xml, &wbxml, false, "r2").await)
+            .await;
+    assert!(
+        body.contains("<Status>4</Status>"),
+        "a vanished snapshot row must restart the search (status 4), not compact: {body}"
+    );
+    assert!(
+        state
+            .find_searches
+            .get(&super::find_search_key("u", "S"))
+            .is_none(),
+        "the stale snapshot must be invalidated"
+    );
+}
+
+#[tokio::test]
+async fn find_first_page_and_continuation_share_one_snapshot() {
+    let stub = spawn_find_stub2(vec!["a".into(), "b".into(), "c".into()]).await;
+    let state = find_state(&stub.base).await;
+    let password = SecretString::from("pw");
+    let wbxml = Wbxml::new();
+
+    let xml = find_mailbox_xml(Some("S"), "0-0");
+    let body =
+        find_body_text(super::handle_find(&state, "u", &password, &xml, &wbxml, false, "r1").await)
+            .await;
+    assert!(body.contains("em-a"), "page 1 is a: {body}");
+    assert!(body.contains("<Total>3</Total>"), "total is 3: {body}");
+
+    // Three NEW messages are prepended between pages; a fresh query at position
+    // 1 would return "y", but the continuation must serve the SAME snapshot
+    // ("b"). (The snapshot ids a/b/c still exist, so this is not a F12 miss.)
+    {
+        let mut guard = stub.existing.lock().unwrap();
+        let mut new = vec!["x".to_string(), "y".to_string(), "z".to_string()];
+        new.extend(guard.iter().cloned());
+        *guard = new;
+    }
+    let xml = find_mailbox_xml(Some("S"), "1-1");
+    let body =
+        find_body_text(super::handle_find(&state, "u", &password, &xml, &wbxml, false, "r2").await)
+            .await;
+    assert!(
+        body.contains("em-b"),
+        "continuation must serve the pinned snapshot row b: {body}"
+    );
+    assert!(
+        !body.contains("em-y"),
+        "must not serve a fresh query row: {body}"
+    );
+    assert!(
+        body.contains("<Total>3</Total>"),
+        "total stays pinned: {body}"
+    );
+}
+
+#[tokio::test]
+async fn find_new_search_fails_closed_when_the_snapshot_query_fails() {
+    let stub = spawn_find_stub2(vec!["a".into()]).await;
+    stub.fail_query
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let state = find_state(&stub.base).await;
+    let password = SecretString::from("pw");
+    let wbxml = Wbxml::new();
+
+    let xml = find_mailbox_xml(Some("S"), "0-0");
+    let body =
+        find_body_text(super::handle_find(&state, "u", &password, &xml, &wbxml, false, "r").await)
+            .await;
+    assert!(
+        body.contains("<Status>111</Status>"),
+        "a failed snapshot query must be a retryable error, not a pageable success: {body}"
+    );
+    assert!(
+        state
+            .find_searches
+            .get(&super::find_search_key("u", "S"))
+            .is_none(),
+        "no snapshot may be committed when the query failed"
+    );
+}
+
+#[test]
+fn format_eas_address_bounds_each_field_before_formatting() {
+    let addr = crate::jmap::JmapEmailAddress {
+        name: Some("n".repeat(1_000_000)),
+        email: Some("e".repeat(1_000_000)),
+    };
+    let s = super::format_eas_address(&addr);
+    assert!(
+        s.len() <= 2 * super::FIND_ADDRESS_MAX + 8,
+        "the formatted address must be bounded by the field caps, got {}",
+        s.len()
+    );
+}
+
+#[test]
+fn find_snapshot_retained_bytes_counts_ids_and_rows() {
+    let snap = find_snapshot(false, 0, vec!["a".repeat(1000)], vec!["r".repeat(2000)]);
+    assert!(
+        snap.retained_bytes() >= 3000,
+        "retained bytes must count ids and rows: {}",
+        snap.retained_bytes()
+    );
+}
+
+#[tokio::test]
+async fn find_scoped_search_resolves_a_live_raw_mailbox_id() {
+    // Unscoped Find advertises a roleless folder's RAW JMAP mailbox id as the
+    // CollectionId; a scoped search echoing it must resolve it against the live
+    // mailboxes (not return an empty window).
+    let stub = spawn_find_stub2(vec!["a".into()]).await;
+    *stub.mailboxes.lock().unwrap() = vec!["projects".into()];
+    let state = find_state(&stub.base).await;
+    let password = SecretString::from("pw");
+    let wbxml = Wbxml::new();
+    let xml = r#"<Find xmlns="Find:"><ExecuteSearch><MailBoxSearchCriterion><Query><FreeText>x</FreeText></Query><CollectionId>projects</CollectionId><Options><Range>0-0</Range></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#;
+    let body =
+        find_body_text(super::handle_find(&state, "u", &password, xml, &wbxml, false, "r").await)
+            .await;
+    assert!(
+        body.contains("em-a"),
+        "a live raw mailbox id must resolve to a real scope: {body}"
+    );
+}
+
+#[tokio::test]
+async fn find_scoped_search_rejects_an_unknown_collection() {
+    // With no matching live mailbox, an unknown CollectionId is an empty window.
+    let stub = spawn_find_stub2(vec!["a".into()]).await;
+    let state = find_state(&stub.base).await;
+    let password = SecretString::from("pw");
+    let wbxml = Wbxml::new();
+    let xml = r#"<Find xmlns="Find:"><ExecuteSearch><MailBoxSearchCriterion><Query><FreeText>x</FreeText></Query><CollectionId>nope</CollectionId><Options><Range>0-0</Range></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#;
+    let body =
+        find_body_text(super::handle_find(&state, "u", &password, xml, &wbxml, false, "r").await)
+            .await;
+    assert!(
+        body.contains("<Total>0</Total>"),
+        "an unknown collection is an empty window: {body}"
+    );
+    assert!(
+        !body.contains("em-a"),
+        "no rows for an unknown collection: {body}"
+    );
+}
+
+#[test]
+fn kql_boolean_operators_translate_to_jmap_filters() {
+    assert_eq!(
+        super::jmap_find_filter("subject:alpha OR from:alice@example.com", None),
+        Some(
+            serde_json::json!({"operator":"OR","conditions":[{"subject":"alpha"},{"from":"alice@example.com"}]})
+        )
+    );
+    assert_eq!(
+        super::jmap_find_filter("subject:alpha AND body:beta", None),
+        Some(
+            serde_json::json!({"operator":"AND","conditions":[{"subject":"alpha"},{"body":"beta"}]})
+        )
+    );
+    assert_eq!(
+        super::jmap_find_filter("NOT spam", None),
+        Some(serde_json::json!({"operator":"NOT","conditions":[{"text":"spam"}]}))
+    );
+    // Mixed boolean without parentheses is untranslatable -> rejected (status 2).
+    assert_eq!(super::build_find_filter("a OR b AND c", &[]), Err(()));
+    // An operator inside quotes is literal text, not an operator.
+    assert_eq!(
+        super::jmap_find_filter("subject:\"a OR b\"", None),
+        Some(serde_json::json!({"subject":"a OR b"}))
+    );
+}
+
+#[test]
+fn build_find_filter_scopes_to_a_mailbox_set() {
+    let two = vec!["a".to_string(), "b".to_string()];
+    assert_eq!(
+        super::build_find_filter("q", &two),
+        Ok(Some(
+            serde_json::json!({"operator":"AND","conditions":[{"text":"q"},{"operator":"OR","conditions":[{"inMailbox":"a"},{"inMailbox":"b"}]}]})
+        ))
+    );
+    // A single mailbox merges flat (the common shape).
+    assert_eq!(
+        super::build_find_filter("q", &["a".to_string()]),
+        Ok(Some(serde_json::json!({"text":"q","inMailbox":"a"})))
+    );
+}
+
+#[test]
+fn parse_find_request_reads_deep_traversal() {
+    let deep = r#"<Find xmlns="Find:"><ExecuteSearch><MailBoxSearchCriterion><Query><FreeText>x</FreeText></Query><Options><DeepTraversal/></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#;
+    assert!(
+        super::parse_find_request(deep)
+            .expect("valid")
+            .deep_traversal
+    );
+    let shallow = r#"<Find xmlns="Find:"><ExecuteSearch><MailBoxSearchCriterion><Query><FreeText>x</FreeText></Query></MailBoxSearchCriterion></ExecuteSearch></Find>"#;
+    assert!(
+        !super::parse_find_request(shallow)
+            .expect("valid")
+            .deep_traversal
+    );
+}
+
+async fn spawn_mailbox_tree_stub(nodes: Vec<(&str, Option<&str>)>) -> String {
+    use axum::routing::{get, post};
+    use serde_json::{Value, json};
+
+    #[derive(Clone)]
+    struct Ctl {
+        base: String,
+        nodes: Vec<(String, Option<String>)>,
+    }
+    async fn session(axum::Extension(ctl): axum::Extension<Ctl>) -> axum::Json<Value> {
+        axum::Json(json!({
+            "apiUrl": ctl.base,
+            "downloadUrl": format!("{}/download/{{accountId}}/{{blobId}}", ctl.base),
+            "uploadUrl": format!("{}/upload/{{accountId}}", ctl.base),
+            "eventSourceUrl": format!("{}/eventsource", ctl.base),
+            "state": "s",
+            "username": "u",
+            "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+            "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+            "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500}}
+        }))
+    }
+    async fn api(
+        axum::Extension(ctl): axum::Extension<Ctl>,
+        body: String,
+    ) -> axum::response::Response {
+        let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let mut responses = Vec::new();
+        for call in req
+            .get("methodCalls")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+            let cid = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
+            let result = match name {
+                "Mailbox/query" => {
+                    let ids: Vec<&str> = ctl.nodes.iter().map(|(id, _)| id.as_str()).collect();
+                    json!({"accountId": "a", "ids": ids, "total": ids.len(), "queryState": "s"})
+                }
+                "Mailbox/get" => {
+                    let list: Vec<Value> = ctl
+                        .nodes
+                        .iter()
+                        .map(|(id, parent)| {
+                            json!({"id": id, "name": id, "parentId": parent, "role": null, "totalEmails": 0, "unreadEmails": 0})
+                        })
+                        .collect();
+                    json!({"accountId": "a", "state": "s", "list": list})
+                }
+                _ => json!({"accountId": "a"}),
+            };
+            responses.push(json!([name, result, cid]));
+        }
+        let resp = json!({"methodResponses": responses, "sessionState": "s"});
+        axum::response::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(serde_json::to_vec(&resp).unwrap()))
+            .unwrap()
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let nodes: Vec<(String, Option<String>)> = nodes
+        .into_iter()
+        .map(|(i, p)| (i.to_string(), p.map(str::to_string)))
+        .collect();
+    let app = axum::Router::new()
+        .route("/session", get(session))
+        .route("/", post(api))
+        .layer(axum::Extension(Ctl {
+            base: base.clone(),
+            nodes,
+        }));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    base
+}
+
+#[tokio::test]
+async fn find_deep_traversal_includes_descendant_mailboxes() {
+    let base = spawn_mailbox_tree_stub(vec![
+        ("inbox", None),
+        ("sub1", Some("inbox")),
+        ("sub2", Some("sub1")),
+        ("other", None),
+    ])
+    .await;
+    let state = find_state(&base).await;
+    let client = state.jmap_client.clone().expect("jmap client");
+    let pw = SecretString::from("pw");
+    let ids = super::find_scope_mailboxes(&client, Some("inbox"), true, "u", &pw)
+        .await
+        .expect("ok");
+    let set: std::collections::HashSet<_> = ids.into_iter().collect();
+    assert!(set.contains("inbox") && set.contains("sub1") && set.contains("sub2"));
+    assert!(!set.contains("other"), "must not include a sibling subtree");
+    // Non-deep returns only the scoped mailbox.
+    let ids = super::find_scope_mailboxes(&client, Some("inbox"), false, "u", &pw)
+        .await
+        .expect("ok");
+    assert_eq!(ids, vec!["inbox".to_string()]);
+}
+
+#[test]
+fn parse_find_request_window_span_boundary() {
+    // 0-511 is a full window; 0-512 is clamped to the same span (MAX_FIND_WINDOW).
+    let full = r#"<Find xmlns="Find:"><ExecuteSearch><MailBoxSearchCriterion><Query><FreeText>x</FreeText></Query><Options><Range>0-511</Range></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#;
+    let req = super::parse_find_request(full).expect("valid");
+    assert_eq!((req.range_start, req.range_end), (0, 511));
+    let one_past = r#"<Find xmlns="Find:"><ExecuteSearch><MailBoxSearchCriterion><Query><FreeText>x</FreeText></Query><Options><Range>0-512</Range></Options></MailBoxSearchCriterion></ExecuteSearch></Find>"#;
+    let req = super::parse_find_request(one_past).expect("valid");
+    assert_eq!(
+        (req.range_start, req.range_end),
+        (0, 511),
+        "the response span is capped at MAX_FIND_WINDOW"
+    );
+}
+
+#[test]
+fn join_eas_addresses_bounds_the_output() {
+    let addrs: Vec<crate::jmap::JmapEmailAddress> = (0..1000)
+        .map(|i| crate::jmap::JmapEmailAddress {
+            name: Some("n".repeat(100)),
+            email: Some(format!("u{i}@example.com")),
+        })
+        .collect();
+    let out = super::join_eas_addresses(Some(&addrs), 512);
+    assert!(
+        out.len() <= 512,
+        "the joined address list must be bounded, got {}",
+        out.len()
+    );
 }

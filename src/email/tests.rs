@@ -168,7 +168,7 @@ fn ews_message_xml_upper_bound_accounts_for_per_header_markup() {
         ..Default::default()
     };
     let mime = vec![b'a'; 4096];
-    let bound = ews_message_xml_upper_bound(&email, mime.len());
+    let bound = ews_message_xml_upper_bound(&email, "em-1", "ck-1", mime.len());
     let actual =
         render_jmap_email_as_ews_message_with_mime(&email, "em-1", "ck-1", Some(&mime)).len();
     assert!(
@@ -1346,5 +1346,26 @@ fn merge_envelope_bcc_dedupes_case_insensitively() {
     assert_eq!(
         crate::email::merge_envelope_bcc(&[], &[]),
         Vec::<String>::new()
+    );
+}
+
+#[test]
+fn ews_message_xml_upper_bound_counts_item_identifiers() {
+    // The renderer writes `server_id` (ItemId Id) and `change_key` (ItemId
+    // ChangeKey + ConversationId ChangeKey when a thread exists), which are NOT
+    // part of `JmapEmail`. A long backend id/etag must be counted or the
+    // pre-render guard under-counts the buffer it is meant to bound.
+    let email = JmapEmail {
+        thread_id: Some("t".to_string()),
+        ..Default::default()
+    };
+    let mime = vec![b'a'; 16];
+    let long = "x".repeat(5000);
+    let bound = ews_message_xml_upper_bound(&email, &long, &long, mime.len());
+    let rendered = render_jmap_email_as_ews_message_with_mime(&email, &long, &long, Some(&mime));
+    assert!(
+        bound >= rendered.len(),
+        "the bound ({bound}) must cover the render ({}) including the item identifiers",
+        rendered.len()
     );
 }

@@ -6525,25 +6525,42 @@ async fn export_items_carries_the_raw_mime_and_uses_the_messages_item_id() {
             let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
             let cid = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
             let result = match name {
-                "Email/get" => json!({
-                    "accountId": "a",
-                    "state": "S1",
-                    "list": [{
-                        "id": "m1",
-                        "blobId": "b1",
-                        "threadId": "t1",
-                        "mailboxIds": {"mbx-inbox": true},
-                        "keywords": {},
-                        "subject": "hello",
-                        "from": [{"name": "S", "email": "s@example.com"}],
-                        "to": [{"name": "R", "email": "r@example.com"}],
-                        "receivedAt": "2026-11-10T12:00:00Z",
-                        "sentAt": "2026-11-10T12:00:00Z",
-                        "size": 10,
-                        "preview": "hi",
-                        "hasAttachment": false
-                    }],
-                }),
+                "Email/get" => {
+                    // Echo the REQUESTED ids (a faithful Email/get); a fixed id
+                    // would make `get_email_strict`'s requested-id selection
+                    // report every other id as absent.
+                    let requested: Vec<String> = call
+                        .get(1)
+                        .and_then(|a| a.get("ids"))
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_else(|| vec!["m1".to_string()]);
+                    let list: Vec<Value> = requested
+                        .iter()
+                        .map(|id| {
+                            json!({
+                                "id": id,
+                                "blobId": "b1",
+                                "threadId": "t1",
+                                "mailboxIds": {"mbx-inbox": true},
+                                "keywords": {},
+                                "subject": "hello",
+                                "from": [{"name": "S", "email": "s@example.com"}],
+                                "to": [{"name": "R", "email": "r@example.com"}],
+                                "receivedAt": "2026-11-10T12:00:00Z",
+                                "sentAt": "2026-11-10T12:00:00Z",
+                                "size": 10,
+                                "preview": "hi",
+                                "hasAttachment": false
+                            })
+                        })
+                        .collect();
+                    json!({"accountId": "a", "state": "S1", "list": list})
+                }
                 _ => json!({"accountId": "a"}),
             };
             responses.push(json!([name, result, cid]));
@@ -6874,7 +6891,7 @@ fn ews_message_xml_upper_bound_covers_the_render() {
     };
     let mime = vec![b'x'; 4096];
     let rendered = render_jmap_email_as_ews_message_with_mime(&email, "em-m1", "ck", Some(&mime));
-    let bound = ews_message_xml_upper_bound(&email, mime.len());
+    let bound = ews_message_xml_upper_bound(&email, "em-m1", "ck", mime.len());
     assert!(
         bound >= rendered.len(),
         "the bound ({bound}) must cover the render ({}); otherwise the pre-render guard is unsound",

@@ -166,31 +166,65 @@ pub fn parse_request(xml: &str) -> Option<ParsedValidateCert> {
     let mut text_invalid = false;
     let mut check_crl_text: Option<String> = None;
     let mut total_certs = 0usize;
+    // Element depth (the ValidateCert root is depth 1) and the depth of the
+    // currently open certificate container, used to require that <Certificate>
+    // and <CheckCRL> sit at their schema-declared positions.
+    let mut depth: usize = 0;
+    let mut container_depth: Option<usize> = None;
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => match e.local_name().as_ref() {
-                "Certificates" => in_certificates = true,
-                "CertificateChain" => in_chain = true,
-                "Certificate" => {
-                    capture = Some(1);
-                    text_buf.clear();
-                    text_invalid = false;
+            Ok(Event::Start(e)) => {
+                depth = depth.saturating_add(1);
+                match e.local_name().as_ref() {
+                    "Certificates" => {
+                        // A certificate container MUST be a direct child of the
+                        // ValidateCert root ([MS-ASCMD] §2.2.1.22 schema).
+                        if depth != 2 {
+                            return None;
+                        }
+                        in_certificates = true;
+                        container_depth = Some(depth);
+                    }
+                    "CertificateChain" => {
+                        if depth != 2 {
+                            return None;
+                        }
+                        in_chain = true;
+                        container_depth = Some(depth);
+                    }
+                    "Certificate" => {
+                        // A <Certificate> MUST be a DIRECT child of
+                        // <Certificates> or <CertificateChain>.
+                        if container_depth != Some(depth.saturating_sub(1)) {
+                            return None;
+                        }
+                        capture = Some(1);
+                        text_buf.clear();
+                        text_invalid = false;
+                    }
+                    // The XSD spells this `CheckCrl`; the WBXML tag table spells
+                    // it `CheckCRL`. Accept both. `CheckCRL` is a direct child of
+                    // the ValidateCert root.
+                    "CheckCRL" | "CheckCrl" => {
+                        if depth != 2 {
+                            return None;
+                        }
+                        capture = Some(2);
+                        text_buf.clear();
+                        text_invalid = false;
+                    }
+                    _ => {}
                 }
-                // The XSD spells this `CheckCrl`; the WBXML tag table spells it
-                // `CheckCRL`. Accept both.
-                "CheckCRL" | "CheckCrl" => {
-                    capture = Some(2);
-                    text_buf.clear();
-                    text_invalid = false;
-                }
-                _ => {}
-            },
+            }
             // A self-closing `<Certificate/>` is an empty (invalid) certificate,
             // not an absent one: count it so the client still gets a per-cert
             // status instead of a silent omission.
             Ok(Event::Empty(e)) => match e.local_name().as_ref() {
                 "Certificate" => {
+                    if container_depth != Some(depth) {
+                        return None;
+                    }
                     total_certs += 1;
                     if total_certs > MAX_VALIDATE_CERTIFICATES {
                         return None;
@@ -200,7 +234,13 @@ pub fn parse_request(xml: &str) -> Option<ParsedValidateCert> {
                         out.certificates.push(None);
                     }
                 }
-                "CheckCRL" | "CheckCrl" => {}
+                "CheckCRL" | "CheckCrl" => {
+                    if depth != 2 {
+                        return None;
+                    }
+                    // Present but empty: not a valid xs:integer.
+                    check_crl_text = Some(String::new());
+                }
                 _ => {}
             },
             Ok(Event::Text(t)) => {
@@ -281,10 +321,21 @@ pub fn parse_request(xml: &str) -> Option<ParsedValidateCert> {
                             check_crl_text = Some(std::mem::take(&mut text_buf));
                         }
                     }
-                    "Certificates" => in_certificates = false,
-                    "CertificateChain" => in_chain = false,
+                    "Certificates" => {
+                        in_certificates = false;
+                        if container_depth == Some(depth) {
+                            container_depth = None;
+                        }
+                    }
+                    "CertificateChain" => {
+                        in_chain = false;
+                        if container_depth == Some(depth) {
+                            container_depth = None;
+                        }
+                    }
                     _ => {}
                 }
+                depth = depth.saturating_sub(1);
             }
             Ok(Event::Eof) => break,
             Err(_) => return None,
@@ -294,18 +345,44 @@ pub fn parse_request(xml: &str) -> Option<ParsedValidateCert> {
     }
 
     if let Some(raw) = check_crl_text {
-        let trimmed = raw.trim();
-        match trimmed {
-            "0" | "false" | "" => out.check_crl = false,
-            "1" | "true" => out.check_crl = true,
-            _ => return None,
-        }
+        // `CheckCRL` is an XML-Schema `integer` ([MS-ASDTYPE] §2.6,
+        // [XMLSCHEMA2/2] §3.3.13): optional sign, leading zeros allowed, and no
+        // empty lexical form. Only 0 and 1 are meaningful; anything else is a
+        // protocol error.
+        out.check_crl = parse_check_crl_flag(&raw)?;
     }
 
     if !out.had_certificates || out.certificates.is_empty() {
         return None;
     }
     Some(out)
+}
+
+/// Parse a `CheckCRL` value as the XML-Schema `integer` type ([MS-ASDTYPE]
+/// §2.6, [XMLSCHEMA2/2] §3.3.13): an optional sign and one or more digits,
+/// with leading zeros permitted (`01` = 1). Only `0` and `1` are meaningful;
+/// an empty value (no integer lexical form) and any other magnitude are
+/// rejected. Implemented without an integer parse so an arbitrarily long digit
+/// string cannot overflow.
+fn parse_check_crl_flag(raw: &str) -> Option<bool> {
+    let s = raw.trim();
+    let negative = s.starts_with('-');
+    let digits = s
+        .strip_prefix('-')
+        .or_else(|| s.strip_prefix('+'))
+        .unwrap_or(s);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let significant = digits.trim_start_matches('0');
+    if significant.is_empty() {
+        // 0, -0, +0, 000 ...
+        return Some(false);
+    }
+    if !negative && significant == "1" {
+        return Some(true);
+    }
+    None
 }
 
 /// Map a `rustls-webpki` verification error onto a per-certificate status.
@@ -362,12 +439,12 @@ enum KeyUsageVerdict {
 /// KeyUsage of only `keyEncipherment`/`keyAgreement` would otherwise be reported
 /// valid for S/MIME signing. A certificate with NO KeyUsage extension is
 /// unconstrained (RFC 5280 §4.2.1.3) and is [`KeyUsageVerdict::Allowed`]. A
-/// certificate `x509-cert` cannot parse at all keeps webpki's verdict (webpki
-/// already accepted it, so there is no KeyUsage to contradict it). A KeyUsage
-/// extension whose DER value cannot be decoded is [`KeyUsageVerdict::Malformed`]
-/// — chain validation never decodes a leaf's KeyUsage, so this is the only place
-/// a malformed BIT STRING is seen, and treating it as absent would pass a
-/// tampered leaf as a signer.
+/// certificate `x509-cert` cannot parse at all is [`KeyUsageVerdict::Malformed`]
+/// (fail closed: its KeyUsage cannot be read, so it must not pass as a signer).
+/// A KeyUsage extension whose DER value cannot be decoded is likewise
+/// [`KeyUsageVerdict::Malformed`] — chain validation never decodes a leaf's
+/// KeyUsage, so this is the only place a malformed BIT STRING is seen, and
+/// treating it as absent would pass a tampered leaf as a signer.
 fn key_usage_verdict(der: &[u8]) -> KeyUsageVerdict {
     use der::Decode;
 
@@ -375,8 +452,14 @@ fn key_usage_verdict(der: &[u8]) -> KeyUsageVerdict {
     const OID_KEY_USAGE: der::oid::ObjectIdentifier =
         der::oid::ObjectIdentifier::new_unwrap("2.5.29.15");
 
+    // A leaf `x509-cert` cannot parse (for example a serial longer than 20
+    // octets, which RFC 5280 §4.1.2.2 forbids but `webpki` tolerates) has a
+    // KeyUsage we CANNOT read. webpki never decodes a leaf's KeyUsage, so a
+    // leaf with a signing-forbidding extension would otherwise pass as a signer
+    // (`Status 1`). Fail closed: an unreadable leaf is a malformed certificate
+    // (`Status 10`), never a silent "allowed".
     let Ok(cert) = x509_cert::Certificate::from_der(der) else {
-        return KeyUsageVerdict::Allowed;
+        return KeyUsageVerdict::Malformed;
     };
     let Some(extensions) = cert.tbs_certificate().extensions() else {
         return KeyUsageVerdict::Allowed;
@@ -546,7 +629,11 @@ fn read_bounded(path: &str, max: usize) -> std::io::Result<Vec<u8>> {
 /// contains no certificate yields `Ok(empty)` (fail-closed: every chain is
 /// reported untrusted), matching a deliberate "trust nothing" configuration.
 pub fn load_trust_anchors(bundle_path: &str) -> std::io::Result<Vec<CertificateDer<'static>>> {
-    if !bundle_path.trim().is_empty() {
+    // Only a GENUINELY empty value selects the OS store. A whitespace-only
+    // path is a (mis)configured bundle that must be attempted (and fail to open
+    // → typed Err → Status 17) rather than silently evaluated against OS roots
+    // the operator did not select.
+    if !bundle_path.is_empty() {
         let bytes = read_bounded(bundle_path, MAX_CA_BUNDLE_BYTES)?;
         let anchors = parse_pem_certificates(&bytes);
         if anchors.is_empty() {

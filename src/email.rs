@@ -516,7 +516,12 @@ fn render_jmap_email_as_ews_message_inner(
 /// (`ceil(n/3)*4`) and is never escaped. Callers use this to reject an oversized
 /// render BEFORE building it (e.g. ExportItems): a size check placed after a
 /// buffer is built does not bound that buffer.
-pub fn ews_message_xml_upper_bound(email: &JmapEmail, mime_len: usize) -> usize {
+pub fn ews_message_xml_upper_bound(
+    email: &JmapEmail,
+    server_id: &str,
+    change_key: &str,
+    mime_len: usize,
+) -> usize {
     fn add(src: &mut usize, elems: &mut usize, s: &str) {
         *src = src.saturating_add(s.len());
         *elems += 1;
@@ -564,6 +569,16 @@ pub fn ews_message_xml_upper_bound(email: &JmapEmail, mime_len: usize) -> usize 
     }
     if let Some(t) = email.thread_id.as_deref() {
         add(&mut src, &mut elems, t);
+    }
+    // The renderer writes the identifiers that are NOT part of `email`: the
+    // `<t:ItemId>` Id/ChangeKey (server_id once, change_key once) and, when a
+    // thread exists, the `<t:ConversationId>` ChangeKey (change_key again). A
+    // long backend id/etag must be counted or the pre-render guard under-counts
+    // the buffer it is meant to bound.
+    add(&mut src, &mut elems, server_id);
+    add(&mut src, &mut elems, change_key);
+    if email.thread_id.is_some() {
+        add(&mut src, &mut elems, change_key);
     }
     add(
         &mut src,

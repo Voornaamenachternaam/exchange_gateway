@@ -90,6 +90,11 @@ static PING_IN_FLIGHT: LazyLock<DashMap<String, (u64, CancellationToken)>> =
     LazyLock::new(DashMap::new);
 static PING_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// Monotonic START ticket for Find searches. A snapshot is published only when
+/// its ticket is newer than the one currently stored, so a slower, earlier-
+/// started search can never overwrite a newer result (F16 ordering invariant).
+static FIND_SEARCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Normalise the client-supplied device id for cache/dedup keys.
 fn ping_device_key_part(device_id: &str) -> String {
     device_id.chars().take(MAX_PING_DEVICE_ID_LEN).collect()
@@ -2273,13 +2278,32 @@ async fn resolve_email_mailbox_id(
             ));
         }
     }
-    let Some(role) = crate::email::eas_collection_id_to_mailbox_role(collection_id) else {
-        return Ok(None);
-    };
-    let ids = jmap
-        .get_mailbox_ids_for_role(account_id, role, owner, password)
-        .await?;
-    Ok(ids.into_iter().next())
+    match crate::email::eas_collection_id_to_mailbox_role(collection_id) {
+        Some(role) => {
+            let ids = jmap
+                .get_mailbox_ids_for_role(account_id, role, owner, password)
+                .await?;
+            Ok(ids.into_iter().next())
+        }
+        None => {
+            // A roleless JMAP folder created outside the gateway has no
+            // `folder_map` row and no EAS role. Unscoped Find advertises such a
+            // folder's RAW JMAP mailbox id as the CollectionId, so a scoped
+            // search that echoes that id must resolve it. Accept it only when it
+            // names a LIVE mailbox of the authenticated user; a synthetic Outbox
+            // id or a non-mail collection is not a JMAP mailbox and is rejected.
+            let all = jmap.query_all_mailboxes(owner, password).await?;
+            if all
+                .mailboxes
+                .iter()
+                .any(|m| m.id.as_deref() == Some(collection_id))
+            {
+                Ok(Some(collection_id.to_string()))
+            } else {
+                Ok(None)
+            }
+        }
+    }
 }
 
 /// Run one Ping's per-folder email probe under the SAME heartbeat and
@@ -5884,7 +5908,10 @@ pub(crate) async fn handle_validate_cert(
     .await
     .unwrap_or_else(|e| {
         tracing::error!(error = %e, "ValidateCert worker task failed");
-        crate::eas_cert::render_protocol_error()
+        // A join failure is a SERVER-side fault, not a client protocol error:
+        // answer global Status 17 (failure), like a trust-store load failure,
+        // rather than Status 2 (which tells the client its request was wrong).
+        crate::eas_cert::render_response(&crate::eas_cert::ValidateCertOutcome::server_error())
     });
     xml_or_wbxml_response(wbxml, as_wbxml, &body, request_id)
 }
@@ -6760,6 +6787,9 @@ struct FindRequest {
     /// Inclusive end of the requested window, clamped so a single response
     /// never spans more than `MAX_FIND_WINDOW` rows.
     range_end: usize,
+    /// `<DeepTraversal/>` in `<Options>`: a scoped mailbox search also matches
+    /// messages in the folder's descendants ([MS-ASCMD] §2.2.3.41.1).
+    deep_traversal: bool,
     /// `<SearchId>` — a GUID that identifies the search across pagination
     /// requests ([MS-ASCMD] §2.2.3.160). `None` when absent or implausibly long
     /// (a valid SearchId is a 36-char GUID).
@@ -6851,25 +6881,40 @@ fn parse_find_request(xml: &str) -> Result<FindRequest, FindParseError> {
     // `<SearchId>` identifies the search across pagination requests. An
     // implausibly long value cannot be a valid GUID, so it is dropped (treated
     // as a new search) rather than becoming a large cache key.
+    // `<DeepTraversal/>` (an empty element) asks a scoped search to include
+    // the folder's descendants. Present with a false lexical value is false.
+    let deep_traversal = find_element(criterion, "DeepTraversal")
+        .map(|n| {
+            let t = n.text().map(str::trim).unwrap_or("");
+            !(t.eq_ignore_ascii_case("0") || t.eq_ignore_ascii_case("false"))
+        })
+        .unwrap_or(false);
+
     let search_id = find_element(root, "SearchId")
         .and_then(|n| n.text())
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.len() <= MAX_FIND_SEARCH_ID_LEN)
         .map(str::to_string);
 
-    let (range_start, range_end) = match find_element(criterion, "Range")
-        .and_then(|r| parse_inclusive_range(r.text().unwrap_or("")))
-    {
-        Some((start, end)) => {
+    let (range_start, range_end) = match find_element(criterion, "Range") {
+        // Absent: the default Mailbox range ([MS-ASCMD] §2.2.3.143.1).
+        None => (0, MAX_FIND_WINDOW.saturating_sub(1)),
+        Some(r) => {
+            // PRESENT: it MUST be a valid `m-n` window with 0 <= m <= n <= 999
+            // ([MS-ASCMD] §2.2.3.143.1). A malformed or out-of-range value is a
+            // protocol error, never a silent fall back to the default range
+            // (which would run a new search and overwrite the stored snapshot).
+            let (start, end) =
+                parse_inclusive_range(r.text().unwrap_or("")).ok_or(FindParseError::Invalid)?;
+            if end > MAX_FIND_RANGE_INDEX {
+                return Err(FindParseError::Invalid);
+            }
             // Cap the SPAN of one response at MAX_FIND_WINDOW rows; a
             // continuation may start beyond it but never returns more than
             // one window at a time.
-            let end = end
-                .max(start)
-                .min(start.saturating_add(MAX_FIND_WINDOW.saturating_sub(1)));
+            let end = end.min(start.saturating_add(MAX_FIND_WINDOW.saturating_sub(1)));
             (start, end)
         }
-        None => (0, MAX_FIND_WINDOW.saturating_sub(1)),
     };
 
     Ok(FindRequest {
@@ -6878,6 +6923,7 @@ fn parse_find_request(xml: &str) -> Result<FindRequest, FindParseError> {
         collection_id,
         range_start,
         range_end,
+        deep_traversal,
         search_id,
     })
 }
@@ -6899,54 +6945,260 @@ fn find_range_start_allowed(start: usize, search_id_known: bool) -> bool {
 /// Map a Find KQL string onto a JMAP `Email/query` filter (RFC 8621 §4.4.1).
 /// A recognised `property:` prefix scopes the search; anything else is a
 /// mailbox-wide `text` match. A criterion `CollectionId` adds `inMailbox`.
+#[cfg(test)]
 fn jmap_find_filter(query: &str, collection_id: Option<&str>) -> Option<serde_json::Value> {
-    let q = query.trim();
-    let mut filter = serde_json::Map::new();
-    if !q.is_empty() {
-        let lower = q.to_ascii_lowercase();
-        let mut matched = false;
-        for (prefix, field) in [
-            ("subject:", "subject"),
-            ("from:", "from"),
-            ("to:", "to"),
-            ("body:", "body"),
-        ] {
-            if lower.starts_with(prefix) {
-                let value = q[prefix.len()..].trim();
-                if !value.is_empty() {
-                    filter.insert(
-                        field.to_string(),
-                        serde_json::Value::String(value.to_string()),
-                    );
+    let ids: Vec<String> = collection_id
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(|c| vec![c.to_string()])
+        .unwrap_or_default();
+    build_find_filter(query, &ids).ok().flatten()
+}
+
+/// Build the JMAP `Email/query` filter for a Find search, translating the
+/// supported KQL boolean operators and property restrictions and ANDing the
+/// eligible mailbox set. Returns `Err(())` when the query uses boolean syntax
+/// the gateway cannot translate faithfully (mixed `AND`/`OR` without
+/// parentheses, or an empty operand), which the caller reports as a protocol
+/// error rather than silently searching for the literal operator text.
+fn build_find_filter(query: &str, mailbox_ids: &[String]) -> Result<Option<serde_json::Value>, ()> {
+    let query_cond = kql_condition(query)?;
+    let mailbox_cond: Option<serde_json::Value> = match mailbox_ids.len() {
+        0 => None,
+        1 => Some(serde_json::json!({"inMailbox": mailbox_ids[0]})),
+        _ => {
+            let subs: Vec<serde_json::Value> = mailbox_ids
+                .iter()
+                .map(|id| serde_json::json!({"inMailbox": id}))
+                .collect();
+            Some(serde_json::json!({"operator": "OR", "conditions": subs}))
+        }
+    };
+    Ok(match (query_cond, mailbox_cond) {
+        (None, None) => None,
+        (Some(q), None) => Some(q),
+        (None, Some(m)) => Some(m),
+        (Some(q), Some(m)) => {
+            // Merge two FLAT filters into one object (the simple, common shape);
+            // an operator filter must be ANDed with the mailbox scope instead.
+            if is_flat_filter(&q) && is_flat_filter(&m) {
+                let mut obj = q.as_object().cloned().unwrap_or_default();
+                if let Some(mo) = m.as_object() {
+                    for (k, v) in mo {
+                        obj.insert(k.clone(), v.clone());
+                    }
                 }
-                // A recognised prefix with an empty value is an empty search,
-                // not a literal text search for the prefix itself.
-                matched = true;
-                break;
+                Some(serde_json::Value::Object(obj))
+            } else {
+                Some(serde_json::json!({"operator": "AND", "conditions": [q, m]}))
             }
         }
-        if !matched && filter.is_empty() {
-            filter.insert("text".to_string(), serde_json::Value::String(q.to_string()));
+    })
+}
+
+fn is_flat_filter(v: &serde_json::Value) -> bool {
+    v.as_object()
+        .map(|o| !o.contains_key("operator"))
+        .unwrap_or(false)
+}
+
+/// Translate a KQL query into a JMAP filter condition (`AND`/`OR`/`NOT`,
+/// property restrictions, or a bare `text` search). `Ok(None)` for an empty
+/// query; `Err(())` for boolean syntax that cannot be translated faithfully.
+fn kql_condition(query: &str) -> Result<Option<serde_json::Value>, ()> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(None);
+    }
+    if let Some(rest) = strip_leading_kql_keyword(q, "NOT") {
+        let Some(inner) = kql_condition(rest)? else {
+            return Err(());
+        };
+        return Ok(Some(
+            serde_json::json!({"operator": "NOT", "conditions": [inner]}),
+        ));
+    }
+    let or_parts = split_kql_top_level(q, "OR");
+    let and_parts = split_kql_top_level(q, "AND");
+    if or_parts.len() > 1 && and_parts.len() > 1 {
+        // Mixed boolean operators without parentheses: ambiguous.
+        return Err(());
+    }
+    if or_parts.len() > 1 {
+        return combine_kql(or_parts, "OR");
+    }
+    if and_parts.len() > 1 {
+        return combine_kql(and_parts, "AND");
+    }
+    Ok(kql_term(q))
+}
+
+fn combine_kql(parts: Vec<String>, op: &str) -> Result<Option<serde_json::Value>, ()> {
+    let mut conditions = Vec::new();
+    for p in parts {
+        match kql_term(p.trim()) {
+            Some(c) => conditions.push(c),
+            // An empty operand (`A OR `) is malformed.
+            None => return Err(()),
         }
     }
-    if let Some(cid) = collection_id.map(str::trim).filter(|c| !c.is_empty()) {
-        filter.insert(
-            "inMailbox".to_string(),
-            serde_json::Value::String(cid.to_string()),
-        );
+    match conditions.len() {
+        0 => Ok(None),
+        1 => Ok(conditions.pop()),
+        _ => Ok(Some(
+            serde_json::json!({"operator": op, "conditions": conditions}),
+        )),
     }
-    if filter.is_empty() {
-        None
+}
+
+/// A single KQL term: `subject:`/`from:`/`to:`/`body:` restriction, or a bare
+/// `text` search. `None` for an empty value (`subject:` with no value).
+fn kql_term(term: &str) -> Option<serde_json::Value> {
+    let t = term.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let lower = t.to_ascii_lowercase();
+    for (prefix, field) in [
+        ("subject:", "subject"),
+        ("from:", "from"),
+        ("to:", "to"),
+        ("body:", "body"),
+    ] {
+        if lower.starts_with(prefix) {
+            let value = strip_kql_quotes(t[prefix.len()..].trim());
+            if value.is_empty() {
+                return None;
+            }
+            return Some(serde_json::json!({ field: value }));
+        }
+    }
+    Some(serde_json::json!({"text": strip_kql_quotes(t)}))
+}
+
+fn strip_kql_quotes(s: &str) -> &str {
+    let s = s.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        &s[1..s.len() - 1]
     } else {
-        Some(serde_json::Value::Object(filter))
+        s
     }
+}
+
+/// `Some(rest)` when `q` starts with the (case-insensitive) keyword `kw`
+/// followed by whitespace.
+fn strip_leading_kql_keyword<'a>(q: &'a str, kw: &str) -> Option<&'a str> {
+    let head = q.get(..kw.len())?;
+    if !head.eq_ignore_ascii_case(kw) {
+        return None;
+    }
+    let rest = &q[kw.len()..];
+    if rest.starts_with(char::is_whitespace) {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
+/// Split on a top-level ` KW ` operator (case-insensitive, ignoring quoted
+/// spans). Returns an EMPTY vec when the operator does not occur, or the parts
+/// (len >= 2) when it does.
+fn split_kql_top_level(q: &str, kw: &str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut start = 0usize;
+    let mut in_quote = false;
+    let bytes = q.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            in_quote = !in_quote;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b' ' && !in_quote {
+            let end = i + 1 + kw.len() + 1; // " KW "
+            // `q.get(i..end)` is `None` past the end or off a char boundary, so
+            // no separate length check is needed.
+            if let Some(win) = q.get(i..end) {
+                let wb = win.as_bytes();
+                if wb.len() == 1 + kw.len() + 1
+                    && wb[0] == b' '
+                    && wb[1..1 + kw.len()].eq_ignore_ascii_case(kw.as_bytes())
+                    && wb[1 + kw.len()] == b' '
+                {
+                    parts.push(q[start..i].to_string());
+                    i = end;
+                    start = end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    if !parts.is_empty() {
+        parts.push(q[start..].to_string());
+    }
+    parts
+}
+
+/// Resolve the mailbox set a scoped Find searches. `DeepTraversal` expands the
+/// scoped mailbox to itself plus every descendant (via the mailbox hierarchy);
+/// otherwise the set is just the scoped mailbox.
+async fn find_scope_mailboxes(
+    jmap: &JmapClient,
+    scope: Option<&str>,
+    deep: bool,
+    owner: &str,
+    password: &SecretString,
+) -> anyhow::Result<Vec<String>> {
+    let Some(mid) = scope else {
+        return Ok(Vec::new());
+    };
+    if !deep {
+        return Ok(vec![mid.to_string()]);
+    }
+    let all = jmap.query_all_mailboxes(owner, password).await?;
+    let mut by_parent: HashMap<Option<String>, Vec<String>> = HashMap::new();
+    for m in &all.mailboxes {
+        if let Some(id) = m.id.clone() {
+            by_parent.entry(m.parent_id.clone()).or_default().push(id);
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut stack: Vec<String> = vec![mid.to_string()];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        out.push(id.clone());
+        if out.len() > 1000 {
+            tracing::warn!("Find: DeepTraversal subtree exceeds 1000 folders; truncating");
+            break;
+        }
+        if let Some(children) = by_parent.get(&Some(id)) {
+            for c in children {
+                stack.push(c.clone());
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// `"Display Name" <addr>` (or the bare address) for a JMAP address.
 fn format_eas_address(addr: &crate::jmap::JmapEmailAddress) -> String {
-    let email = addr.email.as_deref().unwrap_or("").trim();
-    match addr.name.as_deref().map(str::trim) {
-        Some(name) if !name.is_empty() && !email.is_empty() => format!("\"{name}\" <{email}>"),
+    // Bound each field BEFORE building the formatted string: `format!` would
+    // otherwise allocate a temporary proportional to an attacker-controlled
+    // display name, even though `join_eas_addresses` truncates the final output.
+    let email = truncate_chars(addr.email.as_deref().unwrap_or("").trim(), FIND_ADDRESS_MAX);
+    match addr
+        .name
+        .as_deref()
+        .map(str::trim)
+        .map(|n| truncate_chars(n, FIND_ADDRESS_MAX))
+        .filter(|n| !n.is_empty())
+    {
+        Some(name) if !email.is_empty() => format!("\"{name}\" <{email}>"),
         _ => email.to_string(),
     }
 }
@@ -7141,9 +7393,35 @@ fn render_find_range_zero(store: &str) -> String {
 #[derive(Debug, Clone, Default)]
 pub struct FindSnapshot {
     is_gal: bool,
+    /// Monotonic START ticket of the search that produced this snapshot, used
+    /// to reject a publish from a request that started earlier than the one
+    /// currently stored.
+    generation_ticket: u64,
     total: u64,
     ids: Vec<String>,
     rows: Vec<String>,
+}
+
+impl FindSnapshot {
+    /// Approximate retained bytes of this snapshot (ids + pre-rendered GAL
+    /// rows, plus per-`String` overhead). Used as the Find cache's WEIGHT so the
+    /// cache is bounded by MEMORY, not merely by entry count: 256 entries of a
+    /// few hundred KiB each would otherwise pin tens of MiB that the count cap
+    /// does not see.
+    pub fn retained_bytes(&self) -> usize {
+        const STRING_OVERHEAD: usize = 24;
+        let ids: usize = self
+            .ids
+            .iter()
+            .map(|s| s.len().saturating_add(STRING_OVERHEAD))
+            .fold(0usize, usize::saturating_add);
+        let rows: usize = self
+            .rows
+            .iter()
+            .map(|s| s.len().saturating_add(STRING_OVERHEAD))
+            .fold(0usize, usize::saturating_add);
+        ids.saturating_add(rows).saturating_add(64)
+    }
 }
 
 /// Maximum result ids retained per active mailbox Find search. A deeper page
@@ -7152,6 +7430,11 @@ pub struct FindSnapshot {
 const MAX_FIND_SNAPSHOT_IDS: usize = 2048;
 /// Maximum pre-rendered GAL rows retained per active GAL Find search.
 const MAX_FIND_SNAPSHOT_GAL: usize = 256;
+/// Maximum `Email/query` pages fetched to build one Find id snapshot. Bounds
+/// the work against a server that clamps `limit` far below the request; a
+/// deeper result set is truncated to what this many pages yield (and `Total`
+/// reflects exactly what was served).
+const MAX_FIND_ID_PAGES: usize = 32;
 
 /// `Find` ([MS-ASCMD] §2.2.1.2): route to the GAL or mailbox branch and render
 /// the 16.1 `<Find><Response>` shape (§2.2.3.153.2).
@@ -7181,7 +7464,10 @@ async fn handle_find(
         .as_deref()
         .map(|sid| find_search_key(owner, sid));
     let existing = key.as_ref().and_then(|k| state.find_searches.get(k));
-    let search_id_known = existing.is_some();
+    // A nonzero start is a continuation only for a SearchId whose snapshot is
+    // for the SAME store: reusing a GAL SearchId for a Mailbox request (or vice
+    // versa) must not be admitted as a continuation of the other store.
+    let search_id_known = existing.as_ref().is_some_and(|s| s.is_gal == req.is_gal);
     if !find_range_start_allowed(req.range_start, search_id_known) {
         let store = if req.is_gal { "GAL" } else { "Mailbox" };
         return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_range_zero(store), request_id);
@@ -7214,6 +7500,10 @@ async fn handle_find(
 /// 512) so a hostile `Range` cannot ask the backend for an unbounded result set.
 const MAX_FIND_WINDOW: usize = 512;
 
+/// Highest index a Find `<Range>` endpoint may name ([MS-ASCMD] §2.2.3.143.1:
+/// `0 <= m <= n <= 999`). A larger value is a protocol error.
+const MAX_FIND_RANGE_INDEX: usize = 999;
+
 /// The inclusive `[start, start+shown-1]` window echoed in a Find `<Range>`,
 /// saturating at `usize::MAX` so a hostile `range_start` (a valid continuation
 /// offset with a known `<SearchId>`) cannot overflow-check-panic when the
@@ -7233,15 +7523,22 @@ fn render_find_mailbox_row(
 ) -> Option<String> {
     let jmap_id = email.id.as_deref()?;
     let server_id = crate::email::email_server_id_from_jmap_id(jmap_id);
+    let actual_collection = |fallback: String| match first_active_mailbox(email) {
+        Some(mid) => eas_mailbox_map
+            .and_then(|m| m.get(&mid).cloned())
+            .unwrap_or(mid),
+        None => fallback,
+    };
     let collection_id = if let Some(cid) = req.collection_id.as_deref() {
-        cid.to_string()
-    } else {
-        match first_active_mailbox(email) {
-            Some(mid) => eas_mailbox_map
-                .and_then(|m| m.get(&mid).cloned())
-                .unwrap_or(mid),
-            None => String::new(),
+        if req.deep_traversal {
+            // A descendant result belongs to its OWN folder, not the root the
+            // client scoped the search to ([MS-ASCMD] §2.2.3.41.1).
+            actual_collection(cid.to_string())
+        } else {
+            cid.to_string()
         }
+    } else {
+        actual_collection(String::new())
     };
     Some(format!(
         "<Result><airsync:Class>Email</airsync:Class><airsync:ServerId>{}</airsync:ServerId><airsync:CollectionId>{}</airsync:CollectionId><Properties>{}</Properties></Result>",
@@ -7281,7 +7578,9 @@ async fn find_mailbox_eas_map(
     password: &SecretString,
     req: &FindRequest,
 ) -> Option<std::collections::HashMap<String, String>> {
-    if req.collection_id.is_some() {
+    // A plain scoped search reports the requested folder; a DeepTraversal scoped
+    // search needs the map so each descendant result reports its ACTUAL folder.
+    if req.collection_id.is_some() && !req.deep_traversal {
         return None;
     }
     match jmap.query_all_mailboxes(owner, password).await {
@@ -7308,6 +7607,75 @@ async fn find_mailbox_eas_map(
             None
         }
     }
+}
+
+/// Publish a Find snapshot only when it is newer than the one stored, so a
+/// request that STARTED earlier can never overwrite a result that started later
+/// (the lock makes the compare-and-insert atomic; the ticket orders the reads).
+fn publish_find_snapshot(state: &Arc<AppState>, key: &str, snapshot: FindSnapshot) {
+    static PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = PUBLISH
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let newer = state
+        .find_searches
+        .get(key)
+        .is_none_or(|cur| snapshot.generation_ticket > cur.generation_ticket);
+    if newer {
+        state.find_searches.insert(key.to_string(), snapshot);
+    }
+}
+
+/// Fetch the ordered result id list for a Find search, paging `Email/query`
+/// until the true total is covered or `cap` ids are held. Fail-closed: a
+/// backend error, or a response missing `ids`/`total`, is a typed `Err` (the
+/// caller answers a retryable status rather than committing a partial snapshot).
+/// Paging (rather than trusting one page) means a server that clamps `limit`
+/// below the request cannot leave the snapshot short of the `Total` it pins.
+async fn fetch_find_ids(
+    jmap: &JmapClient,
+    account_id: &str,
+    filter: Option<serde_json::Value>,
+    owner: &str,
+    password: &SecretString,
+    cap: usize,
+) -> anyhow::Result<Vec<String>> {
+    let mut ids: Vec<String> = Vec::new();
+    let mut position: u64 = 0;
+    let mut pages = 0usize;
+    loop {
+        if ids.len() >= cap {
+            ids.truncate(cap);
+            break;
+        }
+        if pages >= MAX_FIND_ID_PAGES {
+            break;
+        }
+        pages += 1;
+        let remaining = (cap - ids.len()) as u64;
+        let (page, total) = jmap
+            .query_email_ids_total(crate::jmap::QueryEmailsParams {
+                account_id,
+                filter: filter.clone(),
+                sort: None,
+                position,
+                limit: remaining,
+                anchor: None,
+                anchor_offset: 0,
+                username: owner,
+                password,
+            })
+            .await?;
+        if page.is_empty() {
+            break;
+        }
+        position = position.saturating_add(page.len() as u64);
+        ids.extend(page);
+        if ids.len() as u64 >= total {
+            break;
+        }
+    }
+    Ok(ids)
 }
 
 /// Mailbox branch of Find: JMAP `Email/query` with the requested KQL filter,
@@ -7376,6 +7744,21 @@ async fn handle_find_mailbox(
                             .collect();
                     let ordered: Vec<crate::jmap::JmapEmail> =
                         page_ids.iter().filter_map(|id| by_id.remove(id)).collect();
+                    if ordered.len() != page_ids.len() {
+                        // A snapshot row can no longer be served (deleted since
+                        // the search began). Invalidate and tell the client to
+                        // restart at Range 0 instead of returning a COMPACTED
+                        // page whose positions no longer match its view.
+                        if let Some(k) = search_key.as_deref() {
+                            state.find_searches.invalidate(k);
+                        }
+                        return xml_or_wbxml_response(
+                            wbxml,
+                            as_wbxml,
+                            &render_find_range_zero("Mailbox"),
+                            request_id,
+                        );
+                    }
                     let eas_map = find_mailbox_eas_map(&jmap, owner, password, req).await;
                     render_find_mailbox_rows(&ordered, req, eas_map.as_ref(), window)
                 }
@@ -7425,74 +7808,125 @@ async fn handle_find_mailbox(
         }
         None => None,
     };
-    let result = match jmap
-        .query_emails(crate::jmap::QueryEmailsParams {
-            account_id: &account_id,
-            filter: jmap_find_filter(&req.query, resolved_scope.as_deref()),
-            sort: None,
-            position: req.range_start as u64,
-            limit: window as u64,
-            anchor: None,
-            anchor_offset: 0,
-            username: owner,
-            password,
-        })
-        .await
+    // Take the START ticket BEFORE the query so a slower, earlier-started
+    // request can never overwrite the snapshot a later request already
+    // published ("a completion that STARTED earlier must never overwrite a
+    // result that started later").
+    let generation = FIND_SEARCH_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    // Resolve the eligible mailbox set (DeepTraversal widens a scoped search to
+    // the folder's descendants) and translate the KQL query. A subtree lookup
+    // failure is retryable; an untranslatable compound query is a protocol error.
+    let mailbox_ids = match find_scope_mailboxes(
+        &jmap,
+        resolved_scope.as_deref(),
+        req.deep_traversal,
+        owner,
+        password,
+    )
+    .await
     {
-        Ok(r) => r,
+        Ok(ids) => ids,
         Err(e) => {
-            tracing::warn!(request_id = %request_id, error = %e, "Find mailbox: email search failed");
+            tracing::warn!(request_id = %request_id, error = %e, "Find mailbox: folder subtree resolution failed");
             return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("111"), request_id);
         }
     };
-    let total = result.total;
-    let eas_map = if result.emails.is_empty() {
-        None
-    } else {
-        find_mailbox_eas_map(&jmap, owner, password, req).await
+    let filter = match build_find_filter(&req.query, &mailbox_ids) {
+        Ok(f) => f,
+        Err(()) => {
+            // A compound query the gateway cannot translate faithfully (mixed
+            // AND/OR without parentheses, empty operand) is a protocol error.
+            return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("2"), request_id);
+        }
     };
-    let (results, shown) = render_find_mailbox_rows(&result.emails, req, eas_map.as_ref(), window);
-
-    // Record the search snapshot for later continuation pages. The key is stored
-    // only when the full ordered id list can be read; on failure it is LEFT
-    // ABSENT so a later continuation answers status 4 and re-issues from 0
-    // (never a partial snapshot that could skip rows).
-    if let Some(sid_key) = search_key {
-        let id_query = crate::jmap::QueryEmailsParams {
-            account_id: &account_id,
-            filter: jmap_find_filter(&req.query, resolved_scope.as_deref()),
-            sort: None,
-            position: 0,
-            limit: MAX_FIND_SNAPSHOT_IDS as u64,
-            anchor: None,
-            anchor_offset: 0,
-            username: owner,
-            password,
-        };
-        match jmap.query_email_ids(id_query).await {
-            Ok(ids) => {
-                state.find_searches.insert(
-                    sid_key,
-                    FindSnapshot {
-                        is_gal: false,
-                        total,
-                        ids,
-                        rows: Vec::new(),
-                    },
-                );
+    // Build the ordered, bounded id list ONCE and serve BOTH this first page and
+    // every continuation from it, so a message delivered between two queries
+    // cannot shift positions and repeat/skip a row. Page until the true total is
+    // covered or the cap is reached, so a server that clamps `limit` cannot pin
+    // a `Total` its ids can never serve. A failure here is retryable: never
+    // return a pageable success without a snapshot.
+    let ids = match fetch_find_ids(
+        &jmap,
+        &account_id,
+        filter,
+        owner,
+        password,
+        MAX_FIND_SNAPSHOT_IDS,
+    )
+    .await
+    {
+        Ok(ids) => ids,
+        Err(e) => {
+            tracing::warn!(request_id = %request_id, error = %e, "Find mailbox: snapshot id query failed");
+            return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("111"), request_id);
+        }
+    };
+    let served_total = ids.len() as u64;
+    if let Some(sid_key) = search_key.as_deref() {
+        publish_find_snapshot(
+            state,
+            sid_key,
+            FindSnapshot {
+                is_gal: false,
+                generation_ticket: generation,
+                total: served_total,
+                ids: ids.clone(),
+                rows: Vec::new(),
+            },
+        );
+    }
+    // Serve the first page from the SAME id list the snapshot holds.
+    let page_ids: Vec<String> = ids
+        .iter()
+        .skip(req.range_start)
+        .take(window)
+        .cloned()
+        .collect();
+    let (results, shown) = if page_ids.is_empty() {
+        (String::new(), 0usize)
+    } else {
+        match jmap
+            .get_emails(&account_id, &page_ids, None, owner, password, false)
+            .await
+        {
+            Ok(emails) => {
+                let mut by_id: std::collections::HashMap<String, crate::jmap::JmapEmail> = emails
+                    .into_iter()
+                    .filter_map(|e| e.id.clone().map(|id| (id, e)))
+                    .collect();
+                let ordered: Vec<crate::jmap::JmapEmail> =
+                    page_ids.iter().filter_map(|id| by_id.remove(id)).collect();
+                if ordered.len() != page_ids.len() {
+                    // A requested id vanished between the query and the get: do
+                    // not return a compacted page whose positions no longer
+                    // match the client's view. Invalidate and let the retry
+                    // rebuild a consistent snapshot.
+                    if let Some(k) = search_key.as_deref() {
+                        state.find_searches.invalidate(k);
+                    }
+                    return xml_or_wbxml_response(
+                        wbxml,
+                        as_wbxml,
+                        &render_find_status("111"),
+                        request_id,
+                    );
+                }
+                let eas_map = find_mailbox_eas_map(&jmap, owner, password, req).await;
+                render_find_mailbox_rows(&ordered, req, eas_map.as_ref(), window)
             }
             Err(e) => {
-                tracing::warn!(
-                    request_id = %request_id,
-                    error = %e,
-                    "Find mailbox: result snapshot query failed; a continuation will re-prime"
+                tracing::warn!(request_id = %request_id, error = %e, "Find mailbox: result fetch failed");
+                return xml_or_wbxml_response(
+                    wbxml,
+                    as_wbxml,
+                    &render_find_status("111"),
+                    request_id,
                 );
             }
         }
-    }
-
+    };
     let range = find_response_range(req.range_start, shown);
-    let body = render_find_response("Mailbox", "1", &results, range, Some(total));
+    let body = render_find_response("Mailbox", "1", &results, range, Some(served_total));
     xml_or_wbxml_response(wbxml, as_wbxml, &body, request_id)
 }
 
@@ -7548,6 +7982,7 @@ async fn handle_find_gal(
         return xml_or_wbxml_response(wbxml, as_wbxml, &body, request_id);
     }
 
+    let generation = FIND_SEARCH_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
     let query = req.query.clone();
     let search = match tokio::task::spawn_blocking(move || {
         directory.search_blocking(&query, Some(MAX_FIND_SNAPSHOT_GAL))
@@ -7564,10 +7999,6 @@ async fn handle_find_gal(
             return xml_or_wbxml_response(wbxml, as_wbxml, &render_find_status("111"), request_id);
         }
     };
-    // `total_estimate` is the exact match count unless the directory account
-    // scan itself was truncated at MAX_ACCOUNTS, in which case it is a lower
-    // bound (the directory exposes no count query — see the risk register).
-    let total = search.total_estimate as u64;
     // Render every returned contact into a `<Result>` row (bounded by
     // MAX_FIND_SNAPSHOT_GAL) so continuation pages are stable.
     let mut rows: Vec<String> =
@@ -7608,11 +8039,18 @@ async fn handle_find_gal(
             xml_escape(&contact.email)
         ));
     }
-    if let Some(sid_key) = search_key {
-        state.find_searches.insert(
+    // `Total` is the number of rows this snapshot can actually serve (the
+    // directory scan is capped at MAX_FIND_SNAPSHOT_GAL), so a Range the client
+    // derives from it is always reachable. A deeper GAL is a bounded result set,
+    // not a `Total` that advertises rows no page can return.
+    let total = rows.len() as u64;
+    if let Some(sid_key) = search_key.as_deref() {
+        publish_find_snapshot(
+            state,
             sid_key,
             FindSnapshot {
                 is_gal: true,
+                generation_ticket: generation,
                 total,
                 ids: Vec::new(),
                 rows: rows.clone(),
