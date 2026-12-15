@@ -2,13 +2,13 @@ use super::{
     EasEmailMutation, EasEmailMutationResult, EwsMessage, HashMap, JmapEmail, MessageDisposition,
     apply_eas_email_mutations, contains_ci_unfolded, eas_collection_id_to_mailbox_role,
     eas_email_folders_xml, eas_folder_type, email_server_id_from_jmap_id,
-    email_server_id_from_send_result, extract_jmap_body, inject_collection_responses,
-    is_eas_email_collection_id, is_email_server_id, jmap_id_from_email_server_id,
-    mime_header_id_list, parse_eas_email_flag_patch, parse_eas_email_mutations, parse_eas_sendmail,
-    parse_ews_message, parse_mime_for_send, render_eas_email_mutation_responses,
-    render_ews_message_item_xml, render_jmap_email_as_eas_application_data,
-    render_jmap_email_as_ews_message, render_jmap_email_as_ews_message_with_mime,
-    rewrite_mime_headers, unescape_xml_text,
+    email_server_id_from_send_result, ews_message_xml_upper_bound, extract_jmap_body,
+    inject_collection_responses, is_eas_email_collection_id, is_email_server_id,
+    jmap_id_from_email_server_id, mime_header_id_list, parse_eas_email_flag_patch,
+    parse_eas_email_mutations, parse_eas_sendmail, parse_ews_message, parse_mime_for_send,
+    render_eas_email_mutation_responses, render_ews_message_item_xml,
+    render_jmap_email_as_eas_application_data, render_jmap_email_as_ews_message,
+    render_jmap_email_as_ews_message_with_mime, rewrite_mime_headers, unescape_xml_text,
 };
 
 #[test]
@@ -153,6 +153,28 @@ fn render_ews_message_places_base64_mime_content_before_item_id() {
     // Without MIME content the element is absent.
     let plain = render_jmap_email_as_ews_message(&email, "em-1", "ck-1");
     assert!(!plain.contains("MimeContent"));
+}
+
+#[test]
+fn ews_message_xml_upper_bound_accounts_for_per_header_markup() {
+    // Many SHORT header fields: the rendered size grows with the header COUNT
+    // (~64 bytes of markup each), which `src × 6` cannot see because the markup
+    // is not part of any source string. The bound must cover the actual render
+    // so ExportItems rejects an oversized export BEFORE building the buffer.
+    let header_raw = "X: v\r\n".repeat(20_000);
+    let email = JmapEmail {
+        subject: Some("subject".to_string()),
+        header_raw: Some(header_raw),
+        ..Default::default()
+    };
+    let mime = vec![b'a'; 4096];
+    let bound = ews_message_xml_upper_bound(&email, "em-1", "ck-1", mime.len());
+    let actual =
+        render_jmap_email_as_ews_message_with_mime(&email, "em-1", "ck-1", Some(&mime)).len();
+    assert!(
+        bound >= actual,
+        "upper bound {bound} must be >= the actual render {actual}"
+    );
 }
 
 #[test]
@@ -1324,5 +1346,62 @@ fn merge_envelope_bcc_dedupes_case_insensitively() {
     assert_eq!(
         crate::email::merge_envelope_bcc(&[], &[]),
         Vec::<String>::new()
+    );
+}
+
+#[test]
+fn ews_message_xml_upper_bound_counts_item_identifiers() {
+    // The renderer writes `server_id` (ItemId Id) and `change_key` (ItemId
+    // ChangeKey + ConversationId ChangeKey when a thread exists), which are NOT
+    // part of `JmapEmail`. A long backend id/etag must be counted or the
+    // pre-render guard under-counts the buffer it is meant to bound.
+    let email = JmapEmail {
+        thread_id: Some("t".to_string()),
+        ..Default::default()
+    };
+    let mime = vec![b'a'; 16];
+    let long = "x".repeat(5000);
+    let bound = ews_message_xml_upper_bound(&email, &long, &long, mime.len());
+    let rendered = render_jmap_email_as_ews_message_with_mime(&email, &long, &long, Some(&mime));
+    assert!(
+        bound >= rendered.len(),
+        "the bound ({bound}) must cover the render ({}) including the item identifiers",
+        rendered.len()
+    );
+}
+
+#[test]
+fn xml_escaped_len_matches_xml_escape_output() {
+    // Pin `xml_escaped_len` to the ACTUAL `xml_escape` expansion so the ExportItems
+    // pre-render bound stays exact if quick-xml's escape set ever changes.
+    for s in ["a&b<c>d\"e'f", "plain text", "ünïcode", "", "&&&&"] {
+        assert_eq!(
+            crate::email::xml_escaped_len(s),
+            super::xml_escape(s).len(),
+            "xml_escaped_len must equal xml_escape output length for {s:?}"
+        );
+    }
+}
+
+#[test]
+fn ews_message_xml_upper_bound_does_not_apply_a_six_x_factor_to_plain_text() {
+    // A large ASCII body has almost no XML metacharacters. The bound must be the
+    // EXACT escaped length (not 6x the source), so a legitimate ~2 MiB item is
+    // not falsely rejected as oversized by the ExportItems pre-render guard.
+    let big = "a".repeat(2 * 1024 * 1024);
+    let email = JmapEmail {
+        subject: Some(big.clone()),
+        ..Default::default()
+    };
+    let bound = ews_message_xml_upper_bound(&email, "em-1", "ck-1", 0);
+    let actual = render_jmap_email_as_ews_message_with_mime(&email, "em-1", "ck-1", None).len();
+    assert!(
+        bound >= actual,
+        "upper bound {bound} must be >= the actual render {actual}"
+    );
+    assert!(
+        bound < big.len() * 3,
+        "the bound must not apply a 6x factor to plain ASCII: bound {bound}, source {}",
+        big.len()
     );
 }
