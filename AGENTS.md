@@ -2168,10 +2168,12 @@ boundary). ROADMAP item 12 documents the Find round-3/round-4 behavior.
   runner, so a PR mutates only its changed lines in those two files via
   `--in-diff` (the weekly run does the same over the last 7 days of commits),
   and `workflow_dispatch` can request an explicit `files` list for a full
-  sweep of any module). Runs `--in-place -- --locked --lib` (incremental builds reuse
-  `target`; a per-mutant crate copy filled the runner disk and got a large
-  run cancelled). Fails on a broken baseline/timeout; survivors compared to
-  `MUTANTS_MAX_MISSED` (default 200).
+  sweep of any module). Counts the diff-scoped mutants with
+  `cargo mutants --list` and skips with a notice above `MUTANTS_MAX_LIST`
+  (default 60) so the job never hangs; runs `--in-place -- --locked --lib`
+  (incremental builds reuse `target`; a per-mutant crate copy filled the
+  runner disk and got a large run cancelled). Fails on a broken baseline/
+  timeout; survivors compared to `MUTANTS_MAX_MISSED` (default 200).
 - A5: `.github/workflows/performance.yml` + `tests/performance_gate.sh` (p95
   `PERF_P95_MS`, RSS growth `PERF_MAX_RSS_GROWTH_MB`, zero transport errors,
   then records the `hot_paths` Criterion benches).
