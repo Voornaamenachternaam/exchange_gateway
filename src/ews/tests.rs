@@ -9,18 +9,19 @@ use super::{
     extract_first_attrs, extract_first_tag_block, extract_first_tag_text, folder_id_for,
     folder_id_for_owner, get_server_time_zones_wants_names_only, handle, handle_create_item,
     handle_delete_item, handle_find_item, handle_get_folder, handle_get_item,
-    handle_get_server_time_zones, handle_get_user_photo, handle_mark_as_junk,
-    handle_meeting_response_object, handle_resolve_names, handle_set_user_oof_settings,
-    handle_set_user_photo, handle_sync_folder_hierarchy, handle_sync_folder_items,
-    handle_update_item, include_mime_content_requested, is_internal_ip, next_occurrence_start,
-    operation_error_response, owner_from_username, parse_push_subscription_request,
-    parse_reminder_actions, parse_reminder_window, parse_subscription_request,
-    persona_fields_from_contact, photo_etag, reminder_occurrence_in_window,
-    reminder_occurrence_key, reminder_show_instant, render_ews_calendar_item_xml_with_shape,
-    render_ews_contact, render_notification, render_notification_event, render_send_notification,
-    requested_contact_photo, requested_field_uri, requested_find_folder_parent_from_ids,
-    requested_folder_from_ids, soap_fault, streaming_footer, streaming_fragment, streaming_header,
-    user_photo_http_response, validate_push_callback_url, xml_escape,
+    handle_get_server_time_zones, handle_get_user_configuration, handle_get_user_photo,
+    handle_mark_as_junk, handle_meeting_response_object, handle_resolve_names,
+    handle_set_user_oof_settings, handle_set_user_photo, handle_sync_folder_hierarchy,
+    handle_sync_folder_items, handle_update_item, include_mime_content_requested, is_internal_ip,
+    next_occurrence_start, operation_error_response, owner_from_username,
+    parse_push_subscription_request, parse_reminder_actions, parse_reminder_window,
+    parse_subscription_request, persona_fields_from_contact, photo_etag,
+    reminder_occurrence_in_window, reminder_occurrence_key, reminder_show_instant,
+    render_ews_calendar_item_xml_with_shape, render_ews_contact, render_notification,
+    render_notification_event, render_send_notification, requested_contact_photo,
+    requested_field_uri, requested_find_folder_parent_from_ids, requested_folder_from_ids,
+    soap_fault, streaming_footer, streaming_fragment, streaming_header, user_photo_http_response,
+    validate_push_callback_url, xml_escape,
 };
 
 fn make_row(server_id: &str, etag: Option<&str>, updated_at: Option<&str>) -> EwsItemRow {
@@ -6917,4 +6918,363 @@ fn ews_message_xml_upper_bound_covers_the_render() {
         "the bound ({bound}) must cover the render ({}); otherwise the pre-render guard is unsound",
         rendered.len()
     );
+}
+
+// --- ADDITIONAL_TESTS.md B3: GetUserConfiguration (WorkHours + CategoryList) ---
+
+/// Spawn a JMAP stub serving `Email/query` + `Email/get` for the category-list
+/// derivation. `keywords_by_id` maps an email id to its keyword set; the stub
+/// answers exactly the requested ids, so a batch of 500 is exercised for real.
+async fn spawn_category_stub(
+    ids: Vec<String>,
+    keywords_by_id: std::collections::HashMap<String, Vec<&'static str>>,
+    fail_query: bool,
+) -> String {
+    use axum::routing::{get, post};
+    use serde_json::{Value, json};
+
+    #[derive(Clone)]
+    struct Ctl {
+        base: String,
+        ids: Vec<String>,
+        keywords: std::collections::HashMap<String, Vec<&'static str>>,
+        fail_query: bool,
+    }
+
+    async fn session(axum::Extension(ctl): axum::Extension<Ctl>) -> axum::Json<Value> {
+        axum::Json(json!({
+            "apiUrl": ctl.base,
+            "downloadUrl": format!("{}/download/{{accountId}}/{{blobId}}", ctl.base),
+            "uploadUrl": format!("{}/upload/{{accountId}}", ctl.base),
+            "eventSourceUrl": format!("{}/eventsource", ctl.base),
+            "state": "s",
+            "username": "u",
+            "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+            "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+            "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500}}
+        }))
+    }
+
+    async fn api(
+        axum::Extension(ctl): axum::Extension<Ctl>,
+        body: String,
+    ) -> axum::response::Response {
+        let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let mut responses = Vec::new();
+        for call in req
+            .get("methodCalls")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+            let cid = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
+            let result = match name {
+                "Email/query" => {
+                    if ctl.fail_query {
+                        responses.push(json!([
+                            "error",
+                            {"type": "serverFail", "description": "backend down"},
+                            cid
+                        ]));
+                        continue;
+                    }
+                    json!({"accountId": "a", "ids": ctl.ids, "total": ctl.ids.len()})
+                }
+                "Email/get" => {
+                    let requested = call
+                        .get(1)
+                        .and_then(|v| v.get("ids"))
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let list: Vec<Value> = requested
+                        .iter()
+                        .filter_map(|id| id.as_str())
+                        .map(|id| {
+                            let mut keywords = serde_json::Map::new();
+                            for kw in ctl.keywords.get(id).cloned().unwrap_or_default() {
+                                keywords.insert(kw.to_string(), json!(true));
+                            }
+                            json!({"id": id, "keywords": keywords})
+                        })
+                        .collect();
+                    json!({"accountId": "a", "list": list, "notFound": []})
+                }
+                other => {
+                    responses.push(json!([
+                        "error",
+                        {"type": "unknownMethod", "description": other},
+                        cid
+                    ]));
+                    continue;
+                }
+            };
+            responses.push(json!([name, result, cid]));
+        }
+        axum::Json(json!({"methodResponses": responses, "sessionState": "s"})).into_response()
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub");
+    let port = listener.local_addr().expect("stub addr").port();
+    let base = format!("http://127.0.0.1:{port}");
+    let app = axum::Router::new()
+        .route("/session", get(session))
+        .route("/", post(api))
+        .layer(axum::Extension(Ctl {
+            base: base.clone(),
+            ids,
+            keywords: keywords_by_id,
+            fail_query,
+        }));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve stub");
+    });
+    base
+}
+
+async fn category_test_state(jmap_base: &str) -> Arc<crate::models::AppState> {
+    let storage = crate::storage::Storage::new("sqlite::memory:")
+        .await
+        .expect("in-memory storage");
+    storage.init_schema().await.expect("schema init");
+    let cfg = crate::config::Config {
+        jmap_base: jmap_base.to_string(),
+        email_enabled: true,
+        mail_domain: "example.com".to_string(),
+        hmac_secret: SecretString::from("a".repeat(32)),
+        ..Default::default()
+    };
+    Arc::new(crate::models::AppState::new(cfg, Arc::new(storage)))
+}
+
+fn user_config_body(name: &str, distinguished: &str) -> String {
+    format!(
+        r#"<m:GetUserConfiguration><m:UserConfigurationName Name="{name}"><t:DistinguishedFolderId Id="{distinguished}" /></m:UserConfigurationName></m:GetUserConfiguration>"#
+    )
+}
+
+/// Decode the `WorkHours` `ByteArray` value out of the response dictionary.
+fn work_hours_xml(response: &str) -> String {
+    // The ByteArray TYPE marker precedes the encoded value; the DictionaryKey
+    // also carries a `<t:Value>WorkHours</t:Value>`, so start after the marker.
+    let type_at = response
+        .find("<t:Type>ByteArray</t:Type>")
+        .unwrap_or_else(|| panic!("WorkHours is stored as a ByteArray: {response}"));
+    let rest = &response[type_at..];
+    let marker = "<t:Value>";
+    let value_at = rest
+        .find(marker)
+        .unwrap_or_else(|| panic!("no value in {rest}"));
+    let start = value_at + marker.len();
+    let end = rest[start..]
+        .find("</t:Value>")
+        .unwrap_or_else(|| panic!("unterminated value in {rest}"));
+    let encoded = &rest[start..start + end];
+    let bytes = STANDARD
+        .decode(encoded.trim())
+        .unwrap_or_else(|e| panic!("WorkHours is base64: {e}"));
+    String::from_utf8(bytes).expect("WorkHours XML is UTF-8")
+}
+
+/// B3: the reported working hours are a REAL `WorkingHours` block in the
+/// Exchange `ByteArray` form, and the window does not drift: the time-zone
+/// bias and the daylight bias are both zero, so 08:00–17:00 means the same
+/// instant all year (a non-zero daylight bias would shift the window by ±60m
+/// for part of the year without any DST rule to say when).
+#[tokio::test]
+async fn work_hours_block_is_a_timezone_stable_window() {
+    let state = meeting_test_state().await;
+    let auth = meeting_auth();
+    let resp =
+        handle_get_user_configuration(&state, &auth, &user_config_body("WorkHours", "calendar"))
+            .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let text = response_body(resp).await;
+    assert!(text.contains("ResponseClass=\"Success\""), "{text}");
+
+    let xml = work_hours_xml(&text);
+    assert!(
+        xml.contains("<t:WorkingHours"),
+        "not a WorkingHours block: {xml}"
+    );
+    assert!(
+        xml.contains("<t:StartTimeInMinutes>480</t:StartTimeInMinutes>"),
+        "08:00 is minute 480: {xml}"
+    );
+    assert!(
+        xml.contains("<t:EndTimeInMinutes>1020</t:EndTimeInMinutes>"),
+        "17:00 is minute 1020: {xml}"
+    );
+    assert!(
+        xml.contains("<t:DayOfWeek>Monday Tuesday Wednesday Thursday Friday</t:DayOfWeek>"),
+        "the work week is Mon–Fri: {xml}"
+    );
+    // Bias 0 for the zone AND for both seasonal rules: no drift.
+    let zero_biases = xml.matches("<t:Bias>0</t:Bias>").count();
+    assert_eq!(
+        zero_biases, 3,
+        "the zone and both seasonal rules must carry bias 0: {xml}"
+    );
+    assert!(
+        !xml.contains("<t:Bias>-60</t:Bias>") && !xml.contains("<t:Bias>60</t:Bias>"),
+        "no daylight offset may shift the reported window: {xml}"
+    );
+}
+
+/// B3: the master category list is the account's real labels, derived across
+/// the WHOLE bounded scan window — a label that only appears on the 550th
+/// newest message is still reported (the pre-B3 sample read only the first
+/// 200 messages, so it was silently dropped). Mutation caught: restoring the
+/// single 200-message `query_emails` page.
+#[tokio::test]
+async fn category_list_covers_the_bounded_scan_window() {
+    let ids: Vec<String> = (0..600).map(|i| format!("m{i}")).collect();
+    let mut keywords = std::collections::HashMap::new();
+    keywords.insert("m0".to_string(), vec!["$seen", "Red"]);
+    keywords.insert("m550".to_string(), vec!["Blue"]);
+    let base = spawn_category_stub(ids, keywords, false).await;
+    let state = category_test_state(&base).await;
+    let auth = meeting_auth();
+
+    let resp = handle_get_user_configuration(
+        &state,
+        &auth,
+        &user_config_body("CategoryList", "msgfolderroot"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let text = response_body(resp).await;
+    assert!(text.contains("<t:Type>StringArray</t:Type>"), "{text}");
+    assert!(
+        text.contains("<t:Value>Blue,Red</t:Value>"),
+        "both labels, sorted and comma-joined, and no $-system keyword: {text}"
+    );
+}
+
+/// B3: a backend FAILURE while deriving the category list is a typed error,
+/// never an empty list. An empty `StringArray` (or no entry at all) under
+/// `NoError` tells the client its categories are gone.
+#[tokio::test]
+async fn category_list_backend_error_is_never_an_empty_list() {
+    let base = spawn_category_stub(Vec::new(), std::collections::HashMap::new(), true).await;
+    let state = category_test_state(&base).await;
+    let auth = meeting_auth();
+
+    let resp = handle_get_user_configuration(
+        &state,
+        &auth,
+        &user_config_body("CategoryList", "msgfolderroot"),
+    )
+    .await;
+    let text = response_body(resp).await;
+    assert!(
+        text.contains("ResponseClass=\"Error\"") && text.contains("ErrorInternalServerError"),
+        "a backend failure must be an error response, got: {text}"
+    );
+    assert!(
+        !text.contains("ResponseClass=\"Success\""),
+        "a failed derivation must not be reported as success: {text}"
+    );
+}
+
+/// B3: an account with no labels genuinely answers an EMPTY dictionary (the
+/// spec's "no object stored" shape) under `NoError` — the empty answer must
+/// stay distinguishable from the failure above.
+#[tokio::test]
+async fn category_list_with_no_labels_is_an_empty_dictionary() {
+    let ids: Vec<String> = (0..3).map(|i| format!("m{i}")).collect();
+    let mut keywords = std::collections::HashMap::new();
+    keywords.insert("m0".to_string(), vec!["$seen"]);
+    let base = spawn_category_stub(ids, keywords, false).await;
+    let state = category_test_state(&base).await;
+    let auth = meeting_auth();
+
+    let resp = handle_get_user_configuration(
+        &state,
+        &auth,
+        &user_config_body("CategoryList", "msgfolderroot"),
+    )
+    .await;
+    let text = response_body(resp).await;
+    assert!(text.contains("ResponseClass=\"Success\""), "{text}");
+    assert!(
+        !text.contains("StringArray"),
+        "system keywords are not user categories: {text}"
+    );
+    assert!(text.contains("<t:Dictionary></t:Dictionary>"), "{text}");
+}
+
+/// B3: a stored configuration object wins over the derived default and its
+/// ChangeKey is reported, so a value written by one client is read back by the
+/// next (cross-client persistence) instead of being replaced by the default.
+#[tokio::test]
+async fn stored_user_configuration_is_returned_verbatim_with_its_change_key() {
+    let state = meeting_test_state().await;
+    let auth = meeting_auth();
+    let stored = "<t:DictionaryEntry><t:DictionaryKey><t:Type>String</t:Type><t:Value>WorkHours</t:Value></t:DictionaryKey><t:DictionaryValue><t:Type>ByteArray</t:Type><t:Value>STOREJPMC</t:Value></t:DictionaryValue></t:DictionaryEntry>";
+    // Written twice so the reported ChangeKey is the ROW version (2), which
+    // the static synthetic default (1) cannot masquerade as.
+    state
+        .storage
+        .put_user_config(
+            "user@example.com",
+            "calendar",
+            "WorkHours",
+            Some(stored),
+            None,
+            None,
+        )
+        .await
+        .expect("store configuration");
+    let version = state
+        .storage
+        .put_user_config(
+            "user@example.com",
+            "calendar",
+            "WorkHours",
+            Some(stored),
+            None,
+            None,
+        )
+        .await
+        .expect("rewrite configuration");
+    assert_eq!(version, 2, "the row version must bump on a rewrite");
+
+    let resp =
+        handle_get_user_configuration(&state, &auth, &user_config_body("WorkHours", "calendar"))
+            .await;
+    let text = response_body(resp).await;
+    assert!(
+        text.contains("STOREJPMC"),
+        "the stored object must be served, not the derived default: {text}"
+    );
+    assert!(
+        !text.contains("Monday Tuesday"),
+        "the derived default must not override a stored object: {text}"
+    );
+    assert!(
+        text.contains("ChangeKey=\"2\""),
+        "a stored object's ChangeKey is its row version, not the static default: {text}"
+    );
+}
+
+/// B3: a name the gateway cannot derive is answered as an empty dictionary
+/// under `NoError` (the documented "no object stored" shape), NOT as a
+/// fabricated value and NOT as an error.
+#[tokio::test]
+async fn unknown_configuration_name_is_an_empty_dictionary() {
+    let state = meeting_test_state().await;
+    let auth = meeting_auth();
+    let resp = handle_get_user_configuration(
+        &state,
+        &auth,
+        &user_config_body("SomeClientAddIn", "msgfolderroot"),
+    )
+    .await;
+    let text = response_body(resp).await;
+    assert!(text.contains("ResponseClass=\"Success\""), "{text}");
+    assert!(text.contains("<t:Dictionary></t:Dictionary>"), "{text}");
 }

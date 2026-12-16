@@ -29,6 +29,43 @@ fn dav_status_code(text: &str) -> Option<u16> {
     text.split_whitespace().find_map(|t| t.parse::<u16>().ok())
 }
 
+/// Ceiling on a CardDAV response body.
+///
+/// An `addressbook-query` multistatus carries every vCard of the address book
+/// (inline photos included) and is entirely backend-authored, so it is bounded
+/// BEFORE decode. The value matches CalDAV's `MAX_CALDAV_BODY_BYTES`; a larger
+/// address book is reported as a typed error instead of buffered whole.
+const MAX_CARDDAV_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Read a CardDAV response body, refusing one past [`MAX_CARDDAV_BODY_BYTES`].
+///
+/// `Content-Length` short-circuits the read; without it the body is streamed
+/// with a running total so the ceiling is enforced before the bytes are
+/// retained.
+async fn read_body_capped(mut resp: reqwest::Response) -> Result<String> {
+    if let Some(len) = resp.content_length()
+        && len as usize > MAX_CARDDAV_BODY_BYTES
+    {
+        return Err(anyhow!(
+            "CardDAV response body of {len} bytes exceeds the {MAX_CARDDAV_BODY_BYTES}-byte ceiling"
+        ));
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| anyhow!("CardDAV body read failed: {}", e))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_CARDDAV_BODY_BYTES {
+            return Err(anyhow!(
+                "CardDAV response body exceeds the {MAX_CARDDAV_BODY_BYTES}-byte ceiling"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 impl CarddavClient {
     /// Construct a new CardDAV client from configuration.
     pub fn new(cfg: &Config) -> Result<Self> {
@@ -224,7 +261,7 @@ impl CarddavClient {
             .get("ETag")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
-        Ok(Some((resp.text().await?, etag)))
+        Ok(Some((read_body_capped(resp).await?, etag)))
     }
 
     /// Create or update a contact.
@@ -373,7 +410,7 @@ impl CarddavClient {
         if resp.status() != reqwest::StatusCode::MULTI_STATUS {
             return Ok(None);
         }
-        let xml = resp.text().await?;
+        let xml = read_body_capped(resp).await?;
         let doc =
             roxmltree::Document::parse(&xml).map_err(|e| anyhow!("XML parse error: {}", e))?;
         let mut hrefs = Vec::new();
@@ -482,7 +519,7 @@ impl CarddavClient {
             return self.list_contacts_fallback(username, password).await;
         }
 
-        let xml = resp.text().await?;
+        let xml = read_body_capped(resp).await?;
         let doc =
             roxmltree::Document::parse(&xml).map_err(|e| anyhow!("XML parse error: {}", e))?;
 
@@ -586,7 +623,7 @@ impl CarddavClient {
             return Err(anyhow!("CardDAV PROPFIND failed: {}", resp.status()));
         }
 
-        let xml = resp.text().await?;
+        let xml = read_body_capped(resp).await?;
         let doc =
             roxmltree::Document::parse(&xml).map_err(|e| anyhow!("XML parse error: {}", e))?;
 
@@ -633,7 +670,7 @@ impl CarddavClient {
                 .await?;
 
             if resp.status().is_success()
-                && let Ok(xml) = resp.text().await
+                && let Ok(xml) = read_body_capped(resp).await
                 && let Ok(doc) = roxmltree::Document::parse(&xml)
             {
                 for resp_elem in doc.descendants().filter(|n| n.has_tag_name("response")) {
@@ -676,7 +713,7 @@ impl CarddavClient {
             {
                 Ok(resp) => {
                     let status = resp.status();
-                    let body = resp.text().await.ok();
+                    let body = read_body_capped(resp).await.ok();
                     if let (true, Some(vcard)) =
                         (status.is_success(), body.filter(|t| !t.is_empty()))
                     {

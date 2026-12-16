@@ -37,7 +37,7 @@ use crate::util::{
     xml_escape,
 };
 use crate::version;
-use anyhow::anyhow;
+use anyhow::{Context, anyhow};
 use axum::{
     extract::{Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
@@ -5755,13 +5755,11 @@ async fn handle_sync_email_folder_items(
     // membership feed reports nothing). The guard is acquired AFTER the prime
     // branch above (a prime writes no replay) and released on every early return
     // (RAII), so a request that returns without writing never holds it.
-    let delta_lock = state
-        .ews_delta_locks
-        .entry(format!("{owner}:{folder_id}"))
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone();
-    let _delta_guard = delta_lock.lock().await;
-
+    // `lock_ews_delta` prunes the map entry when the last holder/waiter
+    // releases it, so folder churn cannot grow `ews_delta_locks` without bound
+    // (ROADMAP item 14) while concurrent requests on the same live folder still
+    // share one mutex.
+    let _delta_guard = state.lock_ews_delta(owner, &folder_id).await;
     // Replay a cached response for this EXACT incoming cursor. The delta's
     // in-place flag `<t:Update>`s come from a rotating keyword scan whose
     // baseline is advanced when the response is built; if the HTTP response was
@@ -14074,12 +14072,23 @@ async fn handle_get_user_configuration(
                     .unwrap_or_default();
                 (dict, xml, bin, Some(row.change_key))
             }
-            Ok(None) => (
-                build_user_configuration_dictionary(state, auth, &config_name).await,
-                String::new(),
-                String::new(),
-                None,
-            ),
+            Ok(None) => {
+                match build_user_configuration_dictionary(state, auth, &config_name).await {
+                    Ok(dict) => (dict, String::new(), String::new(), None),
+                    Err(e) => {
+                        // A backend failure is NOT "no categories": answering an
+                        // empty dictionary would tell the client the account has no
+                        // labels and the Options UI would silently drop them.
+                        tracing::error!(error = %e, "user configuration derivation failed");
+                        return operation_error_response(
+                            &EwsAction::GetUserConfiguration,
+                            "ErrorInternalServerError",
+                            "Could not read the requested user configuration",
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                        );
+                    }
+                }
+            }
             Err(e) => {
                 // A storage failure indistinguishable from "no row" would
                 // return synthesized data under NoError and hide the real
@@ -14152,7 +14161,7 @@ async fn build_user_configuration_dictionary(
     state: &Arc<AppState>,
     auth: &AuthContext,
     config_name: &str,
-) -> String {
+) -> anyhow::Result<String> {
     match config_name.to_ascii_lowercase().as_str() {
         "workhours" | "work hours" => {
             // A fixed zero-bias (UTC) time zone matching the documented 08:00–17:00 UTC
@@ -14160,64 +14169,93 @@ async fn build_user_configuration_dictionary(
             // drift by ±60m for part of the year.
             let working_hours_xml = r#"<t:WorkingHours xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><t:TimeZone><t:Bias>0</t:Bias><t:StandardTime><t:Bias>0</t:Bias><t:Time>00:00:00</t:Time><t:DayOrder>1</t:DayOrder><t:Month>1</t:Month><t:DayOfWeek>Sunday</t:DayOfWeek></t:StandardTime><t:DaylightTime><t:Bias>0</t:Bias><t:Time>00:00:00</t:Time><t:DayOrder>1</t:DayOrder><t:Month>1</t:Month><t:DayOfWeek>Sunday</t:DayOfWeek></t:DaylightTime></t:TimeZone><t:WorkingPeriodArray><t:WorkingPeriod><t:DayOfWeek>Monday Tuesday Wednesday Thursday Friday</t:DayOfWeek><t:StartTimeInMinutes>480</t:StartTimeInMinutes><t:EndTimeInMinutes>1020</t:EndTimeInMinutes></t:WorkingPeriod></t:WorkingPeriodArray></t:WorkingHours>"#;
             let encoded = STANDARD.encode(working_hours_xml.as_bytes());
-            format!(
+            Ok(format!(
                 r#"<t:DictionaryEntry><t:DictionaryKey><t:Type>String</t:Type><t:Value>WorkHours</t:Value></t:DictionaryKey><t:DictionaryValue><t:Type>ByteArray</t:Type><t:Value>{}</t:Value></t:DictionaryValue></t:DictionaryEntry>"#,
                 encoded
-            )
+            ))
         }
         "categorylist" | "category list" | "categories" => {
-            let labels = collect_jmap_category_labels(state, auth).await;
+            let labels = collect_jmap_category_labels(state, auth).await?;
             if labels.is_empty() {
-                return String::new();
+                return Ok(String::new());
             }
             let value = labels.join(",");
-            format!(
+            Ok(format!(
                 r#"<t:DictionaryEntry><t:DictionaryKey><t:Type>String</t:Type><t:Value>CategoryList</t:Value></t:DictionaryKey><t:DictionaryValue><t:Type>StringArray</t:Type><t:Value>{}</t:Value></t:DictionaryValue></t:DictionaryEntry>"#,
                 xml_escape(&value)
-            )
+            ))
         }
-        _ => String::new(),
+        _ => Ok(String::new()),
     }
 }
 
+/// How many of the newest messages the master category list is derived from.
+///
+/// JMAP has no "distinct keyword" aggregate, so the list is the union of the
+/// `keywords` of a bounded sample. 1,000 is one `Email/query` page plus two
+/// `Email/get` batches (`Email/get` is capped at 500 explicit ids per call,
+/// RFC 8621 §5.1), which keeps a settings read to three backend calls. A
+/// category that appears ONLY on mail older than the sample is not reported —
+/// bounded by design, documented here and pinned by
+/// `category_list_covers_the_bounded_scan_window`.
+const CATEGORY_SCAN_MAX_EMAILS: usize = 1000;
+/// `Email/get` explicit-id ceiling (RFC 8621 §5.1 `maxObjectsInGet` default).
+const CATEGORY_SCAN_GET_BATCH: usize = 500;
+
 /// Collect the union of the account's JMAP email `keywords` (excluding the
 /// `$`-prefixed system keywords) to serve as the master category list.
-async fn collect_jmap_category_labels(state: &Arc<AppState>, auth: &AuthContext) -> Vec<String> {
+///
+/// FAIL-CLOSED: a backend failure is a typed error, never an empty list. An
+/// empty list means "this account has no labels" and is answered as an empty
+/// dictionary; a failure answered the same way would tell the client its
+/// categories were deleted. A deployment without the email surface has no
+/// labels at all, so that case is a genuine empty list.
+async fn collect_jmap_category_labels(
+    state: &Arc<AppState>,
+    auth: &AuthContext,
+) -> anyhow::Result<Vec<String>> {
     let Some(jmap) = state.jmap_client.as_ref() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let account_id = match jmap.get_account_id(&auth.username, &auth.password).await {
-        Ok(id) => id,
-        Err(_) => return Vec::new(),
-    };
-    // Sample a bounded page of recent emails to derive the label set. The master
-    // category list is, in practice, the distinct set of user labels; a bounded
-    // sample is sufficient and bounds the query cost.
-    let result = match jmap
-        .query_emails(crate::jmap::QueryEmailsParams {
+    let account_id = jmap
+        .get_account_id(&auth.username, &auth.password)
+        .await
+        .context("category list: JMAP account lookup failed")?;
+    let ids = jmap
+        .query_email_ids(crate::jmap::QueryEmailsParams {
             account_id: &account_id,
             filter: Some(serde_json::json!({})),
             sort: None,
             position: 0,
-            limit: 200,
+            limit: CATEGORY_SCAN_MAX_EMAILS as u64,
             anchor: None,
             anchor_offset: 0,
             username: &auth.username,
             password: &auth.password,
         })
         .await
-    {
-        Ok(r) => r,
-        Err(_) => return Vec::new(),
-    };
+        .context("category list: Email/query failed")?;
 
     let mut labels = std::collections::BTreeSet::new();
-    for email in &result.emails {
-        for label in email.category_labels() {
-            labels.insert(label);
+    for batch in ids.chunks(CATEGORY_SCAN_GET_BATCH) {
+        let emails = jmap
+            .get_emails(
+                &account_id,
+                batch,
+                Some(serde_json::json!(["keywords"])),
+                &auth.username,
+                &auth.password,
+                false,
+            )
+            .await
+            .context("category list: Email/get failed")?;
+        for email in &emails {
+            for label in email.category_labels() {
+                labels.insert(label);
+            }
         }
     }
-    labels.into_iter().collect()
+    Ok(labels.into_iter().collect())
 }
 
 /// Create a calendar item via CalDAV.

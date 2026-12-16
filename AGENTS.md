@@ -205,7 +205,11 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
 - OOF and Inbox rules are JMAP (`VacationResponse` singleton / `SieveScript` +
   `Blob`), always with the USER's credentials; `GATEWAY_ADMIN_*` is needed only
   for GAL (NSPI/OAB), where startup WARNs and `/health/ready` sends
-  `X-Degraded-Surfaces` when it is empty.
+  `X-Degraded-Surfaces` (`gal,nspi,oab`) when it is empty. Readiness also names
+  `calendar` when there is no calendar backend at all: no `caldav_base` AND a
+  JMAP session without `urn:ietf:params:jmap:calendars` (probed through the
+  warmed admin session; a probe FAILURE is an outage the arbiter check already
+  answers 503, so it is never reported as degradation).
 - The `src/jscalendar.rs` bridge uses `calcard` for iCalendar⇄JSCalendar
   conversion and retains custom preservation logic for backend-specific data.
 

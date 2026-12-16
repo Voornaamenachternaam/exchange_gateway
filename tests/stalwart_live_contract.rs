@@ -515,3 +515,75 @@ async fn composed_draft_mime_roundtrip_via_import() {
         .await
         .expect("destroy the composed draft");
 }
+
+/// ROADMAP item 18 (B2): an OVER-CEILING live response is a typed
+/// `ApiResponseTooLarge`, never an empty result.
+///
+/// A real `Mailbox/query`+`Mailbox/get` body against Stalwart is far larger
+/// than a 1 KiB ceiling, so a client capped at 1 KiB must fail with the typed
+/// error rather than decode a truncated body or answer "no mailboxes" (which
+/// the EAS FolderSync path would render as an empty hierarchy).
+#[tokio::test]
+async fn oversized_live_response_is_a_typed_error_not_an_empty_result() {
+    let Some((client, user, pass)) = live() else {
+        return skip("oversized_live_response_is_a_typed_error_not_an_empty_result");
+    };
+    let capped = client.with_max_response_bytes(1024);
+    let err = capped
+        .query_mailboxes(&user, &pass)
+        .await
+        .expect_err("a live body past a 1 KiB ceiling must be refused");
+    assert!(
+        err.downcast_ref::<exchange_gateway::jmap::ApiResponseTooLarge>()
+            .is_some(),
+        "expected the typed oversized-response error, got: {err}"
+    );
+}
+
+/// ROADMAP item 18 (B2): a live `Email/get` for an id Stalwart does not have
+/// answers an explicit `notFound` (typed `Ok(None)`), NOT an unaccounted row.
+/// The two must stay distinguishable: `Ok(None)` lets a caller report "gone",
+/// while an unaccounted id is a retryable server error.
+#[tokio::test]
+async fn unknown_email_id_is_an_explicit_not_found() {
+    let Some((client, user, pass)) = live() else {
+        return skip("unknown_email_id_is_an_explicit_not_found");
+    };
+    let account = client.get_account_id(&user, &pass).await.expect("account");
+    let result = client
+        .get_email_strict(
+            &account,
+            "definitely-not-an-id-0123456789",
+            &user,
+            &pass,
+            false,
+        )
+        .await
+        .expect("an explicit notFound is not an error");
+    assert!(
+        result.is_none(),
+        "an unknown id must decode as Ok(None), not a phantom row"
+    );
+}
+
+/// ROADMAP item 18 (B1): the identity cache is bounded and expiring against a
+/// LIVE backend too — repeated resolution for one account reuses the entry and
+/// the cache count stays at one rather than growing per call.
+#[tokio::test]
+async fn identity_cache_is_reused_and_bounded_live() {
+    let Some((client, user, pass)) = live() else {
+        return skip("identity_cache_is_reused_and_bounded_live");
+    };
+    let account = client.get_account_id(&user, &pass).await.expect("account");
+    for _ in 0..5 {
+        client
+            .get_identities(&account, &user, &pass)
+            .await
+            .expect("Identity/get");
+    }
+    assert_eq!(
+        client.identity_cache_entries(),
+        1,
+        "one account must occupy exactly one identity cache entry"
+    );
+}
