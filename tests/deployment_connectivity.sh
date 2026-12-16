@@ -53,7 +53,19 @@ cleanup() { "${DOCKER[@]}" rm -f "${CONTAINER}" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
 log "building image ${IMAGE_TAG} from Dockerfile (this compiles the release binary)"
-"${DOCKER[@]}" build -t "${IMAGE_TAG}" . >/dev/null
+# Docker Hub anonymous pulls intermittently answer 401/429 (rate limiting on
+# the shared runner IP). Retry the build a few times with backoff so a
+# transient registry hiccup does not fail the connectivity gate.
+build_ok=0
+for attempt in 1 2 3; do
+  if "${DOCKER[@]}" build -t "${IMAGE_TAG}" . >/dev/null; then
+    build_ok=1
+    break
+  fi
+  log "docker build failed (attempt ${attempt}/3); retrying in $((attempt * 15))s"
+  sleep $((attempt * 15))
+done
+[[ "${build_ok}" == "1" ]] || fail "docker build failed after 3 attempts"
 
 log "running container with the compose mapping 127.0.0.1:${PORT}:8134"
 "${DOCKER[@]}" rm -f "${CONTAINER}" >/dev/null 2>&1 || true
