@@ -90,7 +90,11 @@ jobs:
               [ -z "$BASE" ] && BASE="HEAD" ;;
             *) BASE="origin/main" ;;
           esac
-          git diff -U0 "${BASE}...HEAD" -- src/auth.rs src/oab.rs src/sync.rs src/caldav.rs src/jmap.rs > mutants.diff 2>/dev/null || true
+          # The automatic gate mutates only the two small security-critical
+          # guard files; a diff over the large modules (sync/caldav/jmap) is
+          # hundreds of mutants and cannot finish on a hosted runner. Use
+          # workflow_dispatch with `files` for a full sweep of any module.
+          git diff -U0 "${BASE}...HEAD" -- src/auth.rs src/oab.rs > mutants.diff 2>/dev/null || true
           if [ -s mutants.diff ]; then
             echo "scope=diff" >> "$GITHUB_OUTPUT"
             echo "Diff scope vs ${BASE}: $(grep -c '^@@' mutants.diff) hunk(s)"
