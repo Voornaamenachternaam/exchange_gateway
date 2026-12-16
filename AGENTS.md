@@ -2162,8 +2162,12 @@ boundary). ROADMAP item 12 documents the Find round-3/round-4 behavior.
 - A3: `.github/workflows/coverage.yml` (`cargo llvm-cov` + `diff-cover`).
   `MIN_NEW_CODE_COVERAGE` repo variable enforces; unset = report only.
 - A4: `.github/workflows/mutation.yml` (`cargo-mutants` over auth/oab/sync/
-  caldav/jmap). Fails on a broken baseline/timeout; survivors compared to
-  `MUTANTS_MAX_MISSED` (default 200). Weekly.
+  caldav/jmap, **diff-scoped**: a whole-file sweep is ~1,876 mutants and a
+  fresh crate copy per mutant (~7 min) does not fit a hosted runner, so a PR
+  mutates only its changed guard code via `--in-diff`, the weekly run mutates
+  the last 7 days of commits, and `workflow_dispatch` can request an explicit
+  `files` list). Runs `--jobs 4 -- --locked --lib`; fails on a broken
+  baseline/timeout; survivors compared to `MUTANTS_MAX_MISSED` (default 200).
 - A5: `.github/workflows/performance.yml` + `tests/performance_gate.sh` (p95
   `PERF_P95_MS`, RSS growth `PERF_MAX_RSS_GROWTH_MB`, zero transport errors,
   then records the `hot_paths` Criterion benches).
