@@ -68,11 +68,13 @@ jobs:
           set -uo pipefail
           DEFAULT_FILES="src/auth.rs src/oab.rs src/sync.rs src/caldav.rs src/jmap.rs"
           FILES="${INPUTS_FILES:-$DEFAULT_FILES}"
-          ARGS=(--locked --jobs 2 --timeout 180 --output mutants.out)
+          # cargo-mutants has no --locked flag; --locked is a cargo-test arg and
+          # must follow `--`.
+          ARGS=(--jobs 2 --timeout 180 --output mutants.out)
           for f in $FILES; do ARGS+=(--file "$f"); done
-          echo "cargo mutants ${ARGS[*]}"
+          echo "cargo mutants ${ARGS[*]} -- --locked"
           set +e
-          cargo mutants "${ARGS[@]}"
+          cargo mutants "${ARGS[@]}" -- --locked
           rc=$?
           set -e
           echo "cargo-mutants exit: ${rc}"
