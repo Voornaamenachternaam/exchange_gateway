@@ -15,6 +15,11 @@ name: Mutation testing
 on:
   schedule:
     - cron: "0 4 * * 1"
+  # Pre-merge validation: apply the `run-mutation` label to a PR to run the
+  # default file set. (workflow_dispatch only becomes available once the
+  # workflow exists on the default branch.)
+  pull_request:
+    types: [labeled]
   workflow_dispatch:
     inputs:
       files:
@@ -28,6 +33,7 @@ permissions:
 jobs:
   mutants:
     name: cargo-mutants (guards, cancellation, teardown)
+    if: github.event_name != 'pull_request' || github.event.label.name == 'run-mutation'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
