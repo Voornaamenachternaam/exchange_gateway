@@ -2181,3 +2181,42 @@ boundary). ROADMAP item 12 documents the Find round-3/round-4 behavior.
   `lockfile-reproducibility` job runs `cargo fetch --locked` +
   `cargo metadata --locked` and asserts `git diff --exit-code -- Cargo.lock
   fuzz/Cargo.lock`.
+
+## Session notes — A2 live Stalwart qualification (2026-12-16)
+- The live suite (`.github/workflows/live-stalwart.yml`, digest-pinned
+  `stalwartlabs/stalwart:v1.1.0@sha256:f772aa6e…`) is the only place the real
+  Stalwart wire contract is exercised. Its first green runner pass (run
+  `49869135155`, 14/14 `stalwart_live_contract` + 5/5 `jmap_calendar_deploy`)
+  found four production defects the stub/unit suites could not:
+  - **Session URL internalization must swap the ORIGIN, not the base.**
+    Stalwart advertises `uploadUrl`/`downloadUrl`/`eventSourceUrl` on its PUBLIC
+    hostname (`https://mail.example.com/jmap/...`). `internalize_template` used
+    to prepend the whole configured base; because the default
+    `GATEWAY_JMAP_BASE` carries `/jmap` and the session path also starts with
+    `/jmap`, the result was `/jmap/jmap/upload/...` (404). It now parses the base
+    and prepends only `scheme://host[:port]`, keeping the session path. A
+    non-http(s) base returns `None`.
+  - **`Email/get` `bodyProperties` must list `name`/`disposition`/`cid`.**
+    RFC 8621 §4.1.4 lets a client restrict body-part properties, and Stalwart
+    honors the list LITERALLY. The old list
+    (`partId,blobId,size,type,charset,value`) returned `name: null` for every
+    attachment, so EAS/EWS attachment names and the inline `Content-ID`
+    (`PR_ATTACH_CONTENT_ID`) were lost. All three `Email/get` call sites now use
+    `JmapClient::BODY_PROPERTIES`.
+  - **`Blob/get` requires `urn:ietf:params:jmap:blob` in `using`** (RFC 9404).
+    Without it Stalwart rejects the request, so the active Sieve script could not
+    be read. (The live Sieve test skips on a fresh instance with no active
+    script; `stalwart_v1_1_contract::get_sieve_script_reads_blob_text` pins the
+    capability deterministically.)
+  - **Calendar write verification must tolerate server-added fields.**
+    Stalwart adds the calendar owner to `participants`; exact object equality
+    made a rich event write fail. `values_equivalent` now compares objects as a
+    SUBSET of the read-back (every written field must survive; extra server
+    fields are fine). Arrays keep exact length so a dropped attendee still
+    fails.
+- Stalwart's `Email/query` `subject` filter is served from an ASYNCHRONOUS
+  full-text index (`inMailbox` is synchronous). A live test that imports a
+  message and immediately queries by subject is flaky; poll for a bounded window
+  (the `find_export_and_folder_management_backend_roundtrip` test does).
+- The live suite's `STALWART_JMAP_*` names are for `stalwart_live_contract`;
+  `jmap_calendar_deploy` reads the `STALWART_USER`/`STALWART_PASS` aliases.
