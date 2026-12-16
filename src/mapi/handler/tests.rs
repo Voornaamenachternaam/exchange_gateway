@@ -11550,9 +11550,7 @@ fn install_mail_folder_handle(state: &MapiState, sid: &uuid::Uuid, idx: u8, back
 
 fn response_code(out: &[u8]) -> RopErrorCode {
     assert!(out.len() >= 6, "a ROP response is at least 6 bytes");
-    RopErrorCode::from_u32(u32::from_le_bytes([
-        out[2], out[3], out[4], out[5],
-    ]))
+    RopErrorCode::from_u32(u32::from_le_bytes([out[2], out[3], out[4], out[5]]))
 }
 
 #[tokio::test]
