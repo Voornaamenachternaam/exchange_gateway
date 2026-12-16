@@ -2137,3 +2137,47 @@ boundary). ROADMAP item 12 documents the Find round-3/round-4 behavior.
   `--all-targets -D warnings` 0, never-crash lints 0, release warning-free,
   rustfmt clean on touched files. The live test compiles and SKIPs without
   `STALWART_JMAP_URL`/`_USER`/`_PASS`.
+
+## Session notes — ADDITIONAL_TESTS Table A, items A1–A8 (2026-12-16)
+- Every item is wired to a GitHub Actions runner. A1 is the one item a runner
+  cannot do as written: a hosted Linux runner has neither Classic Outlook for
+  Windows nor the Outlook Android app, so the UI matrix in
+  `tests/CLASSIC_OUTLOOK_ACCEPTANCE.md` stays MANUAL (`_Not run_`). A1 is
+  delivered as the wire-level proxy: the `protocol-acceptance` job in
+  `.github/workflows/ci.yml` runs `tests/client_support_policy.sh` (pre-existing)
+  plus the recorded-client contract suite
+  (`cargo test --bins recorded_client_contract`). Do not describe the UI matrix
+  as automated.
+- A2: `.github/workflows/live-stalwart.yml` boots
+  `stalwartlabs/stalwart:v1.1.0@sha256:f772aa6e…` via
+  `tests/stalwart/bootstrap.sh`. The bootstrap starts the image in RECOVERY mode
+  (`STALWART_RECOVERY_MODE=1`, `STALWART_RECOVERY_ADMIN`), provisions a domain +
+  User account through the JMAP management API (`provision.py`, Argon2id
+  credential via `argon2-cffi`), recreates the container WITHOUT recovery mode
+  so the default `http` listener on 8080 starts, and writes
+  `$WORKDIR/stalwart.env` (`STALWART_JMAP_URL/USER/PASS` + the
+  `STALWART_USER/PASS` aliases `tests/jmap_calendar_deploy.rs` reads). The
+  container is removed unless `STALWART_KEEP=1`, so the workflow sets it and
+  tears down in a separate step. Validated locally against the pinned digest.
+- A3: `.github/workflows/coverage.yml` (`cargo llvm-cov` + `diff-cover`).
+  `MIN_NEW_CODE_COVERAGE` repo variable enforces; unset = report only.
+- A4: `.github/workflows/mutation.yml` (`cargo-mutants` over auth/oab/sync/
+  caldav/jmap). Fails on a broken baseline/timeout; survivors compared to
+  `MUTANTS_MAX_MISSED` (default 200). Weekly.
+- A5: `.github/workflows/performance.yml` + `tests/performance_gate.sh` (p95
+  `PERF_P95_MS`, RSS growth `PERF_MAX_RSS_GROWTH_MB`, zero transport errors,
+  then records the `hot_paths` Criterion benches).
+- A6: `.github/workflows/deployment-connectivity.yml` +
+  `tests/deployment_connectivity.sh` (compose publishes `127.0.0.1:8134:8134`
+  only, Dockerfile `EXPOSE 8134`, cloudflared targets `localhost:8134`, built
+  image reachable on loopback and refused on the host's non-loopback IP).
+  `A6_SKIP_IMAGE_BUILD=1` runs the static checks only.
+- A7: new junk-test modules `src/autodiscover/junk_tests.rs`,
+  `src/ecp/junk_tests.rs`, `src/oab/junk_tests.rs`,
+  `src/mapi/nspi/junk_tests.rs`, all registered with `#[cfg(test)] mod
+  junk_tests;` and run by the normal `cargo test` gate. MAPI Submit/TransportSend
+  were already covered by the pre-existing ROP junk sweep.
+- A8: the `test` job runs `cargo test --locked --no-fail-fast`; a
+  `lockfile-reproducibility` job runs `cargo fetch --locked` +
+  `cargo metadata --locked` and asserts `git diff --exit-code -- Cargo.lock
+  fuzz/Cargo.lock`.

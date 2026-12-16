@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Deployment connectivity gate (ADDITIONAL_TESTS A6).
+#
+# Proves the shipped deployment keeps the gateway OFF the public interface and
+# that the Cloudflare tunnel target matches the container port:
+#   * docker-compose.yml publishes the gateway on 127.0.0.1 only,
+#   * the Dockerfile exposes/health-checks the same port (8134),
+#   * the documented cloudflared ingress targets localhost:8134,
+#   * a real container built from the Dockerfile is reachable on loopback and
+#     REFUSED on the host's non-loopback address,
+#   * `docker compose config` accepts the compose file.
+#
+# Set A6_SKIP_IMAGE_BUILD=1 to run only the static checks (fast, no network).
+set -euo pipefail
+
+read -r -a DOCKER <<< "${DOCKER:-docker}"
+A6_SKIP_IMAGE_BUILD="${A6_SKIP_IMAGE_BUILD:-0}"
+COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.yml}"
+IMAGE_TAG="${IMAGE_TAG:-exchange-gateway:connectivity-ci}"
+CONTAINER="${CONTAINER:-exchange-gateway-connectivity}"
+
+fail() { echo "::error::$*" >&2; exit 1; }
+log() { echo "[deployment-connectivity] $*" >&2; }
+
+[[ -f "${COMPOSE_FILE}" ]] || fail "missing ${COMPOSE_FILE}"
+[[ -f Dockerfile ]] || fail "missing Dockerfile"
+
+log "static: compose publishes 8134 on loopback only"
+grep -Eq '^[[:space:]]*-[[:space:]]*"?127\.0\.0\.1:8134:8134"?[[:space:]]*$' "${COMPOSE_FILE}" \
+  || fail "compose must publish exactly 127.0.0.1:8134:8134"
+non_loopback="$(grep -E '^[[:space:]]*-[[:space:]]*"?([0-9.]+:)?8134:8134"?[[:space:]]*$' "${COMPOSE_FILE}" \
+  | grep -v '127.0.0.1:8134:8134' || true)"
+[[ -z "${non_loopback}" ]] || fail "compose publishes 8134 on a non-loopback interface: ${non_loopback}"
+
+log "static: Dockerfile exposes and health-checks 8134"
+grep -q '^EXPOSE 8134$' Dockerfile || fail "Dockerfile must EXPOSE 8134"
+grep -q 'localhost:8134/health/ready' Dockerfile || fail "Dockerfile healthcheck must use :8134/health/ready"
+
+log "static: cloudflared ingress targets localhost:8134"
+grep -q 'localhost:8134' CLOUDFLARED_SETUP.md || fail "CLOUDFLARED_SETUP.md must target localhost:8134"
+
+log "validate compose file"
+"${DOCKER[@]}" compose -f "${COMPOSE_FILE}" config -q || fail "docker compose config rejected ${COMPOSE_FILE}"
+
+if [[ "${A6_SKIP_IMAGE_BUILD}" == "1" ]]; then
+  log "A6_SKIP_IMAGE_BUILD=1: skipping image build/run checks"
+  echo "deployment connectivity static checks passed"
+  exit 0
+fi
+
+PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+cleanup() { "${DOCKER[@]}" rm -f "${CONTAINER}" >/dev/null 2>&1 || true; }
+trap cleanup EXIT
+
+log "building image ${IMAGE_TAG} from Dockerfile (this compiles the release binary)"
+"${DOCKER[@]}" build -t "${IMAGE_TAG}" . >/dev/null
+
+log "running container with the compose mapping 127.0.0.1:${PORT}:8134"
+"${DOCKER[@]}" rm -f "${CONTAINER}" >/dev/null 2>&1 || true
+"${DOCKER[@]}" run -d --name "${CONTAINER}" \
+  -p "127.0.0.1:${PORT}:8134" \
+  -e GATEWAY_BIND=0.0.0.0:8134 \
+  -e GATEWAY_MAIL_DOMAIN=example.com \
+  -e GATEWAY_HOST=calendar.example.com \
+  -e GATEWAY_DATABASE_PATH=/var/lib/exchange-gateway/gateway.db \
+  -e "GATEWAY_HMAC_SECRET=$(python3 -c 'import secrets; print(secrets.token_hex(32))')" \
+  -e GATEWAY_JMAP_BASE=http://127.0.0.1:1/jmap \
+  "${IMAGE_TAG}" >/dev/null
+
+for _ in $(seq 1 60); do
+  if curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:${PORT}/health/live"; then break; fi
+  sleep 1
+done
+curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:${PORT}/health/live" \
+  || { "${DOCKER[@]}" logs "${CONTAINER}" >&2 || true; fail "container not live on loopback"; }
+log "container is live on loopback"
+
+log "assert the container's published host IP is 127.0.0.1"
+HOST_IP="$("${DOCKER[@]}" inspect "${CONTAINER}" \
+  --format '{{range $p, $conf := .HostConfig.PortBindings}}{{range $conf}}{{.HostIp}}{{end}}{{end}}')"
+[[ "${HOST_IP}" == "127.0.0.1" ]] || fail "container published on ${HOST_IP:-<unset>}, expected 127.0.0.1"
+
+EXT_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+if [[ -n "${EXT_IP}" && "${EXT_IP}" != "127.0.0.1" ]]; then
+  log "assert the container is NOT reachable on ${EXT_IP}:${PORT}"
+  if curl -fsS -o /dev/null --max-time 2 "http://${EXT_IP}:${PORT}/health/live"; then
+    fail "gateway is reachable on the public interface ${EXT_IP}:${PORT}"
+  fi
+  log "public interface refused the connection (expected)"
+else
+  log "no non-loopback IPv4 found; skipping the public-interface refusal check"
+fi
+
+echo "deployment connectivity gate passed"

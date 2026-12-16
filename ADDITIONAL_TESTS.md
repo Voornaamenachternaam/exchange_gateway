@@ -11,6 +11,36 @@
 | A7 | **Extend per-command fuzz/junk sweep** to MAPI (`RopSubmitMessage`/`RopTransportSend`), Autodiscover, ECP, OAB, NSPI | Fuzzing covers WBXML/iCal/ROP-decode/TNEF only; junk sweeps exist for EAS/EWS/JMAP only. | ROADMAP §"Remaining gaps" P2, "never crash" | **P2** |
 | A8 | **`cargo test --locked` reproducibility + `--no-fail-fast` in CI** | Guarantees the gate runs the same dependency set the roadmap reports. | ROADMAP §2 | **P2** |
 
+## Delivered — Table A, items A1–A8
+
+Every item below runs on a GitHub Actions runner. **Constraint that shaped A1:**
+a hosted Linux runner cannot execute Classic Outlook for Windows or the Outlook
+Android app, so the mandatory *UI* matrix in
+`tests/CLASSIC_OUTLOOK_ACCEPTANCE.md` remains a manual, operator-run procedure.
+A1 is therefore delivered as the strongest thing a runner *can* do — the
+wire-level half — and the UI half is explicitly not automated.
+
+| # | Status | Requirement -> change -> where it runs |
+|---:|---|---|
+| **A1** | **Delivered (modified)** | *Original:* scripted Classic Outlook 2408 + Outlook Android 5.2645.1 runs of the UI matrix. *Why modified:* a GitHub runner has neither Windows Outlook nor the Android app. *Change:* `protocol-acceptance` job in `.github/workflows/ci.yml` runs the supported-client policy check (`tests/client_support_policy.sh`, pre-existing) and the recorded-client contract suite (`src/recorded_client_contract.rs`, real handlers over real HTTP: EAS, EWS, MAPI/HTTP, Autodiscover). This pins the exact protocol shapes the two supported clients send; it does **not** replace the UI rows. *Not automated:* the `tests/CLASSIC_OUTLOOK_ACCEPTANCE.md` UI matrix (still `_Not run_`). |
+| **A2** | **Delivered** | *Requirement:* live Stalwart v1.1.0 qualification against a digest-pinned image, with no operator credentials. *Change:* `.github/workflows/live-stalwart.yml` + `tests/stalwart/{bootstrap.sh,provision.py,config.json}`. The bootstrap starts the pinned image (`stalwartlabs/stalwart:v1.1.0@sha256:f772aa6e…`) in recovery mode, provisions a throwaway domain + account with an Argon2id credential through the JMAP management API, restarts normally, and the job runs `tests/stalwart_live_contract.rs` + `tests/jmap_calendar_deploy.rs`. Runs weekly, on `workflow_dispatch`, and on the `run-live-stalwart` PR label. |
+| **A3** | **Delivered** | *Requirement:* report overall + new-code coverage; a gate the DoD can cite. *Change:* `.github/workflows/coverage.yml` runs `cargo llvm-cov --locked --all-targets --lcov`, writes an overall summary to the job summary, and runs `diff-cover` for changed lines. Set the repository variable `MIN_NEW_CODE_COVERAGE` to enforce a threshold; unset it reports without blocking. |
+| **A4** | **Delivered** | *Requirement:* prove tests can fail (mutation testing) on guard/cancel/teardown files. *Change:* `.github/workflows/mutation.yml` runs `cargo-mutants` over `src/auth.rs`, `src/oab.rs`, `src/sync.rs`, `src/caldav.rs`, `src/jmap.rs`. Fails on a broken baseline or a timeout; survivors are compared to `MUTANTS_MAX_MISSED` (repo variable, default 200, tighten over time). Weekly + manual. |
+| **A5** | **Delivered** | *Requirement:* a latency/throughput/RSS gate with retained results. *Change:* `.github/workflows/performance.yml` builds the release binary, runs `tests/performance_gate.sh` (concurrent load through `/health/live` + Autodiscover, p95 budget `PERF_P95_MS`, RSS-growth budget `PERF_MAX_RSS_GROWTH_MB`, zero transport errors), then records the existing `hot_paths` Criterion benches and uploads `target/criterion`. |
+| **A6** | **Delivered** | *Requirement:* assert the deployment's loopback-only exposure and the exact tunnel target. *Change:* `.github/workflows/deployment-connectivity.yml` runs `tests/deployment_connectivity.sh`: static checks on `docker-compose.yml` (`127.0.0.1:8134:8134` only), `Dockerfile` (`EXPOSE 8134`, health on `:8134/health/ready`), `CLOUDFLARED_SETUP.md` (`localhost:8134`); `docker compose config`; then builds the image, runs it with the compose mapping, asserts loopback reachability and that the host's non-loopback address is refused. |
+| **A7** | **Delivered** | *Requirement:* extend the per-command junk/fuzz sweep to Autodiscover, ECP, OAB, NSPI (and confirm MAPI Submit/TransportSend coverage). *Change:* four new junk-test modules driven by the real handlers/decoders — `src/autodiscover/junk_tests.rs`, `src/ecp/junk_tests.rs`, `src/oab/junk_tests.rs`, `src/mapi/nspi/junk_tests.rs`. They run inside the normal `cargo test` gate (no separate workflow). MAPI `RopSubmitMessage`/`RopTransportSend` were already swept by the pre-existing `mapi::rops::tests::every_rop_id_survives_junk_params` (it drives every ROP id through junk parameters); A7 adds the four missing surfaces above. |
+| **A8** | **Delivered** | *Requirement:* the green gate runs the reported dependency set and does not stop at the first failing target. *Change:* the `test` job now runs `cargo test --locked --no-fail-fast`; a new `lockfile-reproducibility` job runs `cargo fetch --locked`, `cargo metadata --locked`, and asserts `git diff --exit-code -- Cargo.lock fuzz/Cargo.lock`. |
+
+**What was NOT verified while authoring this batch:** the authoring sandbox
+cannot run GitHub Actions, so the live/coverage/mutation/performance/
+connectivity workflows are wired and syntax-checked but their first green run is
+on the runner. The Stalwart bootstrap (recovery-mode start, provisioning,
+restart, authenticated JMAP session) WAS exercised against the pinned image
+locally; the live *suite* itself is executed only by the workflow. A1's UI
+matrix is not automated and remains manual. Coverage and mutation thresholds
+are report-first by default (0 / 200) and should be tightened once a baseline
+exists.
+
 ## Table B — Specific test cases to add
 
 | # | Area / target | Test case(s) | Invariant it pins | Priority |
@@ -126,6 +156,8 @@ suite.
    once, and `no_directory_manifest_names_a_servable_data_file` pins it.
 
 **Not verified by this batch:** real Classic Outlook 2408 / Outlook Android
-5.2645.1 execution (A1) and the digest-pinned live Stalwart qualification
-matrix (A2) remain open; B15 only adds a gated backend smoke and compiles/skips
-without credentials.
+5.2645.1 UI execution (the UI half of A1) remains manual and `_Not run_`. The
+wire-level half of A1 and the digest-pinned live Stalwart qualification (A2) are
+delivered as CI workflows (see "Delivered — Table A"); B15's gated backend smoke
+still compiles/skips without credentials and now has a CI job (A2) that supplies
+them.
