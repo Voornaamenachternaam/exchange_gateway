@@ -1064,9 +1064,13 @@ async fn get_session_internalizes_a_foreign_origin_upload_url_and_upload_succeed
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let base = format!("http://127.0.0.1:{port}");
+    // The default production base carries the `/jmap` path; the session
+    // template path also starts with `/jmap`. The override must swap only the
+    // origin, not prepend the whole base (which would double `/jmap`).
+    let base = format!("http://127.0.0.1:{port}/jmap");
+    let origin = format!("http://127.0.0.1:{port}");
     let app = axum::Router::new()
-        .route("/session", get(session))
+        .route("/jmap/session", get(session))
         .route("/jmap/upload/{account}", post(upload))
         .route("/jmap/upload/{account}/", post(upload));
     tokio::spawn(async move {
@@ -1079,15 +1083,15 @@ async fn get_session_internalizes_a_foreign_origin_upload_url_and_upload_succeed
     assert_eq!(session.api_url, base);
     assert_eq!(
         session.download_url,
-        format!("{base}/jmap/download/{{accountId}}/{{blobId}}")
+        format!("{origin}/jmap/download/{{accountId}}/{{blobId}}")
     );
     assert_eq!(
         session.upload_url,
-        format!("{base}/jmap/upload/{{accountId}}/")
+        format!("{origin}/jmap/upload/{{accountId}}/")
     );
     assert_eq!(
         session.event_source_url,
-        format!("{base}/jmap/eventsource/?types=*")
+        format!("{origin}/jmap/eventsource/?types=*")
     );
 
     // The same-origin guard must now pass (uploadUrl is on the base origin)
@@ -1097,6 +1101,33 @@ async fn get_session_internalizes_a_foreign_origin_upload_url_and_upload_succeed
         .await
         .expect("upload must be internalized, not refused");
     assert_eq!(blob_id, "uploaded-1");
+}
+
+/// The override must not prepend the base path a second time when the base is
+/// the production `.../jmap` shape.
+#[test]
+fn internalize_template_swaps_only_the_origin_not_the_base_path() {
+    assert_eq!(
+        JmapClient::internalize_template(
+            "https://mail.example.com/jmap/upload/{accountId}/",
+            "http://stalwart:8080/jmap",
+        )
+        .as_deref(),
+        Some("http://stalwart:8080/jmap/upload/{accountId}/")
+    );
+    assert_eq!(
+        JmapClient::internalize_template(
+            "https://mail.example.com/jmap/download/{accountId}/{blobId}",
+            "http://127.0.0.1:8080/jmap",
+        )
+        .as_deref(),
+        Some("http://127.0.0.1:8080/jmap/download/{accountId}/{blobId}")
+    );
+    // Non-http(s) bases are refused rather than producing a `null` origin.
+    assert_eq!(
+        JmapClient::internalize_template("https://h/x", "file:///tmp"),
+        None
+    );
 }
 
 #[tokio::test]

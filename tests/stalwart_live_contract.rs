@@ -638,20 +638,37 @@ async fn find_export_and_folder_management_backend_roundtrip() {
         .await
         .expect("email import");
 
-    let query = client
-        .query_emails(QueryEmailsParams {
-            account_id: &account,
-            filter: Some(json!({"inMailbox": mailbox, "subject": unique})),
-            sort: None,
-            position: 0,
-            limit: 10,
-            anchor: None,
-            anchor_offset: 0,
-            username: &user,
-            password: &pass,
-        })
-        .await
-        .expect("Find backend query");
+    // Stalwart indexes `subject` matches asynchronously (the `inMailbox`
+    // filter is synchronous; the full-text `subject` filter is not). Poll the
+    // query for a short bounded window so a message imported a moment ago is
+    // not reported missing by a race in the backend's indexer.
+    let mut query = None;
+    for _ in 0..50 {
+        let q = client
+            .query_emails(QueryEmailsParams {
+                account_id: &account,
+                filter: Some(json!({"inMailbox": mailbox, "subject": unique})),
+                sort: None,
+                position: 0,
+                limit: 10,
+                anchor: None,
+                anchor_offset: 0,
+                username: &user,
+                password: &pass,
+            })
+            .await
+            .expect("Find backend query");
+        let found = q
+            .emails
+            .iter()
+            .any(|e| e.id.as_deref() == Some(email_id.as_str()));
+        query = Some(q);
+        if found {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let query = query.expect("the Find query ran");
     let email = client
         .get_email(&account, &email_id, &user, &pass, false)
         .await
@@ -685,7 +702,13 @@ async fn find_export_and_folder_management_backend_roundtrip() {
             .emails
             .iter()
             .any(|e| e.id.as_deref() == Some(email_id.as_str())),
-        "the imported message must be found by mailbox + subject"
+        "the imported message must be found by mailbox + subject (want {email_id}, total {}, ids {:?})",
+        query.total,
+        query
+            .emails
+            .iter()
+            .map(|e| e.id.clone())
+            .collect::<Vec<_>>()
     );
     assert!(
         String::from_utf8_lossy(&exported).contains(&unique),

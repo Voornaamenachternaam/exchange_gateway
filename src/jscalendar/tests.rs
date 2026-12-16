@@ -415,6 +415,54 @@ fn verify_write_round_trip_checks_all_written_content_fields() {
 }
 
 #[test]
+fn verify_write_round_trip_tolerates_server_added_participant() {
+    // Stalwart adds the calendar OWNER to `participants` on write. The written
+    // attendee must survive, but an extra server-managed participant is not a
+    // lost write.
+    let entry = json!({
+        "title": "Sync",
+        "start": "2026-03-02T09:00:00",
+        "participants": {
+            "p1": {
+                "@type": "Participant",
+                "calendarAddress": "mailto:a@example.com",
+                "name": "Alice",
+                "participationStatus": "accepted",
+            }
+        },
+    });
+    let with_owner = json!({
+        "title": "Sync",
+        "start": "2026-03-02T09:00:00",
+        "participants": {
+            "p1": {
+                "@type": "Participant",
+                "calendarAddress": "mailto:a@example.com",
+                "name": "Alice",
+                "participationStatus": "accepted",
+            },
+            "owner": {
+                "@type": "Participant",
+                "calendarAddress": "mailto:me@example.com",
+                "roles": { "owner": true },
+            },
+        },
+    });
+    assert!(verify_write_round_trip(&with_owner, &entry).is_ok());
+
+    // A DROPPED written participant is still a mismatch.
+    let dropped = json!({
+        "title": "Sync",
+        "start": "2026-03-02T09:00:00",
+        "participants": {
+            "owner": { "@type": "Participant", "calendarAddress": "mailto:me@example.com" }
+        },
+    });
+    let err = verify_write_round_trip(&dropped, &entry).unwrap_err();
+    assert_eq!(err.kind(), WriteVerificationFailure::Mismatch);
+}
+
+#[test]
 fn verify_write_round_trip_reports_first_failing_property() {
     let entry = json!({
         "title": "T",

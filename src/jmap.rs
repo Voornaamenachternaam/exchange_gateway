@@ -2247,6 +2247,25 @@ impl JmapClient {
         "references",
         "header:raw",
     ];
+    /// RFC 8621 §4.1.4 `bodyProperties`: the body-part metadata the gateway
+    /// needs. Stalwart honors this list LITERALLY, so omitting `name`,
+    /// `disposition` or `cid` returns `null` for every attachment — which
+    /// loses EAS/EWS attachment names and the inline `Content-ID`
+    /// (`PR_ATTACH_CONTENT_ID`). `value` carries the decoded text/html body
+    /// when `fetchTextBodyValues`/`fetchHTMLBodyValues` is set.
+    pub(crate) const BODY_PROPERTIES: &[&str] = &[
+        "partId",
+        "blobId",
+        "size",
+        "name",
+        "type",
+        "charset",
+        "disposition",
+        "cid",
+        "language",
+        "location",
+        "value",
+    ];
     /// Create a new JMAP client pointing at the Stalwart JMAP endpoint.
     pub fn new(base_url: &str) -> Result<Self> {
         Self::with_session_auth(
@@ -2402,18 +2421,28 @@ impl JmapClient {
     }
 
     /// Swap the scheme+host[+port] of a JMAP URL template (e.g. `downloadUrl`
-    /// or `uploadUrl`) with the configured internal `base_url`, preserving the
-    /// path, query, and `{accountId}`/`{blobId}` placeholders.
+    /// or `uploadUrl`) with the ORIGIN of the configured internal `base_url`,
+    /// preserving the path, query, and `{accountId}`/`{blobId}` placeholders.
     ///
-    /// Returns `None` if `template` is not a valid URL with a host part.
+    /// Only the origin is swapped: `base_url` may itself carry a path (the
+    /// default `GATEWAY_JMAP_BASE` is `http://stalwart:8080/jmap`), and the
+    /// session template path already includes the `/jmap` prefix. Prepending
+    /// the whole base would double it (`/jmap/jmap/upload/...`), which 404s.
+    ///
+    /// Returns `None` if `template` is not a valid URL with a host part or
+    /// `base_url` is not an http(s) origin.
     fn internalize_template(template: &str, base_url: &str) -> Option<String> {
+        let base = url::Url::parse(base_url).ok()?;
+        if !matches!(base.scheme(), "http" | "https") {
+            return None;
+        }
+        let origin = base.origin().ascii_serialization();
         // Find where the path begins (3rd '/' after the scheme, or first '/' overall).
         let scheme_end = template.find("://")?;
         let after_scheme = &template[scheme_end + 3..];
         let path_start = after_scheme.find('/').map(|p| scheme_end + 3 + p)?;
         let template_path = &template[path_start..];
-        let base = base_url.trim_end_matches('/');
-        Some(format!("{base}{template_path}"))
+        Some(format!("{origin}{template_path}"))
     }
 
     /// Build the download URL for a blob, validating that `blob_id` conforms
@@ -3219,7 +3248,7 @@ impl JmapClient {
                         "path": "/ids",
                     },
                     "properties": properties,
-                    "bodyProperties": ["partId", "blobId", "size", "type", "charset", "value"],
+                    "bodyProperties": Self::BODY_PROPERTIES,
                     // RFC 8621 §4.4.1: without these arguments the server only
                     // returns body values for text/plain parts. Requesting both
                     // text and HTML values lets the gateway serve Type 2 (HTML)
@@ -3981,7 +4010,7 @@ impl JmapClient {
             "accountId": account_id,
             "ids": chunk,
             "properties": props,
-            "bodyProperties": ["partId", "blobId", "size", "type", "charset", "value"],
+            "bodyProperties": Self::BODY_PROPERTIES,
         });
         if fetch_bodies {
             // RFC 8621 §4.4.1: without these arguments the server returns
@@ -4067,7 +4096,7 @@ impl JmapClient {
             "accountId": account_id,
             "ids": [email_id],
             "properties": json!(Self::MAIL_PROPERTIES),
-            "bodyProperties": ["partId", "blobId", "size", "type", "charset", "value"],
+            "bodyProperties": Self::BODY_PROPERTIES,
         });
         if fetch_bodies {
             arguments["fetchTextBodyValues"] = json!(true);
@@ -6248,7 +6277,10 @@ impl JmapClient {
         let resp = self
             .api_call(
                 self.base_url(),
-                &["urn:ietf:params:jmap:core"],
+                // RFC 9404: `Blob/get` requires the `urn:ietf:params:jmap:blob`
+                // capability in `using`. Stalwart enforces it (a request that
+                // omits it is rejected), so the script blob could not be read.
+                &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:blob"],
                 vec![(
                     "Blob/get",
                     json!({
