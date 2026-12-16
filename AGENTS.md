@@ -2166,8 +2166,10 @@ boundary). ROADMAP item 12 documents the Find round-3/round-4 behavior.
   fresh crate copy per mutant (~7 min) does not fit a hosted runner, so a PR
   mutates only its changed guard code via `--in-diff`, the weekly run mutates
   the last 7 days of commits, and `workflow_dispatch` can request an explicit
-  `files` list). Runs `--jobs 4 -- --locked --lib`; fails on a broken
-  baseline/timeout; survivors compared to `MUTANTS_MAX_MISSED` (default 200).
+  `files` list). Runs `--in-place -- --locked --lib` (incremental builds reuse
+  `target`; a per-mutant crate copy filled the runner disk and got a large
+  run cancelled). Fails on a broken baseline/timeout; survivors compared to
+  `MUTANTS_MAX_MISSED` (default 200).
 - A5: `.github/workflows/performance.yml` + `tests/performance_gate.sh` (p95
   `PERF_P95_MS`, RSS growth `PERF_MAX_RSS_GROWTH_MB`, zero transport errors,
   then records the `hot_paths` Criterion benches).

@@ -111,7 +111,11 @@ jobs:
           # must follow `--`. `--lib` keeps the per-mutant run to the unit suite
           # (the guard/cancel/teardown tests are lib tests) so the diff-scoped
           # gate fits the runner budget.
-          ARGS=(--jobs 4 --timeout 180 --output mutants.out)
+          # --in-place reuses the shared `target` build cache (incremental
+          # rebuilds) and, unlike the default per-mutant copy, does not write a
+          # full crate copy per mutant -- which filled the runner disk and got
+          # the job cancelled on a large diff. It runs mutants sequentially.
+          ARGS=(--in-place --timeout 120 --output mutants.out)
           if [ "${{ steps.scope.outputs.scope }}" = "files" ]; then
             FILES="${INPUTS_FILES:-$DEFAULT_FILES}"
             for f in $FILES; do ARGS+=(--file "$f"); done
