@@ -587,3 +587,116 @@ async fn identity_cache_is_reused_and_bounded_live() {
         "one account must occupy exactly one identity cache entry"
     );
 }
+
+/// B15 live smoke for the open EAS/EWS features against the real backend:
+/// folder management (`Mailbox/set` create/rename/destroy), the Find backend
+/// (`Email/query` filtered by mailbox + subject), and the ExportItems backend
+/// (raw RFC 5322 MIME via `Email/get` + blob download). ValidateCert has no
+/// backend dependency (it validates a supplied X.509 chain locally), so it is
+/// covered by the `eas_cert` unit suite rather than a live probe.
+#[tokio::test]
+async fn find_export_and_folder_management_backend_roundtrip() {
+    use exchange_gateway::jmap::{MailboxDestroyOutcome, QueryEmailsParams};
+
+    let Some((client, user, pass)) = live() else {
+        return skip("find_export_and_folder_management_backend_roundtrip");
+    };
+    let session = client.get_session(&user, &pass).await.expect("session");
+    let account = session
+        .primary_accounts
+        .get("urn:ietf:params:jmap:mail")
+        .expect("primary mail account")
+        .clone();
+
+    let unique = format!("gw-live-{}", uuid::Uuid::new_v4().simple());
+    let mime = format!(
+        "Subject: {unique}\r\nFrom: {user}\r\nTo: {user}\r\nMessage-ID: <{unique}@example.com>\r\n\r\nBody {unique}\r\n"
+    );
+    let blob = client
+        .upload_blob_bytes(
+            &account,
+            bytes::Bytes::from(mime.into_bytes()),
+            &user,
+            &pass,
+        )
+        .await
+        .expect("blob upload");
+    let mailbox = client
+        .create_mailbox(&account, &unique, None, &user, &pass)
+        .await
+        .expect("mailbox create");
+    let email_id = client
+        .import_email_full(
+            &account,
+            &blob,
+            std::slice::from_ref(&mailbox),
+            &["$seen"],
+            None,
+            &user,
+            &pass,
+        )
+        .await
+        .expect("email import");
+
+    let query = client
+        .query_emails(QueryEmailsParams {
+            account_id: &account,
+            filter: Some(json!({"inMailbox": mailbox, "subject": unique})),
+            sort: None,
+            position: 0,
+            limit: 10,
+            anchor: None,
+            anchor_offset: 0,
+            username: &user,
+            password: &pass,
+        })
+        .await
+        .expect("Find backend query");
+    let email = client
+        .get_email(&account, &email_id, &user, &pass, false)
+        .await
+        .expect("Email/get")
+        .expect("imported email");
+    let exported = match email.blob_id.as_deref() {
+        Some(blob_id) => client
+            .download_blob(&account, blob_id, &user, &pass)
+            .await
+            .expect("ExportItems backend blob download"),
+        None => Vec::new(),
+    };
+    let renamed = client
+        .update_mailbox(
+            &account,
+            &mailbox,
+            Some(&format!("{unique}-renamed")),
+            None,
+            &user,
+            &pass,
+        )
+        .await
+        .expect("mailbox rename");
+    let destroyed = client
+        .destroy_mailbox(&account, &mailbox, true, &user, &pass)
+        .await
+        .expect("mailbox destroy");
+
+    assert!(
+        query
+            .emails
+            .iter()
+            .any(|e| e.id.as_deref() == Some(email_id.as_str())),
+        "the imported message must be found by mailbox + subject"
+    );
+    assert!(
+        String::from_utf8_lossy(&exported).contains(&unique),
+        "the exported blob must carry the raw message"
+    );
+    assert!(renamed, "the folder rename must be applied");
+    assert!(
+        matches!(
+            destroyed,
+            MailboxDestroyOutcome::Destroyed | MailboxDestroyOutcome::AlreadyGone
+        ),
+        "the test folder must be gone after cleanup: {destroyed:?}"
+    );
+}

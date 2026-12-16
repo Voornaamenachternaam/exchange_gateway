@@ -6414,6 +6414,8 @@ async fn install_and_uninstall_app_report_truthful_unsupported() {
             && !uninstall.contains("UninstallAppResponseMessage"),
         "UninstallApp has no ResponseMessages wrapper / *ResponseMessage type: {uninstall}"
     );
+    insta::assert_snapshot!("install_app_unsupported", install);
+    insta::assert_snapshot!("uninstall_app_unsupported", uninstall);
 }
 
 #[tokio::test]
@@ -6500,6 +6502,7 @@ async fn export_items_rejects_more_than_the_item_cap() {
         text.contains("ErrorInvalidRequest"),
         "a request above the item cap must be rejected, got: {text}"
     );
+    insta::assert_snapshot!("export_items_over_cap_error", text);
 }
 
 /// A successful ExportItems must carry the raw RFC 5322 message (including
@@ -6663,6 +6666,7 @@ async fn export_items_carries_the_raw_mime_and_uses_the_messages_item_id() {
         item_xml.contains(&mime_b64),
         "the export must carry the raw MIME bytes (base64) in MimeContent; item XML: {item_xml}"
     );
+    insta::assert_snapshot!("export_items_success", text);
 
     // At the cap (MAX_EXPORT_ITEMS = 100) every item exports successfully; the
     // 101-item rejection is covered by export_items_rejects_more_than_the_item_cap.

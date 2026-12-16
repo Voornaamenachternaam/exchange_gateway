@@ -80,3 +80,52 @@ failed; `cargo clippy --all-targets` 0 warnings; the never-crash lints
 3. `EwsDeltaLockGuard::mutex()` handed out an `Arc` clone while the prune is
    reference-counted and only runs on guard drop, so any held clone pinned the
    map entry forever. Replaced with `mutex_ptr()` (address identity, no clone).
+
+## Delivered — Table B, items B6-B16
+
+| # | Status | Requirement -> change -> test |
+|---:|---|---|
+| **B6** | **Delivered** | *Requirement:* a backend error is a typed error/retry, never `Ok(empty)` or a partial success. *Change:* the remaining fail-open paths were already fixed in the audits; this batch pins them and closes the OAB/auth ones. *Tests:* `oab::tests::directory_outage_without_cache_is_a_retryable_error_not_an_empty_oab`, `outage_serves_last_known_good_with_stable_version_and_etag`, `truncated_directory_is_refused_visibly`; `eas::tests::find_new_search_fails_closed_when_the_snapshot_query_fails`, `find_failed_refresh_retains_the_prior_snapshot`; `caldav::tests::oversized_calendar_query_falls_back_to_etag_inventory`; `tests/cross_user_authorization.rs::auth_cache_is_not_poisoned_across_users_or_by_an_outage` (a 503 is never cached as a credential verdict); plus the existing `get_email_strict`/ExportItems/EWS-outage tests. |
+| **B7** | **Delivered** | *Requirement:* replaying a mutation never duplicates or half-applies it. *Change:* no new production code; the existing atomic/replay-safe paths are re-exercised by the full gate. *Tests:* `mapi::compose_tests` retry-adoption, `sync::tests` calendar-attachment replay-no-duplicate, `meeting::rsvp` revision-aware duplicate suppression, `mapi::fxics_apply_tests` retry/move idempotence, `eas_folders` subtree delete idempotence, `storage::tests::concurrent_email_submission_claims_yield_exactly_one_owner`. |
+| **B8** | **Delivered** | *Requirement:* every cap has a test at the limit and one past it, and `len == limit` is never read as "complete". *Change:* no production change; new caps added in this batch carry boundary tests. *Tests:* `oab::tests::max_oab_contacts_at_limit_is_served_and_one_past_is_refused`, `oab_payload_ceiling_allows_exact_size_and_refuses_one_byte_less`; `eas::tests` Find window/clamping (`0-511` full window, `0-512` clamped) and snapshot retained-bytes; `ews::tests::export_items_rejects_more_than_the_item_cap` (100 ok / 101 refused) + `export_budget` exact/one-past; `jmap::body_bound_tests`; storage receive-folder/GID caps. |
+| **B9** | **Delivered** | *Requirement:* deterministic ordering (earlier-started read cannot overwrite a later one), cancellation completeness, and no leaked registry/task. *Change:* `OabCache` adoption is now ordered by a monotonic START ticket (`begin_refresh`/`adopt(seq, …)`), so a slower older refresh can never overwrite a newer snapshot; the lock is never held across `await`. *Tests:* `oab::tests::older_started_oab_refresh_never_overwrites_a_newer_one` (gated directory, deterministic interleaving); existing `concurrent_replica_gid_reservations_never_overlap`, `concurrent_writers_never_fail_or_lose_a_sync_key`, `concurrent_sync_writes_and_ping_reads_never_fail_or_stall`, and the MAPI push-monitor `live_task_count` teardown suite. |
+| **B10** | **Delivered** | *Requirement:* a multi-request flow serves one immutable snapshot or is idempotent. *Change:* OAB now advertises a VERSIONED data file (`versioned_data_file_name`) and retains a bounded history of recent snapshots, so the `oab.xml` manifest and the `oab-N.oab` download are the same snapshot even if a refresh lands between them; a no-directory empty book is cached so its versioned file resolves too. Find continuations already pin a snapshot. *Tests:* `oab::tests::manifest_and_versioned_data_file_stay_one_snapshot`, `versioned_data_file_for_an_evicted_snapshot_is_retryable`, `no_directory_manifest_names_a_servable_data_file`; `eas::tests::find_continuation_serves_a_stable_snapshot_without_requerying`, `find_first_page_and_continuation_share_one_snapshot`. |
+| **B11** | **Delivered** | *Requirement:* spec-table-driven conformance for binary formats, with derived fields cited and an independent parse. *Change:* no production change; the FXICS marker inventory is now pinned to the vendored spec. *Tests:* `mapi::fxics::tests::marker_inventory_matches_ms_oxcfxics_section_2_2_4_1_4` parses `[MS-OXCFXICS].txt` §2.2.4.1.4 and asserts every marker value plus every explicit start/end pair against the enum (not a builder-inverse round trip); the existing WBXML 608-token full-table diff remains the other binary-format conformance test. |
+| **B12** | **Delivered** | *Requirement:* every newly owner-scoped table/endpoint is covered by cross-user authorization tests. *Change:* no production change. *Tests:* `tests/cross_user_authorization.rs` now includes `meeting_rsvp_ledger_is_owner_scoped`, `mapi_draft_bcc_is_owner_scoped`, `mapi_receive_folder_is_owner_scoped`, plus `auth_cache_is_not_poisoned_across_users_or_by_an_outage`; `src/http_wire_tests.rs::protected_surfaces_reject_anonymous_requests_before_the_backend` asserts EWS/EAS/MAPI/OAB/ECP/GetUserPhoto answer 401 for an anonymous request without probing the backend. |
+| **B13** | **Delivered** | *Requirement:* fault-inject the new surfaces (Find cache, export budget, ValidateCert anchor load, CalDAV body overflow). *Change:* no new production code; each failure path already existed and is now pinned. *Tests:* `eas::tests::find_failed_refresh_retains_the_prior_snapshot` (a failed Range-0 refresh keeps the prior view and answers retryable 111), `caldav::tests::oversized_calendar_query_falls_back_to_etag_inventory` (an aggregate `calendar-data` overflow falls back to the etag inventory + per-resource GETs), `ews::tests::export_fetch_cap_stops_before_downloading_when_budget_is_exhausted` + `ews_message_xml_upper_bound_accounts_for_per_header_markup`, `eas_cert::tests` malformed KeyUsage/OS-trust-store/CA-bundle failures. |
+| **B14** | **Delivered** | *Requirement:* insta snapshots lock the new wire shapes. *Change:* no production change. *Tests:* `eas::tests::find_response_matches_the_16_1_snapshot` (`src/eas/snapshots/…find_16_1_response.snap`), `ews::tests::export_items_carries_the_raw_mime_and_uses_the_messages_item_id` (`export_items_success`), `export_items_rejects_more_than_the_item_cap` (`export_items_over_cap_error`), and `install_and_uninstall_app_report_truthful_unsupported` (`install_app_unsupported`, `uninstall_app_unsupported`). |
+| **B15** | **Delivered** | *Requirement:* live smoke for the open EAS/EWS features. *Change:* no production change; a new gated live test drives the real backend. *Tests:* `tests/stalwart_live_contract.rs::find_export_and_folder_management_backend_roundtrip` creates a mailbox, imports a unique message, finds it via `Email/query` (the Find backend), exports its raw MIME via `Email/get` + blob download (the ExportItems backend), renames the folder (`Mailbox/set` update), and destroys it; the existing `composed_draft_mime_roundtrip_via_import` covers compose. ValidateCert has NO backend dependency (it validates a supplied X.509 chain locally), so it is covered by the `eas_cert` unit suite rather than a live probe. Gated on `STALWART_JMAP_URL`/`_USER`/`_PASS` like the rest of the live suite. |
+| **B16** | **Delivered** | *Requirement:* receive-folder, MAPI GID counter, `folder_map`, sync keys survive a restart; concurrent reservation never overlaps. *Change:* no production change. *Tests:* `tests/persistence_durability.rs` reopens the SAME SQLite file with a fresh `Storage` (a real restart, not a second pool on one handle) and asserts `restart_preserves_mapi_mailbox_state`, `restart_preserves_sync_state_calendar_ledger_and_folders`, `restart_never_reissues_a_reserved_gid_range`; `storage::tests::concurrent_replica_gid_reservations_never_overlap` pins the concurrent half. |
+
+**Gate evidence for B6-B16 (head `cargo test`):** 2,409 green
+(2,243 lib + 67 bin + 98 integration + 1 doc), 0 failed;
+`cargo clippy --all-targets -- -D warnings` 0; the never-crash lints
+(`-D clippy::unwrap_used -D clippy::expect_used -D clippy::panic
+-D clippy::unreachable -D clippy::todo -D clippy::unimplemented` on
+`--lib --bins`) 0; `cargo build --release` warning-free; `rustfmt --edition
+2024 --check` clean on every touched file (`src/oab.rs`, `src/oab/tests.rs`,
+`src/mapi/fxics/tests.rs`, `src/caldav/tests.rs`, `src/eas/tests.rs`,
+`src/ews/tests.rs`, `src/storage/tests.rs`, `src/http_wire_tests.rs`,
+`tests/cross_user_authorization.rs`, `tests/persistence_durability.rs`,
+`tests/stalwart_live_contract.rs`). The live test compiled but did not run
+here (no `STALWART_*` credentials), so B15 is **untested against a real
+backend in this environment** — it skips exactly like the rest of the live
+suite.
+
+**Code defects found by writing these tests (all fixed):**
+1. The OAB manifest advertised a CONSTANT data file name while the content
+   version changed, so a refresh landing between the manifest and the download
+   could make the client fetch a different snapshot than the manifest named
+   (a torn manifest→data flow). The manifest now names `oab-<version>.oab`
+   and the cache retains a bounded history of recent snapshots.
+2. OAB adoption was completion-ordered: an older-started directory read that
+   finished later could overwrite a newer snapshot. Adoption now carries a
+   monotonic START ticket (`begin_refresh` -> `adopt(seq, …)`).
+3. The no-directory stable empty book was not cached, so the versioned data
+   file named by its manifest could not be resolved (503). It is now cached
+   once, and `no_directory_manifest_names_a_servable_data_file` pins it.
+
+**Not verified by this batch:** real Classic Outlook 2408 / Outlook Android
+5.2645.1 execution (A1) and the digest-pinned live Stalwart qualification
+matrix (A2) remain open; B15 only adds a gated backend smoke and compiles/skips
+without credentials.

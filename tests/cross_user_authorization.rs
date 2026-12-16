@@ -688,3 +688,263 @@ async fn auth_and_backend_failure_logs_never_emit_credentials() {
         "the Basic-auth credential encoding must never reach the log sink: {captured}"
     );
 }
+
+/// The RSVP idempotence ledger is owner-scoped: two users answering the same
+/// meeting UID keep separate decisions (and separate delivered-message ids).
+#[tokio::test]
+async fn meeting_rsvp_ledger_is_owner_scoped() {
+    use exchange_gateway::storage::MeetingRsvpRecord;
+
+    let storage = Storage::new("sqlite::memory:").await.expect("storage");
+    storage.init_schema().await.expect("schema");
+    storage
+        .upsert_meeting_rsvp(&MeetingRsvpRecord {
+            owner: ALICE,
+            uid: "shared-meeting",
+            instance_key: "",
+            decision: 1,
+            sequence: 3,
+            message_id: Some("alice-reply"),
+            calendar_server_id: Some("alice-event"),
+        })
+        .await
+        .expect("alice rsvp");
+    storage
+        .upsert_meeting_rsvp(&MeetingRsvpRecord {
+            owner: BOB,
+            uid: "shared-meeting",
+            instance_key: "",
+            decision: 2,
+            sequence: 4,
+            message_id: Some("bob-reply"),
+            calendar_server_id: Some("bob-event"),
+        })
+        .await
+        .expect("bob rsvp");
+
+    let alice = storage
+        .get_meeting_rsvp(ALICE, "shared-meeting", "")
+        .await
+        .expect("alice read")
+        .expect("alice row");
+    let bob = storage
+        .get_meeting_rsvp(BOB, "shared-meeting", "")
+        .await
+        .expect("bob read")
+        .expect("bob row");
+    assert_eq!(alice.decision, 1);
+    assert_eq!(alice.message_id.as_deref(), Some("alice-reply"));
+    assert_eq!(bob.decision, 2);
+    assert_eq!(bob.message_id.as_deref(), Some("bob-reply"));
+    assert!(
+        storage
+            .get_meeting_rsvp("carol@example.com", "shared-meeting", "")
+            .await
+            .expect("carol read")
+            .is_none(),
+        "an unrelated user must not see the ledger row"
+    );
+}
+
+/// A MAPI draft's Bcc list is owner-scoped; deleting one user's draft must not
+/// touch another user's row for the same draft id.
+#[tokio::test]
+async fn mapi_draft_bcc_is_owner_scoped() {
+    let storage = Storage::new("sqlite::memory:").await.expect("storage");
+    storage.init_schema().await.expect("schema");
+    storage
+        .set_mapi_draft_bcc(ALICE, "draft-1", &["secret@example.com".to_string()])
+        .await
+        .expect("alice bcc");
+    storage
+        .set_mapi_draft_bcc(BOB, "draft-1", &["bob-secret@example.com".to_string()])
+        .await
+        .expect("bob bcc");
+
+    assert_eq!(
+        storage
+            .get_mapi_draft_bcc(ALICE, "draft-1")
+            .await
+            .expect("alice read"),
+        vec!["secret@example.com".to_string()]
+    );
+    assert_eq!(
+        storage
+            .get_mapi_draft_bcc(BOB, "draft-1")
+            .await
+            .expect("bob read"),
+        vec!["bob-secret@example.com".to_string()]
+    );
+    storage
+        .delete_mapi_draft_bcc(ALICE, "draft-1")
+        .await
+        .expect("alice delete");
+    assert!(
+        storage
+            .get_mapi_draft_bcc(ALICE, "draft-1")
+            .await
+            .expect("alice re-read")
+            .is_empty()
+    );
+    assert_eq!(
+        storage
+            .get_mapi_draft_bcc(BOB, "draft-1")
+            .await
+            .expect("bob re-read"),
+        vec!["bob-secret@example.com".to_string()],
+        "deleting one user's draft must not touch another's"
+    );
+}
+
+/// Receive-folder registrations are mailbox state; the same message class
+/// resolves to each owner's own folder id.
+#[tokio::test]
+async fn mapi_receive_folder_is_owner_scoped() {
+    let storage = Storage::new("sqlite::memory:").await.expect("storage");
+    storage.init_schema().await.expect("schema");
+    storage
+        .set_mapi_receive_folder(ALICE, "IPM.Note", "IPM.Note", 10, 100)
+        .await
+        .expect("alice receive folder");
+    storage
+        .set_mapi_receive_folder(BOB, "IPM.Note", "IPM.Note", 20, 200)
+        .await
+        .expect("bob receive folder");
+
+    let alice = storage
+        .get_mapi_receive_folders(ALICE)
+        .await
+        .expect("alice rows");
+    let bob = storage
+        .get_mapi_receive_folders(BOB)
+        .await
+        .expect("bob rows");
+    assert_eq!(alice.len(), 1);
+    assert_eq!(alice[0].2, 10);
+    assert_eq!(bob.len(), 1);
+    assert_eq!(bob[0].2, 20);
+
+    storage
+        .delete_mapi_receive_folder(ALICE, "IPM.Note")
+        .await
+        .expect("alice delete");
+    assert!(
+        storage
+            .get_mapi_receive_folders(ALICE)
+            .await
+            .expect("alice re-read")
+            .is_empty()
+    );
+    assert_eq!(
+        storage
+            .get_mapi_receive_folders(BOB)
+            .await
+            .expect("bob re-read")
+            .len(),
+        1,
+        "deleting one user's registration must not touch another's"
+    );
+}
+
+/// Cache poisoning: a failed login for one user (or for a different password
+/// of the same user) must never turn another user's valid login into a cached
+/// rejection, and a backend OUTAGE must never be cached as a credential
+/// verdict. The stub accepts only the exact Basic-auth credential pair.
+#[tokio::test]
+async fn auth_cache_is_not_poisoned_across_users_or_by_an_outage() {
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::{IntoResponse, Response};
+    use base64::Engine;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Clone)]
+    struct Ctl {
+        base: String,
+        fail: Arc<AtomicBool>,
+    }
+
+    async fn session(State(ctl): State<Ctl>, headers: HeaderMap) -> Response {
+        if ctl.fail.load(Ordering::SeqCst) {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        let decoded = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Basic "))
+            .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+            .and_then(|b| String::from_utf8(b).ok());
+        let Some((user, password)) = decoded.as_deref().and_then(|s| s.split_once(':')) else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        };
+        let expected = match user {
+            ALICE => PW_ALICE,
+            BOB => PW_BOB,
+            _ => "",
+        };
+        if password != expected {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        axum::Json(session_json(&ctl.base, user)).into_response()
+    }
+
+    let fail = Arc::new(AtomicBool::new(false));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let ctl = Ctl {
+        base: base.clone(),
+        fail: fail.clone(),
+    };
+    let app = axum::Router::new()
+        .route("/session", axum::routing::get(session))
+        .with_state(ctl);
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let verifier = AuthVerifier::new(&config_for_base(&base));
+    assert_eq!(
+        verifier.verify_outcome(ALICE, PW_ALICE).await,
+        AuthOutcome::Verified
+    );
+    // Bob's rejection must not affect Alice's cached positive.
+    assert_eq!(
+        verifier.verify_outcome(BOB, "wrong-password").await,
+        AuthOutcome::InvalidCredentials
+    );
+    assert_eq!(
+        verifier.verify_outcome(ALICE, PW_ALICE).await,
+        AuthOutcome::Verified
+    );
+    // Bob's own correct credential still verifies after the negative.
+    assert_eq!(
+        verifier.verify_outcome(BOB, PW_BOB).await,
+        AuthOutcome::Verified
+    );
+    // Alice's wrong password is its own negative entry; Bob stays verified.
+    assert_eq!(
+        verifier.verify_outcome(ALICE, "wrong-password").await,
+        AuthOutcome::InvalidCredentials
+    );
+    assert_eq!(
+        verifier.verify_outcome(BOB, PW_BOB).await,
+        AuthOutcome::Verified
+    );
+
+    // A backend outage is NOT a credential verdict and must not be cached.
+    fail.store(true, Ordering::SeqCst);
+    assert_eq!(
+        verifier
+            .verify_outcome("carol@example.com", "pw-carol")
+            .await,
+        AuthOutcome::BackendUnavailable
+    );
+    fail.store(false, Ordering::SeqCst);
+    assert_eq!(
+        verifier
+            .verify_outcome("carol@example.com", "pw-carol")
+            .await,
+        AuthOutcome::InvalidCredentials,
+        "the outage must not be cached as a verdict; the retry reaches the backend"
+    );
+}

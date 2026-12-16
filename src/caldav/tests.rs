@@ -808,3 +808,64 @@ fn calendar_discovery_dedups_a_repeated_collection() {
         "a repeated collection is confirmed once"
     );
 }
+
+/// A `calendar-query` whose aggregate `calendar-data` exceeds the body ceiling
+/// must FALL BACK to the etag-only inventory, not fail the collection forever.
+/// The stub answers the full report with an oversized 207 and the etag-only
+/// report with a small valid multistatus.
+#[tokio::test]
+async fn oversized_calendar_query_falls_back_to_etag_inventory() {
+    use axum::routing::any;
+
+    let huge = "x".repeat(super::MAX_CALDAV_BODY_BYTES + 1);
+    let etag_body = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:response>
+    <D:href>/cal/u/Tasks/t1.ics</D:href>
+    <D:propstat>
+      <D:prop><D:getetag>"etag-1"</D:getetag></D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>"#;
+
+    let handler = move |body: String| {
+        let huge = huge.clone();
+        let etag_body = etag_body.to_string();
+        async move {
+            let payload = if body.contains("calendar-data") {
+                huge
+            } else {
+                etag_body
+            };
+            axum::response::Response::builder()
+                .status(axum::http::StatusCode::MULTI_STATUS)
+                .header("content-type", "application/xml")
+                .body(axum::body::Body::from(payload))
+                .expect("response")
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let base = format!("http://127.0.0.1:{port}");
+    let app = axum::Router::new().fallback(any(handler));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let client = CaldavClient::new_from_base(&base).expect("client");
+    let body = client
+        .query_calendar_components("/cal/u/Tasks/", "VTODO", "u", "p")
+        .await
+        .expect("the fallback must return the etag inventory");
+    assert!(
+        !body.contains("calendar-data"),
+        "the fallback REPORT must request only getetag"
+    );
+    let items = parse_calendar_query_items(&body, "/cal/u/Tasks/").expect("parse etag inventory");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].etag.as_deref(), Some("etag-1"));
+    assert!(items[0].ics.is_none(), "an etag-only item carries no body");
+}

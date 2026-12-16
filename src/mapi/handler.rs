@@ -1947,7 +1947,7 @@ async fn rop_arm_rop_open_message(
         // NULLs. An unresolvable id (message deleted server-side) binds an
         // empty-backend handle so the property reads fail closed rather
         // than fabricating an object.
-        let (backend_id, mailbox_id, kind) = resolve_open_message_backend(
+        let (backend_id, mailbox_id, kind) = match resolve_open_message_backend(
             sessions,
             session_id,
             req.input_handle_index,
@@ -1956,7 +1956,21 @@ async fn rop_arm_rop_open_message(
             username,
             password,
         )
-        .await;
+        .await
+        {
+            Ok(resolved) => resolved,
+            Err(code) => {
+                // A backend failure while resolving the id is retryable: a
+                // false `NotFound` would make the client drop a live message.
+                RopErrorResponse {
+                    rop_id,
+                    output_handle_index: req.output_handle_index,
+                    return_value: code,
+                }
+                .encode(out);
+                return Ok(());
+            }
+        };
         // A message that no longer resolves receives the 6-byte failure
         // envelope (`RopId · OutputHandleIndex · ReturnValue`) rather than
         // the success buffer carrying `HasNamedProperties`, and the output
@@ -11471,19 +11485,45 @@ async fn rop_arm_rop_get_permissions_table(
         let members: Vec<PermissionRowSource> = match (jmap, password, &parent_backend) {
             (_, _, b) if b.is_empty() => Vec::new(),
             (Some(jc), Some(pw), backend) => {
-                let shared = match jc.query_mailboxes(username, pw).await {
-                    Ok(ml) => ml
-                        .mailboxes
-                        .into_iter()
-                        .find(|m| m.id.as_deref() == Some(backend))
-                        .and_then(|m| m.share_with)
-                        .unwrap_or_default(),
+                // A failed hierarchy read must surface as an error, never as an
+                // empty permission table: an empty table tells the client the
+                // folder has no sharing members, which is indistinguishable
+                // from an outage and invites it to overwrite the real list.
+                let listing = match jc.query_mailboxes(username, pw).await {
+                    Ok(listing) => listing,
                     Err(e) => {
                         tracing::warn!(error = %e, "Mailbox/query for permission table failed");
-                        Default::default()
+                        RopErrorResponse {
+                            rop_id,
+                            output_handle_index: req.output_handle_index,
+                            return_value: RopErrorCode::DiskError,
+                        }
+                        .encode(out);
+                        return Ok(());
                     }
                 };
-                shared
+                let Some(mailbox) = listing
+                    .mailboxes
+                    .into_iter()
+                    .find(|m| m.id.as_deref() == Some(backend))
+                else {
+                    // The handle names a mailbox the hierarchy no longer
+                    // contains: fail closed rather than report "no members".
+                    tracing::warn!(
+                        mailbox_id = %backend,
+                        "permission table: mailbox missing from the hierarchy listing"
+                    );
+                    RopErrorResponse {
+                        rop_id,
+                        output_handle_index: req.output_handle_index,
+                        return_value: RopErrorCode::DiskError,
+                    }
+                    .encode(out);
+                    return Ok(());
+                };
+                mailbox
+                    .share_with
+                    .unwrap_or_default()
                     .into_iter()
                     .map(|(principal, rights)| PermissionRowSource {
                         member_id: store::folder_id_from_backend(&principal) as i64,
@@ -11492,7 +11532,17 @@ async fn rop_arm_rop_get_permissions_table(
                     })
                     .collect()
             }
-            _ => Vec::new(),
+            _ => {
+                // No backend/credentials: the gateway cannot know the sharing
+                // list, so it must not fabricate an empty one.
+                RopErrorResponse {
+                    rop_id,
+                    output_handle_index: req.output_handle_index,
+                    return_value: RopErrorCode::DiskError,
+                }
+                .encode(out);
+                return Ok(());
+            }
         };
         let total = members.len() as u64;
         let rows: Vec<crate::mapi::session::TableRow> = members
@@ -14937,7 +14987,7 @@ async fn resolve_open_message_backend(
     jc: Option<&crate::jmap::JmapClient>,
     username: &str,
     password: Option<&secrecy::SecretString>,
-) -> (String, String, FolderKind) {
+) -> std::result::Result<(String, String, FolderKind), RopErrorCode> {
     use crate::mapi::session::Handle;
     let (kind, parent_backend_id) = sessions
         .with_handle(session_id, input_handle_index, |h| match h {
@@ -14957,21 +15007,16 @@ async fn resolve_open_message_backend(
         .unwrap_or((FolderKind::Mail, String::new()));
 
     match kind {
-        FolderKind::Calendar => {
-            // backend_id is the hex form of the row id the calendar read path
-            // re-derives (`u64::from_str_radix`); mailbox id is the synthetic
-            // Calendar collection id.
-            (
-                format!("{message_id:x}"),
-                store::CALENDAR_BACKEND_ID.to_string(),
-                FolderKind::Calendar,
-            )
-        }
-        FolderKind::Contacts => (
+        FolderKind::Calendar => Ok((
+            format!("{message_id:x}"),
+            store::CALENDAR_BACKEND_ID.to_string(),
+            FolderKind::Calendar,
+        )),
+        FolderKind::Contacts => Ok((
             format!("{message_id:x}"),
             store::CONTACTS_BACKEND_ID.to_string(),
             FolderKind::Contacts,
-        ),
+        )),
         _ => {
             // Mail (or Root): reverse `message_id_from_jmap` by enumerating
             // the parent mailbox. First try the still-cached row source.
@@ -15004,19 +15049,22 @@ async fn resolve_open_message_backend(
                 // The retained source is a CACHE from the last QueryRows. The
                 // message may have been deleted or moved since, so re-check
                 // that it is still a member of this mailbox before binding a
-                // handle to it (a stale id would open a dead object). The
-                // pre-retention code always re-scanned the folder, so this is
-                // strictly cheaper. A backend failure leaves the old
-                // not-found fallback (an empty id) rather than opening blind.
+                // handle to it (a stale id would open a dead object). A
+                // backend FAILURE is retryable (`DiskError`); reporting it as
+                // "not found" would make the client drop a live message.
                 let Some(jc) = jc else {
-                    return (String::new(), parent_backend_id, FolderKind::Mail);
+                    return Ok((String::new(), parent_backend_id, FolderKind::Mail));
                 };
                 let Some(pw) = password else {
-                    return (String::new(), parent_backend_id, FolderKind::Mail);
+                    return Ok((String::new(), parent_backend_id, FolderKind::Mail));
                 };
                 let account_id = match jc.get_account_id(username, pw).await {
                     Ok(a) if !a.is_empty() => a,
-                    _ => return (String::new(), parent_backend_id, FolderKind::Mail),
+                    Ok(_) => return Ok((String::new(), parent_backend_id, FolderKind::Mail)),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "open-message: account lookup failed");
+                        return Err(RopErrorCode::DiskError);
+                    }
                 };
                 // Try every mailbox the message was a member of when the row
                 // was built: it may have left the first one while remaining in
@@ -15027,7 +15075,7 @@ async fn resolve_open_message_backend(
                         .await
                     {
                         Ok(crate::jmap::EmailMailboxMembership::Member) => {
-                            return (jid, mailbox.clone(), FolderKind::Mail);
+                            return Ok((jid, mailbox.clone(), FolderKind::Mail));
                         }
                         Ok(_) => continue,
                         Err(e) => {
@@ -15035,34 +15083,38 @@ async fn resolve_open_message_backend(
                                 target: "mapi",
                                 email_id = %jid,
                                 error = %e,
-                                "revalidating a cached open-message id failed; reporting not found"
+                                "revalidating a cached open-message id failed"
                             );
-                            return (String::new(), mailbox.clone(), FolderKind::Mail);
+                            return Err(RopErrorCode::DiskError);
                         }
                     }
                 }
-                return (
+                return Ok((
                     String::new(),
                     candidates.first().cloned().unwrap_or_default(),
                     FolderKind::Mail,
-                );
+                ));
             }
             // Fall back: page the folder and match the hashed id. This is
             // only reached when the row source was already consumed by a prior
             // `RopQueryRows`, so it is rare and bounded by the configured
             // contents ceiling.
             let Some(jc) = jc else {
-                return (String::new(), parent_backend_id, FolderKind::Mail);
+                return Ok((String::new(), parent_backend_id, FolderKind::Mail));
             };
             let Some(pw) = password else {
-                return (String::new(), parent_backend_id, FolderKind::Mail);
+                return Ok((String::new(), parent_backend_id, FolderKind::Mail));
             };
             if parent_backend_id.is_empty() {
-                return (String::new(), parent_backend_id, FolderKind::Mail);
+                return Ok((String::new(), parent_backend_id, FolderKind::Mail));
             }
             let account_id = match jc.get_account_id(username, pw).await {
                 Ok(a) if !a.is_empty() => a,
-                _ => return (String::new(), parent_backend_id, FolderKind::Mail),
+                Ok(_) => return Ok((String::new(), parent_backend_id, FolderKind::Mail)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "open-message: account lookup failed");
+                    return Err(RopErrorCode::DiskError);
+                }
             };
             let jid = find_jmap_email_id(
                 jc,
@@ -15072,8 +15124,8 @@ async fn resolve_open_message_backend(
                 username,
                 pw,
             )
-            .await;
-            (jid, parent_backend_id, FolderKind::Mail)
+            .await?;
+            Ok((jid, parent_backend_id, FolderKind::Mail))
         }
     }
 }
@@ -15441,9 +15493,10 @@ async fn materialize_handle_properties(
 }
 
 /// Page a JMAP mailbox's email ids to locate the backend id whose
-/// `message_id_from_jmap` hash equals `target`. Returns the empty string when
-/// the id is not found (message deleted between the contents table and the
-/// open).
+/// `message_id_from_jmap` hash equals `target`. Returns `Ok("")` when the id
+/// is not found (message deleted between the contents table and the open) and
+/// `Err(DiskError)` when the backend read fails, so a transient outage is a
+/// retryable error rather than a false "the message is gone".
 async fn find_jmap_email_id(
     jc: &crate::jmap::JmapClient,
     account_id: &str,
@@ -15451,7 +15504,7 @@ async fn find_jmap_email_id(
     target: u64,
     username: &str,
     password: &secrecy::SecretString,
-) -> String {
+) -> std::result::Result<String, RopErrorCode> {
     // A generous, fixed page size (the same default the contents-table drain
     // uses) balances round-trips against a pathological mailbox.
     const PAGE: u64 = 256;
@@ -15473,24 +15526,24 @@ async fn find_jmap_email_id(
             Ok(ids) => ids,
             Err(e) => {
                 tracing::warn!(error = %e, mailbox_id = %mailbox_id, "JMAP Email/query (open-message resolve) failed");
-                return String::new();
+                return Err(RopErrorCode::DiskError);
             }
         };
         if ids.is_empty() {
-            return String::new();
+            return Ok(String::new());
         }
         let received = ids.len() as u64;
         for jid in ids {
             if store::message_id_from_jmap(&jid) == target {
-                return jid;
+                return Ok(jid);
             }
         }
         if received < PAGE {
-            return String::new();
+            return Ok(String::new());
         }
         position += PAGE;
     }
-    String::new()
+    Ok(String::new())
 }
 
 /// Decode `RopOpenFolder` body (`FolderId(8) + OpenModeFlags(1)`) after the
