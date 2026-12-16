@@ -2112,3 +2112,28 @@ boundary). ROADMAP item 12 documents the Find round-3/round-4 behavior.
   ordering (enforced by code order; the floor-retention path is tested, the
   two-concurrent-request ordering is not). See ROADMAP.md row 12 for the
   documented residuals.
+
+## Session notes — ADDITIONAL_TESTS Table B, items B6–B16 (2026-12-16)
+- B6–B16 are delivered; `ADDITIONAL_TESTS.md` now carries the requirement →
+  change → test mapping and gate evidence. A1 (real Classic Outlook / Android
+  acceptance execution) and A2 (digest-pinned live Stalwart qualification
+  matrix) remain OPEN.
+- OAB hardening (B9/B10): the manifest advertises an immutable
+  `oab-<version>.oab`; `OabCache` retains a bounded snapshot history (8
+  entries / one `MAX_OAB_BYTES`) so manifest→data is one snapshot even across a
+  refresh; an evicted version is `OabError::SnapshotExpired` (503, retry the
+  manifest). Adoption is ordered by a monotonic START ticket
+  (`begin_refresh` → `adopt(seq, payload)`), so an older-started directory read
+  cannot overwrite a newer snapshot. The no-directory stable empty book is
+  cached so its versioned data file resolves.
+- Conformance/regression tests added: FXICS marker inventory vs
+  `[MS-OXCFXICS]` §2.2.4.1.4; CalDAV oversized-REPORT etag fallback; Find
+  failed-refresh retention + 16.1 snapshot; ExportItems/InstallApp snapshots;
+  cross-user receive-folder/RSVP/draft-Bcc + auth-cache poisoning/outage;
+  anonymous endpoint 401s; storage writer contention; restart durability
+  (`tests/persistence_durability.rs`); gated live Find/ExportItems/folder
+  round trip.
+- Gate: 2,409 green (2,243 lib + 67 bin + 98 integration + 1 doc), clippy
+  `--all-targets -D warnings` 0, never-crash lints 0, release warning-free,
+  rustfmt clean on touched files. The live test compiles and SKIPs without
+  `STALWART_JMAP_URL`/`_USER`/`_PASS`.
