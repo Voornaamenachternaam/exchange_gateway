@@ -223,7 +223,7 @@ async fn calendar_event_contract_and_etag_absence() {
         .await
         .expect("CalendarEvent/get");
     assert_eq!(events.len(), 1, "the created event must be readable");
-    let (etag, ics_out) = events.get(&id).expect("event present in the get result");
+    let (ics_out, etag) = events.get(&id).expect("event present in the get result");
     assert!(!etag.is_empty(), "the get result carries an ETag");
     assert!(
         ics_out.contains(&uid),

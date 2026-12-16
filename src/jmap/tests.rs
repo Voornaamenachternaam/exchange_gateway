@@ -1029,6 +1029,76 @@ async fn get_session_returns_cached_arc_without_recloning() {
     assert_eq!(first.api_url, base);
 }
 
+/// Stalwart advertises its PUBLIC hostname in the session (`apiUrl`,
+/// `downloadUrl`, `uploadUrl`, `eventSourceUrl`) while the gateway talks to an
+/// internal base. Every URL the gateway attaches credentials to must be
+/// rebased onto that base; in particular an un-rebased `uploadUrl` made
+/// `upload_blob_bytes` refuse every upload (its same-origin guard), which broke
+/// attachment/draft/raw-MIME submission in any deployment where the backend
+/// advertises an external host.
+#[tokio::test]
+async fn get_session_internalizes_a_foreign_origin_upload_url_and_upload_succeeds() {
+    use axum::routing::{get, post};
+
+    async fn session() -> axum::Json<Value> {
+        axum::Json(json!({
+            "apiUrl": "https://mail.example.com/jmap/",
+            "downloadUrl": "https://mail.example.com/jmap/download/{accountId}/{blobId}",
+            "uploadUrl": "https://mail.example.com/jmap/upload/{accountId}/",
+            "eventSourceUrl": "https://mail.example.com/jmap/eventsource/?types=*",
+            "state": "s",
+            "username": "u",
+            "accounts": {},
+            "primaryAccounts": {},
+            "capabilities": {}
+        }))
+    }
+    async fn upload() -> axum::Json<Value> {
+        axum::Json(json!({
+            "accountId": "a",
+            "blobId": "uploaded-1",
+            "type": "application/octet-stream",
+            "size": 3
+        }))
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let app = axum::Router::new()
+        .route("/session", get(session))
+        .route("/jmap/upload/{account}", post(upload))
+        .route("/jmap/upload/{account}/", post(upload));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = JmapClient::new(&base).unwrap();
+    let pw = SecretString::from("pw");
+    let session = client.get_session("u", &pw).await.unwrap();
+    assert_eq!(session.api_url, base);
+    assert_eq!(
+        session.download_url,
+        format!("{base}/jmap/download/{{accountId}}/{{blobId}}")
+    );
+    assert_eq!(
+        session.upload_url,
+        format!("{base}/jmap/upload/{{accountId}}/")
+    );
+    assert_eq!(
+        session.event_source_url,
+        format!("{base}/jmap/eventsource/?types=*")
+    );
+
+    // The same-origin guard must now pass (uploadUrl is on the base origin)
+    // and the upload must reach the stub.
+    let blob_id = client
+        .upload_blob_bytes("a", bytes::Bytes::from_static(b"xyz"), "u", &pw)
+        .await
+        .expect("upload must be internalized, not refused");
+    assert_eq!(blob_id, "uploaded-1");
+}
+
 #[tokio::test]
 async fn download_blob_capped_succeeds_at_exact_cap() {
     let base = spawn_stub_jmap_server().await;

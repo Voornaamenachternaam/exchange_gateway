@@ -3008,6 +3008,23 @@ impl JmapClient {
             session.event_source_url = internal;
         }
 
+        // Likewise pin the upload URL (RFC 8621 §4.1.2 `uploadUrl`) to the
+        // configured internal `base_url`. Uploads carry the user's Basic auth
+        // and the message/attachment bytes; the session advertises the
+        // external hostname (the normal production topology), and
+        // `upload_blob_bytes` refuses to send credentials to a different
+        // origin, so without this rebase every upload would fail.
+        if let Some(internal) = Self::internalize_template(&session.upload_url, &self.base_url)
+            && internal != session.upload_url
+        {
+            debug!(
+                target: "jmap",
+                session_upload_url = %session.upload_url,
+                "Overriding session uploadUrl with internal base for blob uploads"
+            );
+            session.upload_url = internal;
+        }
+
         // Cache the session; `moka` expires it after SESSION_CACHE_TTL.
         let session = Arc::new(session);
         self.session_cache
