@@ -2170,7 +2170,8 @@ boundary). ROADMAP item 12 documents the Find round-3/round-4 behavior.
   and `workflow_dispatch` can request an explicit `files` list for a full
   sweep of any module). Counts the diff-scoped mutants with
   `cargo mutants --list` and skips with a notice above `MUTANTS_MAX_LIST`
-  (default 60) so the job never hangs; runs `--in-place -- --locked --lib`
+  (default 25; ~6 min/mutant observed, so 25 fits the 240-min cap) so the
+  job never hangs; runs `--in-place -- --locked --lib`
   (incremental builds reuse `target`; a per-mutant crate copy filled the
   runner disk and got a large run cancelled). Fails on a broken baseline/
   timeout; survivors compared to `MUTANTS_MAX_MISSED` (default 200).
