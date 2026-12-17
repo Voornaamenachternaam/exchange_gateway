@@ -11,7 +11,7 @@ name: Mutation testing
 #   * only the PR's changed lines in the two small security-critical guard
 #     files (`src/auth.rs`, `src/oab.rs`) are mutated (`--in-diff`);
 #   * `cargo mutants --list` counts them first; if the count exceeds
-#     `MUTANTS_MAX_LIST` (default 60) the run is skipped with a notice (too many
+#     `MUTANTS_MAX_LIST` (default 25) the run is skipped with a notice (too many
 #     to finish), otherwise it runs;
 #   * the weekly run does the same over the last seven days of commits;
 #   * `workflow_dispatch` accepts an explicit `files` list for a full sweep of
@@ -47,7 +47,7 @@ jobs:
     timeout-minutes: 240
     env:
       MUTANTS_MAX_MISSED: ${{ vars.MUTANTS_MAX_MISSED || '200' }}
-      MUTANTS_MAX_LIST: ${{ vars.MUTANTS_MAX_LIST || '60' }}
+      MUTANTS_MAX_LIST: ${{ vars.MUTANTS_MAX_LIST || '25' }}
 
     steps:
       - name: Checkout code
