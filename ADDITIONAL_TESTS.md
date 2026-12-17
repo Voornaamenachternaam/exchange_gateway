@@ -92,7 +92,10 @@ UTC Mon-Fri block is only the DEFAULT served when no object was stored (a
 documented default, not fabricated mailbox state); making that default
 mailbox-owned is future work recorded in ROADMAP item 19.
 
-**Gate evidence for B1-B5:** `cargo test` 2,387 green (2,230 lib + 66 bin
+**Gate evidence for B1-B5:** the B1-B5 group (including the B3 non-UTC
+round-trip test) passes in the head CI run; the full head suite is recorded
+below under "Gate evidence for B6-B16". Original B1-B5 snapshot: `cargo test`
+2,386 green (2,229 lib + 66 bin
 [main_tests] + 3 + 10 + 6 + 5 + 10 + 15 + 11 + 13 + 8 + 1 + 8 + 1 doc), 0
 failed; `cargo clippy --all-targets` 0 warnings; the never-crash lints
 (`-D clippy::unwrap_used -D clippy::expect_used -D clippy::panic

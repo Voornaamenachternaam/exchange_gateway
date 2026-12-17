@@ -7283,7 +7283,7 @@ async fn set_user_configuration_round_trips_a_non_utc_work_hours_block() {
         r#"<t:DictionaryEntry><t:DictionaryKey><t:Type>String</t:Type><t:Value>WorkHours</t:Value></t:DictionaryKey><t:DictionaryValue><t:Type>ByteArray</t:Type><t:Value>{encoded}</t:Value></t:DictionaryValue></t:DictionaryEntry>"#
     );
     let set_body = format!(
-        r#"<m:SetUserConfiguration><m:UserConfiguration><t:UserConfigurationName Name="WorkHours"><t:DistinguishedFolderId Id="calendar" /></t:UserConfigurationName><t:Dictionary>{dictionary}</t:Dictionary></m:UserConfiguration></m:SetUserConfiguration>"#
+        r#"<m:SetUserConfiguration xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><m:UserConfiguration><t:UserConfigurationName Name="WorkHours"><t:DistinguishedFolderId Id="calendar" /></t:UserConfigurationName><t:Dictionary>{dictionary}</t:Dictionary></m:UserConfiguration></m:SetUserConfiguration>"#
     );
 
     let set_resp = crate::ews_folder_ops::handle_set_user_configuration(
