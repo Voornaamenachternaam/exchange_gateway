@@ -92,20 +92,21 @@ UTC Mon-Fri block is only the DEFAULT served when no object was stored (a
 documented default, not fabricated mailbox state); making that default
 mailbox-owned is future work recorded in ROADMAP item 19.
 
-**Gate evidence for B1-B5:** the B1-B5 group (including the B3 non-UTC
-round-trip test) passes in the head CI run; the full head suite is recorded
-below under "Gate evidence for B6-B16". Original B1-B5 snapshot: `cargo test`
-2,386 green (2,229 lib + 66 bin
-[main_tests] + 3 + 10 + 6 + 5 + 10 + 15 + 11 + 13 + 8 + 1 + 8 + 1 doc), 0
-failed; `cargo clippy --all-targets` 0 warnings; the never-crash lints
+**Gate evidence for B1-B5 (head CI run `50123799780`, head `97395ac`):**
+`cargo test --locked --no-fail-fast` = **2,442 green, 0 failed** (2,276 lib +
+67 bin + 99 integration/doc: 3 + 14 + 6 + 5 + 3 + 10 + 15 + 11 + 14 + 8 + 1 +
+8 + 1 doc), including the B3 non-UTC round-trip test
+(`ews::tests::set_user_configuration_round_trips_a_non_utc_work_hours_block`);
+`cargo clippy --locked --all-targets -- -D warnings` 0; `cargo fmt --all --
+--check` clean; the fuzz-project check and Criterion bench smoke runs pass; the
+SonarCloud quality gate is green (Security Rating A on new code); coverage,
+performance and deployment-connectivity jobs green. The never-crash lints
 (`-D clippy::unwrap_used -D clippy::expect_used -D clippy::panic
 -D clippy::unreachable -D clippy::todo -D clippy::unimplemented` on
-`--lib --bins`) 0; `cargo build --release` warning-free; `rustfmt --edition
-2024 --check` clean on every touched file (`src/main.rs`,
-`src/main_tests.rs`, `src/validation.rs`, `src/directory.rs`,
-`src/directory/tests.rs`, `src/models.rs`, `src/models/tests.rs`,
-`src/jmap/body_bound_tests.rs`, `src/config.rs`, `src/config/tests.rs`,
-`src/carddav/tests.rs`, `tests/stalwart_live_contract.rs`).
+`--lib --bins`) are unchanged at 0 - this continuation touched only test code
+(`src/ews/tests.rs`), workflow files and docs, no production code. The original
+B1-B5 snapshot was `cargo test` 2,386 green (2,229 lib + 66 bin + 3 + 10 + 6 +
+5 + 10 + 15 + 11 + 13 + 8 + 1 + 8 + 1 doc).
 
 **Code defects found by writing these tests (all fixed):**
 1. `validation::guard_response_size` only looked at a `Content-Length` HEADER,
