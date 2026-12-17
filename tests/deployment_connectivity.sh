@@ -98,7 +98,7 @@ if [[ -n "${EXT_IP}" && "${EXT_IP}" != "127.0.0.1" ]]; then
   # Negative check: prove the gateway is NOT served on the public interface.
   # Clear-text HTTP is intentional here - it is a probe of our own container.
   probe_url="http://${EXT_IP}:${PORT}/health/live" # NOSONAR intentional clear-text probe
-  if curl -fsS -o /dev/null --max-time 2 "${probe_url}"; then
+  if curl -fsS -o /dev/null --max-time 2 "${probe_url}"; then # NOSONAR intentional clear-text probe
     fail "gateway is reachable on the public interface ${EXT_IP}:${PORT}"
   fi
   log "public interface refused the connection (expected)"

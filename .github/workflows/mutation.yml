@@ -167,7 +167,8 @@ jobs:
         run: |
           set -euo pipefail
           count() {
-            if [ -f "mutants.out/$1" ]; then grep -c . "mutants.out/$1" || true; else echo 0; fi
+            local file="mutants.out/$1"
+            if [ -f "$file" ]; then grep -c . "$file" || true; else echo 0; fi
           }
           caught=$(count caught.txt)
           missed=$(count missed.txt)
