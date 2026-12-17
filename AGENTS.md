@@ -2186,6 +2186,11 @@ boundary). ROADMAP item 12 documents the Find round-3/round-4 behavior.
   `history_is_trimmed_at_the_byte_budget` (nine 8 MiB payloads leave the
   history exactly at the 64 MiB ceiling), and
   `handle_oab_rejects_an_unknown_guid_with_404`.
+- A4 re-run (`50010910000`, head `b844468`): 29 caught, 8 unviable, 1
+  survivor — the `||`→`&&` trim term. A 9-adopt entry-cap test does not
+  expose it because `history` holds the PREVIOUS snapshots (9 adopts leave
+  only 8 entries); `history_is_trimmed_to_the_entry_cap` now adopts 12 so an
+  untrimmed history exceeds the cap by more than one entry.
 - A5: `.github/workflows/performance.yml` + `tests/performance_gate.sh` (p95
   `PERF_P95_MS`, RSS growth `PERF_MAX_RSS_GROWTH_MB`, zero transport errors,
   then records the `hot_paths` Criterion benches).

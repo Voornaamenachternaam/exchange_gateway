@@ -912,11 +912,12 @@ fn adopt_with_the_same_start_ticket_accepts_a_changed_payload() {
 
 /// The snapshot history is trimmed to the entry cap even when the byte budget
 /// is nowhere near its ceiling (exercises the `len > ENTRIES` term and the
-/// `||` between the two terms).
+/// `||` between the two terms). Enough payloads are adopted that the history
+/// would exceed the cap by more than one entry if the trim were skipped.
 #[test]
 fn history_is_trimmed_to_the_entry_cap() {
     let cache = OabCache::new();
-    for i in 0..9u8 {
+    for i in 0..12u8 {
         cache.adopt(u64::from(i) + 1, vec![i, i, i]);
     }
     let guard = cache.state.lock();
