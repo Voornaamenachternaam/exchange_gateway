@@ -2174,6 +2174,18 @@ boundary). ROADMAP item 12 documents the Find round-3/round-4 behavior.
   (incremental builds reuse `target`; a per-mutant crate copy filled the
   runner disk and got a large run cancelled). Fails on a broken baseline/
   timeout; survivors compared to `MUTANTS_MAX_MISSED` (default 200).
+- A4 first diff-scoped run (`49935698660`, head `af789d5`): 38 mutants (21
+  caught, 8 unviable, 0 timeouts, 9 survivors). All 9 survivors were in
+  `src/oab.rs`: `OabError::as_str` (string content), `OabCache::adopt` (the
+  `seq < last_adopted_seq` strictness, the `||` between the entry/byte trim
+  terms, and the `>` boundaries) and `handle_oab` (whole-function
+  `Response::default`). Killed by five tests in `src/oab/tests.rs`:
+  `oab_error_strings_are_exact`,
+  `adopt_with_the_same_start_ticket_accepts_a_changed_payload`,
+  `history_is_trimmed_to_the_entry_cap`,
+  `history_is_trimmed_at_the_byte_budget` (nine 8 MiB payloads leave the
+  history exactly at the 64 MiB ceiling), and
+  `handle_oab_rejects_an_unknown_guid_with_404`.
 - A5: `.github/workflows/performance.yml` + `tests/performance_gate.sh` (p95
   `PERF_P95_MS`, RSS growth `PERF_MAX_RSS_GROWTH_MB`, zero transport errors,
   then records the `hot_paths` Criterion benches).

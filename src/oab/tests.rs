@@ -867,3 +867,109 @@ async fn versioned_data_file_for_an_evicted_snapshot_is_retryable() {
     let resp = super::oab_unavailable_response(OabError::SnapshotExpired);
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
+
+// ---------------------------------------------------------------------------
+// Mutation-testing follow-up (A4): these pin the exact behaviour of the
+// `OabCache::adopt` guard conditions, the error strings and the handler
+// surface, so the corresponding mutants are caught rather than surviving.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn oab_error_strings_are_exact() {
+    assert_eq!(
+        OabError::DirectoryUnavailable.as_str(),
+        "directory unavailable"
+    );
+    assert_eq!(
+        OabError::DirectoryTooLarge.as_str(),
+        "directory too large for one OAB"
+    );
+    assert_eq!(
+        OabError::SnapshotTooLarge.as_str(),
+        "OAB payload exceeds the size ceiling"
+    );
+    assert_eq!(
+        OabError::SnapshotExpired.as_str(),
+        "OAB snapshot expired from the cache"
+    );
+}
+
+/// A refresh with the SAME start ticket as the last adopted one is still
+/// adopted when its payload changed: the stale-read guard is strictly `seq <
+/// last_adopted_seq`, not `<=`.
+#[test]
+fn adopt_with_the_same_start_ticket_accepts_a_changed_payload() {
+    let cache = OabCache::new();
+    let first = cache.adopt(1, vec![1, 2, 3]);
+    let second = cache.adopt(1, vec![4, 5, 6]);
+    assert_ne!(
+        second.content_version, first.content_version,
+        "a same-ticket refresh with a changed payload must be adopted"
+    );
+    assert_eq!(second.payload.as_ref(), [4u8, 5, 6].as_slice());
+    assert_eq!(cache.cached_version(), Some(second.content_version));
+}
+
+/// The snapshot history is trimmed to the entry cap even when the byte budget
+/// is nowhere near its ceiling (exercises the `len > ENTRIES` term and the
+/// `||` between the two terms).
+#[test]
+fn history_is_trimmed_to_the_entry_cap() {
+    let cache = OabCache::new();
+    for i in 0..9u8 {
+        cache.adopt(u64::from(i) + 1, vec![i, i, i]);
+    }
+    let guard = cache.state.lock();
+    assert_eq!(
+        guard.history.len(),
+        super::OAB_SNAPSHOT_HISTORY_ENTRIES,
+        "history must be trimmed to the entry cap"
+    );
+}
+
+/// The history is trimmed at the BYTE budget: nine 8 MiB payloads leave eight
+/// retained entries totalling exactly the 64 MiB ceiling, which the `>`
+/// comparison keeps (a `>=` or `==` mutant would wrongly drop one).
+#[test]
+fn history_is_trimmed_at_the_byte_budget() {
+    const PER_PAYLOAD: usize = 8 * 1024 * 1024;
+    let cache = OabCache::new();
+    for i in 0..9u8 {
+        cache.adopt(u64::from(i) + 1, vec![i; PER_PAYLOAD]);
+    }
+    let guard = cache.state.lock();
+    assert_eq!(
+        guard.history.len(),
+        super::OAB_SNAPSHOT_HISTORY_ENTRIES,
+        "an exactly-full byte budget must not trim an entry"
+    );
+    let bytes: usize = guard.history.iter().map(|s| s.payload.len()).sum();
+    assert_eq!(
+        bytes,
+        super::OAB_SNAPSHOT_HISTORY_BYTES,
+        "the retained history must sit exactly at the byte ceiling"
+    );
+}
+
+/// The handler rejects an unknown OAB virtual-directory GUID with 404 before
+/// any authentication, so a probe of `/OAB/anything/...` is not confirmed.
+#[tokio::test]
+async fn handle_oab_rejects_an_unknown_guid_with_404() {
+    let storage = crate::storage::Storage::new("sqlite::memory:")
+        .await
+        .expect("storage");
+    storage.init_schema().await.expect("schema");
+    let cfg = crate::config::Config {
+        hmac_secret: secrecy::SecretString::from("a".repeat(32)),
+        ..Default::default()
+    };
+    let state = Arc::new(crate::models::AppState::new(cfg, Arc::new(storage)));
+    let resp = super::handle_oab(
+        axum::extract::State(state),
+        "not-the-oab-guid".to_string(),
+        "oab.xml".to_string(),
+        axum::http::HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
