@@ -7265,6 +7265,64 @@ async fn stored_user_configuration_is_returned_verbatim_with_its_change_key() {
     );
 }
 
+/// B3: a NON-UTC / DST working-hours block written through the real
+/// SetUserConfiguration handler is persisted and read back verbatim by
+/// GetUserConfiguration, so a calendar client configured for a non-UTC zone
+/// keeps its hours across clients and restarts instead of being reset to the
+/// gateway's documented UTC default.
+#[tokio::test]
+async fn set_user_configuration_round_trips_a_non_utc_work_hours_block() {
+    let state = meeting_test_state().await;
+    let auth = meeting_auth();
+
+    // Central-European style window: a -60 minute zone bias with a -60 minute
+    // daylight bias (i.e. UTC+1 in winter, UTC+2 in summer), 09:00-18:00 local.
+    let non_utc_xml = r#"<t:WorkingHours xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><t:TimeZone><t:Bias>-60</t:Bias><t:StandardTime><t:Bias>0</t:Bias><t:Time>03:00:00</t:Time><t:DayOrder>5</t:DayOrder><t:Month>10</t:Month><t:DayOfWeek>Sunday</t:DayOfWeek></t:StandardTime><t:DaylightTime><t:Bias>-60</t:Bias><t:Time>02:00:00</t:Time><t:DayOrder>5</t:DayOrder><t:Month>3</t:Month><t:DayOfWeek>Sunday</t:DayOfWeek></t:DaylightTime></t:TimeZone><t:WorkingPeriodArray><t:WorkingPeriod><t:DayOfWeek>Monday Tuesday Wednesday Thursday Friday</t:DayOfWeek><t:StartTimeInMinutes>540</t:StartTimeInMinutes><t:EndTimeInMinutes>1080</t:EndTimeInMinutes></t:WorkingPeriod></t:WorkingPeriodArray></t:WorkingHours>"#;
+    let encoded = STANDARD.encode(non_utc_xml.as_bytes());
+    let dictionary = format!(
+        r#"<t:DictionaryEntry><t:DictionaryKey><t:Type>String</t:Type><t:Value>WorkHours</t:Value></t:DictionaryKey><t:DictionaryValue><t:Type>ByteArray</t:Type><t:Value>{encoded}</t:Value></t:DictionaryValue></t:DictionaryEntry>"#
+    );
+    let set_body = format!(
+        r#"<m:SetUserConfiguration><m:UserConfiguration><t:UserConfigurationName Name="WorkHours"><t:DistinguishedFolderId Id="calendar" /></t:UserConfigurationName><t:Dictionary>{dictionary}</t:Dictionary></m:UserConfiguration></m:SetUserConfiguration>"#
+    );
+
+    let set_resp = crate::ews_folder_ops::handle_set_user_configuration(
+        &state,
+        &auth,
+        &set_body,
+        EwsAction::SetUserConfiguration,
+    )
+    .await;
+    assert_eq!(set_resp.status(), StatusCode::OK);
+    let set_text = response_body(set_resp).await;
+    assert!(
+        set_text.contains("ResponseClass=\"Success\""),
+        "the write must succeed: {set_text}"
+    );
+
+    let get_resp =
+        handle_get_user_configuration(&state, &auth, &user_config_body("WorkHours", "calendar"))
+            .await;
+    let get_text = response_body(get_resp).await;
+    let stored = work_hours_xml(&get_text);
+    assert_eq!(
+        stored, non_utc_xml,
+        "the stored non-UTC block must be served verbatim: {get_text}"
+    );
+    assert!(
+        stored.contains("<t:Bias>-60</t:Bias>"),
+        "the non-UTC zone bias must survive: {stored}"
+    );
+    assert!(
+        stored.contains("<t:StartTimeInMinutes>540</t:StartTimeInMinutes>"),
+        "the local 09:00 window must survive: {stored}"
+    );
+    assert!(
+        !get_text.contains("<t:StartTimeInMinutes>480</t:StartTimeInMinutes>"),
+        "the UTC default must not replace a stored object: {get_text}"
+    );
+}
+
 /// B3: a name the gateway cannot derive is answered as an empty dictionary
 /// under `NoError` (the documented "no object stored" shape), NOT as a
 /// fabricated value and NOT as an error.

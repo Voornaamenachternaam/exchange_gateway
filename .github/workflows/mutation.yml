@@ -57,7 +57,7 @@ jobs:
           fetch-depth: 0
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
 
@@ -73,7 +73,7 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-cargo-mutants-
 
       - name: Install cargo-mutants
-        uses: taiki-e/install-action@cargo-mutants
+        uses: taiki-e/install-action@c9e463e7e6cfa36ddea45a233b6383e7329f7747
 
       - name: Determine mutation scope
         id: scope

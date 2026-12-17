@@ -31,7 +31,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
 
@@ -47,7 +47,9 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-cargo-live-
 
       - name: Install provisioning dependency
-        run: python3 -m pip install --quiet argon2-cffi
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --only-binary :all: argon2-cffi==25.1.0
 
       - name: Boot pinned Stalwart and provision a test account
         id: bootstrap

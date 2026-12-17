@@ -33,7 +33,7 @@ jobs:
           fetch-depth: 0
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
           components: llvm-tools-preview
@@ -50,7 +50,7 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-cargo-coverage-
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
+        uses: taiki-e/install-action@cca464275180a539ef6913994985122b9923f8a8
 
       - name: Generate LCOV coverage
         run: cargo llvm-cov --locked --all-targets --lcov --output-path lcov.info
@@ -70,7 +70,7 @@ jobs:
         if: github.event_name == 'pull_request'
         run: |
           set -euo pipefail
-          python3 -m pip install --quiet diff-cover
+          python3 -m pip install --quiet --only-binary :all: diff-cover==12.0.0
           git fetch --no-tags origin "${{ github.base_ref }}"
           diff-cover lcov.info \
             --compare-branch "origin/${{ github.base_ref }}" \
