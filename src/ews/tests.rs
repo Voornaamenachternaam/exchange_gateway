@@ -7590,3 +7590,241 @@ async fn update_item_treats_a_vanished_caldav_event_as_not_found() {
         "a vanished event must not be recreated: {text}"
     );
 }
+
+/// B6 (defensive shapes): every OTHER way the stored-event read can fail must
+/// answer the retryable `ErrorServerBusy` and write nothing. Mutation caught:
+/// any of these returning `Loaded`/an empty template would PUT a
+/// mostly-default event over the real one.
+///
+/// Shapes: a `jmap://` href with no JMAP client, a malformed `jmap://` href, a
+/// CalDAV href with no CalDAV backend, a CalDAV 500, and a CalDAV 200 whose
+/// body is not iCalendar.
+#[tokio::test]
+async fn update_item_fails_closed_on_every_unreadable_stored_event_shape() {
+    use std::sync::Arc as StdArc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn run(
+        href: &str,
+        jmap_configured: bool,
+        caldav: Option<(StatusCode, &'static str)>,
+    ) -> (StatusCode, String, usize) {
+        let set_calls = StdArc::new(AtomicUsize::new(0));
+        let writes = StdArc::new(AtomicUsize::new(0));
+
+        let jlistener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let jbase = format!(
+            "http://127.0.0.1:{}",
+            jlistener.local_addr().unwrap().port()
+        );
+        let session_base = jbase.clone();
+        let sets = set_calls.clone();
+        let japp = axum::Router::new()
+            .route(
+                "/session",
+                axum::routing::get(move || {
+                    let base = session_base.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "apiUrl": base,
+                            "downloadUrl": format!("{base}/download/{{accountId}}/{{blobId}}"),
+                            "uploadUrl": format!("{base}/upload/{{accountId}}"),
+                            "eventSourceUrl": format!("{base}/eventsource"),
+                            "state": "s",
+                            "username": "user@example.com",
+                            "accounts": { "a": { "name": "user@example.com", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {} } },
+                            "primaryAccounts": {
+                                "urn:ietf:params:jmap:mail": "a",
+                                "urn:ietf:params:jmap:calendars": "a"
+                            },
+                            "capabilities": { "urn:ietf:params:jmap:calendars": {} }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/",
+                axum::routing::post(
+                    move |axum::Json(req): axum::Json<serde_json::Value>| {
+                        let sets = sets.clone();
+                        async move {
+                            let mut responses = Vec::new();
+                            for call in req
+                                .get("methodCalls")
+                                .and_then(|c| c.as_array())
+                                .cloned()
+                                .unwrap_or_default()
+                            {
+                                let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+                                let id = call.get(2).and_then(|v| v.as_str()).unwrap_or("x");
+                                if name == "CalendarEvent/set" {
+                                    sets.fetch_add(1, Ordering::SeqCst);
+                                }
+                                responses.push(serde_json::json!([
+                                    name,
+                                    { "accountId": "a", "created": {}, "updated": {}, "destroyed": [] },
+                                    id
+                                ]));
+                            }
+                            axum::Json(serde_json::json!({
+                                "methodResponses": responses,
+                                "sessionState": "s"
+                            }))
+                        }
+                    },
+                ),
+            );
+        tokio::spawn(async move {
+            axum::serve(jlistener, japp).await.unwrap();
+        });
+
+        let caldav_base = match caldav {
+            Some((status, body)) => {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+                let put_w = writes.clone();
+                let del_w = writes.clone();
+                let app = axum::Router::new().route(
+                    "/{*path}",
+                    axum::routing::get(move || async move { (status, body) })
+                        .put(move || {
+                            let w = put_w.clone();
+                            async move {
+                                w.fetch_add(1, Ordering::SeqCst);
+                                StatusCode::CREATED
+                            }
+                        })
+                        .delete(move || {
+                            let w = del_w.clone();
+                            async move {
+                                w.fetch_add(1, Ordering::SeqCst);
+                                StatusCode::NO_CONTENT
+                            }
+                        }),
+                );
+                tokio::spawn(async move {
+                    axum::serve(listener, app).await.unwrap();
+                });
+                base
+            }
+            None => String::new(),
+        };
+
+        let storage = Arc::new(
+            crate::storage::Storage::new("sqlite::memory:")
+                .await
+                .unwrap(),
+        );
+        storage.init_schema().await.unwrap();
+        storage
+            .upsert_item_map("user@example.com", href, href, "sid-x", "uid-x", "etag-x")
+            .await
+            .unwrap();
+        let cfg = crate::config::Config {
+            jmap_base: if jmap_configured {
+                jbase
+            } else {
+                String::new()
+            },
+            caldav_base,
+            mail_domain: "example.com".to_string(),
+            hmac_secret: SecretString::from("a".repeat(32)),
+            auth_probe_min_interval_ms: 0,
+            ..crate::config::Config::default()
+        };
+        let state = Arc::new(crate::models::AppState::new(cfg, storage));
+        let auth = AuthContext {
+            username: "user@example.com".to_string(),
+            password: SecretString::from("pw"),
+        };
+        let body = r#"<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+  <soap:Body>
+    <m:UpdateItem xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"
+                  xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"
+                  ConflictResolution="AlwaysOverwrite">
+      <m:ItemChanges>
+        <t:ItemChange>
+          <t:ItemId Id="sid-x"/>
+          <t:Updates>
+            <t:SetItemField>
+              <t:CalendarItem><t:Subject>New subject</t:Subject></t:CalendarItem>
+            </t:SetItemField>
+          </t:Updates>
+        </t:ItemChange>
+      </m:ItemChanges>
+    </m:UpdateItem>
+  </soap:Body>
+</soap:Envelope>"#;
+        let response = handle_update_item(&state, &auth, body).await;
+        let status = response.status();
+        let text = response_body(response).await;
+        (
+            status,
+            text,
+            set_calls.load(Ordering::SeqCst) + writes.load(Ordering::SeqCst),
+        )
+    }
+
+    type Case = (
+        &'static str,
+        bool,
+        Option<(StatusCode, &'static str)>,
+        &'static str,
+    );
+    let cases: [Case; 5] = [
+        ("jmap://calendar/a/e1", false, None, "no JMAP client"),
+        (
+            "jmap://calendar/a-only-account",
+            true,
+            None,
+            "malformed JMAP href",
+        ),
+        (
+            "/dav/cal/user@example.com/cal/e.ics",
+            false,
+            None,
+            "no CalDAV backend",
+        ),
+        (
+            "/dav/cal/user@example.com/cal/e.ics",
+            false,
+            Some((StatusCode::INTERNAL_SERVER_ERROR, "")),
+            "CalDAV 500",
+        ),
+        (
+            "/dav/cal/user@example.com/cal/e.ics",
+            false,
+            Some((StatusCode::OK, "not an iCalendar document")),
+            "unparseable CalDAV body",
+        ),
+    ];
+    for (href, jmap, caldav, label) in cases {
+        let (status, text, writes) = run(href, jmap, caldav).await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{label}: a retryable server error is required: {text}"
+        );
+        assert!(text.contains("ErrorServerBusy"), "{label}: {text}");
+        assert_eq!(writes, 0, "{label}: nothing may be written: {text}");
+    }
+
+    // Control: the same CalDAV shape with a READABLE event must NOT take the
+    // fail-closed path, so the 503s above are the load guard and not an earlier
+    // refusal.
+    let (status, text, writes) = run(
+        "/dav/cal/user@example.com/cal/e.ics",
+        false,
+        Some((
+            StatusCode::OK,
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nBEGIN:VEVENT\r\nUID:uid-x\r\nSUMMARY:Old\r\nDTSTART:20260101T090000Z\r\nDTEND:20260101T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(
+        text.contains("ResponseClass=\"Success\""),
+        "a readable event must be updated, not refused: {text}"
+    );
+    assert!(writes > 0, "the update must reach the backend: {text}");
+}
