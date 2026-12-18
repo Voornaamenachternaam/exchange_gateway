@@ -1029,6 +1029,107 @@ async fn get_session_returns_cached_arc_without_recloning() {
     assert_eq!(first.api_url, base);
 }
 
+/// Stalwart advertises its PUBLIC hostname in the session (`apiUrl`,
+/// `downloadUrl`, `uploadUrl`, `eventSourceUrl`) while the gateway talks to an
+/// internal base. Every URL the gateway attaches credentials to must be
+/// rebased onto that base; in particular an un-rebased `uploadUrl` made
+/// `upload_blob_bytes` refuse every upload (its same-origin guard), which broke
+/// attachment/draft/raw-MIME submission in any deployment where the backend
+/// advertises an external host.
+#[tokio::test]
+async fn get_session_internalizes_a_foreign_origin_upload_url_and_upload_succeeds() {
+    use axum::routing::{get, post};
+
+    async fn session() -> axum::Json<Value> {
+        axum::Json(json!({
+            "apiUrl": "https://mail.example.com/jmap/",
+            "downloadUrl": "https://mail.example.com/jmap/download/{accountId}/{blobId}",
+            "uploadUrl": "https://mail.example.com/jmap/upload/{accountId}/",
+            "eventSourceUrl": "https://mail.example.com/jmap/eventsource/?types=*",
+            "state": "s",
+            "username": "u",
+            "accounts": {},
+            "primaryAccounts": {},
+            "capabilities": {}
+        }))
+    }
+    async fn upload() -> axum::Json<Value> {
+        axum::Json(json!({
+            "accountId": "a",
+            "blobId": "uploaded-1",
+            "type": "application/octet-stream",
+            "size": 3
+        }))
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // The default production base carries the `/jmap` path; the session
+    // template path also starts with `/jmap`. The override must swap only the
+    // origin, not prepend the whole base (which would double `/jmap`).
+    let base = format!("http://127.0.0.1:{port}/jmap");
+    let origin = format!("http://127.0.0.1:{port}");
+    let app = axum::Router::new()
+        .route("/jmap/session", get(session))
+        .route("/jmap/upload/{account}", post(upload))
+        .route("/jmap/upload/{account}/", post(upload));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = JmapClient::new(&base).unwrap();
+    let pw = SecretString::from("pw");
+    let session = client.get_session("u", &pw).await.unwrap();
+    assert_eq!(session.api_url, base);
+    assert_eq!(
+        session.download_url,
+        format!("{origin}/jmap/download/{{accountId}}/{{blobId}}")
+    );
+    assert_eq!(
+        session.upload_url,
+        format!("{origin}/jmap/upload/{{accountId}}/")
+    );
+    assert_eq!(
+        session.event_source_url,
+        format!("{origin}/jmap/eventsource/?types=*")
+    );
+
+    // The same-origin guard must now pass (uploadUrl is on the base origin)
+    // and the upload must reach the stub.
+    let blob_id = client
+        .upload_blob_bytes("a", bytes::Bytes::from_static(b"xyz"), "u", &pw)
+        .await
+        .expect("upload must be internalized, not refused");
+    assert_eq!(blob_id, "uploaded-1");
+}
+
+/// The override must not prepend the base path a second time when the base is
+/// the production `.../jmap` shape.
+#[test]
+fn internalize_template_swaps_only_the_origin_not_the_base_path() {
+    assert_eq!(
+        JmapClient::internalize_template(
+            "https://mail.example.com/jmap/upload/{accountId}/",
+            "http://stalwart:8080/jmap",
+        )
+        .as_deref(),
+        Some("http://stalwart:8080/jmap/upload/{accountId}/")
+    );
+    assert_eq!(
+        JmapClient::internalize_template(
+            "https://mail.example.com/jmap/download/{accountId}/{blobId}",
+            "http://127.0.0.1:8080/jmap",
+        )
+        .as_deref(),
+        Some("http://127.0.0.1:8080/jmap/download/{accountId}/{blobId}")
+    );
+    // Non-http(s) bases are refused rather than producing a `null` origin.
+    assert_eq!(
+        JmapClient::internalize_template("https://h/x", "file:///tmp"),
+        None
+    );
+}
+
 #[tokio::test]
 async fn download_blob_capped_succeeds_at_exact_cap() {
     let base = spawn_stub_jmap_server().await;

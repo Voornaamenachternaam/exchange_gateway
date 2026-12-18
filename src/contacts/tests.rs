@@ -832,3 +832,28 @@ fn validate_image_structure_rejects_signature_only_and_accepts_complete() {
     let gif_trunc = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
     assert!(!validate_image_structure(&gif_trunc));
 }
+
+/// The contact-photo ceiling is `min(configured max_attachment_bytes,
+/// DEFAULT_MAX_ATTACHMENT_BYTES)`: a LOWER operator bound wins (its memory
+/// limit must hold), and a higher one is clamped to the value the MAPI
+/// `has_photo` indicator classifies against, so the advertised set and the
+/// served set always agree.
+#[test]
+fn contact_photo_cap_is_the_lower_of_the_configured_and_default_ceilings() {
+    let mut cfg = crate::config::Config::default();
+    let default_cap = crate::config::DEFAULT_MAX_ATTACHMENT_BYTES;
+
+    cfg.max_attachment_bytes = default_cap / 4;
+    assert_eq!(super::contact_photo_cap(&cfg), default_cap / 4);
+
+    cfg.max_attachment_bytes = default_cap;
+    assert_eq!(super::contact_photo_cap(&cfg), default_cap);
+
+    cfg.max_attachment_bytes = default_cap * 2;
+    assert_eq!(super::contact_photo_cap(&cfg), default_cap);
+
+    // The accessor floors a nonsensical value at 1 KiB, and the photo cap
+    // must not undercut that floor.
+    cfg.max_attachment_bytes = 0;
+    assert_eq!(super::contact_photo_cap(&cfg), 1024);
+}

@@ -3913,3 +3913,112 @@ async fn corrupt_gid_counter_below_the_client_half_is_refused() {
         .expect("read counter");
     assert_eq!(current, 0, "the corrupt counter is left unchanged");
 }
+
+/// Writer-vs-writer contention (the Sync completion path is the only writer,
+/// but two devices/collections can finish at the same instant). Every write
+/// must succeed within `busy_timeout` and the last value per key must be the
+/// one that was written — a silently swallowed `SQLITE_BUSY` is a lost SyncKey.
+#[tokio::test]
+async fn concurrent_writers_never_fail_or_lose_a_sync_key() {
+    let (_dir, url) = temp_db_url("writer-writer");
+    let storage = Storage::new(&url).await.expect("storage");
+    storage.init_schema().await.expect("schema");
+
+    const WRITERS: usize = 8;
+    const ITERS: usize = 40;
+    let owner = "user@example.com";
+    let mut handles = Vec::new();
+    for writer in 0..WRITERS {
+        let storage = storage.clone();
+        handles.push(tokio::spawn(async move {
+            let collection = format!("collection-{writer}");
+            for i in 0..ITERS {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                storage
+                    .set_sync_key(owner, &collection, &format!("key-{writer}-{i}"), None)
+                    .await
+                    .expect("concurrent sync-key write");
+            }
+        }));
+    }
+    for handle in handles {
+        handle.await.expect("writer task");
+    }
+    for writer in 0..WRITERS {
+        let (key, _) = storage
+            .get_sync_key(owner, &format!("collection-{writer}"))
+            .await
+            .expect("read sync key")
+            .expect("row exists");
+        assert_eq!(
+            key,
+            format!("key-{writer}-{}", ITERS - 1),
+            "writer {writer}'s final SyncKey must survive"
+        );
+    }
+}
+
+/// Writer-vs-reader contention: the Ping tick only reads. A reader must never
+/// observe a partial/empty journal while committed rows exist, and its view
+/// must be monotonic across the whole write burst (WAL snapshot isolation).
+#[tokio::test]
+async fn concurrent_reader_sees_a_monotonic_journal_while_a_writer_runs() {
+    let (_dir, url) = temp_db_url("reader-writer");
+    let storage = Storage::new(&url).await.expect("storage");
+    storage.init_schema().await.expect("schema");
+
+    const ROWS: usize = 60;
+    let owner = "user@example.com";
+    let writer = {
+        let storage = storage.clone();
+        tokio::spawn(async move {
+            for i in 0..ROWS {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                storage
+                    .upsert_item_map(
+                        owner,
+                        "cal/user/evt.ics",
+                        &format!("res-{i}"),
+                        &format!("srv-{i}"),
+                        "uid",
+                        "\"etag\"",
+                    )
+                    .await
+                    .expect("journal write");
+            }
+        })
+    };
+    let reader = {
+        let storage = storage.clone();
+        tokio::spawn(async move {
+            let mut last = 0usize;
+            for _ in 0..80 {
+                let rows = storage
+                    .list_journal_since_seq(owner, 0)
+                    .await
+                    .expect("journal read");
+                assert!(
+                    rows.len() >= last,
+                    "journal read regressed: {} after {}",
+                    rows.len(),
+                    last
+                );
+                last = rows.len();
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            last
+        })
+    };
+    writer.await.expect("writer");
+    let seen = reader.await.expect("reader");
+    assert!(seen > 0, "the reader must observe committed rows");
+    let final_rows = storage
+        .list_journal_since_seq(owner, 0)
+        .await
+        .expect("final journal read");
+    assert_eq!(
+        final_rows.len(),
+        ROWS,
+        "every committed journal row must be visible"
+    );
+}

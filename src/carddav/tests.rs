@@ -202,3 +202,63 @@ async fn get_contact_rejects_off_origin_hrefs() {
         );
     }
 }
+
+/// ROADMAP item 18: a CardDAV multistatus is backend-authored and can carry
+/// every vCard (inline photos included), so it is bounded BEFORE decode. The
+/// pre-item-14 code called `Response::text()`, which buffers whatever the
+/// server sends.
+#[tokio::test]
+async fn oversized_carddav_body_is_refused_before_parse() {
+    let server = wiremock::MockServer::start().await;
+    let client = CarddavClient {
+        base: format!("{}/dav/card", server.uri()),
+        client: Client::new(),
+    };
+    // Valid XML, but past the ceiling: the refusal must come from the size
+    // guard, not from a parse error, or the guard is not what protects the
+    // allocation.
+    let mut body = String::from("<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\">");
+    body.push_str(&" ".repeat(super::MAX_CARDDAV_BODY_BYTES + 1));
+    body.push_str("</D:multistatus>");
+    wiremock::Mock::given(wiremock::matchers::method("REPORT"))
+        .respond_with(wiremock::ResponseTemplate::new(207).set_body_string(body))
+        .mount(&server)
+        .await;
+
+    let err = client
+        .list_contacts("u@example.com", "p", None)
+        .await
+        .expect_err("an oversized multistatus must be refused");
+    let message = err.to_string();
+    assert!(
+        message.contains("ceiling"),
+        "expected the size-guard error, got: {message}"
+    );
+}
+
+/// Control: a normal multistatus still parses, so the ceiling is a bound and
+/// not a blanket refusal.
+#[tokio::test]
+async fn carddav_body_within_the_ceiling_still_parses() {
+    let server = wiremock::MockServer::start().await;
+    let client = CarddavClient {
+        base: format!("{}/dav/card", server.uri()),
+        client: Client::new(),
+    };
+    let body = "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:carddav\">\
+        <D:response><D:href>/dav/card/u/a.vcf</D:href>\
+        <D:propstat><D:prop><D:getetag>\"1\"</D:getetag>\
+        <C:address-data>BEGIN:VCARD&#13;&#10;FN:A&#13;&#10;END:VCARD</C:address-data>\
+        </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>";
+    wiremock::Mock::given(wiremock::matchers::method("REPORT"))
+        .respond_with(wiremock::ResponseTemplate::new(207).set_body_string(body))
+        .mount(&server)
+        .await;
+
+    let (contacts, _token) = client
+        .list_contacts("u@example.com", "p", None)
+        .await
+        .expect("a normal multistatus must parse");
+    assert_eq!(contacts.len(), 1);
+    assert_eq!(contacts[0].href, "/dav/card/u/a.vcf");
+}

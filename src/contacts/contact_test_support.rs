@@ -11,6 +11,10 @@ use std::sync::{Arc, Mutex};
 
 pub(crate) type Store = Arc<Mutex<HashMap<String, serde_json::Value>>>;
 
+/// Per-photo ceiling used by the contact listing tests (the production value
+/// comes from `Config::max_attachment_bytes`).
+const TEST_PHOTO_CAP: usize = 5 * 1024 * 1024;
+
 pub(crate) fn session_json(base: &str) -> serde_json::Value {
     serde_json::json!({
         "apiUrl": format!("{base}/api"),
@@ -289,7 +293,9 @@ async fn list_contacts_jmap_returns_jmap_hrefs_and_vcards() {
         "stub advertises the contacts capability"
     );
 
-    let contacts = list_contacts_jmap(client, "u", "pw").await.expect("list");
+    let contacts = list_contacts_jmap(client, "u", "pw", TEST_PHOTO_CAP)
+        .await
+        .expect("list");
     assert_eq!(contacts.len(), 1);
     assert_eq!(contacts[0].href, "jmap://contacts/c1");
     assert!(contacts[0].vcard.contains("Jane Doe"));
@@ -993,7 +999,9 @@ async fn create_contact_jmap_stores_href_id_and_list_consistent_etag() {
     // The stored ETag must equal the one the read path reports, so
     // re-listing the contact does not change its ChangeKey.
     let client = state.jmap_client.as_ref().unwrap();
-    let listed = list_contacts_jmap(client, "u", "pw").await.expect("list");
+    let listed = list_contacts_jmap(client, "u", "pw", TEST_PHOTO_CAP)
+        .await
+        .expect("list");
     let card = listed
         .iter()
         .find(|c| c.href == row.carddav_href)
@@ -1139,7 +1147,9 @@ async fn list_contacts_jmap_downloads_photos_concurrently_in_input_order() {
 
     let state = state_for(&base).await;
     let client = state.jmap_client.as_ref().unwrap();
-    let contacts = list_contacts_jmap(client, "u", "pw").await.expect("list");
+    let contacts = list_contacts_jmap(client, "u", "pw", TEST_PHOTO_CAP)
+        .await
+        .expect("list");
 
     assert_eq!(contacts.len(), CARDS);
     for (i, contact) in contacts.iter().enumerate() {
@@ -1169,4 +1179,103 @@ async fn list_contacts_jmap_downloads_photos_concurrently_in_input_order() {
             );
         }
     }
+}
+
+/// A photo over the per-photo cap is refused BEFORE it is buffered (the stub
+/// declares the oversized `Content-Length`), and the contact is still listed
+/// without PHOTO. Mutation caught: an unbounded `download_blob` buffers the
+/// whole blob (and base64-inflates it into the vCard).
+#[tokio::test]
+async fn list_contacts_jmap_refuses_a_photo_over_the_cap() {
+    use axum::response::Response;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let session_base = base.clone();
+    let app = axum::Router::new()
+        .route(
+            "/session",
+            axum::routing::get(move || {
+                let base = session_base.clone();
+                async move {
+                    axum::Json(serde_json::json!({
+                        "apiUrl": base.clone(),
+                        "downloadUrl": format!("{base}/download/{{accountId}}/{{blobId}}"),
+                        "uploadUrl": format!("{base}/upload/{{accountId}}"),
+                        "eventSourceUrl": format!("{base}/eventsource"),
+                        "state": "s",
+                        "username": "u",
+                        "accounts": {},
+                        "primaryAccounts": { crate::jmap::JMAP_CONTACTS_CAPABILITY: "acct" },
+                        "capabilities": { crate::jmap::JMAP_CONTACTS_CAPABILITY: {} }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/",
+            axum::routing::post(
+                |axum::Json(req): axum::Json<serde_json::Value>| async move {
+                    let mut responses = Vec::new();
+                    for call in req
+                        .get("methodCalls")
+                        .and_then(|c| c.as_array())
+                        .cloned()
+                        .unwrap_or_default()
+                    {
+                        let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+                        let id = call.get(2).and_then(|v| v.as_str()).unwrap_or("x");
+                        let result = if name == "ContactCard/query" {
+                            serde_json::json!({
+                                "accountId": "acct",
+                                "queryState": "q",
+                                "canCalculateChanges": false,
+                                "position": 0,
+                                "ids": ["c1"],
+                                "total": 1
+                            })
+                        } else {
+                            serde_json::json!({
+                                "accountId": "acct",
+                                "state": "s",
+                                "list": [{
+                                    "id": "c1",
+                                    "fullName": "Jane Doe",
+                                    "media": { "p": { "kind": "photo", "blobId": "b0" } }
+                                }],
+                                "notFound": []
+                            })
+                        };
+                        responses.push(serde_json::json!([name, result, id]));
+                    }
+                    axum::Json(
+                        serde_json::json!({ "methodResponses": responses, "sessionState": "s" }),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/download/{account}/{blob}",
+            axum::routing::get(|| async {
+                Response::builder()
+                    .status(200)
+                    .body(axum::body::Body::from(vec![b'x'; 32]))
+                    .unwrap()
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let state = state_for(&base).await;
+    let client = state.jmap_client.as_ref().unwrap();
+    let contacts = list_contacts_jmap(client, "u", "pw", 16)
+        .await
+        .expect("list");
+    assert_eq!(contacts.len(), 1, "the contact must still be listed");
+    assert!(
+        !contacts[0].vcard.contains("PHOTO"),
+        "an over-cap photo must be omitted, not buffered: {}",
+        contacts[0].vcard
+    );
 }

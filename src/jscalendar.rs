@@ -303,6 +303,12 @@ pub fn verify_write_round_trip(
 /// `serde_json::Value` objects are maps; a nested `@type` may be dropped by the
 /// server (Stalwart drops it from `relatedTo` values); and string values are
 /// compared with surrounding whitespace stripped.
+///
+/// Objects are compared as a SUBSET of the read-back: every field the gateway
+/// wrote must survive unchanged, but a backend may ADD server-managed fields
+/// (Stalwart adds the calendar owner to `participants`). Extra read-back keys
+/// are therefore not a lost write. Arrays keep exact length so a dropped
+/// element (e.g. a removed attendee) still fails.
 fn values_equivalent(expected: &Value, actual: &Value) -> bool {
     match (expected, actual) {
         (Value::String(a), Value::String(b)) => a.trim() == b.trim(),
@@ -311,9 +317,8 @@ fn values_equivalent(expected: &Value, actual: &Value) -> bool {
             let mut b = b.clone();
             a.remove("@type");
             b.remove("@type");
-            a.len() == b.len()
-                && a.iter()
-                    .all(|(k, av)| b.get(k).is_some_and(|bv| values_equivalent(av, bv)))
+            a.iter()
+                .all(|(k, av)| b.get(k).is_some_and(|bv| values_equivalent(av, bv)))
         }
         (Value::Array(a), Value::Array(b)) => {
             a.len() == b.len() && a.iter().zip(b).all(|(x, y)| values_equivalent(x, y))

@@ -37,7 +37,7 @@ use crate::util::{
     xml_escape,
 };
 use crate::version;
-use anyhow::anyhow;
+use anyhow::{Context, anyhow};
 use axum::{
     extract::{Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
@@ -3127,6 +3127,7 @@ async fn fetch_all_contacts(
                 jmap,
                 &auth.username,
                 auth.password.expose_secret(),
+                crate::contacts::contact_photo_cap(&state.cfg),
             )
             .await
             {
@@ -3210,7 +3211,7 @@ async fn fetch_contact_vcard(
                 auth.password.expose_secret(),
                 &row.carddav_href,
                 want_photo,
-                state.cfg.max_attachment_bytes(),
+                crate::contacts::contact_photo_cap(&state.cfg),
             )
             .await
             {
@@ -5755,13 +5756,11 @@ async fn handle_sync_email_folder_items(
     // membership feed reports nothing). The guard is acquired AFTER the prime
     // branch above (a prime writes no replay) and released on every early return
     // (RAII), so a request that returns without writing never holds it.
-    let delta_lock = state
-        .ews_delta_locks
-        .entry(format!("{owner}:{folder_id}"))
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone();
-    let _delta_guard = delta_lock.lock().await;
-
+    // `lock_ews_delta` prunes the map entry when the last holder/waiter
+    // releases it, so folder churn cannot grow `ews_delta_locks` without bound
+    // (ROADMAP item 14) while concurrent requests on the same live folder still
+    // share one mutex.
+    let _delta_guard = state.lock_ews_delta(owner, &folder_id).await;
     // Replay a cached response for this EXACT incoming cursor. The delta's
     // in-place flag `<t:Update>`s come from a rotating keyword scan whose
     // baseline is advanced when the response is built; if the HTTP response was
@@ -9091,42 +9090,113 @@ async fn handle_update_email_item(
     soap_ok(response)
 }
 
+/// Outcome of loading the CURRENT stored event for a partial EWS `UpdateItem`.
+///
+/// A backend failure must NOT degrade to a blank template: writing one would
+/// erase every field the partial update did not name. `Gone` is the
+/// authoritative "the resource no longer exists" answer; `Unavailable` is any
+/// retryable read/parse failure.
+enum StoredCalendarLoad {
+    Loaded(Box<crate::calendar::CalendarItem>),
+    Gone,
+    Unavailable,
+}
+
 /// Load the CURRENT stored event as a `CalendarItem`, so a partial EWS
 /// `UpdateItem` — which carries only the fields the client changed — can be
 /// applied ON TOP of the existing event. Without this the renderer writes a
 /// mostly-default item and erases every field the update did not name (times,
 /// description, recurrence, attendees, …).
-///
-/// Returns `None` when the event cannot be loaded (an unreadable backend, or an
-/// unparseable payload); the caller then falls back to the legacy blank
-/// template, preserving the previous behavior for an unreadable event rather
-/// than failing the update outright.
 async fn load_stored_calendar_item(
     state: &Arc<AppState>,
     owner: &str,
     password: &SecretString,
     stored_item: &EwsItemRow,
-) -> Option<crate::calendar::CalendarItem> {
+) -> StoredCalendarLoad {
     let href = &stored_item.resource_href;
     if href.starts_with("jmap://calendar/") {
-        let jmap = state.jmap_client.as_ref()?;
-        let account_id = jmap.get_account_id(owner, password).await.ok()?;
-        let event_id = href
+        let Some(jmap) = state.jmap_client.as_ref() else {
+            tracing::warn!(
+                item_id = %stored_item.server_id,
+                "UpdateItem: JMAP client is not configured for a JMAP-backed event"
+            );
+            return StoredCalendarLoad::Unavailable;
+        };
+        let account_id = match jmap.get_account_id(owner, password).await {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::warn!(error = %e, "UpdateItem: JMAP account lookup failed");
+                return StoredCalendarLoad::Unavailable;
+            }
+        };
+        let Some(event_id) = href
             .trim_start_matches("jmap://calendar/")
             .split('/')
-            .nth(1)?;
-        let (ics, _id, _etag) = jmap
+            .nth(1)
+        else {
+            tracing::warn!(href = %href, "UpdateItem: malformed JMAP calendar href");
+            return StoredCalendarLoad::Unavailable;
+        };
+        let (ics, _id, _etag) = match jmap
             .get_calendar_event(&account_id, event_id, owner, password)
             .await
-            .ok()?;
-        return parse_ics_event(&ics);
+        {
+            Ok(v) => v,
+            Err(e)
+                if e.downcast_ref::<crate::jmap::CalendarEventMissing>()
+                    .is_some() =>
+            {
+                return StoredCalendarLoad::Gone;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "UpdateItem: stored event read failed");
+                return StoredCalendarLoad::Unavailable;
+            }
+        };
+        return match parse_ics_event(&ics) {
+            Some(item) => StoredCalendarLoad::Loaded(Box::new(item)),
+            None => {
+                tracing::warn!(
+                    item_id = %stored_item.server_id,
+                    "UpdateItem: stored event payload is unparseable"
+                );
+                StoredCalendarLoad::Unavailable
+            }
+        };
     }
-    let caldav = state.caldav().ok()?;
-    let (ics, _etag) = caldav
+    let caldav = match state.caldav() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "UpdateItem: CalDAV client unavailable");
+            return StoredCalendarLoad::Unavailable;
+        }
+    };
+    let (ics, _etag) = match caldav
         .get_event(href, owner, password.expose_secret())
         .await
-        .ok()?;
-    parse_ics_event(&ics)
+    {
+        Ok(v) => v,
+        Err(e)
+            if e.downcast_ref::<crate::caldav::CalDavResourceMissing>()
+                .is_some() =>
+        {
+            return StoredCalendarLoad::Gone;
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "UpdateItem: stored CalDAV event read failed");
+            return StoredCalendarLoad::Unavailable;
+        }
+    };
+    match parse_ics_event(&ics) {
+        Some(item) => StoredCalendarLoad::Loaded(Box::new(item)),
+        None => {
+            tracing::warn!(
+                item_id = %stored_item.server_id,
+                "UpdateItem: stored CalDAV event payload is unparseable"
+            );
+            StoredCalendarLoad::Unavailable
+        }
+    }
 }
 
 async fn handle_update_item(state: &Arc<AppState>, auth: &AuthContext, body: &str) -> Response {
@@ -9243,22 +9313,28 @@ async fn handle_update_item(state: &Arc<AppState>, auth: &AuthContext, body: &st
     // request names only the fields the client changed, so the base MUST be the
     // event as it currently exists on the backend — otherwise the renderer would
     // write a mostly-default item and erase every unnamed field (times,
-    // description, recurrence, attendees, …). When the current event cannot be
-    // loaded we fall back to the legacy blank template (preserving the stored
-    // UID) rather than failing the update outright.
+    // description, recurrence, attendees, …). An unreadable event therefore
+    // fails the update closed: a retryable server error (nothing written), or
+    // `ErrorItemNotFound` when the backend authoritatively reports it gone.
     let mut new_item =
         match load_stored_calendar_item(state, owner, &password_secret, &stored_item).await {
-            Some(item) => item,
-            None => crate::calendar::CalendarItem {
-                uid: stored_item
-                    .uid
-                    .clone()
-                    .unwrap_or_else(|| stored_item.server_id.clone()),
-                start: chrono::Utc::now(),
-                end: chrono::Utc::now() + chrono::Duration::hours(1),
-                dtstamp: Some(chrono::Utc::now()),
-                ..Default::default()
-            },
+            StoredCalendarLoad::Loaded(item) => *item,
+            StoredCalendarLoad::Gone => {
+                return operation_error_response(
+                    &EwsAction::UpdateItem,
+                    "ErrorItemNotFound",
+                    "Requested item does not exist",
+                    StatusCode::OK,
+                );
+            }
+            StoredCalendarLoad::Unavailable => {
+                return operation_error_response(
+                    &EwsAction::UpdateItem,
+                    "ErrorServerBusy",
+                    "The mail backend is unavailable; retry later",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                );
+            }
         };
     // The stored UID is authoritative for the resource identity; keep it even
     // when the loaded event somehow lacks one.
@@ -10004,10 +10080,16 @@ async fn send_draft_item(
         return Some(("ErrorItemNotFound", "The draft has no stored message"));
     };
     let raw = match jmap
-        .download_blob(account_id, &blob_id, username, password)
+        .download_blob_capped(
+            account_id,
+            &blob_id,
+            username,
+            password,
+            state.cfg.max_mime_data_bytes(),
+        )
         .await
     {
-        Ok(v) => v,
+        Ok((v, _)) => v,
         Err(e) => {
             tracing::warn!(error = %e, item_id = %jmap_id, "SendItem: draft download failed");
             return Some((
@@ -14074,12 +14156,23 @@ async fn handle_get_user_configuration(
                     .unwrap_or_default();
                 (dict, xml, bin, Some(row.change_key))
             }
-            Ok(None) => (
-                build_user_configuration_dictionary(state, auth, &config_name).await,
-                String::new(),
-                String::new(),
-                None,
-            ),
+            Ok(None) => {
+                match build_user_configuration_dictionary(state, auth, &config_name).await {
+                    Ok(dict) => (dict, String::new(), String::new(), None),
+                    Err(e) => {
+                        // A backend failure is NOT "no categories": answering an
+                        // empty dictionary would tell the client the account has no
+                        // labels and the Options UI would silently drop them.
+                        tracing::error!(error = %e, "user configuration derivation failed");
+                        return operation_error_response(
+                            &EwsAction::GetUserConfiguration,
+                            "ErrorInternalServerError",
+                            "Could not read the requested user configuration",
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                        );
+                    }
+                }
+            }
             Err(e) => {
                 // A storage failure indistinguishable from "no row" would
                 // return synthesized data under NoError and hide the real
@@ -14152,7 +14245,7 @@ async fn build_user_configuration_dictionary(
     state: &Arc<AppState>,
     auth: &AuthContext,
     config_name: &str,
-) -> String {
+) -> anyhow::Result<String> {
     match config_name.to_ascii_lowercase().as_str() {
         "workhours" | "work hours" => {
             // A fixed zero-bias (UTC) time zone matching the documented 08:00–17:00 UTC
@@ -14160,64 +14253,93 @@ async fn build_user_configuration_dictionary(
             // drift by ±60m for part of the year.
             let working_hours_xml = r#"<t:WorkingHours xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><t:TimeZone><t:Bias>0</t:Bias><t:StandardTime><t:Bias>0</t:Bias><t:Time>00:00:00</t:Time><t:DayOrder>1</t:DayOrder><t:Month>1</t:Month><t:DayOfWeek>Sunday</t:DayOfWeek></t:StandardTime><t:DaylightTime><t:Bias>0</t:Bias><t:Time>00:00:00</t:Time><t:DayOrder>1</t:DayOrder><t:Month>1</t:Month><t:DayOfWeek>Sunday</t:DayOfWeek></t:DaylightTime></t:TimeZone><t:WorkingPeriodArray><t:WorkingPeriod><t:DayOfWeek>Monday Tuesday Wednesday Thursday Friday</t:DayOfWeek><t:StartTimeInMinutes>480</t:StartTimeInMinutes><t:EndTimeInMinutes>1020</t:EndTimeInMinutes></t:WorkingPeriod></t:WorkingPeriodArray></t:WorkingHours>"#;
             let encoded = STANDARD.encode(working_hours_xml.as_bytes());
-            format!(
+            Ok(format!(
                 r#"<t:DictionaryEntry><t:DictionaryKey><t:Type>String</t:Type><t:Value>WorkHours</t:Value></t:DictionaryKey><t:DictionaryValue><t:Type>ByteArray</t:Type><t:Value>{}</t:Value></t:DictionaryValue></t:DictionaryEntry>"#,
                 encoded
-            )
+            ))
         }
         "categorylist" | "category list" | "categories" => {
-            let labels = collect_jmap_category_labels(state, auth).await;
+            let labels = collect_jmap_category_labels(state, auth).await?;
             if labels.is_empty() {
-                return String::new();
+                return Ok(String::new());
             }
             let value = labels.join(",");
-            format!(
+            Ok(format!(
                 r#"<t:DictionaryEntry><t:DictionaryKey><t:Type>String</t:Type><t:Value>CategoryList</t:Value></t:DictionaryKey><t:DictionaryValue><t:Type>StringArray</t:Type><t:Value>{}</t:Value></t:DictionaryValue></t:DictionaryEntry>"#,
                 xml_escape(&value)
-            )
+            ))
         }
-        _ => String::new(),
+        _ => Ok(String::new()),
     }
 }
 
+/// How many of the newest messages the master category list is derived from.
+///
+/// JMAP has no "distinct keyword" aggregate, so the list is the union of the
+/// `keywords` of a bounded sample. 1,000 is one `Email/query` page plus two
+/// `Email/get` batches (`Email/get` is capped at 500 explicit ids per call,
+/// RFC 8621 §5.1), which keeps a settings read to three backend calls. A
+/// category that appears ONLY on mail older than the sample is not reported —
+/// bounded by design, documented here and pinned by
+/// `category_list_covers_the_bounded_scan_window`.
+const CATEGORY_SCAN_MAX_EMAILS: usize = 1000;
+/// `Email/get` explicit-id ceiling (RFC 8621 §5.1 `maxObjectsInGet` default).
+const CATEGORY_SCAN_GET_BATCH: usize = 500;
+
 /// Collect the union of the account's JMAP email `keywords` (excluding the
 /// `$`-prefixed system keywords) to serve as the master category list.
-async fn collect_jmap_category_labels(state: &Arc<AppState>, auth: &AuthContext) -> Vec<String> {
+///
+/// FAIL-CLOSED: a backend failure is a typed error, never an empty list. An
+/// empty list means "this account has no labels" and is answered as an empty
+/// dictionary; a failure answered the same way would tell the client its
+/// categories were deleted. A deployment without the email surface has no
+/// labels at all, so that case is a genuine empty list.
+async fn collect_jmap_category_labels(
+    state: &Arc<AppState>,
+    auth: &AuthContext,
+) -> anyhow::Result<Vec<String>> {
     let Some(jmap) = state.jmap_client.as_ref() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let account_id = match jmap.get_account_id(&auth.username, &auth.password).await {
-        Ok(id) => id,
-        Err(_) => return Vec::new(),
-    };
-    // Sample a bounded page of recent emails to derive the label set. The master
-    // category list is, in practice, the distinct set of user labels; a bounded
-    // sample is sufficient and bounds the query cost.
-    let result = match jmap
-        .query_emails(crate::jmap::QueryEmailsParams {
+    let account_id = jmap
+        .get_account_id(&auth.username, &auth.password)
+        .await
+        .context("category list: JMAP account lookup failed")?;
+    let ids = jmap
+        .query_email_ids(crate::jmap::QueryEmailsParams {
             account_id: &account_id,
             filter: Some(serde_json::json!({})),
             sort: None,
             position: 0,
-            limit: 200,
+            limit: CATEGORY_SCAN_MAX_EMAILS as u64,
             anchor: None,
             anchor_offset: 0,
             username: &auth.username,
             password: &auth.password,
         })
         .await
-    {
-        Ok(r) => r,
-        Err(_) => return Vec::new(),
-    };
+        .context("category list: Email/query failed")?;
 
     let mut labels = std::collections::BTreeSet::new();
-    for email in &result.emails {
-        for label in email.category_labels() {
-            labels.insert(label);
+    for batch in ids.chunks(CATEGORY_SCAN_GET_BATCH) {
+        let emails = jmap
+            .get_emails(
+                &account_id,
+                batch,
+                Some(serde_json::json!(["keywords"])),
+                &auth.username,
+                &auth.password,
+                false,
+            )
+            .await
+            .context("category list: Email/get failed")?;
+        for email in &emails {
+            for label in email.category_labels() {
+                labels.insert(label);
+            }
         }
     }
-    labels.into_iter().collect()
+    Ok(labels.into_iter().collect())
 }
 
 /// Create a calendar item via CalDAV.

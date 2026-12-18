@@ -1,0 +1,153 @@
+//! Junk-parameter sweep for the NSPI address-book surface (ADDITIONAL_TESTS
+//! A7).
+//!
+//! NSPI is an unauthenticated-until-Bind RPC surface: Outlook sends a request
+//! type header plus a binary body that the gateway decodes before it can
+//! authenticate. Every body byte is attacker-controlled. The invariants:
+//!   * every decoder is total on junk (typed `Err`, never a panic);
+//!   * a declared count can never drive an unbounded allocation (a huge tag
+//!     count is `ExcessLength`, not `Vec::with_capacity(huge)`);
+//!   * the request-type parser never panics on junk headers.
+
+use super::{Buf, NspiDecodeError, Stat, decode_pstring, decode_tag_array};
+use crate::mapi::transport::AddressBookRpc;
+
+fn junk_bodies() -> Vec<Vec<u8>> {
+    let mut bodies = vec![
+        Vec::new(),
+        vec![0x00],
+        vec![0xFF],
+        vec![0x00; 35], // one byte short of a STAT
+        vec![0x00; 36],
+        vec![0xFF; 36],
+        vec![0x80, 0x00, 0x00, 0x00], // count = 2^31
+        vec![0xFF, 0xFF, 0xFF, 0xFF], // count = u32::MAX
+        (0u8..=255).collect(),
+    ];
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    for len in [1usize, 7, 36, 37, 128, 1024] {
+        let mut body = Vec::with_capacity(len);
+        for _ in 0..len {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            body.push((state >> 33) as u8);
+        }
+        bodies.push(body);
+    }
+    bodies
+}
+
+#[test]
+fn address_book_rpc_parse_survives_junk_headers() {
+    let mut junk = vec![
+        String::new(),
+        " ".to_string(),
+        "\0".to_string(),
+        "Bind".to_string(),
+        "bind".to_string(),
+        "DNToMId".to_string(),
+        "DnToMId".to_string(),
+        "CompareMIDs".to_string(),
+        "<script>".to_string(),
+        "A".repeat(64 * 1024),
+    ];
+    let mut state = 0x0123_4567_89ab_cdefu64;
+    for _ in 0..256 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        junk.push(
+            char::from_u32((state >> 33) as u32 % 0x80)
+                .map(|c| c.to_string())
+                .unwrap_or_default(),
+        );
+    }
+    for raw in junk {
+        // Total parse: a known spelling maps, anything else is `None`.
+        let _ = AddressBookRpc::parse(&raw);
+    }
+    // Exact (case-sensitive) spellings resolve to their canonical RPC.
+    assert_eq!(AddressBookRpc::parse("Bind"), Some(AddressBookRpc::Bind));
+    assert_eq!(AddressBookRpc::parse("bind"), None);
+    assert_eq!(
+        AddressBookRpc::parse("CompareMIDs"),
+        Some(AddressBookRpc::CompareMIds)
+    );
+}
+
+#[test]
+fn stat_decode_survives_junk_bodies() {
+    for body in junk_bodies() {
+        let mut cur = Buf::new(&body);
+        match Stat::decode(&mut cur) {
+            Ok(stat) => {
+                // A successful decode consumes exactly one STAT.
+                assert_eq!(cur.remaining(), body.len() - Stat::WIRE_SIZE);
+                // The row-window math must never panic on hostile fields.
+                let _ = stat.query_window(i32::MIN);
+                let _ = stat.query_window(i32::MAX);
+                let _ = stat.query_window(0);
+            }
+            Err(NspiDecodeError::Insufficient) => {
+                assert!(body.len() < Stat::WIRE_SIZE);
+            }
+            Err(other) => panic!("unexpected STAT decode error {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn tag_array_decode_refuses_a_hostile_count() {
+    // A huge declared count is refused with `ExcessLength` BEFORE allocating.
+    let mut body = u32::MAX.to_le_bytes().to_vec();
+    body.extend_from_slice(&[0u8; 8]);
+    let mut cur = Buf::new(&body);
+    assert!(matches!(
+        decode_tag_array(&mut cur),
+        Err(NspiDecodeError::ExcessLength)
+    ));
+
+    // A plausible count with a short body is `Insufficient`, not an over-read.
+    let mut body = 4u32.to_le_bytes().to_vec();
+    body.extend_from_slice(&[0u8; 4]);
+    let mut cur = Buf::new(&body);
+    assert!(decode_tag_array(&mut cur).is_err());
+}
+
+#[test]
+fn tag_array_decode_survives_junk_bodies() {
+    for body in junk_bodies() {
+        let mut cur = Buf::new(&body);
+        if let Ok(tags) = decode_tag_array(&mut cur) {
+            assert!(tags.len() <= 4096, "tag count exceeded the cap");
+        }
+    }
+}
+
+#[test]
+fn pstring_decode_survives_junk_bytes() {
+    for body in junk_bodies() {
+        // Total: any byte sequence decodes to `Some`/`None`, never a panic.
+        let _ = decode_pstring(body);
+    }
+    // Odd lengths and embedded NULs are handled without an out-of-bounds read.
+    for len in 0..64 {
+        let bytes = vec![0xFFu8; len];
+        let _ = decode_pstring(bytes);
+    }
+}
+
+#[test]
+fn buf_take_operations_survive_junk() {
+    for body in junk_bodies() {
+        let mut cur = Buf::new(&body);
+        let _ = cur.take_u8();
+        let _ = cur.take_u16_le();
+        let _ = cur.take_u32_le();
+        let _ = cur.take_u64_le();
+        let _ = cur.take_bytes(usize::MAX);
+        let _ = cur.take_bytes(0);
+        assert!(cur.pos() <= body.len());
+    }
+}

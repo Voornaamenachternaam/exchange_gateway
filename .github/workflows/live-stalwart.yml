@@ -1,0 +1,81 @@
+name: Live Stalwart qualification
+
+# A2: digest-pinned live Stalwart v1.1.0 qualification matrix. Boots the exact
+# image digest the gateway targets, provisions a throwaway domain + account
+# through the JMAP management API, and runs the live contract suites against it.
+# tests/stalwart/bootstrap.sh prints the env file the suites read.
+#
+# Scheduled (weekly) and manual: a live backend run is slow and must not gate
+# unrelated pull requests. Add the `run-live-stalwart` label to a PR to run it
+# on demand.
+
+on:
+  schedule:
+    - cron: "0 5 * * 2"
+  workflow_dispatch:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  live-contract:
+    name: Stalwart v1.1.0 (digest-pinned)
+    if: github.event_name != 'pull_request' || github.event.label.name == 'run-live-stalwart'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+
+      - name: Cache cargo registry and build artifacts
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-live-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-live-
+
+      - name: Install provisioning dependency
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --only-binary :all: argon2-cffi==25.1.0
+
+      - name: Boot pinned Stalwart and provision a test account
+        id: bootstrap
+        run: |
+          set -euo pipefail
+          ENV_FILE="$(STALWART_KEEP=1 bash tests/stalwart/bootstrap.sh)"
+          echo "env_file=${ENV_FILE}" >> "$GITHUB_OUTPUT"
+          # Surface the (non-secret) target in the log.
+          grep -E '^export STALWART_JMAP_(URL|USER)=' "${ENV_FILE}" | sed 's/^/  /'
+
+      - name: Run live contract suite
+        run: |
+          set -euo pipefail
+          . "${{ steps.bootstrap.outputs.env_file }}"
+          cargo test --locked --no-fail-fast --test stalwart_live_contract -- --nocapture
+
+      - name: Run live calendar deploy suite
+        run: |
+          set -euo pipefail
+          . "${{ steps.bootstrap.outputs.env_file }}"
+          cargo test --locked --no-fail-fast --test jmap_calendar_deploy -- --nocapture
+
+      - name: Dump Stalwart logs on failure
+        if: failure()
+        run: docker logs stalwart-live 2>&1 | tail -200 || true
+
+      - name: Tear down
+        if: always()
+        run: docker rm -f stalwart-live || true

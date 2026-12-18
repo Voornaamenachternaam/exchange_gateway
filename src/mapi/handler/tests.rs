@@ -2728,6 +2728,39 @@ fn install_stream(
     });
 }
 
+/// Install a read-only attachment Stream whose blob has NOT been fetched yet
+/// (`data = None`, packed `<emailId>\x1F<blobId>` backend id) — the first
+/// `RopReadStream` triggers the lazy download.
+fn install_unfetched_attachment_stream(
+    state: &MapiState,
+    sid: &uuid::Uuid,
+    idx: u8,
+    backend_id: &str,
+    cursor: u64,
+) {
+    let property_tag = crate::mapi::data::PropertyTag::new(
+        crate::mapi::data::PropertyType::PTYP_BINARY,
+        crate::mapi::store::PR_ATTACH_DATA_BIN,
+    );
+    state.sessions.with_session_mut(sid, |s| {
+        s.set_handle(
+            idx,
+            Handle::Stream {
+                source_handle_index: 0,
+                kind: FolderKind::Mail,
+                backend_id: backend_id.to_string(),
+                mailbox_id: String::new(),
+                property_tag,
+                data: None,
+                known_len: None,
+                cursor,
+                is_dirty: crate::mapi::session::new_dirty_flag(),
+                read_only: true,
+            },
+        );
+    });
+}
+
 /// Drive one ROP through `execute_one_rop`, returning its response bytes.
 async fn dispatch(state: &MapiState, sid: &uuid::Uuid, body: &[u8]) -> Vec<u8> {
     dispatch_budgeted(state, sid, body, super::MAX_EXECUTE_RESPONSE_BYTES).await
@@ -3232,6 +3265,85 @@ async fn read_stream_pages_and_advances_cursor() {
     let ds3 = u16::from_le_bytes([out3[6], out3[7]]);
     let rest = String::from_utf8_lossy(&out3[8..8 + ds3 as usize]);
     assert_eq!(rest, "I world");
+}
+
+#[tokio::test]
+async fn read_stream_on_attachment_download_failure_is_fail_closed() {
+    // B6: a read-only attachment stream whose blob download FAILS must answer a
+    // retryable typed error, never a successful zero-byte read. Serving zero
+    // bytes would make the client treat the attachment as empty and possibly
+    // save or forward a truncated copy. The handle must be left untouched so a
+    // retry re-attempts the download.
+    let (state, sid) = state_with_session();
+    install_unfetched_attachment_stream(&state, &sid, 4, "M-att\u{1F}blob-xyz", 0);
+    // An unroutable JMAP base makes `get_account_id`/`download_blob` fail.
+    let jmap = crate::jmap::JmapClient::new("http://127.0.0.1:1").expect("jmap client");
+    let password = secrecy::SecretString::from("pw");
+    // ReadStream: RopId(0x2C) · LogonId(0) · InputHandleIndex(4) · ByteCount(5)
+    let body = [0x2C, 0, 4, 5, 0];
+    let mut cur = Buf::new(&body);
+    cur.take_u8().ok();
+    let mut out = Vec::new();
+    let snap = state.sessions.get(&sid).expect("session");
+    execute_one_rop(
+        RopId::ROP_READ_STREAM,
+        &mut cur,
+        &mut out,
+        &RopContext {
+            session_id: &sid,
+            sessions: &state.sessions,
+            snap: &snap,
+            jmap: Some(&jmap),
+            caldav: None,
+            carddav: None,
+            cfg: &Config::default(),
+            username: "u@example.com",
+            password: Some(&password),
+            logon_id: 0,
+            budget: super::MAX_EXECUTE_RESPONSE_BYTES,
+            subscription_manager: None,
+            push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
+            storage: None,
+        },
+    )
+    .await
+    .expect("read stream dispatch");
+    // 6-byte failure envelope: RopId · InputHandleIndex · ReturnValue(4), no
+    // DataSize/Data.
+    assert_eq!(out[0], 0x2C);
+    assert_eq!(out[1], 4);
+    let rv = u32::from_le_bytes([out[2], out[3], out[4], out[5]]);
+    assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::NetworkError);
+    assert_eq!(out.len(), 6, "no DataSize/Data on a failed read");
+    // The buffer stays unfetched and the cursor does not advance.
+    let snap = state.sessions.get(&sid).expect("session");
+    match snap.handles.get(&4).expect("stream handle") {
+        Handle::Stream { data, cursor, .. } => {
+            assert!(
+                data.is_none(),
+                "a failed download must not attach an empty buffer"
+            );
+            assert_eq!(*cursor, 0, "a failed read must not advance the cursor");
+        }
+        _ => panic!("expected stream handle"),
+    }
+}
+
+#[tokio::test]
+async fn read_stream_on_genuinely_empty_attachment_succeeds_with_zero_bytes() {
+    // Control for the fail-closed test above: an attachment whose data is
+    // already present but empty is a legitimate zero-byte read (Success,
+    // DataSize 0) - the guard must not turn a genuinely empty attachment into
+    // an error.
+    let (state, sid) = state_with_session();
+    install_stream(&state, &sid, 4, Vec::new(), 0, true);
+    let out = dispatch(&state, &sid, &[0x2C, 0, 4, 5, 0]).await;
+    assert_eq!(out[0], 0x2C);
+    let rv = u32::from_le_bytes([out[2], out[3], out[4], out[5]]);
+    assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::Success);
+    let data_size = u16::from_le_bytes([out[6], out[7]]);
+    assert_eq!(data_size, 0);
+    assert_eq!(out.len(), 8, "Success carries the 2-byte DataSize");
 }
 
 #[tokio::test]
@@ -11395,5 +11507,269 @@ fn search_state_reports_running_while_population_is_in_flight() {
     assert_eq!(
         echoed & super::SEARCH_STATE_STATIC,
         super::SEARCH_STATE_STATIC
+    );
+}
+
+/// Stub JMAP hierarchy endpoint for the permission-table and open-message
+/// fail-closed tests. `fail` makes every API call a 500 so a swallowed backend
+/// error would show up as an empty table / a false `NotFound`.
+#[derive(Clone)]
+struct HierarchyStubCtl {
+    base: String,
+    fail: bool,
+    share_with: Option<serde_json::Value>,
+}
+
+async fn hierarchy_stub_session(
+    axum::Extension(ctl): axum::Extension<HierarchyStubCtl>,
+) -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({
+        "apiUrl": ctl.base,
+        "downloadUrl": format!("{}/download/{{accountId}}/{{blobId}}", ctl.base),
+        "uploadUrl": format!("{}/upload/{{accountId}}", ctl.base),
+        "eventSourceUrl": format!("{}/eventsource", ctl.base),
+        "state": "s",
+        "username": "u",
+        "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+        "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+        "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500}}
+    }))
+}
+
+async fn hierarchy_stub_api(
+    axum::Extension(ctl): axum::Extension<HierarchyStubCtl>,
+    body: String,
+) -> axum::response::Response {
+    if ctl.fail {
+        return axum::response::Response::builder()
+            .status(500)
+            .body(axum::body::Body::from("backend down"))
+            .expect("500 response");
+    }
+    let req: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+    let mut responses = Vec::new();
+    for call in req
+        .get("methodCalls")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+    {
+        let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+        let cid = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
+        let result = match name {
+            "Mailbox/query" => serde_json::json!({"accountId":"a","ids":["mbx"],"total":1}),
+            "Mailbox/get" => serde_json::json!({"accountId":"a","state":"m1","list":[
+                {"id":"mbx","name":"Inbox","shareWith": ctl.share_with.clone()}
+            ]}),
+            "Email/query" => serde_json::json!({"accountId":"a","ids":[],"total":0}),
+            _ => serde_json::json!({"accountId":"a"}),
+        };
+        responses.push(serde_json::json!([name, result, cid]));
+    }
+    let resp = serde_json::json!({"methodResponses": responses, "sessionState": "s"});
+    axum::response::Response::builder()
+        .status(200)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            serde_json::to_vec(&resp).expect("json"),
+        ))
+        .expect("200 response")
+}
+
+async fn spawn_hierarchy_stub(fail: bool, share_with: Option<serde_json::Value>) -> String {
+    use axum::routing::{get, post};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!(
+        "http://127.0.0.1:{}",
+        listener.local_addr().expect("addr").port()
+    );
+    let ctl = HierarchyStubCtl {
+        base: base.clone(),
+        fail,
+        share_with,
+    };
+    let app = axum::Router::new()
+        .route("/session", get(hierarchy_stub_session))
+        .route("/", post(hierarchy_stub_api))
+        .layer(axum::Extension(ctl));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    base
+}
+
+fn mapi_state_with_jmap(base: &str) -> MapiState {
+    let mut cfg = Config::test_with_mail_domain("example.com");
+    cfg.mapi_enabled = true;
+    cfg.jmap_base = base.to_string();
+    cfg.email_enabled = true;
+    MapiState::new(
+        cfg,
+        std::sync::Arc::new(AuthVerifier::new(&Config::default())),
+    )
+}
+
+async fn dispatch_with_jmap(
+    state: &MapiState,
+    sid: &uuid::Uuid,
+    body: &[u8],
+    jmap: &crate::jmap::JmapClient,
+) -> Vec<u8> {
+    let mut cur = Buf::new(body);
+    cur.take_u8().ok();
+    let mut out = Vec::new();
+    let snap = state.sessions.get(sid).expect("session");
+    let password = secrecy::SecretString::from("pw");
+    execute_one_rop(
+        RopId::from_u8(body[0]),
+        &mut cur,
+        &mut out,
+        &RopContext {
+            session_id: sid,
+            sessions: &state.sessions,
+            snap: &snap,
+            jmap: Some(jmap),
+            caldav: None,
+            carddav: None,
+            cfg: &Config::default(),
+            username: "u@example.com",
+            password: Some(&password),
+            logon_id: 0,
+            budget: super::MAX_EXECUTE_RESPONSE_BYTES,
+            subscription_manager: None,
+            push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
+            storage: None,
+        },
+    )
+    .await
+    .expect("dispatch");
+    out
+}
+
+fn install_mail_folder_handle(state: &MapiState, sid: &uuid::Uuid, idx: u8, backend: &str) {
+    state.sessions.with_session_mut(sid, |s| {
+        s.set_handle(
+            idx,
+            Handle::Folder {
+                backend_id: backend.into(),
+                kind: FolderKind::Mail,
+            },
+        );
+    });
+}
+
+fn response_code(out: &[u8]) -> RopErrorCode {
+    assert!(out.len() >= 6, "a ROP response is at least 6 bytes");
+    RopErrorCode::from_u32(u32::from_le_bytes([out[2], out[3], out[4], out[5]]))
+}
+
+#[tokio::test]
+async fn permission_table_backend_failure_is_disk_error_not_empty() {
+    let base = spawn_hierarchy_stub(true, None).await;
+    let state = mapi_state_with_jmap(&base);
+    let jmap = crate::jmap::JmapClient::new(&base).expect("client");
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    install_mail_folder_handle(&state, &sid, 3, "mbx");
+
+    // RopId 0x3E · LogonId · InputHandleIndex · OutputHandleIndex · TableFlags.
+    let body = vec![0x3E, 0, 3, 9, 0];
+    let out = dispatch_with_jmap(&state, &sid, &body, &jmap).await;
+    assert_eq!(
+        response_code(&out),
+        RopErrorCode::DiskError,
+        "a hierarchy outage must not be reported as an empty permission table"
+    );
+    assert_eq!(out.len(), 6, "failure is the 6-byte ROP error envelope");
+}
+
+#[tokio::test]
+async fn permission_table_without_sharing_is_a_valid_empty_table() {
+    let base = spawn_hierarchy_stub(false, None).await;
+    let state = mapi_state_with_jmap(&base);
+    let jmap = crate::jmap::JmapClient::new(&base).expect("client");
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    install_mail_folder_handle(&state, &sid, 3, "mbx");
+
+    let body = vec![0x3E, 0, 3, 9, 0];
+    let out = dispatch_with_jmap(&state, &sid, &body, &jmap).await;
+    assert_eq!(response_code(&out), RopErrorCode::Success);
+    assert_eq!(
+        u32::from_le_bytes([out[6], out[7], out[8], out[9]]),
+        0,
+        "a mailbox with no sharing entries has an empty (valid) table"
+    );
+}
+
+#[tokio::test]
+async fn open_message_backend_failure_is_retryable_not_not_found() {
+    let base = spawn_hierarchy_stub(true, None).await;
+    let state = mapi_state_with_jmap(&base);
+    let jmap = crate::jmap::JmapClient::new(&base).expect("client");
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    // A consumed contents table: no cached row source, so resolution must page
+    // the parent mailbox through Email/query.
+    install_empty_table(&state, &sid, 5);
+    let mut body = vec![RopId::ROP_OPEN_MESSAGE.to_u8()];
+    crate::mapi::rops::RopOpenMessageRequest {
+        logon_id: 0,
+        input_handle_index: 5,
+        output_handle_index: 9,
+        folder_id: 0,
+        message_id: 0x1234_5678,
+        open_mode_flags: 0,
+    }
+    .encode(&mut body);
+    let out = dispatch_with_jmap(&state, &sid, &body, &jmap).await;
+    assert_eq!(
+        response_code(&out),
+        RopErrorCode::DiskError,
+        "a failed Email/query must be retryable, not a false NotFound"
+    );
+}
+
+#[tokio::test]
+async fn open_message_missing_id_is_not_found() {
+    let base = spawn_hierarchy_stub(false, None).await;
+    let state = mapi_state_with_jmap(&base);
+    let jmap = crate::jmap::JmapClient::new(&base).expect("client");
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    install_empty_table(&state, &sid, 5);
+    let mut body = vec![RopId::ROP_OPEN_MESSAGE.to_u8()];
+    crate::mapi::rops::RopOpenMessageRequest {
+        logon_id: 0,
+        input_handle_index: 5,
+        output_handle_index: 9,
+        folder_id: 0,
+        message_id: 0x1234_5678,
+        open_mode_flags: 0,
+    }
+    .encode(&mut body);
+    let out = dispatch_with_jmap(&state, &sid, &body, &jmap).await;
+    assert_eq!(
+        response_code(&out),
+        RopErrorCode::NotFound,
+        "an id absent from a successful query is genuinely not found"
     );
 }

@@ -17,7 +17,7 @@ use axum::{
 use exchange_gateway::{
     autodiscover, config::Config, eas, ecp, ews, logging, metrics::REGISTRY, metrics::record_http,
     models::AppState, oab, rate_limit::check_rate_limit, storage::Storage, util,
-    validation::validate_request,
+    validation::guard_response_size, validation::validate_request,
 };
 use prometheus::{Encoder, TextEncoder};
 use tokio::net::TcpListener;
@@ -1454,7 +1454,10 @@ fn build_router(app_state: Arc<AppState>) -> Router {
         .with_state(app_state.clone());
 
     #[cfg(test)]
-    let router = router.route("/__panic_probe", get(panic_probe));
+    let router = router
+        .route("/__panic_probe", get(panic_probe))
+        .route("/__response_size_probe", get(response_size_probe))
+        .route("/__streaming_response_probe", get(streaming_response_probe));
 
     router
         .layer(middleware::from_fn_with_state(
@@ -1464,6 +1467,13 @@ fn build_router(app_state: Arc<AppState>) -> Router {
         .layer(middleware::from_fn_with_state(
             app_state.clone(),
             validate_request,
+        ))
+        // ROADMAP item 18: refuse a response past the configured ceiling. Placed
+        // INSIDE the compression/header layers so it sees the uncompressed body
+        // and its original Content-Length.
+        .layer(middleware::from_fn_with_state(
+            app_state.clone(),
+            guard_response_size,
         ))
         .layer(middleware::from_fn_with_state(
             app_state.clone(),
@@ -1524,6 +1534,33 @@ fn build_router(app_state: Arc<AppState>) -> Router {
 #[cfg(test)]
 async fn panic_probe() -> StatusCode {
     panic!("catch-panic probe: intentional handler panic")
+}
+
+/// Test-only handler answering a body of exactly `?n=` bytes. A `String` body
+/// has an exact size hint, which is what `guard_response_size` inspects when no
+/// `Content-Length` header is present at middleware level (hyper adds the
+/// header only while writing the response).
+#[cfg(test)]
+async fn response_size_probe(
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> String {
+    let n = params
+        .get("n")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(8 * 1024 * 1024);
+    "x".repeat(n)
+}
+
+/// Test-only handler answering a STREAMED body with no `Content-Length`, so the
+/// documented pass-through of undeclared-length responses is asserted.
+#[cfg(test)]
+async fn streaming_response_probe() -> axum::body::Body {
+    use futures_util::stream;
+    let chunks: Vec<Result<axum::body::Bytes, std::io::Error>> = (0..8)
+        .map(|_| Ok(axum::body::Bytes::from_static(&[b'x'; 1024])))
+        .collect();
+    axum::body::Body::from_stream(stream::iter(chunks))
 }
 
 /// Install the process-wide panic hook exactly once.
@@ -1688,13 +1725,57 @@ fn warn_degraded_directory_surfaces(state: &Arc<AppState>) {
     );
 }
 
+/// Every surface that is DEGRADED right now (present but limited), as opposed
+/// to absent: the directory surfaces from [`degraded_directory_surfaces`] plus
+/// `calendar` when the backend can serve no calendar at all.
+async fn degraded_surfaces(state: &Arc<AppState>) -> Vec<&'static str> {
+    let mut surfaces = degraded_directory_surfaces(&state.cfg).to_vec();
+    if calendar_surface_degraded(state).await {
+        surfaces.push("calendar");
+    }
+    surfaces
+}
+
+/// Calendar operations are JMAP-first with CalDAV as the fallback
+/// (draft-ietf-jmap-calendars §1.5.1). With no CalDAV configured AND a JMAP
+/// session that does not advertise `urn:ietf:params:jmap:calendars`, there is
+/// NO calendar backend: every EAS/EWS/MAPI calendar read and write fails per
+/// request. That is a degraded SURFACE, not an outage, so readiness stays 200
+/// and names it.
+///
+/// The probe uses the warmed admin session (moka-cached, so readiness normally
+/// costs nothing). It cannot run without admin credentials, and a probe
+/// FAILURE is an outage the arbiter check above already answers 503 — neither
+/// is reported as a degraded surface.
+async fn calendar_surface_degraded(state: &Arc<AppState>) -> bool {
+    if !state.cfg.caldav_base.is_empty() {
+        return false;
+    }
+    let Some(jmap) = state.auth_verifier.shared_jmap_client() else {
+        return false;
+    };
+    if state.cfg.admin_username.is_empty() || state.cfg.admin_password.is_empty() {
+        return false;
+    }
+    let password = secrecy::SecretString::from(state.cfg.admin_password.clone());
+    match jmap
+        .warm_session(&state.cfg.admin_username, &password)
+        .await
+    {
+        Ok(session) => !session
+            .capabilities
+            .contains_key(exchange_gateway::jmap::JMAP_CAL_CAPABILITY),
+        Err(_) => false,
+    }
+}
+
 /// Build the readiness success response. The body stays the plain `OK` that
 /// load balancers and the container HEALTHCHECK already rely on; degraded
 /// surfaces travel as a header so an operator can see them without a restart
 /// (AUDIT.md §9).
-fn readiness_ok(state: &Arc<AppState>) -> Response {
+async fn readiness_ok(state: &Arc<AppState>) -> Response {
     let mut resp = (StatusCode::OK, "OK").into_response();
-    let surfaces = degraded_directory_surfaces(&state.cfg);
+    let surfaces = degraded_surfaces(state).await;
     if !surfaces.is_empty() {
         resp.headers_mut().insert(
             header::HeaderName::from_static("x-degraded-surfaces"),
@@ -1766,7 +1847,7 @@ async fn health_check(State(state): State<Arc<AppState>>) -> Response {
                     elapsed_ms = elapsed_ms,
                     "Health check passed (JMAP)"
                 );
-                readiness_ok(&state)
+                readiness_ok(&state).await
             }
             Err(e) => {
                 let elapsed_ms = start.elapsed().as_millis();
@@ -1797,7 +1878,7 @@ async fn health_check(State(state): State<Arc<AppState>>) -> Response {
                     elapsed_ms = elapsed_ms,
                     "Health check passed (CalDAV)"
                 );
-                readiness_ok(&state)
+                readiness_ok(&state).await
             }
             Err(e) => {
                 let elapsed_ms = start.elapsed().as_millis();

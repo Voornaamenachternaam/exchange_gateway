@@ -78,6 +78,21 @@ Do not declare a task done, commit, push, or open/update a PR until all of the f
 Then re-read the **entire `git diff`** and, for each changed function, answer the questions in "Untrusted input & resource bounds", "Concurrency, lifecycle & multi-request invariants" and "General review checklist" above. Passing the test suite alone is not the bar: the adversarial self-review — externalising every "it's fine because …" and computing output-from-input for each transform — is the step that catches resource and correctness gaps.
 
 ## Present conventions
+- **Every backend blob read passes an explicit cap.** `download_blob` is the
+  unbounded primitive; production callers use `download_blob_capped(cap)` /
+  `download_blob_range(cap)` and `download_blob_range` checks the budget BEFORE
+  extending its buffer. Contact photos (listing, single-card render, targeted
+  read, photo-by-address) all use `contacts::contact_photo_cap(cfg)` =
+  min(configured `max_attachment_bytes`, `DEFAULT_MAX_ATTACHMENT_BYTES`) — the
+  value the MAPI `HasAttachments` indicator classifies against, so the
+  advertised and served sets cannot disagree.
+- **A partial EWS `UpdateItem` never renders a template.** The base event is
+  loaded by `ews::load_stored_calendar_item`, a tri-state
+  (`Loaded`/`Gone`/`Unavailable`): a backend read/parse failure is a retryable
+  `ErrorServerBusy` with nothing written, an authoritative
+  `jmap::CalendarEventMissing` / `caldav::CalDavResourceMissing` is
+  `ErrorItemNotFound`. Rendering a blank `CalendarItem` would erase every field
+  the update did not name.
 - **WBXML decode namespace rule (src/wbxml.rs)**: a document's ROOT code page
   is its default namespace → tags on the root page expand UNQUALIFIED;
   SWITCH_PAGE-reached tags keep the `Prefix:` form (e.g. `<AirSyncBase:Body>`
@@ -205,7 +220,11 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
 - OOF and Inbox rules are JMAP (`VacationResponse` singleton / `SieveScript` +
   `Blob`), always with the USER's credentials; `GATEWAY_ADMIN_*` is needed only
   for GAL (NSPI/OAB), where startup WARNs and `/health/ready` sends
-  `X-Degraded-Surfaces` when it is empty.
+  `X-Degraded-Surfaces` (`gal,nspi,oab`) when it is empty. Readiness also names
+  `calendar` when there is no calendar backend at all: no `caldav_base` AND a
+  JMAP session without `urn:ietf:params:jmap:calendars` (probed through the
+  warmed admin session; a probe FAILURE is an outage the arbiter check already
+  answers 503, so it is never reported as degradation).
 - The `src/jscalendar.rs` bridge uses `calcard` for iCalendar⇄JSCalendar
   conversion and retains custom preservation logic for backend-specific data.
 
@@ -2108,3 +2127,139 @@ boundary). ROADMAP item 12 documents the Find round-3/round-4 behavior.
   ordering (enforced by code order; the floor-retention path is tested, the
   two-concurrent-request ordering is not). See ROADMAP.md row 12 for the
   documented residuals.
+
+## Session notes — ADDITIONAL_TESTS Table B, items B6–B16 (2026-12-16)
+- B6–B16 are delivered; `ADDITIONAL_TESTS.md` now carries the requirement →
+  change → test mapping and gate evidence. A1 (real Classic Outlook / Android
+  acceptance execution) and A2 (digest-pinned live Stalwart qualification
+  matrix) remain OPEN.
+- OAB hardening (B9/B10): the manifest advertises an immutable
+  `oab-<version>.oab`; `OabCache` retains a bounded snapshot history (8
+  entries / one `MAX_OAB_BYTES`) so manifest→data is one snapshot even across a
+  refresh; an evicted version is `OabError::SnapshotExpired` (503, retry the
+  manifest). Adoption is ordered by a monotonic START ticket
+  (`begin_refresh` → `adopt(seq, payload)`), so an older-started directory read
+  cannot overwrite a newer snapshot. The no-directory stable empty book is
+  cached so its versioned data file resolves.
+- Conformance/regression tests added: FXICS marker inventory vs
+  `[MS-OXCFXICS]` §2.2.4.1.4; CalDAV oversized-REPORT etag fallback; Find
+  failed-refresh retention + 16.1 snapshot; ExportItems/InstallApp snapshots;
+  cross-user receive-folder/RSVP/draft-Bcc + auth-cache poisoning/outage;
+  anonymous endpoint 401s; storage writer contention; restart durability
+  (`tests/persistence_durability.rs`); gated live Find/ExportItems/folder
+  round trip.
+- Gate: 2,409 green (2,243 lib + 67 bin + 98 integration + 1 doc), clippy
+  `--all-targets -D warnings` 0, never-crash lints 0, release warning-free,
+  rustfmt clean on touched files. The live test compiles and SKIPs without
+  `STALWART_JMAP_URL`/`_USER`/`_PASS`.
+
+## Session notes — ADDITIONAL_TESTS Table A, items A1–A8 (2026-12-16)
+- Every item is wired to a GitHub Actions runner. A1 is the one item a runner
+  cannot do as written: a hosted Linux runner has neither Classic Outlook for
+  Windows nor the Outlook Android app, so the UI matrix in
+  `tests/CLASSIC_OUTLOOK_ACCEPTANCE.md` stays MANUAL (`_Not run_`). A1 is
+  delivered as the wire-level proxy: the `protocol-acceptance` job in
+  `.github/workflows/ci.yml` runs `tests/client_support_policy.sh` (pre-existing)
+  plus the recorded-client contract suite
+  (`cargo test --bins recorded_client_contract`). Do not describe the UI matrix
+  as automated.
+- A2: `.github/workflows/live-stalwart.yml` boots
+  `stalwartlabs/stalwart:v1.1.0@sha256:f772aa6e…` via
+  `tests/stalwart/bootstrap.sh`. The bootstrap starts the image in RECOVERY mode
+  (`STALWART_RECOVERY_MODE=1`, `STALWART_RECOVERY_ADMIN`), provisions a domain +
+  User account through the JMAP management API (`provision.py`, Argon2id
+  credential via `argon2-cffi`), recreates the container WITHOUT recovery mode
+  so the default `http` listener on 8080 starts, and writes
+  `$WORKDIR/stalwart.env` (`STALWART_JMAP_URL/USER/PASS` + the
+  `STALWART_USER/PASS` aliases `tests/jmap_calendar_deploy.rs` reads). The
+  container is removed unless `STALWART_KEEP=1`, so the workflow sets it and
+  tears down in a separate step. Validated locally against the pinned digest.
+- A3: `.github/workflows/coverage.yml` (`cargo llvm-cov` + `diff-cover`).
+  `MIN_NEW_CODE_COVERAGE` repo variable enforces; unset = report only.
+- A4: `.github/workflows/mutation.yml` (`cargo-mutants` over auth/oab/sync/
+  caldav/jmap, **diff-scoped and narrowed to the two small security-critical
+  guard files `src/auth.rs`/`src/oab.rs`**: a whole-file sweep is ~1,876
+  mutants and a fresh crate copy per mutant (~7 min) does not fit a hosted
+  runner, so a PR mutates only its changed lines in those two files via
+  `--in-diff` (the weekly run does the same over the last 7 days of commits),
+  and `workflow_dispatch` can request an explicit `files` list for a full
+  sweep of any module). Counts the diff-scoped mutants with
+  `cargo mutants --list` and skips with a notice above `MUTANTS_MAX_LIST`
+  (default 25; ~6 min/mutant observed, so 25 fits the 240-min cap) so the
+  job never hangs; runs `--in-place -- --locked --lib`
+  (incremental builds reuse `target`; a per-mutant crate copy filled the
+  runner disk and got a large run cancelled). Fails on a broken baseline/
+  timeout; survivors compared to `MUTANTS_MAX_MISSED` (default 200).
+- A4 first diff-scoped run (`49935698660`, head `af789d5`): 38 mutants (21
+  caught, 8 unviable, 0 timeouts, 9 survivors). All 9 survivors were in
+  `src/oab.rs`: `OabError::as_str` (string content), `OabCache::adopt` (the
+  `seq < last_adopted_seq` strictness, the `||` between the entry/byte trim
+  terms, and the `>` boundaries) and `handle_oab` (whole-function
+  `Response::default`). Killed by five tests in `src/oab/tests.rs`:
+  `oab_error_strings_are_exact`,
+  `adopt_with_the_same_start_ticket_accepts_a_changed_payload`,
+  `history_is_trimmed_to_the_entry_cap`,
+  `history_is_trimmed_at_the_byte_budget` (nine 8 MiB payloads leave the
+  history exactly at the 64 MiB ceiling), and
+  `handle_oab_rejects_an_unknown_guid_with_404`.
+- A4 re-run (`50010910000`, head `b844468`): 29 caught, 8 unviable, 1
+  survivor — the `||`→`&&` trim term. A 9-adopt entry-cap test does not
+  expose it because `history` holds the PREVIOUS snapshots (9 adopts leave
+  only 8 entries); `history_is_trimmed_to_the_entry_cap` now adopts 12 so an
+  untrimmed history exceeds the cap by more than one entry.
+- A5: `.github/workflows/performance.yml` + `tests/performance_gate.sh` (p95
+  `PERF_P95_MS`, RSS growth `PERF_MAX_RSS_GROWTH_MB`, zero transport errors,
+  then records the `hot_paths` Criterion benches).
+- A6: `.github/workflows/deployment-connectivity.yml` +
+  `tests/deployment_connectivity.sh` (compose publishes `127.0.0.1:8134:8134`
+  only, Dockerfile `EXPOSE 8134`, cloudflared targets `localhost:8134`, built
+  image reachable on loopback and refused on the host's non-loopback IP).
+  `A6_SKIP_IMAGE_BUILD=1` runs the static checks only.
+- A7: new junk-test modules `src/autodiscover/junk_tests.rs`,
+  `src/ecp/junk_tests.rs`, `src/oab/junk_tests.rs`,
+  `src/mapi/nspi/junk_tests.rs`, all registered with `#[cfg(test)] mod
+  junk_tests;` and run by the normal `cargo test` gate. MAPI Submit/TransportSend
+  were already covered by the pre-existing ROP junk sweep.
+- A8: the `test` job runs `cargo test --locked --no-fail-fast`; a
+  `lockfile-reproducibility` job runs `cargo fetch --locked` +
+  `cargo metadata --locked` and asserts `git diff --exit-code -- Cargo.lock
+  fuzz/Cargo.lock`.
+
+## Session notes — A2 live Stalwart qualification (2026-12-16)
+- The live suite (`.github/workflows/live-stalwart.yml`, digest-pinned
+  `stalwartlabs/stalwart:v1.1.0@sha256:f772aa6e…`) is the only place the real
+  Stalwart wire contract is exercised. Its first green runner pass (run
+  `49869135155`, 14/14 `stalwart_live_contract` + 5/5 `jmap_calendar_deploy`)
+  found four production defects the stub/unit suites could not:
+  - **Session URL internalization must swap the ORIGIN, not the base.**
+    Stalwart advertises `uploadUrl`/`downloadUrl`/`eventSourceUrl` on its PUBLIC
+    hostname (`https://mail.example.com/jmap/...`). `internalize_template` used
+    to prepend the whole configured base; because the default
+    `GATEWAY_JMAP_BASE` carries `/jmap` and the session path also starts with
+    `/jmap`, the result was `/jmap/jmap/upload/...` (404). It now parses the base
+    and prepends only `scheme://host[:port]`, keeping the session path. A
+    non-http(s) base returns `None`.
+  - **`Email/get` `bodyProperties` must list `name`/`disposition`/`cid`.**
+    RFC 8621 §4.1.4 lets a client restrict body-part properties, and Stalwart
+    honors the list LITERALLY. The old list
+    (`partId,blobId,size,type,charset,value`) returned `name: null` for every
+    attachment, so EAS/EWS attachment names and the inline `Content-ID`
+    (`PR_ATTACH_CONTENT_ID`) were lost. All three `Email/get` call sites now use
+    `JmapClient::BODY_PROPERTIES`.
+  - **`Blob/get` requires `urn:ietf:params:jmap:blob` in `using`** (RFC 9404).
+    Without it Stalwart rejects the request, so the active Sieve script could not
+    be read. (The live Sieve test skips on a fresh instance with no active
+    script; `stalwart_v1_1_contract::get_sieve_script_reads_blob_text` pins the
+    capability deterministically.)
+  - **Calendar write verification must tolerate server-added fields.**
+    Stalwart adds the calendar owner to `participants`; exact object equality
+    made a rich event write fail. `values_equivalent` now compares objects as a
+    SUBSET of the read-back (every written field must survive; extra server
+    fields are fine). Arrays keep exact length so a dropped attendee still
+    fails.
+- Stalwart's `Email/query` `subject` filter is served from an ASYNCHRONOUS
+  full-text index (`inMailbox` is synchronous). A live test that imports a
+  message and immediately queries by subject is flaky; poll for a bounded window
+  (the `find_export_and_folder_management_backend_roundtrip` test does).
+- The live suite's `STALWART_JMAP_*` names are for `stalwart_live_contract`;
+  `jmap_calendar_deploy` reads the `STALWART_USER`/`STALWART_PASS` aliases.

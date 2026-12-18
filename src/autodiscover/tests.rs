@@ -648,6 +648,33 @@ fn test_parse_culture_from_header() {
 }
 
 #[test]
+fn test_parse_culture_rejects_non_rfc5646_tokens() {
+    // The Accept-Language header is attacker-controlled; a token that is not a
+    // plausible language subtag must fall back to the default rather than being
+    // injected into the mobilesync `<Culture>` element.
+    for hostile in [
+        "<script>alert(1)</script>",
+        "</Culture><script>",
+        "a\"b",
+        "&amp;",
+        "a:b",
+        "en US",
+        "e",
+        "abcdefghi",
+        "-US",
+        "é",
+    ] {
+        assert_eq!(
+            parse_culture_from_accept_language(Some(hostile)),
+            "en:us",
+            "hostile Accept-Language {hostile:?} was not rejected"
+        );
+    }
+    // A valid tag still parses.
+    assert_eq!(parse_culture_from_accept_language(Some("pt-BR")), "pt:br");
+}
+
+#[test]
 fn test_mobilesync_response_culture_from_header() {
     let (status, _hdrs, body) = handle_mobilesync_xml(
         "mail.example.com",
