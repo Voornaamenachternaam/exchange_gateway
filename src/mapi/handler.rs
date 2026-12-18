@@ -7091,11 +7091,26 @@ async fn rop_arm_rop_read_stream(
         // bytes attach to the handle under the write lock below. Once `data`
         // is populated, subsequent paginated reads skip the network round
         // trip entirely (qodo #3 / coderabbit performance).
-        let downloaded = if stream_meta.3 && stream_meta.0.contains('\x1F') && !stream_meta.4 {
+        let need_download = stream_meta.3 && stream_meta.0.contains('\x1F') && !stream_meta.4;
+        let downloaded = if need_download {
             materialise_attachment_blob(jmap, password, username, &stream_meta.0, cfg).await
         } else {
             None
         };
+        // Fail closed: a REQUIRED blob download that failed must not be served
+        // as a successful zero-byte read (the client would treat the attachment
+        // as empty and could save or forward a truncated copy). Answer a
+        // retryable NetworkError and leave the handle untouched so a retry
+        // re-attempts the download.
+        if need_download && downloaded.is_none() {
+            RopReadStreamSuccess {
+                input_handle_index: req.input_handle_index,
+                return_value: RopErrorCode::NetworkError,
+                data: Vec::new(),
+            }
+            .encode(out);
+            return Ok(());
+        }
         // Under the write lock: attach the downloaded bytes (if any) on
         // first read, then take a slice of `data` from `cursor` bounded by
         // `max_bytes` (capped at the 2-byte DataSize wire limit) and advance
@@ -7111,10 +7126,11 @@ async fn rop_arm_rop_read_stream(
                     if let Some(bytes) = downloaded.as_ref() {
                         *data = Some(stream_bytes(bytes.clone()));
                     } else {
-                        // Body stream opened with empty data, or attachment
-                        // download failed: attach an empty buffer so a
-                        // subsequent ReadStream returns zero bytes rather
-                        // than spinning the cursor guard again.
+                        // A body stream opened with empty data: attach an
+                        // empty buffer so a subsequent ReadStream returns zero
+                        // bytes rather than re-entering the cursor guard. (An
+                        // attachment download failure never reaches here - it
+                        // returns NetworkError above.)
                         *data = Some(stream_bytes(Vec::new()));
                     }
                 }
