@@ -51,7 +51,9 @@ async fn pool_serves_exactly_its_configured_connection_count() {
             .is_err(),
         "the pool must not exceed its configured size"
     );
-    drop(conns);
+    // `clear` drops each held connection (releasing its pool slot); `drop` on
+    // the Vec is the same thing but reads as a no-op to linters.
+    conns.clear();
     // Released connections are reusable.
     let _again = tokio::time::timeout(Duration::from_secs(5), storage.pool().acquire())
         .await

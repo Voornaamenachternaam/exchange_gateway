@@ -7136,9 +7136,8 @@ async fn rop_arm_rop_read_stream(
                 }
                 let cell = data.get_or_insert_with(|| stream_bytes(Vec::new()));
                 let buf = cell.read();
-                let start = usize::try_from(*cursor)
-                    .unwrap_or_else(|_| buf.len())
-                    .min(buf.len());
+                let cursor_pos = usize::try_from(*cursor).unwrap_or_else(|_| buf.len());
+                let start = cursor_pos.min(buf.len());
                 // The response carries a 2-byte DataSize, so a single read
                 // can deliver at most u16::MAX bytes. Clamp the request's
                 // max here so the cursor advances by exactly the emitted
@@ -7154,7 +7153,7 @@ async fn rop_arm_rop_read_stream(
                 *cursor = u64::try_from(end).unwrap_or(u64::MAX);
                 (RopErrorCode::Success, chunk)
             })
-            .unwrap_or((RopErrorCode::NotFound, Vec::new()));
+            .unwrap_or_else(|| (RopErrorCode::NotFound, Vec::new()));
         RopReadStreamSuccess {
             input_handle_index: req.input_handle_index,
             return_value,
@@ -12217,7 +12216,7 @@ async fn rop_arm_rop_set_collapse_state(
                 }
                 _ => (RopErrorCode::NotFound, Vec::new()),
             })
-            .unwrap_or((RopErrorCode::NotFound, Vec::new()));
+            .unwrap_or_else(|| (RopErrorCode::NotFound, Vec::new()));
         if return_value == RopErrorCode::Success {
             out.push(rop_id.to_u8());
             out.push(req.input_handle_index);
@@ -14156,12 +14155,12 @@ async fn rop_arm_rop_copy_to_stream(
                 // budget as `RopWriteStream`/`RopSetStreamSize` BEFORE any
                 // buffer grows, and before the source cursor moves, so a
                 // refused copy leaves both streams untouched.
-                let read_n = usize::try_from(byte_count)
-                    .unwrap_or(usize::MAX)
-                    .min(src_len.saturating_sub(usize::try_from(src_cursor).unwrap_or(usize::MAX)));
-                let start = usize::try_from(dest_cursor)
-                    .unwrap_or(usize::MAX)
-                    .min(dest_len);
+                let requested = usize::try_from(byte_count).unwrap_or(usize::MAX);
+                let src_remaining =
+                    src_len.saturating_sub(usize::try_from(src_cursor).unwrap_or(usize::MAX));
+                let read_n = requested.min(src_remaining);
+                let dest_start = usize::try_from(dest_cursor).unwrap_or(usize::MAX);
+                let start = dest_start.min(dest_len);
                 let end = start.saturating_add(read_n);
                 let staged_other = s.staged_compose_bytes().saturating_sub(dest_len);
                 if end > cfg.max_attachment_bytes()
@@ -14196,9 +14195,8 @@ async fn rop_arm_rop_copy_to_stream(
                 };
                 let cell = data.get_or_insert_with(|| stream_bytes(Vec::new()));
                 let mut buf = cell.write();
-                let start = usize::try_from(*cursor)
-                    .unwrap_or_else(|_| buf.len())
-                    .min(buf.len());
+                let cursor_pos = usize::try_from(*cursor).unwrap_or_else(|_| buf.len());
+                let start = cursor_pos.min(buf.len());
                 if start > buf.len() {
                     buf.resize(start, 0);
                 }
@@ -15001,6 +14999,9 @@ fn publish_item_modified(
 ///     therefore bind `backend_id` to the hex form of the message id so the
 ///     subsequent property reads resolve against the re-fetched CalDAV/CardDAV
 ///     window without a per-open JMAP round-trip.
+// The branch count mirrors the folder-kind and backend combinations a message
+// open can resolve through; splitting it is tracked separately.
+// skipcq: RS-R1000
 async fn resolve_open_message_backend(
     sessions: &SessionManager,
     session_id: &uuid::Uuid,
@@ -15552,7 +15553,7 @@ async fn find_jmap_email_id(
             }
         };
         if ids.is_empty() {
-            return Ok(String::new());
+            return Ok(String::default());
         }
         let received = ids.len() as u64;
         for jid in ids {
@@ -15561,11 +15562,11 @@ async fn find_jmap_email_id(
             }
         }
         if received < PAGE {
-            return Ok(String::new());
+            return Ok(String::default());
         }
         position += PAGE;
     }
-    Ok(String::new())
+    Ok(String::default())
 }
 
 /// Decode `RopOpenFolder` body (`FolderId(8) + OpenModeFlags(1)`) after the
