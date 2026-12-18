@@ -89,7 +89,7 @@ fn render_ecp_page_stays_resource_free_and_bounded_for_junk() {
     for host in ["mail.example.com", "", "<x>", &"h".repeat(8192)] {
         for email in ["user@example.com", "", "<x>", &"e".repeat(8192)] {
             for deep in [None, Some(""), Some("<script>"), Some("a/b/c?x=1&y=2")] {
-                let deep_len = deep.map(str::len).unwrap_or(0);
+                let deep_len = deep.map_or(0, str::len);
                 let html = render_ecp_page(host, email, deep);
                 assert_resource_free(&html);
                 // The page is the template plus three escaped values (host is

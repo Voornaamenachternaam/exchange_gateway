@@ -685,7 +685,7 @@ async fn readiness_state(
     storage.init_schema().await.expect("schema init");
     let (admin_username, admin_password) = match admin {
         Some((u, p)) => (u.to_string(), p.to_string()),
-        None => (String::new(), String::new()),
+        None => (String::default(), String::default()),
     };
     let cfg = Config {
         jmap_base: jmap_base.to_string(),

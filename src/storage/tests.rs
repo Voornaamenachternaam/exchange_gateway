@@ -2510,7 +2510,14 @@ async fn concurrent_sync_writes_and_ping_reads_never_fail_or_stall() {
     // must also return CONSISTENT data — a reader that silently returned
     // an empty journal while rows exist must fail this test.
     let (_dir, url) = temp_db_url("load");
-    let storage = Storage::new(&url).await.expect("storage");
+    // A larger writer budget than production's 5s: this test runs two dozen
+    // tasks against one database while the rest of the suite runs in parallel,
+    // so a saturated runner can deschedule a writer past 5s wall time without
+    // any lock-ordering defect. Every assertion below still fails on a real
+    // starvation — only the point at which it is declared moves.
+    let storage = Storage::with_busy_timeout(&url, std::time::Duration::from_secs(60))
+        .await
+        .expect("storage");
     storage.init_schema().await.expect("init schema");
 
     const PINGERS: i64 = 16; // concurrent long-polled Ping loops

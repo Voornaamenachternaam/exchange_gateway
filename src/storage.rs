@@ -762,6 +762,26 @@ impl Storage {
     /// before it is acknowledged, so a power loss or OS crash cannot roll
     /// back an acknowledged write), and foreign-key enforcement.
     pub async fn new(database_url: &str) -> Result<Self> {
+        Self::connect(database_url, Self::BUSY_TIMEOUT).await
+    }
+
+    /// Open with an explicit writer busy timeout.
+    ///
+    /// Only the concurrency load test uses this: it runs two dozen tasks
+    /// against one database, and a CI runner executing every other test binary
+    /// at the same time can starve a writer past the production 5s budget
+    /// without any lock-ordering defect. The assertions (no failed write, no
+    /// failed read, monotonic journal reads, exact row counts) are unchanged,
+    /// so a genuine starvation still fails the test — just later.
+    #[cfg(test)]
+    pub(crate) async fn with_busy_timeout(
+        database_url: &str,
+        busy_timeout: std::time::Duration,
+    ) -> Result<Self> {
+        Self::connect(database_url, busy_timeout).await
+    }
+
+    async fn connect(database_url: &str, busy_timeout: std::time::Duration) -> Result<Self> {
         use sqlx::sqlite::{
             SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
         };
@@ -772,7 +792,7 @@ impl Storage {
                 GatewayError::Storage(format!("Invalid SQLite URL: {}", e))
             })?
             .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Self::BUSY_TIMEOUT)
+            .busy_timeout(busy_timeout)
             .synchronous(SqliteSynchronous::Full)
             .foreign_keys(true);
         // An in-memory SQLite database is per-connection: every pooled

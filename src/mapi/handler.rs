@@ -7136,7 +7136,9 @@ async fn rop_arm_rop_read_stream(
                 }
                 let cell = data.get_or_insert_with(|| stream_bytes(Vec::new()));
                 let buf = cell.read();
-                let start = usize::try_from(*cursor).unwrap_or(buf.len()).min(buf.len());
+                let start = usize::try_from(*cursor)
+                    .unwrap_or_else(|_| buf.len())
+                    .min(buf.len());
                 // The response carries a 2-byte DataSize, so a single read
                 // can deliver at most u16::MAX bytes. Clamp the request's
                 // max here so the cursor advances by exactly the emitted
@@ -14174,7 +14176,9 @@ async fn rop_arm_rop_copy_to_stream(
                     };
                     let cell = data.get_or_insert_with(|| stream_bytes(Vec::new()));
                     let buf = cell.read();
-                    let start = usize::try_from(*cursor).unwrap_or(buf.len()).min(buf.len());
+                    let start = usize::try_from(*cursor)
+                        .unwrap_or_else(|_| buf.len())
+                        .min(buf.len());
                     let end = start.saturating_add(read_n).min(buf.len());
                     let chunk = buf[start..end].to_vec();
                     drop(buf);
@@ -14192,7 +14196,9 @@ async fn rop_arm_rop_copy_to_stream(
                 };
                 let cell = data.get_or_insert_with(|| stream_bytes(Vec::new()));
                 let mut buf = cell.write();
-                let start = usize::try_from(*cursor).unwrap_or(buf.len()).min(buf.len());
+                let start = usize::try_from(*cursor)
+                    .unwrap_or_else(|_| buf.len())
+                    .min(buf.len());
                 if start > buf.len() {
                     buf.resize(start, 0);
                 }
@@ -15069,14 +15075,14 @@ async fn resolve_open_message_backend(
                 // backend FAILURE is retryable (`DiskError`); reporting it as
                 // "not found" would make the client drop a live message.
                 let Some(jc) = jc else {
-                    return Ok((String::new(), parent_backend_id, FolderKind::Mail));
+                    return Ok((String::default(), parent_backend_id, FolderKind::Mail));
                 };
                 let Some(pw) = password else {
-                    return Ok((String::new(), parent_backend_id, FolderKind::Mail));
+                    return Ok((String::default(), parent_backend_id, FolderKind::Mail));
                 };
                 let account_id = match jc.get_account_id(username, pw).await {
                     Ok(a) if !a.is_empty() => a,
-                    Ok(_) => return Ok((String::new(), parent_backend_id, FolderKind::Mail)),
+                    Ok(_) => return Ok((String::default(), parent_backend_id, FolderKind::Mail)),
                     Err(e) => {
                         tracing::warn!(error = %e, "open-message: account lookup failed");
                         return Err(RopErrorCode::DiskError);
@@ -15116,17 +15122,17 @@ async fn resolve_open_message_backend(
             // `RopQueryRows`, so it is rare and bounded by the configured
             // contents ceiling.
             let Some(jc) = jc else {
-                return Ok((String::new(), parent_backend_id, FolderKind::Mail));
+                return Ok((String::default(), parent_backend_id, FolderKind::Mail));
             };
             let Some(pw) = password else {
-                return Ok((String::new(), parent_backend_id, FolderKind::Mail));
+                return Ok((String::default(), parent_backend_id, FolderKind::Mail));
             };
             if parent_backend_id.is_empty() {
-                return Ok((String::new(), parent_backend_id, FolderKind::Mail));
+                return Ok((String::default(), parent_backend_id, FolderKind::Mail));
             }
             let account_id = match jc.get_account_id(username, pw).await {
                 Ok(a) if !a.is_empty() => a,
-                Ok(_) => return Ok((String::new(), parent_backend_id, FolderKind::Mail)),
+                Ok(_) => return Ok((String::default(), parent_backend_id, FolderKind::Mail)),
                 Err(e) => {
                     tracing::warn!(error = %e, "open-message: account lookup failed");
                     return Err(RopErrorCode::DiskError);

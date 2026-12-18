@@ -259,8 +259,7 @@ fn marker_inventory_matches_ms_oxcfxics_section_2_2_4_1_4() {
         .expect("§2.2.4.1.4 heading");
     let end = spec[start..]
         .find("\n2.2.4.1.5")
-        .map(|off| start + off)
-        .unwrap_or(spec.len());
+        .map_or(spec.len(), |off| start + off);
     let section = &spec[start..end];
 
     let mut table: HashMap<String, u32> = HashMap::new();

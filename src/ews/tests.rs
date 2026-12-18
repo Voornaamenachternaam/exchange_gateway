@@ -7384,6 +7384,26 @@ async fn update_item_fails_closed_when_the_stored_event_cannot_be_loaded() {
         }))
     }
 
+    /// One JMAP method response for the stub, with the declared return type
+    /// making the pushed value's type explicit.
+    fn method_response(name: &str, mode: GetMode, id: &str) -> serde_json::Value {
+        match (name, mode) {
+            ("CalendarEvent/get", GetMode::BackendError) => {
+                serde_json::json!(["error", { "type": "serverFail" }, id])
+            }
+            ("CalendarEvent/get", _) => serde_json::json!([
+                "CalendarEvent/get",
+                { "accountId": "a", "list": [], "notFound": ["e1"] },
+                id
+            ]),
+            _ => serde_json::json!([
+                name,
+                { "accountId": "a", "created": {}, "updated": {}, "destroyed": [] },
+                id
+            ]),
+        }
+    }
+
     async fn api(
         axum::Extension(ctl): axum::Extension<Ctl>,
         axum::Json(req): axum::Json<serde_json::Value>,
@@ -7397,31 +7417,10 @@ async fn update_item_fails_closed_when_the_stored_event_cannot_be_loaded() {
         {
             let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
             let id = call.get(2).and_then(|v| v.as_str()).unwrap_or("x");
-            // The explicit type keeps the `push` argument unambiguous (a
-            // conditional expression whose branches include a statement block
-            // confuses static inference).
-            let value: serde_json::Value = if name == "CalendarEvent/get" {
-                match ctl.mode {
-                    GetMode::BackendError => {
-                        serde_json::json!(["error", { "type": "serverFail" }, id])
-                    }
-                    GetMode::NotFound => serde_json::json!([
-                        "CalendarEvent/get",
-                        { "accountId": "a", "list": [], "notFound": ["e1"] },
-                        id
-                    ]),
-                }
-            } else {
-                if name == "CalendarEvent/set" {
-                    ctl.set_calls.fetch_add(1, Ordering::SeqCst);
-                }
-                serde_json::json!([
-                    name,
-                    { "accountId": "a", "created": {}, "updated": {}, "destroyed": [] },
-                    id
-                ])
-            };
-            responses.push(value);
+            if name == "CalendarEvent/set" {
+                ctl.set_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            responses.push(method_response(name, ctl.mode, id));
         }
         axum::Json(serde_json::json!({ "methodResponses": responses, "sessionState": "s" }))
             .into_response()
@@ -7710,7 +7709,7 @@ async fn update_item_fails_closed_on_every_unreadable_stored_event_shape() {
                 });
                 base
             }
-            None => String::new(),
+            None => String::default(),
         };
 
         let storage = Arc::new(
@@ -7727,7 +7726,7 @@ async fn update_item_fails_closed_on_every_unreadable_stored_event_shape() {
             jmap_base: if jmap_configured {
                 jbase
             } else {
-                String::new()
+                String::default()
             },
             caldav_base,
             mail_domain: "example.com".to_string(),
