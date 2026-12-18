@@ -7397,7 +7397,10 @@ async fn update_item_fails_closed_when_the_stored_event_cannot_be_loaded() {
         {
             let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
             let id = call.get(2).and_then(|v| v.as_str()).unwrap_or("x");
-            let value = if name == "CalendarEvent/get" {
+            // The explicit type keeps the `push` argument unambiguous (a
+            // conditional expression whose branches include a statement block
+            // confuses static inference).
+            let value: serde_json::Value = if name == "CalendarEvent/get" {
                 match ctl.mode {
                     GetMode::BackendError => {
                         serde_json::json!(["error", { "type": "serverFail" }, id])
