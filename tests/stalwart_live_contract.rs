@@ -723,3 +723,197 @@ async fn find_export_and_folder_management_backend_roundtrip() {
         "the test folder must be gone after cleanup: {destroyed:?}"
     );
 }
+
+/// RFC 8621 §7: `EmailSubmission/set` accepts a stored draft and moves it to
+/// Sent on success. This is the live half of the gateway send path
+/// (`JmapClient::submit_existing_email`); no other live test exercises
+/// submission (the compose test only imports a draft). Self-send keeps it to
+/// one account: the envelope From/To are the account's own identity.
+#[tokio::test]
+async fn email_submission_roundtrip() {
+    let Some((client, user, pass)) = live() else {
+        return skip("email_submission_roundtrip");
+    };
+    let account = client.get_account_id(&user, &pass).await.expect("account");
+    let drafts = client
+        .get_mailbox_ids_for_role(&account, "drafts", &user, &pass)
+        .await
+        .expect("Mailbox/query drafts");
+    let Some(drafts_id) = drafts.into_iter().next() else {
+        eprintln!("SKIP email_submission_roundtrip: no Drafts mailbox");
+        return;
+    };
+    let subject = format!("gateway-submission-{}", std::process::id());
+    let mime = format!(
+        "From: {user}\r\nTo: {user}\r\nSubject: {subject}\r\n\
+         Date: Thu, 01 Jan 2026 00:00:00 +0000\r\nMessage-ID: <submission-{}@localhost>\r\n\
+         MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nsubmission body\r\n",
+        std::process::id()
+    );
+    let blob = client
+        .upload_blob(&account, mime.as_bytes(), None, &user, &pass)
+        .await
+        .expect("Blob/upload");
+    let email_id = client
+        .import_email_checked(&account, &blob, &[drafts_id], &["$draft"], None, &user, &pass)
+        .await
+        .expect("Email/import of the draft to submit");
+
+    // A missing identityId makes EVERY submission fail (RFC 8621 §7.5), so a
+    // confirmed submission here proves the identity + envelope path resolves.
+    client
+        .submit_existing_email(&account, &email_id, &user, &[user.clone()], &user, &pass)
+        .await
+        .expect("EmailSubmission/set must accept the draft (submission row)");
+
+    // Best-effort cleanup: a successful submission moved the draft to Sent
+    // (same email id). The delivery copy in the recipient Inbox is left to the
+    // throwaway instance.
+    let _ = client.destroy_emails(&account, &[email_id], &user, &pass).await;
+}
+
+/// RFC 8620 §5.5 / RFC 8621 §4.4: a mailbox holding MORE than the
+/// `maxObjectsInGet` cap (500) must page correctly — `Email/query` returns 500
+/// ids plus an authoritative `total`, and an `anchor`-based continuation
+/// returns the remainder with no duplicate or skipped id. Pins the gateway's
+/// >500-object paging against the real backend (the A2 ">500 objects" row).
+#[tokio::test]
+async fn email_query_pages_past_five_hundred_objects() {
+    use exchange_gateway::jmap::QueryEmailsParams;
+    let Some((client, user, pass)) = live() else {
+        return skip("email_query_pages_past_five_hundred_objects");
+    };
+    let account = client.get_account_id(&user, &pass).await.expect("account");
+    let folder = client
+        .create_mailbox(
+            &account,
+            &format!("gateway-500-{}", std::process::id()),
+            None,
+            &user,
+            &pass,
+        )
+        .await
+        .expect("create the >500 test mailbox");
+
+    const TOTAL: usize = 501;
+    const CHUNK: usize = 100;
+    let mime = format!(
+        "From: {user}\r\nTo: {user}\r\nSubject: gateway-500\r\n\
+         Date: Thu, 01 Jan 2026 00:00:00 +0000\r\nMessage-ID: <gateway-500-{}@localhost>\r\n\
+         MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nbody\r\n",
+        std::process::id()
+    );
+    let blob = client
+        .upload_blob(&account, mime.as_bytes(), None, &user, &pass)
+        .await
+        .expect("Blob/upload");
+    let api_url = client.get_session(&user, &pass).await.expect("session").api_url;
+
+    // Import TOTAL copies of one blob in chunks, each with a DISTINCT
+    // `receivedAt` so the `receivedAt desc` sort is deterministic and the
+    // anchor paging below is stable.
+    let mut imported = 0usize;
+    let mut start = 0usize;
+    let mut mailbox_ids = serde_json::Map::new();
+    mailbox_ids.insert(folder.clone(), json!(true));
+    let mailbox_ids = serde_json::Value::Object(mailbox_ids);
+    while start < TOTAL {
+        let end = (start + CHUNK).min(TOTAL);
+        let mut emails = serde_json::Map::new();
+        for i in start..end {
+            emails.insert(
+                format!("e{i}"),
+                json!({
+                    "blobId": blob,
+                    "mailboxIds": mailbox_ids.clone(),
+                    "keywords": {},
+                    "receivedAt": format!("2026-01-01T00:{:02}:{:02}Z", i / 60, i % 60),
+                }),
+            );
+        }
+        let calls = vec![(
+            "Email/import",
+            json!({ "accountId": account, "emails": serde_json::Value::Object(emails) }),
+            "i0",
+        )];
+        let resp = client
+            .api_call(
+                &api_url,
+                &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+                calls,
+                &user,
+                &pass,
+            )
+            .await
+            .expect("Email/import batch");
+        let entry = resp
+            .method_responses
+            .iter()
+            .find(|(m, _, _)| m.as_str() == "Email/import")
+            .map(|(_, d, _)| d)
+            .expect("Email/import response entry");
+        assert!(
+            entry
+                .get("notCreated")
+                .is_none_or(|v| v.is_null() || v.as_object().is_some_and(|o| o.is_empty())),
+            "no import in the batch may fail: {entry}"
+        );
+        let created = entry
+            .get("created")
+            .and_then(|v| v.as_object())
+            .map(|o| o.len())
+            .unwrap_or(0);
+        assert_eq!(created, end - start, "every import in the chunk is created");
+        imported += created;
+        start = end;
+    }
+    assert_eq!(imported, TOTAL, "all 501 objects were imported");
+
+    let (first, total, _) = client
+        .query_email_ids_total(QueryEmailsParams {
+            account_id: &account,
+            filter: Some(json!({ "inMailbox": folder })),
+            sort: None,
+            position: 0,
+            limit: 500,
+            anchor: None,
+            anchor_offset: 0,
+            username: &user,
+            password: &pass,
+        })
+        .await
+        .expect("Email/query page 1");
+    assert_eq!(total, TOTAL as u64, "calculateTotal reports all 501 objects");
+    assert_eq!(first.len(), 500, "the first page is capped at 500");
+
+    let anchor = first.last().cloned().expect("first page is non-empty");
+    let (second, total2, _) = client
+        .query_email_ids_total(QueryEmailsParams {
+            account_id: &account,
+            filter: Some(json!({ "inMailbox": folder })),
+            sort: None,
+            position: 0,
+            limit: 500,
+            anchor: Some(anchor.as_str()),
+            anchor_offset: 1,
+            username: &user,
+            password: &pass,
+        })
+        .await
+        .expect("Email/query page 2");
+    assert_eq!(total2, TOTAL as u64);
+    let mut seen: std::collections::HashSet<String> = first.into_iter().collect();
+    for id in second {
+        seen.insert(id);
+    }
+    assert_eq!(
+        seen.len(),
+        TOTAL,
+        "paging covers every one of the 501 objects exactly once"
+    );
+
+    client
+        .destroy_mailbox(&account, &folder, true, &user, &pass)
+        .await
+        .expect("destroy the >500 test mailbox");
+}
