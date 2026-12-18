@@ -762,7 +762,14 @@ async fn email_submission_roundtrip() {
     // A missing identityId makes EVERY submission fail (RFC 8621 §7.5), so a
     // confirmed submission here proves the identity + envelope path resolves.
     client
-        .submit_existing_email(&account, &email_id, &user, &[user.clone()], &user, &pass)
+        .submit_existing_email(
+            &account,
+            &email_id,
+            &user,
+            std::slice::from_ref(&user),
+            &user,
+            &pass,
+        )
         .await
         .expect("EmailSubmission/set must accept the draft (submission row)");
 
