@@ -3127,6 +3127,7 @@ async fn fetch_all_contacts(
                 jmap,
                 &auth.username,
                 auth.password.expose_secret(),
+                crate::contacts::contact_photo_cap(&state.cfg),
             )
             .await
             {
@@ -3210,7 +3211,7 @@ async fn fetch_contact_vcard(
                 auth.password.expose_secret(),
                 &row.carddav_href,
                 want_photo,
-                state.cfg.max_attachment_bytes(),
+                crate::contacts::contact_photo_cap(&state.cfg),
             )
             .await
             {
@@ -9089,42 +9090,113 @@ async fn handle_update_email_item(
     soap_ok(response)
 }
 
+/// Outcome of loading the CURRENT stored event for a partial EWS `UpdateItem`.
+///
+/// A backend failure must NOT degrade to a blank template: writing one would
+/// erase every field the partial update did not name. `Gone` is the
+/// authoritative "the resource no longer exists" answer; `Unavailable` is any
+/// retryable read/parse failure.
+enum StoredCalendarLoad {
+    Loaded(Box<crate::calendar::CalendarItem>),
+    Gone,
+    Unavailable,
+}
+
 /// Load the CURRENT stored event as a `CalendarItem`, so a partial EWS
 /// `UpdateItem` — which carries only the fields the client changed — can be
 /// applied ON TOP of the existing event. Without this the renderer writes a
 /// mostly-default item and erases every field the update did not name (times,
 /// description, recurrence, attendees, …).
-///
-/// Returns `None` when the event cannot be loaded (an unreadable backend, or an
-/// unparseable payload); the caller then falls back to the legacy blank
-/// template, preserving the previous behavior for an unreadable event rather
-/// than failing the update outright.
 async fn load_stored_calendar_item(
     state: &Arc<AppState>,
     owner: &str,
     password: &SecretString,
     stored_item: &EwsItemRow,
-) -> Option<crate::calendar::CalendarItem> {
+) -> StoredCalendarLoad {
     let href = &stored_item.resource_href;
     if href.starts_with("jmap://calendar/") {
-        let jmap = state.jmap_client.as_ref()?;
-        let account_id = jmap.get_account_id(owner, password).await.ok()?;
-        let event_id = href
+        let Some(jmap) = state.jmap_client.as_ref() else {
+            tracing::warn!(
+                item_id = %stored_item.server_id,
+                "UpdateItem: JMAP client is not configured for a JMAP-backed event"
+            );
+            return StoredCalendarLoad::Unavailable;
+        };
+        let account_id = match jmap.get_account_id(owner, password).await {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::warn!(error = %e, "UpdateItem: JMAP account lookup failed");
+                return StoredCalendarLoad::Unavailable;
+            }
+        };
+        let Some(event_id) = href
             .trim_start_matches("jmap://calendar/")
             .split('/')
-            .nth(1)?;
-        let (ics, _id, _etag) = jmap
+            .nth(1)
+        else {
+            tracing::warn!(href = %href, "UpdateItem: malformed JMAP calendar href");
+            return StoredCalendarLoad::Unavailable;
+        };
+        let (ics, _id, _etag) = match jmap
             .get_calendar_event(&account_id, event_id, owner, password)
             .await
-            .ok()?;
-        return parse_ics_event(&ics);
+        {
+            Ok(v) => v,
+            Err(e)
+                if e.downcast_ref::<crate::jmap::CalendarEventMissing>()
+                    .is_some() =>
+            {
+                return StoredCalendarLoad::Gone;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "UpdateItem: stored event read failed");
+                return StoredCalendarLoad::Unavailable;
+            }
+        };
+        return match parse_ics_event(&ics) {
+            Some(item) => StoredCalendarLoad::Loaded(Box::new(item)),
+            None => {
+                tracing::warn!(
+                    item_id = %stored_item.server_id,
+                    "UpdateItem: stored event payload is unparseable"
+                );
+                StoredCalendarLoad::Unavailable
+            }
+        };
     }
-    let caldav = state.caldav().ok()?;
-    let (ics, _etag) = caldav
+    let caldav = match state.caldav() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "UpdateItem: CalDAV client unavailable");
+            return StoredCalendarLoad::Unavailable;
+        }
+    };
+    let (ics, _etag) = match caldav
         .get_event(href, owner, password.expose_secret())
         .await
-        .ok()?;
-    parse_ics_event(&ics)
+    {
+        Ok(v) => v,
+        Err(e)
+            if e.downcast_ref::<crate::caldav::CalDavResourceMissing>()
+                .is_some() =>
+        {
+            return StoredCalendarLoad::Gone;
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "UpdateItem: stored CalDAV event read failed");
+            return StoredCalendarLoad::Unavailable;
+        }
+    };
+    match parse_ics_event(&ics) {
+        Some(item) => StoredCalendarLoad::Loaded(Box::new(item)),
+        None => {
+            tracing::warn!(
+                item_id = %stored_item.server_id,
+                "UpdateItem: stored CalDAV event payload is unparseable"
+            );
+            StoredCalendarLoad::Unavailable
+        }
+    }
 }
 
 async fn handle_update_item(state: &Arc<AppState>, auth: &AuthContext, body: &str) -> Response {
@@ -9241,22 +9313,28 @@ async fn handle_update_item(state: &Arc<AppState>, auth: &AuthContext, body: &st
     // request names only the fields the client changed, so the base MUST be the
     // event as it currently exists on the backend — otherwise the renderer would
     // write a mostly-default item and erase every unnamed field (times,
-    // description, recurrence, attendees, …). When the current event cannot be
-    // loaded we fall back to the legacy blank template (preserving the stored
-    // UID) rather than failing the update outright.
+    // description, recurrence, attendees, …). An unreadable event therefore
+    // fails the update closed: a retryable server error (nothing written), or
+    // `ErrorItemNotFound` when the backend authoritatively reports it gone.
     let mut new_item =
         match load_stored_calendar_item(state, owner, &password_secret, &stored_item).await {
-            Some(item) => item,
-            None => crate::calendar::CalendarItem {
-                uid: stored_item
-                    .uid
-                    .clone()
-                    .unwrap_or_else(|| stored_item.server_id.clone()),
-                start: chrono::Utc::now(),
-                end: chrono::Utc::now() + chrono::Duration::hours(1),
-                dtstamp: Some(chrono::Utc::now()),
-                ..Default::default()
-            },
+            StoredCalendarLoad::Loaded(item) => *item,
+            StoredCalendarLoad::Gone => {
+                return operation_error_response(
+                    &EwsAction::UpdateItem,
+                    "ErrorItemNotFound",
+                    "Requested item does not exist",
+                    StatusCode::OK,
+                );
+            }
+            StoredCalendarLoad::Unavailable => {
+                return operation_error_response(
+                    &EwsAction::UpdateItem,
+                    "ErrorServerBusy",
+                    "The mail backend is unavailable; retry later",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                );
+            }
         };
     // The stored UID is authoritative for the resource identity; keep it even
     // when the loaded event somehow lacks one.
@@ -10002,10 +10080,16 @@ async fn send_draft_item(
         return Some(("ErrorItemNotFound", "The draft has no stored message"));
     };
     let raw = match jmap
-        .download_blob(account_id, &blob_id, username, password)
+        .download_blob_capped(
+            account_id,
+            &blob_id,
+            username,
+            password,
+            state.cfg.max_mime_data_bytes(),
+        )
         .await
     {
-        Ok(v) => v,
+        Ok((v, _)) => v,
         Err(e) => {
             tracing::warn!(error = %e, item_id = %jmap_id, "SendItem: draft download failed");
             return Some((

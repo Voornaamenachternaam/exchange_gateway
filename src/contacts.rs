@@ -1387,7 +1387,7 @@ async fn collect_jmap_contacts(
         .jmap_client
         .as_ref()
         .ok_or_else(|| anyhow!("JMAP client not configured"))?;
-    list_contacts_jmap(jmap, username, password).await
+    list_contacts_jmap(jmap, username, password, contact_photo_cap(&state.cfg)).await
 }
 
 /// Photo blobs downloaded concurrently while listing contacts. Each download
@@ -1395,6 +1395,21 @@ async fn collect_jmap_contacts(
 /// small bound keeps a large address book's listing latency divided by ~8
 /// without flooding the backend.
 const CONTACT_PHOTO_DOWNLOAD_CONCURRENCY: usize = 8;
+
+/// Per-photo ceiling shared by EVERY contact-photo path (listing, single-card
+/// render, targeted read).
+///
+/// Capped at [`crate::config::DEFAULT_MAX_ATTACHMENT_BYTES`] because the MAPI
+/// `HasAttachments` indicator is derived from the LISTING vCard with that
+/// ceiling (`mapi::converters::parse_vcard_line`): a photo above it is never
+/// advertised, so a larger download could never be served consistently. A
+/// LOWER configured `max_attachment_bytes` is still honoured — the operator's
+/// memory bound wins, and the indicator stays exact because the listing uses
+/// the same value.
+pub fn contact_photo_cap(cfg: &crate::config::Config) -> usize {
+    cfg.max_attachment_bytes()
+        .min(crate::config::DEFAULT_MAX_ATTACHMENT_BYTES)
+}
 
 /// List all contacts from the JMAP Contacts backend as `CarddavContact`
 /// values, downloading photo blobs so rendering stays self-contained.
@@ -1407,6 +1422,7 @@ pub async fn list_contacts_jmap(
     jmap: &crate::jmap::JmapClient,
     username: &str,
     password: &str,
+    photo_cap: usize,
 ) -> anyhow::Result<Vec<CarddavContact>> {
     let secret = secrecy::SecretString::from(password.to_string());
     let account_id = jmap.get_contacts_account_id(username, &secret).await?;
@@ -1418,6 +1434,11 @@ pub async fn list_contacts_jmap(
     // `sha256(vcard)`, which IS the contact `ChangeKey` (Stalwart exposes no
     // `@etag`), and make the next `SyncFolderItems` report the whole address
     // book as modified.
+    //
+    // Each download is capped at `photo_cap` DURING the transfer, so a
+    // hostile/oversized photo is refused before it is buffered (and before it
+    // is base64-inflated into the vCard); the cap is per photo, and the
+    // concurrency bound above is what keeps the aggregate bounded.
     //
     // Order is preserved by the captured index: callers build full snapshots
     // and derive ChangeKeys positionally in the EAS diff, so the returned Vec
@@ -1432,10 +1453,10 @@ pub async fn list_contacts_jmap(
         let mut v = jscard_to_vcard(&card.card, &card.id);
         if let Some(blob) = photo_blob_id(&card.card) {
             match jmap
-                .download_blob(account_id, &blob, username, secret)
+                .download_blob_capped(account_id, &blob, username, secret, photo_cap)
                 .await
             {
-                Ok(bytes) => {
+                Ok((bytes, _)) => {
                     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
                     v.properties
                         .push(Property::Photo(format!("data:image/jpeg;base64,{b64}")));
@@ -3019,7 +3040,7 @@ pub async fn resolve_contact_photo(
         return Ok(None);
     }
     let secret = secrecy::SecretString::from(password.to_string());
-    let cap = state.cfg.max_attachment_bytes();
+    let cap = contact_photo_cap(&state.cfg);
     let mut failure: Option<anyhow::Error> = None;
     // Malformed inline data is a backend DATA error, not a cacheable "no
     // photo" (the caller must not answer HasChanged=false for it): remember

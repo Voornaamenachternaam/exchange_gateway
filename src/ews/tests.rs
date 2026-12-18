@@ -7340,3 +7340,172 @@ async fn unknown_configuration_name_is_an_empty_dictionary() {
     assert!(text.contains("ResponseClass=\"Success\""), "{text}");
     assert!(text.contains("<t:Dictionary></t:Dictionary>"), "{text}");
 }
+
+/// B6: a partial EWS `UpdateItem` must NEVER write a blank template over an
+/// event it could not read. Mutation caught: the old `None` fallback built a
+/// mostly-default item (start = now, empty subject/description) and persisted
+/// it, erasing every field the update did not name.
+///
+/// `Unavailable` (a backend error) is a retryable `ErrorServerBusy` with NO
+/// write; `Gone` (an authoritative `notFound`) is `ErrorItemNotFound`, also
+/// with no write.
+#[tokio::test]
+async fn update_item_fails_closed_when_the_stored_event_cannot_be_loaded() {
+    use axum::response::Response;
+    use std::sync::Arc as StdArc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum GetMode {
+        BackendError,
+        NotFound,
+    }
+
+    #[derive(Clone)]
+    struct Ctl {
+        base: String,
+        mode: GetMode,
+        set_calls: StdArc<AtomicUsize>,
+    }
+
+    async fn session(axum::Extension(ctl): axum::Extension<Ctl>) -> axum::Json<serde_json::Value> {
+        axum::Json(serde_json::json!({
+            "apiUrl": ctl.base,
+            "downloadUrl": format!("{}/download/{{accountId}}/{{blobId}}", ctl.base),
+            "uploadUrl": format!("{}/upload/{{accountId}}", ctl.base),
+            "eventSourceUrl": format!("{}/eventsource", ctl.base),
+            "state": "s",
+            "username": "user@example.com",
+            "accounts": { "a": { "name": "user@example.com", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {} } },
+            "primaryAccounts": {
+                "urn:ietf:params:jmap:mail": "a",
+                "urn:ietf:params:jmap:calendars": "a"
+            },
+            "capabilities": { "urn:ietf:params:jmap:calendars": {} }
+        }))
+    }
+
+    async fn api(
+        axum::Extension(ctl): axum::Extension<Ctl>,
+        axum::Json(req): axum::Json<serde_json::Value>,
+    ) -> Response {
+        let mut responses = Vec::new();
+        for call in req
+            .get("methodCalls")
+            .and_then(|c| c.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+            let id = call.get(2).and_then(|v| v.as_str()).unwrap_or("x");
+            let value = if name == "CalendarEvent/get" {
+                match ctl.mode {
+                    GetMode::BackendError => {
+                        serde_json::json!(["error", { "type": "serverFail" }, id])
+                    }
+                    GetMode::NotFound => serde_json::json!([
+                        "CalendarEvent/get",
+                        { "accountId": "a", "list": [], "notFound": ["e1"] },
+                        id
+                    ]),
+                }
+            } else {
+                if name == "CalendarEvent/set" {
+                    ctl.set_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                serde_json::json!([
+                    name,
+                    { "accountId": "a", "created": {}, "updated": {}, "destroyed": [] },
+                    id
+                ])
+            };
+            responses.push(value);
+        }
+        axum::Json(serde_json::json!({ "methodResponses": responses, "sessionState": "s" }))
+            .into_response()
+    }
+
+    async fn run(mode: GetMode) -> (String, StatusCode, usize) {
+        let set_calls = StdArc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let app = axum::Router::new()
+            .route("/session", axum::routing::get(session))
+            .route("/", axum::routing::post(api))
+            .layer(axum::Extension(Ctl {
+                base: base.clone(),
+                mode,
+                set_calls: set_calls.clone(),
+            }));
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let storage = Arc::new(
+            crate::storage::Storage::new("sqlite::memory:")
+                .await
+                .unwrap(),
+        );
+        storage.init_schema().await.unwrap();
+        storage
+            .upsert_item_map(
+                "user@example.com",
+                "/dav/cal/user@example.com/cal/e1.ics",
+                "jmap://calendar/a/e1",
+                "sid-1",
+                "uid-1",
+                "etag-1",
+            )
+            .await
+            .unwrap();
+        let cfg = crate::config::Config {
+            jmap_base: base,
+            email_enabled: true,
+            mail_domain: "example.com".to_string(),
+            hmac_secret: SecretString::from("a".repeat(32)),
+            auth_probe_min_interval_ms: 0,
+            ..crate::config::Config::default()
+        };
+        let state = Arc::new(crate::models::AppState::new(cfg, storage));
+        let auth = AuthContext {
+            username: "user@example.com".to_string(),
+            password: SecretString::from("pw"),
+        };
+        let body = r#"<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+  <soap:Body>
+    <m:UpdateItem xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"
+                  xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"
+                  ConflictResolution="AlwaysOverwrite">
+      <m:ItemChanges>
+        <t:ItemChange>
+          <t:ItemId Id="sid-1"/>
+          <t:Updates>
+            <t:SetItemField>
+              <t:CalendarItem><t:Subject>New subject</t:Subject></t:CalendarItem>
+            </t:SetItemField>
+          </t:Updates>
+        </t:ItemChange>
+      </m:ItemChanges>
+    </m:UpdateItem>
+  </soap:Body>
+</soap:Envelope>"#;
+        let response = handle_update_item(&state, &auth, body).await;
+        let status = response.status();
+        let text = response_body(response).await;
+        (text, status, set_calls.load(Ordering::SeqCst))
+    }
+
+    let (text, status, writes) = run(GetMode::BackendError).await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a backend read failure is retryable, not a partial write: {text}"
+    );
+    assert!(text.contains("ErrorServerBusy"), "{text}");
+    assert_eq!(writes, 0, "no write may be attempted: {text}");
+
+    let (text, status, writes) = run(GetMode::NotFound).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("ErrorItemNotFound"), "{text}");
+    assert_eq!(writes, 0, "a vanished event must not be recreated: {text}");
+}

@@ -2114,6 +2114,22 @@ impl std::fmt::Display for ApiResponseTooLarge {
 
 impl std::error::Error for ApiResponseTooLarge {}
 
+/// A `CalendarEvent/get` that authoritatively reported the requested id in
+/// `notFound` (RFC 8621 §5.1). Distinct from a transport/backend failure so a
+/// caller can answer "the item is gone" instead of a retryable error.
+#[derive(Debug)]
+pub struct CalendarEventMissing {
+    pub id: String,
+}
+
+impl std::fmt::Display for CalendarEventMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CalendarEvent not found: {}", self.id)
+    }
+}
+
+impl std::error::Error for CalendarEventMissing {}
+
 /// Ceiling on one JMAP API response body. A `Mailbox/query` walk or an
 /// `Email/get` page is bounded by the request, but the RESPONSE is authored by
 /// the backend; `resp.json()`/`resp.text()` previously buffered whatever it
@@ -2732,7 +2748,7 @@ impl JmapClient {
                 BlobFetchError::Server(anyhow!("JMAP blob download stream failed: {}", e))
             })?;
             let chunk_start = position;
-            let chunk_end = position + chunk.len() as u64;
+            let chunk_end = position.saturating_add(chunk.len() as u64);
             match &range {
                 // One chunk can straddle the window boundaries: copy only
                 // the intersection of [chunk_start, chunk_end) with the
@@ -2745,14 +2761,17 @@ impl JmapClient {
                     }
                 }
                 None => {
-                    data.extend_from_slice(&chunk);
-                    if data.len() > max_bytes {
+                    // Check BEFORE growing the buffer: a check after
+                    // `extend_from_slice` would let a single oversized chunk
+                    // allocate past the cap before it was refused.
+                    if data.len().saturating_add(chunk.len()) > max_bytes {
                         return Err(BlobFetchError::TooLarge {
                             total: chunk_end,
                             limit: max_bytes,
                             consumed: chunk_end,
                         });
                     }
+                    data.extend_from_slice(&chunk);
                 }
             }
             position = chunk_end;
@@ -9310,7 +9329,9 @@ impl JmapClient {
                 && !not_found.is_null()
                 && not_found.as_array().is_none_or(|a| !a.is_empty())
             {
-                return Err(anyhow!("CalendarEvent not found: {}", event_id));
+                return Err(anyhow::Error::new(CalendarEventMissing {
+                    id: event_id.to_string(),
+                }));
             }
         }
 

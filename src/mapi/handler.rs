@@ -7087,10 +7087,10 @@ async fn rop_arm_rop_read_stream(
             .unwrap_or((String::new(), String::new(), 0, false, false));
         // A read-only attachment stream whose blob has not been downloaded
         // yet (backend id carries the packed `<emailId>\x1F<blobId>` and
-        // `data` is still None) triggers a single `download_blob` now; the
-        // bytes attach to the handle under the write lock below. Once `data`
-        // is populated, subsequent paginated reads skip the network round
-        // trip entirely (qodo #3 / coderabbit performance).
+        // `data` is still None) triggers a single capped `download_blob_capped`
+        // now; the bytes attach to the handle under the write lock below. Once
+        // `data` is populated, subsequent paginated reads skip the network
+        // round trip entirely (qodo #3 / coderabbit performance).
         let need_download = stream_meta.3 && stream_meta.0.contains('\x1F') && !stream_meta.4;
         let downloaded = if need_download {
             materialise_attachment_blob(jmap, password, username, &stream_meta.0, cfg).await
@@ -15601,19 +15601,19 @@ async fn resolve_drafts_mailbox(
 
 /// Download the bytes of a streamed attachment blob. `packed_backend` carries
 /// `<emailId>\x1F<blobId>` (the encoding stashed at `RopOpenStream` time); the
-/// helper splits it, looks up the account id, and calls `download_blob`.
-/// Returns `None` on any failure so the caller falls back to an empty stream
-/// rather than surfacing a transport-level error mid-chain. The previous unused
-/// `_mailbox_id` parameter is dropped (coderabbit). The download is bounded at
-/// OpenStream by `max_attachment_bytes` (against the JMAP-declared attachment
-/// size) before this helper runs, so the buffer never exceeds the configured
-/// ceiling for a real attachment.
+/// helper splits it, looks up the account id, and calls
+/// `download_blob_capped`. Returns `None` on any failure; the caller turns a
+/// required download's `None` into a retryable `NetworkError` rather than a
+/// zero-byte success. `RopOpenStream` also rejects a declared attachment size
+/// above `max_attachment_bytes`; the download itself is capped at the same
+/// ceiling so a backend that under-declares the size cannot make the gateway
+/// buffer more than the configured limit.
 async fn materialise_attachment_blob(
     jc: Option<&crate::jmap::JmapClient>,
     password: Option<&secrecy::SecretString>,
     username: &str,
     packed_backend: &str,
-    _cfg: &crate::config::Config,
+    cfg: &crate::config::Config,
 ) -> Option<Vec<u8>> {
     let jc = jc?;
     let pw = password?;
@@ -15622,12 +15622,22 @@ async fn materialise_attachment_blob(
         return None;
     }
     let account_id = jc.get_account_id(username, pw).await.ok()?;
-    jc.download_blob(&account_id, blob_id, username, pw)
-        .await
-        .map_err(|e| {
-            tracing::warn!(error = %e, blob_id = %blob_id, "JMAP blob download (ReadStream) failed");
-        })
-        .ok()
+    // Bound the transfer by the per-attachment ceiling DURING the read: the
+    // client-wide response ceiling is far larger, so an unbounded download
+    // would buffer an oversized attachment before any caller-side check.
+    jc.download_blob_capped(
+        &account_id,
+        blob_id,
+        username,
+        pw,
+        cfg.max_attachment_bytes(),
+    )
+    .await
+    .map(|(bytes, _)| bytes)
+    .map_err(|e| {
+        tracing::warn!(error = %e, blob_id = %blob_id, "JMAP blob download (ReadStream) failed");
+    })
+    .ok()
 }
 
 /// Collect the envelope recipient addresses (to/cc/bcc) for a JMAP email, used
@@ -16547,8 +16557,13 @@ async fn try_fetch_contact_rows(
         // answer a successful EMPTY contact list during an outage.
         match jmap.contacts_capability(username, password).await {
             Ok(true) => {
-                match crate::contacts::list_contacts_jmap(jmap, username, password.expose_secret())
-                    .await
+                match crate::contacts::list_contacts_jmap(
+                    jmap,
+                    username,
+                    password.expose_secret(),
+                    crate::contacts::contact_photo_cap(cfg),
+                )
+                .await
                 {
                     Ok(contacts) => {
                         return Ok(contacts
@@ -16726,6 +16741,7 @@ async fn contact_source_by_backend_id(
 /// does), so the photo classification downstream sees identical input either
 /// way.
 async fn contact_vcard_from_href(
+    cfg: &Config,
     jmap: Option<&crate::jmap::JmapClient>,
     carddav: Option<&crate::carddav::CarddavClient>,
     username: &str,
@@ -16742,7 +16758,7 @@ async fn contact_vcard_from_href(
             password.expose_secret(),
             href,
             true,
-            crate::config::DEFAULT_MAX_ATTACHMENT_BYTES,
+            crate::contacts::contact_photo_cap(cfg),
         )
         .await;
     }
@@ -16785,14 +16801,12 @@ async fn targeted_contact_photo(
     password: &secrecy::SecretString,
     row_id: u64,
 ) -> anyhow::Result<TargetedPhoto> {
-    // The contact-photo ceiling is the SAME fixed constant the `has_photo`
-    // indicator (`converters::parse_vcard_line`) classifies against, so a photo
-    // the Contacts table advertises as a `HasAttachments` is exactly one this
-    // lookup can serve — for any `max_attachment_bytes` configuration. Contact
-    // photos are small, so they use this fixed ceiling independent of the mail
-    // `max_attachment_bytes` cap; keeping the two paths on one constant is what
-    // guarantees the indicator never disagrees with what is served.
-    let cap = crate::config::DEFAULT_MAX_ATTACHMENT_BYTES;
+    // The contact-photo ceiling is the SAME value the LISTING uses, so a photo
+    // the Contacts table advertises as `HasAttachments` is exactly one this
+    // lookup can serve. It is capped at the fixed
+    // `DEFAULT_MAX_ATTACHMENT_BYTES` (the `has_photo` classification constant)
+    // and honours a lower configured `max_attachment_bytes`.
+    let cap = crate::contacts::contact_photo_cap(cfg);
     let mut jmap_error: Option<anyhow::Error> = None;
     // A JMAP identity MISS is not authoritative for a row id the Contacts table
     // published from CardDAV (the table can have been materialised while JMAP
@@ -17027,7 +17041,8 @@ async fn contact_photo_by_backend_id(
     if !src.has_photo {
         return Ok(None);
     }
-    let Some(vcard) = contact_vcard_from_href(jmap, carddav, username, password, &src.href).await?
+    let Some(vcard) =
+        contact_vcard_from_href(cfg, jmap, carddav, username, password, &src.href).await?
     else {
         return Ok(None);
     };
@@ -17039,13 +17054,13 @@ async fn contact_photo_by_backend_id(
     };
     // Reject an oversized photo BEFORE decoding the base64: a hostile or
     // misconfigured contact must not make the gateway materialise an unbounded
-    // buffer per request. This is the SAME fixed contact-photo ceiling the
+    // buffer per request. This is the SAME contact-photo ceiling the
     // `has_photo` indicator and `targeted_contact_photo` use, so the served set
     // and the advertised set always match. The estimate is taken from the
     // base64 PAYLOAD only — a `data:` URI prefix and the `=` padding both
     // inflate the raw string and would reject a photo whose decoded size is
     // within the cap.
-    let cap = crate::config::DEFAULT_MAX_ATTACHMENT_BYTES;
+    let cap = crate::contacts::contact_photo_cap(cfg);
     // Classify EXACTLY as the targeted path does: an oversized / remote photo
     // is an intentional skip (Ok(None)), while inline data that claims to be a
     // photo but does not decode is a backend DATA error surfaced as a retryable

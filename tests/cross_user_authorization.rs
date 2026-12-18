@@ -468,7 +468,38 @@ async fn shared_backend_item_id_is_user_scoped() {
         .await
         .unwrap()
         .unwrap();
+
+    // Listing is owner-scoped too.
+    let alice_rows = storage.list_folders(ALICE).await.unwrap();
+    assert_eq!(alice_rows.len(), 1);
+    assert_eq!(alice_rows[0].display_name, "Alice Inbox");
+    let bob_rows = storage.list_folders(BOB).await.unwrap();
+    assert_eq!(bob_rows.len(), 1);
+    assert_eq!(bob_rows[0].display_name, "Bob Inbox");
     assert_eq!(bob_folder.display_name, "Bob Inbox");
+
+    // A delete issued under Bob's owner must not touch Alice's row even when
+    // the ServerId is identical.
+    storage
+        .delete_folders_journaled(BOB, &[SHARED_ITEM_ID.to_string()])
+        .await
+        .unwrap();
+    assert!(
+        storage
+            .get_folder(ALICE, SHARED_ITEM_ID)
+            .await
+            .unwrap()
+            .is_some(),
+        "Bob's delete must never remove Alice's folder_map row"
+    );
+    assert!(
+        storage
+            .get_folder(BOB, SHARED_ITEM_ID)
+            .await
+            .unwrap()
+            .is_none(),
+        "Bob's own row is the one deleted"
+    );
 }
 
 #[tokio::test]
