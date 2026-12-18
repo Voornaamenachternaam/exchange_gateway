@@ -807,7 +807,12 @@ async fn email_query_pages_past_five_hundred_objects() {
         .upload_blob(&account, mime.as_bytes(), None, &user, &pass)
         .await
         .expect("Blob/upload");
-    let api_url = client.get_session(&user, &pass).await.expect("session").api_url;
+    let api_url = client
+        .get_session(&user, &pass)
+        .await
+        .expect("session")
+        .api_url
+        .clone();
 
     // Import TOTAL copies of one blob in chunks, each with a DISTINCT
     // `receivedAt` so the `receivedAt desc` sort is deterministic and the
