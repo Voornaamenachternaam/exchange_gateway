@@ -1411,6 +1411,21 @@ pub fn contact_photo_cap(cfg: &crate::config::Config) -> usize {
         .min(crate::config::DEFAULT_MAX_ATTACHMENT_BYTES)
 }
 
+/// Ceiling on ONE contact's vCard bytes.
+///
+/// A vCard carries its photo as base64, so the bytes on the wire are the photo
+/// inflated by 4/3 (rounded UP to the next 4-byte group) plus the property
+/// lines. Derived from [`contact_photo_cap`] so a legitimate maximum-size photo
+/// always fits while a hostile or malfunctioning backend still cannot stream an
+/// unbounded single-resource body: the cap is `ceil(photo_cap / 3) * 4 + 1 MiB`.
+pub fn contact_vcard_body_cap(cfg: &crate::config::Config) -> usize {
+    contact_photo_cap(cfg)
+        .saturating_add(2)
+        .saturating_div(3)
+        .saturating_mul(4)
+        .saturating_add(1024 * 1024)
+}
+
 /// List all contacts from the JMAP Contacts backend as `CarddavContact`
 /// values, downloading photo blobs so rendering stays self-contained.
 ///

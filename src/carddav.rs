@@ -29,26 +29,32 @@ fn dav_status_code(text: &str) -> Option<u16> {
     text.split_whitespace().find_map(|t| t.parse::<u16>().ok())
 }
 
-/// Ceiling on a CardDAV response body.
+/// Ceiling on a CardDAV LISTING body.
 ///
 /// An `addressbook-query` multistatus carries every vCard of the address book
 /// (inline photos included) and is entirely backend-authored, so it is bounded
-/// BEFORE decode. The value matches CalDAV's `MAX_CALDAV_BODY_BYTES`; a larger
-/// address book is reported as a typed error instead of buffered whole.
-const MAX_CARDDAV_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// BEFORE decode. The value IS CalDAV's `MAX_CALDAV_BODY_BYTES` — one ceiling
+/// for every DAV body — and a larger listing is reported as the typed
+/// [`crate::caldav::CalDavBodyTooLarge`] instead of buffered whole.
+const MAX_CARDDAV_BODY_BYTES: usize = crate::caldav::MAX_CALDAV_BODY_BYTES;
 
-/// Read a CardDAV response body, refusing one past [`MAX_CARDDAV_BODY_BYTES`].
+/// Read a CardDAV response body, refusing one past `limit` with the typed
+/// [`crate::caldav::CalDavBodyTooLarge`].
 ///
 /// `Content-Length` short-circuits the read; without it the body is streamed
-/// with a running total so the ceiling is enforced before the bytes are
-/// retained.
-async fn read_body_capped(mut resp: reqwest::Response) -> Result<String> {
+/// with a running total so the ceiling is enforced BEFORE the bytes are
+/// retained. Typed (not a plain `anyhow!`) so a caller can tell a bound from a
+/// transport failure, exactly as the CalDAV reader does.
+pub(crate) async fn read_body_capped_to(
+    mut resp: reqwest::Response,
+    limit: usize,
+) -> Result<String> {
     if let Some(len) = resp.content_length()
-        && len as usize > MAX_CARDDAV_BODY_BYTES
+        && len as usize > limit
     {
-        return Err(anyhow!(
-            "CardDAV response body of {len} bytes exceeds the {MAX_CARDDAV_BODY_BYTES}-byte ceiling"
-        ));
+        return Err(anyhow::Error::new(crate::caldav::CalDavBodyTooLarge {
+            limit,
+        }));
     }
     let mut buf: Vec<u8> = Vec::new();
     while let Some(chunk) = resp
@@ -56,14 +62,19 @@ async fn read_body_capped(mut resp: reqwest::Response) -> Result<String> {
         .await
         .map_err(|e| anyhow!("CardDAV body read failed: {}", e))?
     {
-        if buf.len().saturating_add(chunk.len()) > MAX_CARDDAV_BODY_BYTES {
-            return Err(anyhow!(
-                "CardDAV response body exceeds the {MAX_CARDDAV_BODY_BYTES}-byte ceiling"
-            ));
+        if buf.len().saturating_add(chunk.len()) > limit {
+            return Err(anyhow::Error::new(crate::caldav::CalDavBodyTooLarge {
+                limit,
+            }));
         }
         buf.extend_from_slice(&chunk);
     }
     Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Read a CardDAV LISTING body under [`MAX_CARDDAV_BODY_BYTES`].
+async fn read_body_capped(resp: reqwest::Response) -> Result<String> {
+    read_body_capped_to(resp, MAX_CARDDAV_BODY_BYTES).await
 }
 
 impl CarddavClient {

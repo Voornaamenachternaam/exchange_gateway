@@ -402,8 +402,10 @@ impl OabCache {
             .cloned()
     }
 
-    /// Test/observability hook: the current cached content version, if a
-    /// directory-backed snapshot has been adopted.
+    /// Test/observability hook: the current cached content version, once ANY
+    /// snapshot has been cached — a directory-backed one, or the stable empty
+    /// book a no-directory deployment serves (cached so its versioned data file
+    /// resolves).
     pub fn cached_version(&self) -> Option<u64> {
         self.state
             .lock()

@@ -2596,7 +2596,7 @@ impl JmapClient {
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
             let chunk = chunk.map_err(|e| anyhow!("JMAP blob download stream failed: {}", e))?;
-            if buf.len() + chunk.len() > max_bytes {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
                 return Err(anyhow::Error::new(BlobTooLarge { limit: max_bytes }));
             }
             buf.extend_from_slice(&chunk);

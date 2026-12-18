@@ -229,6 +229,12 @@ async fn oversized_carddav_body_is_refused_before_parse() {
         .list_contacts("u@example.com", "p", None)
         .await
         .expect_err("an oversized multistatus must be refused");
+    // The refusal is the TYPED bound (shared with CalDAV), not a generic error,
+    // so a caller can tell a ceiling from a transport failure by downcasting.
+    let typed = err
+        .downcast_ref::<crate::caldav::CalDavBodyTooLarge>()
+        .expect("the refusal must be the typed CalDavBodyTooLarge");
+    assert_eq!(typed.limit, super::MAX_CARDDAV_BODY_BYTES);
     let message = err.to_string();
     assert!(
         message.contains("ceiling"),

@@ -136,6 +136,31 @@ pub struct TokenVerifier {
     last_fetch: Arc<RwLock<Option<std::time::Instant>>>,
 }
 
+/// Ceiling on a JWKS document.
+///
+/// The key set is fetched from the configured issuer over the network and is
+/// parsed into memory, so it is bounded BEFORE decode: a real JWKS is a few KiB
+/// (Entra ID's is ~10 KiB), and 1 MiB admits an unusually large rotation set
+/// while refusing an unbounded body from a hostile or broken endpoint.
+const MAX_JWKS_BYTES: usize = 1024 * 1024;
+
+/// Read a JWKS body under [`MAX_JWKS_BYTES`], incrementally.
+async fn read_jwks_body_bounded(mut resp: reqwest::Response) -> Result<Vec<u8>, ()> {
+    if let Some(len) = resp.content_length()
+        && len as usize > MAX_JWKS_BYTES
+    {
+        return Err(());
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|_| ())? {
+        if buf.len().saturating_add(chunk.len()) > MAX_JWKS_BYTES {
+            return Err(());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 impl TokenVerifier {
     /// Construct a verifier for `issuer` and `audience`. `issuer` is the
     /// Entra ID issuer (e.g. `https://login.microsoftonline.com/<tid>/v2.0`)
@@ -181,7 +206,9 @@ impl TokenVerifier {
         if !resp.status().is_success() {
             return Err(VerifyError::JwksFetch);
         }
-        let body = resp.bytes().await.map_err(|_| VerifyError::JwksFetch)?;
+        let body = read_jwks_body_bounded(resp)
+            .await
+            .map_err(|_| VerifyError::JwksFetch)?;
         let jwks: JwkSet = serde_json::from_slice(&body).map_err(|_| VerifyError::JwksFetch)?;
         *self.cache.write() = Some(jwks);
         *self.last_fetch.write() = Some(std::time::Instant::now());

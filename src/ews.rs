@@ -3224,20 +3224,49 @@ async fn fetch_contact_vcard(
     let Some(carddav) = state.carddav_client.as_ref() else {
         return row.vcard.clone();
     };
-    match carddav
+    match fetch_carddav_vcard(
+        &state.cfg,
+        carddav,
+        &auth.username,
+        auth.password.expose_secret(),
+        &row.carddav_href,
+    )
+    .await
+    {
+        Some(vcard) => Some(vcard),
+        None => row.vcard.clone(),
+    }
+}
+
+/// Fetch ONE CardDAV vCard resource, bounded by
+/// [`crate::contacts::contact_vcard_body_cap`].
+///
+/// A vCard embeds its photo as base64, so a single resource can legitimately be
+/// tens of MiB — but it is still backend-authored bytes, so it is read under a
+/// ceiling derived from the photo cap instead of buffering whatever the server
+/// sends. `None` means "the live read is unavailable" (non-success status,
+/// transport failure, or a body past the ceiling); every caller then falls back
+/// to the stored copy.
+async fn fetch_carddav_vcard(
+    cfg: &crate::config::Config,
+    carddav: &crate::carddav::CarddavClient,
+    username: &str,
+    password: &str,
+    href: &str,
+) -> Option<String> {
+    let resp = carddav
         .client
-        .get(format!(
-            "{}{}",
-            carddav.addressbook_home(&auth.username),
-            row.carddav_href
-        ))
-        .basic_auth(&auth.username, Some(auth.password.expose_secret()))
+        .get(format!("{}{}", carddav.addressbook_home(username), href))
+        .basic_auth(username, Some(password))
         .send()
         .await
-    {
-        Ok(resp) if resp.status().is_success() => resp.text().await.ok(),
-        _ => row.vcard.clone(),
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
     }
+    crate::carddav::read_body_capped_to(resp, crate::contacts::contact_vcard_body_cap(cfg))
+        .await
+        .ok()
 }
 
 /// Handle EWS FindItem for Contacts. JMAP Contacts (RFC 9610) is the primary
@@ -3843,21 +3872,20 @@ async fn handle_update_contact_item(
             None => db_contact.vcard.clone().unwrap_or_default(),
         }
     } else if let Some(carddav) = state.carddav_client.as_ref() {
-        // Try fetching from CardDAV
-        let url = format!(
-            "{}{}",
-            carddav.addressbook_home(&auth.username),
-            db_contact.carddav_href
-        );
-        let resp = match carddav
-            .client
-            .get(&url)
-            .basic_auth(&auth.username, Some(auth.password.expose_secret()))
-            .send()
-            .await
+        // The live vCard is bounded by the contact-photo-derived ceiling: it
+        // embeds the photo as base64, so a single resource can be tens of MiB
+        // but must never be unbounded.
+        match fetch_carddav_vcard(
+            &state.cfg,
+            carddav,
+            &auth.username,
+            auth.password.expose_secret(),
+            &db_contact.carddav_href,
+        )
+        .await
         {
-            Ok(r) => r,
-            Err(_) => {
+            Some(vcard) => vcard,
+            None => {
                 return operation_error_response(
                     &EwsAction::UpdateItem,
                     "ErrorInternalServerError",
@@ -3865,16 +3893,6 @@ async fn handle_update_contact_item(
                     StatusCode::INTERNAL_SERVER_ERROR,
                 );
             }
-        };
-        if resp.status().is_success() {
-            resp.text().await.ok().unwrap_or_default()
-        } else {
-            return operation_error_response(
-                &EwsAction::UpdateItem,
-                "ErrorInternalServerError",
-                "Failed to fetch existing contact",
-                StatusCode::INTERNAL_SERVER_ERROR,
-            );
         }
     } else {
         db_contact.vcard.clone().unwrap_or_default()
@@ -7960,6 +7978,39 @@ fn publish_event(state: &AppState, event: NotificationEvent) {
     state.subscription_manager.publish(event);
 }
 
+/// Ceiling on a push callback's acknowledgement body.
+///
+/// The callback is a CLIENT-chosen endpoint (SSRF-guarded, but not ours) and its
+/// `SendNotificationResponse` is a few hundred bytes. 64 KiB admits any
+/// realistic envelope while keeping a hostile callback from streaming an
+/// unbounded body into the gateway.
+const MAX_PUSH_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Read a push callback's acknowledgement under [`MAX_PUSH_RESPONSE_BYTES`].
+async fn read_push_response_bounded(mut resp: reqwest::Response) -> anyhow::Result<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len as usize > MAX_PUSH_RESPONSE_BYTES
+    {
+        return Err(anyhow!(
+            "push callback body of {len} bytes exceeds the {MAX_PUSH_RESPONSE_BYTES}-byte ceiling"
+        ));
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| anyhow!("push callback body read failed: {}", e))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_PUSH_RESPONSE_BYTES {
+            return Err(anyhow!(
+                "push callback body exceeds the {MAX_PUSH_RESPONSE_BYTES}-byte ceiling"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 /// HTTP transport that turns push-notification batches into outbound SOAP
 /// `SendNotification` requests POSTed to a client's callback URL. Owns an HTTP
 /// client (connection pool + sane timeouts) and performs the SOAP serialization
@@ -7999,7 +8050,10 @@ impl PushNotifier for EwsPushNotifier {
 
         match resp {
             Ok(resp) if resp.status().is_success() => {
-                let bytes = resp.bytes().await.map_err(|e| {
+                // The callback's acknowledgement is a tiny SOAP envelope, but it
+                // is CLIENT-authored: bound it rather than buffering whatever
+                // the callback sends.
+                let bytes = read_push_response_bounded(resp).await.map_err(|e| {
                     tracing::warn!(
                         target: "ews",
                         push_url = %redact_url(&url),

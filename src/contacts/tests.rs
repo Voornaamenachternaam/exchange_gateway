@@ -857,3 +857,31 @@ fn contact_photo_cap_is_the_lower_of_the_configured_and_default_ceilings() {
     cfg.max_attachment_bytes = 0;
     assert_eq!(super::contact_photo_cap(&cfg), 1024);
 }
+
+/// The single-resource vCard ceiling must FIT a maximum-size photo (base64
+/// inflates by 4/3) while still being derived from — and lowered by — the
+/// configured attachment cap.
+#[test]
+fn contact_vcard_body_cap_fits_a_max_size_photo() {
+    let cfg = crate::config::Config::default();
+    let photo = super::contact_photo_cap(&cfg);
+    let vcard = super::contact_vcard_body_cap(&cfg);
+    assert!(
+        vcard >= photo.div_ceil(3) * 4,
+        "the vCard cap ({vcard}) must admit a base64-encoded photo of {photo} bytes"
+    );
+    assert_eq!(vcard, photo.div_ceil(3) * 4 + 1024 * 1024);
+
+    // A LOWER configured attachment ceiling lowers both caps: the operator's
+    // memory bound wins over the fixed default.
+    let cfg = crate::config::Config {
+        max_attachment_bytes: 3 * 1024,
+        ..crate::config::Config::default()
+    };
+    assert_eq!(super::contact_photo_cap(&cfg), 3 * 1024);
+    assert_eq!(
+        super::contact_vcard_body_cap(&cfg),
+        (3 * 1024usize).div_ceil(3) * 4 + 1024 * 1024
+    );
+    assert!(super::contact_vcard_body_cap(&cfg) < vcard);
+}

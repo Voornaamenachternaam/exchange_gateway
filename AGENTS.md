@@ -85,7 +85,14 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   read, photo-by-address) all use `contacts::contact_photo_cap(cfg)` =
   min(configured `max_attachment_bytes`, `DEFAULT_MAX_ATTACHMENT_BYTES`) — the
   value the MAPI `HasAttachments` indicator classifies against, so the
-  advertised and served sets cannot disagree.
+  advertised and served sets cannot disagree. A single CardDAV vCard RESOURCE
+  is read through `carddav::read_body_capped_to` under
+  `contacts::contact_vcard_body_cap(cfg)` (photo cap × 4/3 + 1 MiB, so a
+  legitimate max-size photo fits) rather than a listing ceiling; the EWS push
+  callback's ack is bounded at `MAX_PUSH_RESPONSE_BYTES` (64 KiB) and the OIDC
+  JWKS at `MAX_JWKS_BYTES` (1 MiB). CardDAV and CalDAV share ONE typed ceiling
+  error (`caldav::CalDavBodyTooLarge`), so a caller can downcast either reader's
+  refusal.
 - **A partial EWS `UpdateItem` never renders a template.** The base event is
   loaded by `ews::load_stored_calendar_item`, a tri-state
   (`Loaded`/`Gone`/`Unavailable`): a backend read/parse failure is a retryable

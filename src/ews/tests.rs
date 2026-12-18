@@ -7828,3 +7828,105 @@ async fn update_item_fails_closed_on_every_unreadable_stored_event_shape() {
     );
     assert!(writes > 0, "the update must reach the backend: {text}");
 }
+
+/// A single CardDAV vCard resource is read under the contact-photo-derived
+/// ceiling: a body AT the cap is served, one byte past it is refused (the
+/// caller falls back to the stored copy). Without the bound the oversized body
+/// would be buffered whole.
+#[tokio::test]
+async fn carddav_vcard_read_is_capped_at_the_contact_derived_ceiling() {
+    // A small configured attachment cap keeps the test bodies ~1 MiB; the
+    // derivation under test is the same at the production default.
+    let cfg = crate::config::Config {
+        max_attachment_bytes: 3 * 1024,
+        ..crate::config::Config::default()
+    };
+    let cap = crate::contacts::contact_vcard_body_cap(&cfg);
+    for (size, served) in [(cap, true), (cap + 1, false)] {
+        let body = "x".repeat(size);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let port = listener.local_addr().expect("addr").port();
+        let app = axum::Router::new().fallback(axum::routing::get(move || {
+            let body = body.clone();
+            async move { body }
+        }));
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve stub");
+        });
+        let client = crate::carddav::CarddavClient {
+            base: format!("http://127.0.0.1:{port}/dav/card"),
+            client: reqwest::Client::new(),
+        };
+        let got =
+            super::fetch_carddav_vcard(&cfg, &client, "u@example.com", "p", "/c1.vcard").await;
+        if served {
+            assert_eq!(
+                got.as_deref().map(str::len),
+                Some(cap),
+                "a vCard at the ceiling must be served"
+            );
+        } else {
+            assert!(
+                got.is_none(),
+                "a vCard past the ceiling must be refused, not buffered"
+            );
+        }
+    }
+}
+
+/// The push callback's acknowledgement is CLIENT-authored: a body past the
+/// 64 KiB ceiling is a delivery failure, never an unbounded buffer; a small
+/// body is still parsed for `SubscriptionStatus=Unsubscribe`.
+#[tokio::test]
+async fn push_callback_response_body_is_bounded() {
+    use crate::notifications::{PushDeliveryStatus, PushNotifier};
+
+    async fn deliver_against(status: u16, body: String) -> Result<PushDeliveryStatus, ()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let port = listener.local_addr().expect("addr").port();
+        let app = axum::Router::new().fallback(axum::routing::any(move || {
+            let body = body.clone();
+            async move {
+                (
+                    axum::http::StatusCode::from_u16(status).expect("status"),
+                    body,
+                )
+            }
+        }));
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve stub");
+        });
+        let notifier = super::EwsPushNotifier::new(reqwest::Client::new());
+        notifier
+            .deliver(PushDelivery {
+                subscription_id: "s1".into(),
+                url: format!("http://127.0.0.1:{port}/push"),
+                caller_data: None,
+                watermark: 0,
+                events: Vec::new(),
+            })
+            .await
+    }
+
+    let at_cap = deliver_against(200, "x".repeat(super::MAX_PUSH_RESPONSE_BYTES)).await;
+    assert!(at_cap.is_ok(), "a body at the ceiling is a delivered push");
+    let past_cap = deliver_against(200, "x".repeat(super::MAX_PUSH_RESPONSE_BYTES + 1)).await;
+    assert!(
+        past_cap.is_err(),
+        "a body past the ceiling is a delivery failure, not a buffered success"
+    );
+    let unsub = deliver_against(
+        200,
+        "<Envelope><Body><SendNotificationResponse><SubscriptionStatus>Unsubscribe</SubscriptionStatus></SendNotificationResponse></Body></Envelope>".to_string(),
+    )
+    .await;
+    assert_eq!(
+        unsub,
+        Ok(PushDeliveryStatus::Unsubscribed),
+        "a small acknowledgement is still parsed"
+    );
+}
