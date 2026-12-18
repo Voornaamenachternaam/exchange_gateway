@@ -755,7 +755,15 @@ async fn email_submission_roundtrip() {
         .await
         .expect("Blob/upload");
     let email_id = client
-        .import_email_checked(&account, &blob, &[drafts_id], &["$draft"], None, &user, &pass)
+        .import_email_checked(
+            &account,
+            &blob,
+            &[drafts_id],
+            &["$draft"],
+            None,
+            &user,
+            &pass,
+        )
         .await
         .expect("Email/import of the draft to submit");
 
@@ -776,7 +784,9 @@ async fn email_submission_roundtrip() {
     // Best-effort cleanup: a successful submission moved the draft to Sent
     // (same email id). The delivery copy in the recipient Inbox is left to the
     // throwaway instance.
-    let _ = client.destroy_emails(&account, &[email_id], &user, &pass).await;
+    let _ = client
+        .destroy_emails(&account, &[email_id], &user, &pass)
+        .await;
 }
 
 /// RFC 8620 §5.5 / RFC 8621 §4.4: a mailbox holding MORE than the
@@ -895,7 +905,10 @@ async fn email_query_pages_past_five_hundred_objects() {
         })
         .await
         .expect("Email/query page 1");
-    assert_eq!(total, TOTAL as u64, "calculateTotal reports all 501 objects");
+    assert_eq!(
+        total, TOTAL as u64,
+        "calculateTotal reports all 501 objects"
+    );
     assert_eq!(first.len(), 500, "the first page is capped at 500");
 
     let anchor = first.last().cloned().expect("first page is non-empty");
