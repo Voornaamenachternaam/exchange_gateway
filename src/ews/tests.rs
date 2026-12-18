@@ -7351,7 +7351,6 @@ async fn unknown_configuration_name_is_an_empty_dictionary() {
 /// with no write.
 #[tokio::test]
 async fn update_item_fails_closed_when_the_stored_event_cannot_be_loaded() {
-    use axum::response::Response;
     use std::sync::Arc as StdArc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -7508,4 +7507,86 @@ async fn update_item_fails_closed_when_the_stored_event_cannot_be_loaded() {
     assert_eq!(status, StatusCode::OK, "{text}");
     assert!(text.contains("ErrorItemNotFound"), "{text}");
     assert_eq!(writes, 0, "a vanished event must not be recreated: {text}");
+}
+
+/// B6 (CalDAV half): a stored event that the CalDAV backend authoritatively
+/// reports gone (404/410) must answer `ErrorItemNotFound` with NO write, not a
+/// retryable error and never a re-created blank event. Mutation caught: the old
+/// `Option` fallback rendered a blank template and PUT it back.
+#[tokio::test]
+async fn update_item_treats_a_vanished_caldav_event_as_not_found() {
+    use std::sync::Arc as StdArc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let puts = StdArc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let puts_route = puts.clone();
+    let app = axum::Router::new().route(
+        "/{*path}",
+        axum::routing::get(|| async { StatusCode::NOT_FOUND })
+            .put(move || {
+                let puts = puts_route.clone();
+                async move {
+                    puts.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::CREATED
+                }
+            })
+            .delete(|| async { StatusCode::NO_CONTENT }),
+    );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let storage = Arc::new(
+        crate::storage::Storage::new("sqlite::memory:")
+            .await
+            .unwrap(),
+    );
+    storage.init_schema().await.unwrap();
+    let href = "/dav/cal/user@example.com/cal/e2.ics";
+    storage
+        .upsert_item_map("user@example.com", href, href, "sid-2", "uid-2", "etag-2")
+        .await
+        .unwrap();
+    let cfg = crate::config::Config {
+        caldav_base: base,
+        mail_domain: "example.com".to_string(),
+        hmac_secret: SecretString::from("a".repeat(32)),
+        auth_probe_min_interval_ms: 0,
+        ..crate::config::Config::default()
+    };
+    let state = Arc::new(crate::models::AppState::new(cfg, storage));
+    let auth = AuthContext {
+        username: "user@example.com".to_string(),
+        password: SecretString::from("pw"),
+    };
+    let body = r#"<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+  <soap:Body>
+    <m:UpdateItem xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"
+                  xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"
+                  ConflictResolution="AlwaysOverwrite">
+      <m:ItemChanges>
+        <t:ItemChange>
+          <t:ItemId Id="sid-2"/>
+          <t:Updates>
+            <t:SetItemField>
+              <t:CalendarItem><t:Subject>New subject</t:Subject></t:CalendarItem>
+            </t:SetItemField>
+          </t:Updates>
+        </t:ItemChange>
+      </m:ItemChanges>
+    </m:UpdateItem>
+  </soap:Body>
+</soap:Envelope>"#;
+    let response = handle_update_item(&state, &auth, body).await;
+    let status = response.status();
+    let text: String = response_body(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("ErrorItemNotFound"), "{text}");
+    assert_eq!(
+        puts.load(Ordering::SeqCst),
+        0,
+        "a vanished event must not be recreated: {text}"
+    );
 }
