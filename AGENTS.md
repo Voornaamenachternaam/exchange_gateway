@@ -78,6 +78,21 @@ Do not declare a task done, commit, push, or open/update a PR until all of the f
 Then re-read the **entire `git diff`** and, for each changed function, answer the questions in "Untrusted input & resource bounds", "Concurrency, lifecycle & multi-request invariants" and "General review checklist" above. Passing the test suite alone is not the bar: the adversarial self-review — externalising every "it's fine because …" and computing output-from-input for each transform — is the step that catches resource and correctness gaps.
 
 ## Present conventions
+- **Every backend blob read passes an explicit cap.** `download_blob` is the
+  unbounded primitive; production callers use `download_blob_capped(cap)` /
+  `download_blob_range(cap)` and `download_blob_range` checks the budget BEFORE
+  extending its buffer. Contact photos (listing, single-card render, targeted
+  read, photo-by-address) all use `contacts::contact_photo_cap(cfg)` =
+  min(configured `max_attachment_bytes`, `DEFAULT_MAX_ATTACHMENT_BYTES`) — the
+  value the MAPI `HasAttachments` indicator classifies against, so the
+  advertised and served sets cannot disagree.
+- **A partial EWS `UpdateItem` never renders a template.** The base event is
+  loaded by `ews::load_stored_calendar_item`, a tri-state
+  (`Loaded`/`Gone`/`Unavailable`): a backend read/parse failure is a retryable
+  `ErrorServerBusy` with nothing written, an authoritative
+  `jmap::CalendarEventMissing` / `caldav::CalDavResourceMissing` is
+  `ErrorItemNotFound`. Rendering a blank `CalendarItem` would erase every field
+  the update did not name.
 - **WBXML decode namespace rule (src/wbxml.rs)**: a document's ROOT code page
   is its default namespace → tags on the root page expand UNQUALIFIED;
   SWITCH_PAGE-reached tags keep the `Prefix:` form (e.g. `<AirSyncBase:Body>`
