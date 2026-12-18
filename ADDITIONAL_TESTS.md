@@ -138,9 +138,9 @@ B1-B5 snapshot was `cargo test` 2,386 green (2,229 lib + 66 bin + 3 + 10 + 6 +
 | **B15** | **Delivered** | *Requirement:* live smoke for the open EAS/EWS features. *Change:* no production change; a new gated live test drives the real backend. *Tests:* `tests/stalwart_live_contract.rs::find_export_and_folder_management_backend_roundtrip` creates a mailbox, imports a unique message, finds it via `Email/query` (the Find backend), exports its raw MIME via `Email/get` + blob download (the ExportItems backend), renames the folder (`Mailbox/set` update), and destroys it; the existing `composed_draft_mime_roundtrip_via_import` covers compose. ValidateCert has NO backend dependency (it validates a supplied X.509 chain locally), so it is covered by the `eas_cert` unit suite rather than a live probe. Gated on `STALWART_JMAP_URL`/`_USER`/`_PASS` like the rest of the live suite. |
 | **B16** | **Delivered** | *Requirement:* receive-folder, MAPI GID counter, `folder_map`, sync keys survive a restart; concurrent reservation never overlaps. *Change:* no production change. *Tests:* `tests/persistence_durability.rs` reopens the SAME SQLite file with a fresh `Storage` (a real restart, not a second pool on one handle) and asserts `restart_preserves_mapi_mailbox_state`, `restart_preserves_sync_state_calendar_ledger_and_folders`, `restart_never_reissues_a_reserved_gid_range`; `storage::tests::concurrent_replica_gid_reservations_never_overlap` pins the concurrent half. |
 
-**Gate evidence for B6-B16 (head `cargo test`):** 2,436 green
-(2,270 lib + 67 bin + 98 integration + 1 doc), 0 failed;
-`cargo clippy --all-targets -- -D warnings` 0; the never-crash lints
+**Gate evidence for B6-B16 (head `8623e9b`, CI run `50271570801`):** 2,444
+green (2,278 lib + 67 bin + 98 integration + 1 doc), 0 failed;
+`cargo clippy --locked --all-targets -- -D warnings` 0; the never-crash lints
 (`-D clippy::unwrap_used -D clippy::expect_used -D clippy::panic
 -D clippy::unreachable -D clippy::todo -D clippy::unimplemented` on
 `--lib --bins`) 0; `cargo build --release` warning-free; `rustfmt --edition
@@ -148,10 +148,12 @@ B1-B5 snapshot was `cargo test` 2,386 green (2,229 lib + 66 bin + 3 + 10 + 6 +
 `src/mapi/fxics/tests.rs`, `src/caldav/tests.rs`, `src/eas/tests.rs`,
 `src/ews/tests.rs`, `src/storage/tests.rs`, `src/http_wire_tests.rs`,
 `tests/cross_user_authorization.rs`, `tests/persistence_durability.rs`,
-`tests/stalwart_live_contract.rs`). The live test compiled but did not run
-here (no `STALWART_*` credentials), so B15 is **untested against a real
-backend in this environment** — it skips exactly like the rest of the live
-suite.
+`tests/stalwart_live_contract.rs`). The live suite is gated on `STALWART_*` and
+skips in the normal `cargo test` gate; it was run GREEN against the
+digest-pinned Stalwart v1.1.0 in the A2 workflow (run `50276785022`, head
+`8623e9b`: 14/14 live-contract + 5/5 calendar-deploy, including
+`find_export_and_folder_management_backend_roundtrip` and
+`composed_draft_mime_roundtrip_via_import`).
 
 **Code defects found by writing these tests (all fixed):**
 1. The OAB manifest advertised a CONSTANT data file name while the content
@@ -177,5 +179,5 @@ suite.
 5.2645.1 UI execution (the UI half of A1) remains manual and `_Not run_`. The
 wire-level half of A1 and the digest-pinned live Stalwart qualification (A2) are
 delivered as CI workflows (see "Delivered — Table A"); B15's gated backend smoke
-still compiles/skips without credentials and now has a CI job (A2) that supplies
-them.
+skips in the normal gate and is exercised GREEN by the A2 workflow (run
+`50276785022` on head `8623e9b`).
