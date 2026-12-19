@@ -2749,7 +2749,7 @@ fn install_unfetched_attachment_stream(
                 source_handle_index: 0,
                 kind: FolderKind::Mail,
                 backend_id: backend_id.to_string(),
-                mailbox_id: String::new(),
+                mailbox_id: String::default(),
                 property_tag,
                 data: None,
                 known_len: None,

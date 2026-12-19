@@ -14089,6 +14089,16 @@ async fn rop_arm_rop_get_local_replica_ids(
     Ok(())
 }
 
+/// `usize::try_from(u64)` with saturation.
+///
+/// The conversion cannot fail on a 64-bit target, but the type system still
+/// demands a fallback; keeping it in one helper leaves the conversion sites
+/// free of `unwrap_or_else`, which clippy rejects for a constant fallback
+/// (`unnecessary_lazy_evaluations`).
+fn saturating_usize(value: u64) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
 // CopyToStream (0x3A): RopHeader (LogonId + SourceHandleIndex) then
 // DestHandleIndex (1) + ByteCount (8). Copies `byte_count` bytes from
 // the source stream buffer (advancing its cursor) into the destination
@@ -14155,12 +14165,9 @@ async fn rop_arm_rop_copy_to_stream(
                 // budget as `RopWriteStream`/`RopSetStreamSize` BEFORE any
                 // buffer grows, and before the source cursor moves, so a
                 // refused copy leaves both streams untouched.
-                let requested = usize::try_from(byte_count).unwrap_or(usize::MAX);
-                let src_remaining =
-                    src_len.saturating_sub(usize::try_from(src_cursor).unwrap_or(usize::MAX));
-                let read_n = requested.min(src_remaining);
-                let dest_start = usize::try_from(dest_cursor).unwrap_or(usize::MAX);
-                let start = dest_start.min(dest_len);
+                let requested = saturating_usize(byte_count);
+                let read_n = requested.min(src_len.saturating_sub(saturating_usize(src_cursor)));
+                let start = saturating_usize(dest_cursor).min(dest_len);
                 let end = start.saturating_add(read_n);
                 let staged_other = s.staged_compose_bytes().saturating_sub(dest_len);
                 if end > cfg.max_attachment_bytes()
