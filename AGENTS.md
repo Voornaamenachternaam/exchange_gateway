@@ -78,6 +78,82 @@ Do not declare a task done, commit, push, or open/update a PR until all of the f
 Then re-read the **entire `git diff`** and, for each changed function, answer the questions in "Untrusted input & resource bounds", "Concurrency, lifecycle & multi-request invariants" and "General review checklist" above. Passing the test suite alone is not the bar: the adversarial self-review — externalising every "it's fine because …" and computing output-from-input for each transform — is the step that catches resource and correctness gaps.
 
 ## Present conventions
+- **Every backend blob read passes an explicit cap.** `download_blob` is the
+  unbounded primitive; production callers use `download_blob_capped(cap)` /
+  `download_blob_range(cap)` and `download_blob_range` checks the budget BEFORE
+  extending its buffer. Contact photos (listing, single-card render, targeted
+  read, photo-by-address) all use `contacts::contact_photo_cap(cfg)` =
+  min(configured `max_attachment_bytes`, `DEFAULT_MAX_ATTACHMENT_BYTES`) — the
+  value the MAPI `HasAttachments` indicator classifies against, so the
+  advertised and served sets cannot disagree. A single CardDAV vCard RESOURCE
+  is read through `carddav::read_body_capped_to` under
+  `contacts::contact_vcard_body_cap(cfg)` (photo cap × 4/3 + 1 MiB, so a
+  legitimate max-size photo fits) rather than a listing ceiling; the EWS push
+  callback's ack is bounded at `MAX_PUSH_RESPONSE_BYTES` (64 KiB) and the OIDC
+  JWKS at `MAX_JWKS_BYTES` (1 MiB). CardDAV and CalDAV share ONE typed ceiling
+  error (`caldav::CalDavBodyTooLarge`), so a caller can downcast either reader's
+  refusal.
+- **A body bound needs a boundary test AT the ceiling and one past it.** Every
+  `read_body_capped*` / `read_*_bounded` guard is `>` (an exactly-at-ceiling body
+  is served) and must be pinned that way — `session_body_at_the_ceiling_*`,
+  `upload_ack_at_the_ceiling_*`, `download_body_at_the_ceiling_*`,
+  `chunked_download_at_the_ceiling_*`, `carddav_reader_boundary_is_exact_*`,
+  `jwks_body_at_the_ceiling_is_fetched`, `push_callback_response_body_is_bounded`
+  — because a `>=` mutation silently refuses a legitimate maximum-size response
+  and the `4 × ceiling` refusal tests cannot see it. A CHUNKED body needs its own
+  at/one-past test (no `Content-Length`, so the streaming accumulator is the
+  only guard).
+- **`check_credentials` bounds the 2xx session body before decode.** A bare 2xx
+  is not proof of valid credentials, and the probe fronts every EAS/EWS request,
+  so `read_body_bounded` (typed `ApiResponseTooLarge`) runs BEFORE
+  `serde_json::from_slice::<JmapSession>`; an unreadable body is a
+  `BackendError` (retryable), never a cached positive.
+- **The EWS push 2xx acknowledgement is DELIVERED even when its body is
+  unreadable.** The callback already accepted the notification and the batch
+  watermark advanced (no replay), so an over-ceiling/truncated ack body is
+  bounded, logged and counted as `Delivered` — only an explicit
+  `SubscriptionStatus=Unsubscribe` unsubscribes. Counting it as a failure would
+  drop a healthy subscription after `PUSH_MAX_CONSECUTIVE_FAILURES`.
+- **The CardDAV per-resource GET fallback fails closed.** `404`/`410` means the
+  member vanished between PROPFIND and GET (skip, RFC 9110 §15.5.5); any other
+  non-2xx or an unreadable body FAILS the listing (`.with_context`, so the typed
+  `CalDavBodyTooLarge` stays downcastable) — a listing that silently omits a
+  synced contact makes the EAS diff report it as deleted.
+- **The Contacts Sync page is bounded by COUNT and BYTES.**
+  `contacts::contacts_sync_budget(max_response_bytes, reserved_bytes)` subtracts
+  the envelope headroom (≤ 64 KiB, never more than a quarter of a small ceiling)
+  and the mutation responses echoed into the same reply; the fragment is plain
+  XML and its WBXML encoding is never larger, so the final body stays inside
+  `max_response_bytes`. The router REFUSES an over-ceiling body, and a refused
+  reply is never delivered while the page's `contact_map` rows and SyncKey are
+  already committed (the diff compares against the map, not the client's key) —
+  hence a page that cannot hold even its first command is a typed error
+  (Status 6), never an endless `<MoreAvailable/>`.
+- **`sqlite_schema.sql` carries ONLY `PRAGMA journal_mode`.** `busy_timeout` and
+  `foreign_keys` are PER-CONNECTION: a value in the schema script applies only
+  to the connection that executed it and OVERRIDES the configured value there
+  (`Storage::connect` sets both through `SqliteConnectOptions` for every pooled
+  connection). Do not add them back; pinned by
+  `init_schema_does_not_override_the_configured_busy_timeout`.
+- **The OAB data-file identity is (version, payload digest).** The manifest
+  advertises `oab-<version>-<sha256>.oab` and `serve_data_file_version` requires
+  BOTH to match a retained snapshot; a version-only URL would resolve to
+  different bytes after a restart (the version is a process-wide counter that
+  starts over) and the client would download a body whose `Hash`/`Size` it had
+  already validated. Pinned by
+  `a_reused_version_with_a_different_digest_is_snapshot_expired` and
+  `manifest_and_versioned_data_file_stay_one_snapshot`.
+- **`tests/performance_gate.sh` measures the handlers, not the rate limiter.**
+  It disables rate limiting (`GATEWAY_RATE_LIMIT_ENABLED=false`) and requires
+  every load response to match a PRE-LOAD baseline status per endpoint, so a
+  429/401/5xx run fails instead of passing with limiter latencies.
+- **A partial EWS `UpdateItem` never renders a template.** The base event is
+  loaded by `ews::load_stored_calendar_item`, a tri-state
+  (`Loaded`/`Gone`/`Unavailable`): a backend read/parse failure is a retryable
+  `ErrorServerBusy` with nothing written, an authoritative
+  `jmap::CalendarEventMissing` / `caldav::CalDavResourceMissing` is
+  `ErrorItemNotFound`. Rendering a blank `CalendarItem` would erase every field
+  the update did not name.
 - **WBXML decode namespace rule (src/wbxml.rs)**: a document's ROOT code page
   is its default namespace → tags on the root page expand UNQUALIFIED;
   SWITCH_PAGE-reached tags keep the `Prefix:` form (e.g. `<AirSyncBase:Body>`
@@ -205,7 +281,11 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
 - OOF and Inbox rules are JMAP (`VacationResponse` singleton / `SieveScript` +
   `Blob`), always with the USER's credentials; `GATEWAY_ADMIN_*` is needed only
   for GAL (NSPI/OAB), where startup WARNs and `/health/ready` sends
-  `X-Degraded-Surfaces` when it is empty.
+  `X-Degraded-Surfaces` (`gal,nspi,oab`) when it is empty. Readiness also names
+  `calendar` when there is no calendar backend at all: no `caldav_base` AND a
+  JMAP session without `urn:ietf:params:jmap:calendars` (probed through the
+  warmed admin session; a probe FAILURE is an outage the arbiter check already
+  answers 503, so it is never reported as degradation).
 - The `src/jscalendar.rs` bridge uses `calcard` for iCalendar⇄JSCalendar
   conversion and retains custom preservation logic for backend-specific data.
 
@@ -2108,3 +2188,260 @@ boundary). ROADMAP item 12 documents the Find round-3/round-4 behavior.
   ordering (enforced by code order; the floor-retention path is tested, the
   two-concurrent-request ordering is not). See ROADMAP.md row 12 for the
   documented residuals.
+
+## Session notes — ADDITIONAL_TESTS Table B, items B6–B16 (2026-12-16)
+- B6–B16 are delivered; `ADDITIONAL_TESTS.md` now carries the requirement →
+  change → test mapping and gate evidence. A1 (real Classic Outlook / Android
+  acceptance execution) and A2 (digest-pinned live Stalwart qualification
+  matrix) remain OPEN.
+- OAB hardening (B9/B10): the manifest advertises an immutable
+  `oab-<version>.oab`; `OabCache` retains a bounded snapshot history (8
+  entries / one `MAX_OAB_BYTES`) so manifest→data is one snapshot even across a
+  refresh; an evicted version is `OabError::SnapshotExpired` (503, retry the
+  manifest). Adoption is ordered by a monotonic START ticket
+  (`begin_refresh` → `adopt(seq, payload)`), so an older-started directory read
+  cannot overwrite a newer snapshot. The no-directory stable empty book is
+  cached so its versioned data file resolves.
+- Conformance/regression tests added: FXICS marker inventory vs
+  `[MS-OXCFXICS]` §2.2.4.1.4; CalDAV oversized-REPORT etag fallback; Find
+  failed-refresh retention + 16.1 snapshot; ExportItems/InstallApp snapshots;
+  cross-user receive-folder/RSVP/draft-Bcc + auth-cache poisoning/outage;
+  anonymous endpoint 401s; storage writer contention; restart durability
+  (`tests/persistence_durability.rs`); gated live Find/ExportItems/folder
+  round trip.
+- Gate: 2,409 green (2,243 lib + 67 bin + 98 integration + 1 doc), clippy
+  `--all-targets -D warnings` 0, never-crash lints 0, release warning-free,
+  rustfmt clean on touched files. The live test compiles and SKIPs without
+  `STALWART_JMAP_URL`/`_USER`/`_PASS`.
+
+## Session notes — ADDITIONAL_TESTS Table A, items A1–A8 (2026-12-16)
+- Every item is wired to a GitHub Actions runner. A1 is the one item a runner
+  cannot do as written: a hosted Linux runner has neither Classic Outlook for
+  Windows nor the Outlook Android app, so the UI matrix in
+  `tests/CLASSIC_OUTLOOK_ACCEPTANCE.md` stays MANUAL (`_Not run_`). A1 is
+  delivered as the wire-level proxy: the `protocol-acceptance` job in
+  `.github/workflows/ci.yml` runs `tests/client_support_policy.sh` (pre-existing)
+  plus the recorded-client contract suite
+  (`cargo test --bins recorded_client_contract`). Do not describe the UI matrix
+  as automated.
+- A2: `.github/workflows/live-stalwart.yml` boots
+  `stalwartlabs/stalwart:v1.1.0@sha256:f772aa6e…` via
+  `tests/stalwart/bootstrap.sh`. The bootstrap starts the image in RECOVERY mode
+  (`STALWART_RECOVERY_MODE=1`, `STALWART_RECOVERY_ADMIN`), provisions a domain +
+  User account through the JMAP management API (`provision.py`, Argon2id
+  credential via `argon2-cffi`), recreates the container WITHOUT recovery mode
+  so the default `http` listener on 8080 starts, and writes
+  `$WORKDIR/stalwart.env` (`STALWART_JMAP_URL/USER/PASS` + the
+  `STALWART_USER/PASS` aliases `tests/jmap_calendar_deploy.rs` reads). The
+  container is removed unless `STALWART_KEEP=1`, so the workflow sets it and
+  tears down in a separate step. Validated locally against the pinned digest.
+- A3: `.github/workflows/coverage.yml` (`cargo llvm-cov` + `diff-cover`).
+  `MIN_NEW_CODE_COVERAGE` repo variable enforces; unset = report only.
+- A4: `.github/workflows/mutation.yml` (`cargo-mutants` over auth/oab/sync/
+  caldav/jmap, **diff-scoped and narrowed to the two small security-critical
+  guard files `src/auth.rs`/`src/oab.rs`**: a whole-file sweep is ~1,876
+  mutants and a fresh crate copy per mutant (~7 min) does not fit a hosted
+  runner, so a PR mutates only its changed lines in those two files via
+  `--in-diff` (the weekly run does the same over the last 7 days of commits),
+  and `workflow_dispatch` can request an explicit `files` list for a full
+  sweep of any module). Counts the diff-scoped mutants with
+  `cargo mutants --list` and skips with a notice above `MUTANTS_MAX_LIST`
+  (default 25; ~6 min/mutant observed, so 25 fits the 240-min cap) so the
+  job never hangs; runs `--in-place -- --locked --lib`
+  (incremental builds reuse `target`; a per-mutant crate copy filled the
+  runner disk and got a large run cancelled). Fails on a broken baseline/
+  timeout; survivors compared to `MUTANTS_MAX_MISSED` (default 200).
+- A4 first diff-scoped run (`49935698660`, head `af789d5`): 38 mutants (21
+  caught, 8 unviable, 0 timeouts, 9 survivors). All 9 survivors were in
+  `src/oab.rs`: `OabError::as_str` (string content), `OabCache::adopt` (the
+  `seq < last_adopted_seq` strictness, the `||` between the entry/byte trim
+  terms, and the `>` boundaries) and `handle_oab` (whole-function
+  `Response::default`). Killed by five tests in `src/oab/tests.rs`:
+  `oab_error_strings_are_exact`,
+  `adopt_with_the_same_start_ticket_accepts_a_changed_payload`,
+  `history_is_trimmed_to_the_entry_cap`,
+  `history_is_trimmed_at_the_byte_budget` (nine 8 MiB payloads leave the
+  history exactly at the 64 MiB ceiling), and
+  `handle_oab_rejects_an_unknown_guid_with_404`.
+- A4 re-run (`50010910000`, head `b844468`): 29 caught, 8 unviable, 1
+  survivor — the `||`→`&&` trim term. A 9-adopt entry-cap test does not
+  expose it because `history` holds the PREVIOUS snapshots (9 adopts leave
+  only 8 entries); `history_is_trimmed_to_the_entry_cap` now adopts 12 so an
+  untrimmed history exceeds the cap by more than one entry.
+- A5: `.github/workflows/performance.yml` + `tests/performance_gate.sh` (p95
+  `PERF_P95_MS`, RSS growth `PERF_MAX_RSS_GROWTH_MB`, zero transport errors,
+  then records the `hot_paths` Criterion benches).
+- A6: `.github/workflows/deployment-connectivity.yml` +
+  `tests/deployment_connectivity.sh` (compose publishes `127.0.0.1:8134:8134`
+  only, Dockerfile `EXPOSE 8134`, cloudflared targets `localhost:8134`, built
+  image reachable on loopback and refused on the host's non-loopback IP).
+  `A6_SKIP_IMAGE_BUILD=1` runs the static checks only.
+- A7: new junk-test modules `src/autodiscover/junk_tests.rs`,
+  `src/ecp/junk_tests.rs`, `src/oab/junk_tests.rs`,
+  `src/mapi/nspi/junk_tests.rs`, all registered with `#[cfg(test)] mod
+  junk_tests;` and run by the normal `cargo test` gate. MAPI Submit/TransportSend
+  were already covered by the pre-existing ROP junk sweep.
+- A8: the `test` job runs `cargo test --locked --no-fail-fast`; a
+  `lockfile-reproducibility` job runs `cargo fetch --locked` +
+  `cargo metadata --locked` and asserts `git diff --exit-code -- Cargo.lock
+  fuzz/Cargo.lock`.
+
+## Session notes — A2 live Stalwart qualification (2026-12-16)
+- The live suite (`.github/workflows/live-stalwart.yml`, digest-pinned
+  `stalwartlabs/stalwart:v1.1.0@sha256:f772aa6e…`) is the only place the real
+  Stalwart wire contract is exercised. Its first green runner pass (run
+  `49869135155`, 14/14 `stalwart_live_contract` + 5/5 `jmap_calendar_deploy`)
+  found four production defects the stub/unit suites could not:
+  - **Session URL internalization must swap the ORIGIN, not the base.**
+    Stalwart advertises `uploadUrl`/`downloadUrl`/`eventSourceUrl` on its PUBLIC
+    hostname (`https://mail.example.com/jmap/...`). `internalize_template` used
+    to prepend the whole configured base; because the default
+    `GATEWAY_JMAP_BASE` carries `/jmap` and the session path also starts with
+    `/jmap`, the result was `/jmap/jmap/upload/...` (404). It now parses the base
+    and prepends only `scheme://host[:port]`, keeping the session path. A
+    non-http(s) base returns `None`.
+  - **`Email/get` `bodyProperties` must list `name`/`disposition`/`cid`.**
+    RFC 8621 §4.1.4 lets a client restrict body-part properties, and Stalwart
+    honors the list LITERALLY. The old list
+    (`partId,blobId,size,type,charset,value`) returned `name: null` for every
+    attachment, so EAS/EWS attachment names and the inline `Content-ID`
+    (`PR_ATTACH_CONTENT_ID`) were lost. All three `Email/get` call sites now use
+    `JmapClient::BODY_PROPERTIES`.
+  - **`Blob/get` requires `urn:ietf:params:jmap:blob` in `using`** (RFC 9404).
+    Without it Stalwart rejects the request, so the active Sieve script could not
+    be read. (The live Sieve test skips on a fresh instance with no active
+    script; `stalwart_v1_1_contract::get_sieve_script_reads_blob_text` pins the
+    capability deterministically.)
+  - **Calendar write verification must tolerate server-added fields.**
+    Stalwart adds the calendar owner to `participants`; exact object equality
+    made a rich event write fail. `values_equivalent` now compares objects as a
+    SUBSET of the read-back (every written field must survive; extra server
+    fields are fine). Arrays keep exact length so a dropped attendee still
+    fails.
+- Stalwart's `Email/query` `subject` filter is served from an ASYNCHRONOUS
+  full-text index (`inMailbox` is synchronous). A live test that imports a
+  message and immediately queries by subject is flaky; poll for a bounded window
+  (the `find_export_and_folder_management_backend_roundtrip` test does).
+- The live suite's `STALWART_JMAP_*` names are for `stalwart_live_contract`;
+  `jmap_calendar_deploy` reads the `STALWART_USER`/`STALWART_PASS` aliases.
+
+## PR #2130 review triage — bounds/OAB/readiness hardening (2026-12-19)
+Comments posted after `c6e79334` (inline + outside-diff-range) audited against
+the source; every finding below was concurred with and fixed. Delivered:
+- **OAB data-file identity is (version, payload digest)** (`src/oab.rs`):
+  `data_file_version` parses `oab-<version>-<sha256>.oab` (bounded, hex-checked),
+  `versioned_data_file_name` emits it, and `serve_data_file_version` requires
+  BOTH to match a retained snapshot. The version is a process-wide counter that
+  restarts at 1, so a version-only URL from a previous run could resolve to
+  different bytes and the client would download a body whose `Size`/`Hash` it had
+  already validated. A stale URL is `SnapshotExpired` (503 + `Retry-After`).
+  Tests: `a_reused_version_with_a_different_digest_is_snapshot_expired`,
+  `versioned_data_file_for_an_evicted_snapshot_is_retryable` (drives the REAL
+  handler through history eviction), the updated manifest/one-snapshot test and
+  the junk-name sweep.
+- **Contacts Sync page bounded by BYTES as well as COUNT**
+  (`contacts::contacts_sync_budget`, `diff_contacts`): the router refuses a body
+  past `max_response_bytes`, and a refused reply is never delivered while the
+  page's `contact_map` rows + SyncKey are already committed — so the page is
+  sized to the ceiling (envelope ≤ 64 KiB or a quarter of a small ceiling, plus
+  the mutation responses the handler echoes, passed as `reserved_bytes`). A page
+  that cannot hold its first command is a typed error (Status 6), never an
+  endless `<MoreAvailable/>`. Tests:
+  `contacts_delivery_page_is_bounded_by_the_response_budget`,
+  `a_single_contact_over_the_response_budget_is_a_typed_error`.
+- **`sqlite_schema.sql` no longer sets per-connection pragmas**: the
+  `PRAGMA busy_timeout = 5000` / `foreign_keys = ON` lines overrode the
+  configured value on whichever pooled connection ran the schema. Both are set
+  through `SqliteConnectOptions` only. Test:
+  `init_schema_does_not_override_the_configured_busy_timeout`.
+- **EWS push 2xx ack**: an over-ceiling/truncated acknowledgement is `Delivered`
+  (bounded + logged), never a delivery failure — the callback accepted the
+  notification and the batch watermark advanced. Tests:
+  `push_callback_response_body_is_bounded` (at and one past the ceiling),
+  `push_callback_ack_is_aborted_before_eof` (a stalled stream returns promptly).
+- **CardDAV fallback fails closed**: a per-resource GET that is not 404/410, or
+  whose body is unreadable, fails the whole listing (typed `CalDavBodyTooLarge`
+  preserved through `.with_context`). Tests:
+  `fallback_listing_propagates_an_unreadable_vcard_body`,
+  `fallback_listing_succeeds_when_every_vcard_is_readable`.
+- **Credential probe bound**: `check_credentials` reads the 2xx session body
+  through `read_body_bounded` before decode. Tests:
+  `credential_probe_bounds_the_successful_session_body`,
+  `credential_probe_error_body_is_bounded_to_a_preview`.
+- **Exact-limit tests for every bounded reader** (session / upload ack / download
+  declared + chunked / CardDAV declared + chunked / JWKS) and the `chunked_body`
+  test helper now emits EXACT sizes (a partial final chunk) so the streaming
+  accumulator boundary is testable.
+- **`tests/performance_gate.sh`**: disables rate limiting and requires every load
+  response to match a pre-load baseline status per endpoint (a 429 previously
+  counted as success, so the gate could measure the limiter and still pass).
+- **Master category list fails closed on a SHORT `Email/get` batch**
+  (`ews::collect_jmap_category_labels`): JMAP answers only the ids that still
+  exist, so a batch shorter than requested means a concurrent delete or a
+  dropped row. Publishing the union of a partial sample silently truncates the
+  master list, which can make the client drop categories, so the shortfall is a
+  typed error and the settings read retries. Test:
+  `category_list_fails_closed_when_email_get_drops_a_row`.
+- **A fail-closed test needs a positive control on the SAME branch.** The MAPI
+  attachment fail-closed test now drives a healthy session + a failing blob GET
+  (an unroutable base failed the session instead, so the download branch was
+  never exercised), and a new control proves an empty blob is a successful
+  fetch. The EWS vanished-event test is paired with
+  `update_item_preserves_fields_the_request_does_not_name`, which asserts the
+  PUT is a PATCH (UID/DTSTART/DTEND/LOCATION/DESCRIPTION survive, only the
+  subject changes) — the not-found test alone cannot see a blank template that
+  is never written.
+- **`carddav::read_body_capped_to` boundary + streaming guard**:
+  `body_cap_boundary_is_exact_and_the_streaming_guard_is_live` accepts exactly
+  the ceiling and refuses one byte past on BOTH the declared-`Content-Length`
+  path and a chunked body with no length.
+- REFUTED with evidence: the CardDAV individual-GET path does NOT discard an
+  oversized-body error (`get_contact_optional` propagates it, and
+  `list_contacts_fallback` fails the whole listing on any non-404/410 status);
+  the OAB manifest cannot 304 while the advertised data URL is dead (the
+  manifest validator hashes the payload ETag AND the content version, and
+  `next_content_version` is monotonic in wall time, so a new version always
+  changes the manifest); the readiness calendar-capability probe ALREADY has
+  its own deadline (`READINESS_CAPABILITY_TIMEOUT` = 2s, expiry is an
+  unhealthy result).
+- Deferred (risk register, not silent): `SessionManager::sweep_idle` has no
+  test; `list_journal_since_seq` is unbounded (pre-existing, out of scope);
+  `RopGetReceiveFolderTable`/non-chunked table encoders remain bounded only by
+  the user's own folder count; the OAB versioned filename is unique only within
+  ONE process (a cross-process collision is detected by the digest and answered
+  `SnapshotExpired`, never served); the router response ceiling can veto an EWS
+  delta page after its sync state was committed, so an operator must raise
+  `GATEWAY_MAX_RESPONSE_BYTES` (or lower `MaxChangesReturned`) to deliver it.
+### Second review on the same head (review `6420849689`)
+7 inline + 3 architecture rows; 2 fixed by the round above, 4 refuted, 1
+accepted residual, 1 fixed here.
+- **FIXED (new test)**: the REPORT branch's individual-GET fallback is now
+  pinned, not just read — `carddav::tests::report_listing_propagates_an_oversized_individual_vcard`
+  serves a REPORT that omits `<address-data>` for one member and an oversized
+  GET for that member, and asserts `list_contacts` answers the typed
+  `CalDavBodyTooLarge` (the mutation it catches is `Ok(_) => continue`, which
+  would report a live contact as deleted). `fallback_listing_propagates_an_unreadable_vcard_body`
+  covers the PROPFIND fallback; the two together cover both listing paths.
+- REFUTED (vCard body cap): `contact_vcard_body_cap` already charges the
+  RFC 6350 §3.2 fold (ceil(base64/74) × 77 + 1 MiB), and
+  `contact_vcard_body_cap_fits_a_max_size_photo` measures a REAL serialized
+  vCard rather than re-deriving the formula. The review's arithmetic matches an
+  older version of the helper that counted base64 only.
+- REFUTED (readiness capability lookup has no deadline): `degraded_surfaces`
+  awaits `calendar_surface_degraded`, whose probe runs under
+  `READINESS_CAPABILITY_TIMEOUT` (2s) and answers `Err(())` → 503 on expiry.
+- REFUTED (probe accepts a JMAP capability when calendars use CalDAV): the
+  probe returns `Ok(false)` (usable) whenever `caldav_base` is configured and
+  `Ok(true)` (degraded) when `!prefer_jmap_calendar` or `state.jmap_client` is
+  `None` (an `email_enabled=false` deployment keeps only the auth client).
+- REFUTED (`sqlite_schema.sql` still overrides `busy_timeout`): the pragmas were
+  removed; line 9 is the comment that documents why.
+- REFUTED (EAS Contacts reply vetoed by the router after its diff committed):
+  `contacts::contacts_sync_budget` sizes the page to
+  `max_response_bytes - envelope - reserved`, and a first command that cannot
+  fit is a typed Status 6 BEFORE any `contact_map`/SyncKey write.
+- ACCEPTED: the OAB versioned filename's process-local identity (risk register
+  row 7) — a cross-process collision is detected by the digest.
+Gate: 2,319 lib + 73 bin + 103 integration/doc = 2,495 green, clippy
+`--all-targets -D warnings` 0, never-crash lints 0, rustfmt clean on every
+touched file, release build warning-free.

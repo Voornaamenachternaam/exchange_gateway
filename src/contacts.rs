@@ -1193,9 +1193,31 @@ pub async fn jmap_contacts_backend(
 /// Windowed contacts Sync delivery (MS-ASCMD §2.2.3.199 / §2.2.3.116):
 /// the `<Add>/<Change>/<Delete>` fragment plus whether the response window
 /// clipped with undelivered changes (`<MoreAvailable/>`).
+#[derive(Debug)]
 pub struct ContactsSyncResult {
     pub commands_xml: String,
     pub more_available: bool,
+}
+
+/// Headroom reserved in a Contacts Sync reply for everything that is not a
+/// rendered command: the WBXML envelope, the `<Collection>` element and the
+/// echoed mutation `<Responses>`.
+///
+/// The fragment is plain XML and its WBXML encoding is never larger (each
+/// element costs a one-byte tag token instead of `2*len(tag)+2` octets, plus a
+/// short string-length prefix), so bounding the FRAGMENT at
+/// `max_response_bytes - envelope - echoed mutations` keeps the final body
+/// inside the router's ceiling.
+const CONTACTS_SYNC_ENVELOPE_MARGIN: usize = 64 * 1024;
+
+/// Bytes a Contacts Sync `<Commands>` fragment may occupy, after the envelope
+/// headroom (never more than a quarter of a small ceiling) and the mutation
+/// responses already rendered for this request.
+fn contacts_sync_budget(max_response_bytes: usize, reserved_bytes: usize) -> usize {
+    let envelope = CONTACTS_SYNC_ENVELOPE_MARGIN.min(max_response_bytes / 4);
+    max_response_bytes
+        .saturating_sub(envelope)
+        .saturating_sub(reserved_bytes)
 }
 
 /// Shared diff logic: `current` is the authoritative backend snapshot. The
@@ -1207,6 +1229,7 @@ async fn diff_contacts(
     device_id: &str,
     current: &[CarddavContact],
     window: Option<usize>,
+    reserved_bytes: usize,
 ) -> anyhow::Result<ContactsSyncResult> {
     let state_collection_id = format!("8::{}", device_id);
 
@@ -1257,7 +1280,16 @@ async fn diff_contacts(
     // ops, so anything beyond the window re-diffs on the client's follow-up
     // Sync (spec: after <MoreAvailable/> "the client MUST synchronize again
     // to continue getting items from the server"). `None` = unlimited.
+    //
+    // The window is bounded by COUNT **and BYTES**. The router refuses a
+    // response past `max_response_bytes` (`validation::guard_response_size`),
+    // and a refused reply is never delivered — so a page that committed its
+    // contact_map rows and SyncKey would be lost forever (this diff compares
+    // against the map, not against the client's key). Sizing the page to the
+    // ceiling keeps every acknowledged page deliverable; the remainder stays
+    // undelivered and re-diffs after `<MoreAvailable/>`.
     let limit = window.unwrap_or(usize::MAX).max(1);
+    let budget = contacts_sync_budget(state.cfg.max_response_bytes(), reserved_bytes);
     let mut adds = adds.into_iter();
     let mut changes = changes.into_iter();
     let mut deletes = deletes.into_iter();
@@ -1266,8 +1298,29 @@ async fn diff_contacts(
     let mut delivered = 0usize;
     let mut clipped = false;
 
+    // `true` when `rendered` still fits the page budget. A page that cannot
+    // hold even its first command can never make progress, so that case is a
+    // typed error rather than an endless `<MoreAvailable/>` loop.
+    let fits = |response: &str, rendered: &str, delivered: usize| -> anyhow::Result<bool> {
+        if response.len().saturating_add(rendered.len()) <= budget {
+            return Ok(true);
+        }
+        if delivered == 0 {
+            anyhow::bail!(
+                "one contact needs {} bytes but the Contacts Sync response budget is {budget}",
+                rendered.len()
+            );
+        }
+        Ok(false)
+    };
+
     for (server_id, contact) in adds.by_ref() {
         if delivered >= limit {
+            clipped = true;
+            break;
+        }
+        let rendered = render_eas_add(&server_id, &contact);
+        if !fits(&response, &rendered, delivered)? {
             clipped = true;
             break;
         }
@@ -1283,11 +1336,16 @@ async fn diff_contacts(
                 Some(&contact.vcard),
             )
             .await?;
-        response.push_str(&render_eas_add(&server_id, &contact));
+        response.push_str(&rendered);
         delivered += 1;
     }
     for (server_id, contact) in changes.by_ref() {
         if delivered >= limit {
+            clipped = true;
+            break;
+        }
+        let rendered = render_eas_change(&server_id, &contact);
+        if !fits(&response, &rendered, delivered)? {
             clipped = true;
             break;
         }
@@ -1302,7 +1360,7 @@ async fn diff_contacts(
                 Some(&contact.vcard),
             )
             .await?;
-        response.push_str(&render_eas_change(&server_id, &contact));
+        response.push_str(&rendered);
         delivered += 1;
     }
     for server_id in deletes.by_ref() {
@@ -1310,14 +1368,18 @@ async fn diff_contacts(
             clipped = true;
             break;
         }
-        // Remove the row only once the delete is delivered; an undelivered
-        // delete keeps its row and re-diffs next Sync.
-        state.storage.delete_contact(username, &server_id).await?;
-        let _ = write!(
-            response,
+        let rendered = format!(
             r#"<Delete><ServerId>{}</ServerId></Delete>"#,
             xml_escape(&server_id)
         );
+        if !fits(&response, &rendered, delivered)? {
+            clipped = true;
+            break;
+        }
+        // Remove the row only once the delete is delivered; an undelivered
+        // delete keeps its row and re-diffs next Sync.
+        state.storage.delete_contact(username, &server_id).await?;
+        response.push_str(&rendered);
         delivered += 1;
     }
 
@@ -1359,10 +1421,14 @@ pub async fn sync_contacts(
     _client_sync_key: Option<&str>,
     device_id: &str,
     window: Option<usize>,
+    reserved_bytes: usize,
 ) -> anyhow::Result<ContactsSyncResult> {
     match jmap_contacts_backend(state, username, password).await {
         ContactsBackend::Jmap => match collect_jmap_contacts(state, username, password).await {
-            Ok(cards) => return diff_contacts(state, username, device_id, &cards, window).await,
+            Ok(cards) => {
+                return diff_contacts(state, username, device_id, &cards, window, reserved_bytes)
+                    .await;
+            }
             // JMAP was selected: a transient read failure must surface as a
             // retryable error, not a CardDAV snapshot whose href-derived
             // ServerIds would churn the client's contact identity.
@@ -1373,7 +1439,7 @@ pub async fn sync_contacts(
         }
         ContactsBackend::Carddav => {}
     }
-    sync_contacts_carddav(state, username, password, device_id, window).await
+    sync_contacts_carddav(state, username, password, device_id, window, reserved_bytes).await
 }
 
 /// Collect all contacts from the JMAP backend as CarddavContact values,
@@ -1387,7 +1453,7 @@ async fn collect_jmap_contacts(
         .jmap_client
         .as_ref()
         .ok_or_else(|| anyhow!("JMAP client not configured"))?;
-    list_contacts_jmap(jmap, username, password).await
+    list_contacts_jmap(jmap, username, password, contact_photo_cap(&state.cfg)).await
 }
 
 /// Photo blobs downloaded concurrently while listing contacts. Each download
@@ -1395,6 +1461,43 @@ async fn collect_jmap_contacts(
 /// small bound keeps a large address book's listing latency divided by ~8
 /// without flooding the backend.
 const CONTACT_PHOTO_DOWNLOAD_CONCURRENCY: usize = 8;
+
+/// Per-photo ceiling shared by EVERY contact-photo path (listing, single-card
+/// render, targeted read).
+///
+/// Capped at [`crate::config::DEFAULT_MAX_ATTACHMENT_BYTES`] because the MAPI
+/// `HasAttachments` indicator is derived from the LISTING vCard with that
+/// ceiling (`mapi::converters::parse_vcard_line`): a photo above it is never
+/// advertised, so a larger download could never be served consistently. A
+/// LOWER configured `max_attachment_bytes` is still honoured — the operator's
+/// memory bound wins, and the indicator stays exact because the listing uses
+/// the same value.
+pub fn contact_photo_cap(cfg: &crate::config::Config) -> usize {
+    cfg.max_attachment_bytes()
+        .min(crate::config::DEFAULT_MAX_ATTACHMENT_BYTES)
+}
+
+/// Ceiling on ONE contact's vCard bytes.
+///
+/// A vCard carries its photo as base64, so the bytes on the wire are the photo
+/// inflated by 4/3 (rounded UP to the next 4-byte group) and then FOLDED per
+/// RFC 6350 §3.2: every continuation line carries 74 octets plus the leading
+/// space and the CRLF, so a long content line grows by 3 bytes per 74 octets
+/// (77/74). Derived from [`contact_photo_cap`] so a legitimate maximum-size
+/// photo always fits while a hostile or malfunctioning backend still cannot
+/// stream an unbounded single-resource body. The trailing 1 MiB carries the
+/// other property lines and the `PHOTO;ENCODING=b;TYPE=…:` prefix.
+pub fn contact_vcard_body_cap(cfg: &crate::config::Config) -> usize {
+    let photo = contact_photo_cap(cfg);
+    let base64_len = photo.saturating_add(2).saturating_div(3).saturating_mul(4);
+    // Round the base64 length up to a whole number of continuation lines, then
+    // charge each one the full 77 octets (74 content + space + CRLF).
+    let folded_len = base64_len
+        .saturating_add(73)
+        .saturating_div(74)
+        .saturating_mul(77);
+    folded_len.saturating_add(1024 * 1024)
+}
 
 /// List all contacts from the JMAP Contacts backend as `CarddavContact`
 /// values, downloading photo blobs so rendering stays self-contained.
@@ -1407,6 +1510,7 @@ pub async fn list_contacts_jmap(
     jmap: &crate::jmap::JmapClient,
     username: &str,
     password: &str,
+    photo_cap: usize,
 ) -> anyhow::Result<Vec<CarddavContact>> {
     let secret = secrecy::SecretString::from(password.to_string());
     let account_id = jmap.get_contacts_account_id(username, &secret).await?;
@@ -1418,6 +1522,11 @@ pub async fn list_contacts_jmap(
     // `sha256(vcard)`, which IS the contact `ChangeKey` (Stalwart exposes no
     // `@etag`), and make the next `SyncFolderItems` report the whole address
     // book as modified.
+    //
+    // Each download is capped at `photo_cap` DURING the transfer, so a
+    // hostile/oversized photo is refused before it is buffered (and before it
+    // is base64-inflated into the vCard); the cap is per photo, and the
+    // concurrency bound above is what keeps the aggregate bounded.
     //
     // Order is preserved by the captured index: callers build full snapshots
     // and derive ChangeKeys positionally in the EAS diff, so the returned Vec
@@ -1432,10 +1541,10 @@ pub async fn list_contacts_jmap(
         let mut v = jscard_to_vcard(&card.card, &card.id);
         if let Some(blob) = photo_blob_id(&card.card) {
             match jmap
-                .download_blob(account_id, &blob, username, secret)
+                .download_blob_capped(account_id, &blob, username, secret, photo_cap)
                 .await
             {
-                Ok(bytes) => {
+                Ok((bytes, _)) => {
                     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
                     v.properties
                         .push(Property::Photo(format!("data:image/jpeg;base64,{b64}")));
@@ -2346,13 +2455,22 @@ async fn sync_contacts_carddav(
     password: &str,
     device_id: &str,
     window: Option<usize>,
+    reserved_bytes: usize,
 ) -> anyhow::Result<ContactsSyncResult> {
     let carddav = state
         .carddav_client
         .as_ref()
         .ok_or_else(|| anyhow!("CardDAV client not configured"))?;
     let (contacts, _sync_token) = carddav.list_contacts(username, password, None).await?;
-    diff_contacts(state, username, device_id, &contacts, window).await
+    diff_contacts(
+        state,
+        username,
+        device_id,
+        &contacts,
+        window,
+        reserved_bytes,
+    )
+    .await
 }
 
 // --------------------------------------------------------------------------
@@ -3019,7 +3137,7 @@ pub async fn resolve_contact_photo(
         return Ok(None);
     }
     let secret = secrecy::SecretString::from(password.to_string());
-    let cap = state.cfg.max_attachment_bytes();
+    let cap = contact_photo_cap(&state.cfg);
     let mut failure: Option<anyhow::Error> = None;
     // Malformed inline data is a backend DATA error, not a cacheable "no
     // photo" (the caller must not answer HasChanged=false for it): remember

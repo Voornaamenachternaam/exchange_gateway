@@ -4,6 +4,8 @@ use super::{
     mapi_notification_wait_chunked, middleware, normalize_protocol_path, protocol_path_rewrite,
     query_map, request_span_target, smtp_readiness_gate, wants_large_body_budget,
 };
+use axum::response::Response;
+use exchange_gateway::metrics::REGISTRY;
 use secrecy::SecretString;
 
 async fn state_with_backends(jmap_base: &str, caldav_base: &str) -> Arc<AppState> {
@@ -519,4 +521,558 @@ fn redacted_span_omits_query_but_keeps_path() {
     assert!(!redacted.contains("DeviceId"));
     // The operator opt-out keeps the full URI for protocol debugging.
     assert!(request_span_target(&uri, true).contains("User=secret%40example.com"));
+}
+
+// --- ROADMAP item 18: response-body ceiling ---
+
+async fn state_with_response_cap(cap: usize) -> Arc<AppState> {
+    let storage = Storage::new("sqlite::memory:")
+        .await
+        .expect("in-memory storage");
+    storage.init_schema().await.expect("schema init");
+    let cfg = Config {
+        mail_domain: "example.com".to_string(),
+        hmac_secret: SecretString::from("a".repeat(32)),
+        max_response_bytes: cap,
+        ..Default::default()
+    };
+    Arc::new(AppState::new(cfg, Arc::new(storage)))
+}
+
+/// A response whose declared length is past the ceiling is refused, never
+/// streamed. Mutation caught: dropping the middleware (or inverting the
+/// comparison) lets the oversized body through.
+#[tokio::test]
+async fn response_body_past_the_ceiling_is_refused() {
+    use tower::ServiceExt;
+
+    let state = state_with_response_cap(2048).await;
+    let service = middleware::from_fn(normalize_protocol_path).layer(build_router(state));
+    let request = Request::builder()
+        .method("GET")
+        .uri("/__response_size_probe?n=4096")
+        .body(axum::body::Body::empty())
+        .expect("request");
+    let resp = service.oneshot(request).await.expect("response");
+    assert_eq!(
+        resp.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "an over-ceiling response must be refused"
+    );
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    assert!(
+        body.len() < 1024,
+        "the refused response must not carry the oversized payload, saw {} bytes",
+        body.len()
+    );
+}
+
+/// Exactly at the ceiling is allowed: the guard is `>`, not `>=`, so a
+/// legitimate maximum-sized response is not refused.
+#[tokio::test]
+async fn response_body_at_the_ceiling_is_served() {
+    use tower::ServiceExt;
+
+    let state = state_with_response_cap(2048).await;
+    let service = middleware::from_fn(normalize_protocol_path).layer(build_router(state));
+    let request = Request::builder()
+        .method("GET")
+        .uri("/__response_size_probe?n=2048")
+        .body(axum::body::Body::empty())
+        .expect("request");
+    let resp = service.oneshot(request).await.expect("response");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    assert_eq!(body.len(), 2048);
+}
+
+/// The documented limitation, asserted so it stays a stated contract: a
+/// STREAMED response has no declared length, so the middleware cannot bound it
+/// and passes it through untouched (the per-surface render guards cover it).
+#[tokio::test]
+async fn streaming_response_without_content_length_passes_through() {
+    use tower::ServiceExt;
+
+    let state = state_with_response_cap(1024).await;
+    let service = middleware::from_fn(normalize_protocol_path).layer(build_router(state));
+    let request = Request::builder()
+        .method("GET")
+        .uri("/__streaming_response_probe")
+        .body(axum::body::Body::empty())
+        .expect("request");
+    let resp = service.oneshot(request).await.expect("response");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.headers().get(header::CONTENT_LENGTH).is_none(),
+        "the probe must not declare a length, or this test proves nothing"
+    );
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    assert_eq!(body.len(), 8192);
+}
+
+// --- ADDITIONAL_TESTS.md B4: readiness / degraded surfaces -------------------
+
+/// Spawn a JMAP stub that answers `/session` with a REAL session document so
+/// the calendar-capability probe can read `capabilities`. `advertise_calendars`
+/// controls whether `urn:ietf:params:jmap:calendars` is present.
+async fn jmap_session_stub(advertise_calendars: bool) -> String {
+    use axum::routing::get;
+    use serde_json::{Value, json};
+
+    #[derive(Clone)]
+    struct Ctl {
+        base: String,
+        advertise: bool,
+    }
+
+    async fn session(axum::Extension(ctl): axum::Extension<Ctl>) -> axum::Json<Value> {
+        let mut capabilities = json!({
+            "urn:ietf:params:jmap:core": {"maxObjectsInGet": 500}
+        });
+        if ctl.advertise {
+            capabilities["urn:ietf:params:jmap:calendars"] = json!({});
+        }
+        axum::Json(json!({
+            "apiUrl": ctl.base,
+            "downloadUrl": format!("{}/download/{{accountId}}/{{blobId}}", ctl.base),
+            "uploadUrl": format!("{}/upload/{{accountId}}", ctl.base),
+            "eventSourceUrl": format!("{}/eventsource", ctl.base),
+            "state": "s",
+            "username": "admin",
+            "accounts": {"a": {"name": "admin", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+            "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+            "capabilities": capabilities
+        }))
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub");
+    let port = listener.local_addr().expect("stub addr").port();
+    let base = format!("http://127.0.0.1:{port}");
+    let app = axum::Router::new()
+        .route("/session", get(session))
+        .layer(axum::Extension(Ctl {
+            base: base.clone(),
+            advertise: advertise_calendars,
+        }));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve stub");
+    });
+    base
+}
+
+fn degraded_header(resp: &Response) -> Option<String> {
+    resp.headers()
+        .get("x-degraded-surfaces")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_string())
+}
+
+async fn readiness_state(
+    jmap_base: &str,
+    caldav_base: &str,
+    admin: Option<(&str, &str)>,
+) -> Arc<AppState> {
+    readiness_state_with_calendar(jmap_base, caldav_base, admin, true, true).await
+}
+
+async fn readiness_state_with_calendar(
+    jmap_base: &str,
+    caldav_base: &str,
+    admin: Option<(&str, &str)>,
+    email_enabled: bool,
+    prefer_jmap_calendar: bool,
+) -> Arc<AppState> {
+    let storage = Storage::new("sqlite::memory:")
+        .await
+        .expect("in-memory storage");
+    storage.init_schema().await.expect("schema init");
+    let (admin_username, admin_password) = match admin {
+        Some((u, p)) => (u.to_string(), p.to_string()),
+        None => (String::default(), String::default()),
+    };
+    let cfg = Config {
+        jmap_base: jmap_base.to_string(),
+        caldav_base: caldav_base.to_string(),
+        email_enabled,
+        prefer_jmap_calendar,
+        mail_domain: "example.com".to_string(),
+        admin_username,
+        admin_password,
+        hmac_secret: SecretString::from("a".repeat(32)),
+        ..Default::default()
+    };
+    Arc::new(AppState::new(cfg, Arc::new(storage)))
+}
+
+/// B4: with no admin credentials the directory surfaces (GAL autocomplete,
+/// NSPI, OAB) degrade to the self-only stub — readiness must still be 200
+/// (an outage is different) but NAME them, so an operator sees the degradation
+/// without a restart. Mutation caught: dropping the header hides it silently.
+#[tokio::test]
+async fn readiness_names_degraded_directory_surfaces_without_admin_credentials() {
+    let jmap = http_stub().await;
+    let state = readiness_state(&jmap, "", None).await;
+    let resp = health_check(State(state)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        degraded_header(&resp).as_deref(),
+        Some("gal,nspi,oab"),
+        "the directory surfaces must be reported"
+    );
+}
+
+/// B4: a wired directory (admin credentials present) reports NOTHING — the
+/// header must not be sent at all, so a client cannot mistake a healthy
+/// gateway for a degraded one.
+#[tokio::test]
+async fn readiness_reports_no_degraded_surface_when_the_directory_is_wired() {
+    let jmap = jmap_session_stub(true).await;
+    let state = readiness_state(&jmap, "", Some(("admin", "pw"))).await;
+    let resp = health_check(State(state)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        degraded_header(&resp),
+        None,
+        "no degraded surface to report"
+    );
+}
+
+/// B4: calendar capability is checked at runtime. A JMAP backend that does
+/// NOT advertise `urn:ietf:params:jmap:calendars` with no CalDAV fallback can
+/// serve no calendar at all — readiness names `calendar`. Mutation caught:
+/// dropping the probe (or the surface) hides a backend that cannot do
+/// calendars.
+#[tokio::test]
+async fn readiness_names_calendar_when_the_backend_advertises_none() {
+    let jmap = jmap_session_stub(false).await;
+    let state = readiness_state(&jmap, "", Some(("admin", "pw"))).await;
+    let resp = health_check(State(state)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(degraded_header(&resp).as_deref(), Some("calendar"));
+}
+
+/// B4: the same backend WITH the calendars capability is fully wired.
+#[tokio::test]
+async fn readiness_does_not_name_calendar_when_the_capability_is_advertised() {
+    let jmap = jmap_session_stub(true).await;
+    let state = readiness_state(&jmap, "", Some(("admin", "pw"))).await;
+    let resp = health_check(State(state)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(degraded_header(&resp), None);
+}
+
+/// B4: CalDAV is the calendar fallback, so a JMAP backend without the
+/// calendars capability is NOT degraded when CalDAV is configured.
+#[tokio::test]
+async fn readiness_does_not_name_calendar_when_caldav_is_configured() {
+    let jmap = jmap_session_stub(false).await;
+    let caldav = http_stub().await;
+    let state = readiness_state(&jmap, &caldav, Some(("admin", "pw"))).await;
+    let resp = health_check(State(state)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(degraded_header(&resp), None);
+}
+
+/// B4: the calendar handlers only take the JMAP path when the preference is
+/// set, so a deployment with `prefer_jmap_calendar=false` and no CalDAV has NO
+/// calendar backend even though the session advertises the capability.
+/// Mutation caught: reporting on the capability alone.
+#[tokio::test]
+async fn readiness_names_calendar_when_jmap_calendar_is_not_preferred() {
+    let jmap = jmap_session_stub(true).await;
+    let state = readiness_state_with_calendar(&jmap, "", Some(("admin", "pw")), true, false).await;
+    let resp = health_check(State(state)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(degraded_header(&resp).as_deref(), Some("calendar"));
+}
+
+/// B4: with `email_enabled=false` the state has no JMAP email client (only the
+/// shared auth client), so every calendar read falls through to CalDAV. With no
+/// CalDAV there is no calendar path even though the session advertises the
+/// capability. Mutation caught: probing the auth client instead of the client
+/// the calendar operations actually use.
+#[tokio::test]
+async fn readiness_names_calendar_when_the_email_client_is_disabled() {
+    let jmap = jmap_session_stub(true).await;
+    let state = readiness_state_with_calendar(&jmap, "", Some(("admin", "pw")), false, true).await;
+    let resp = health_check(State(state)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(degraded_header(&resp).as_deref(), Some("calendar"));
+}
+
+/// B4: a session body that stalls past the readiness deadline is an explicit
+/// readiness FAILURE (503), not a slow 200 the shipped 5-second healthcheck
+/// turns into a timeout and not a fabricated "calendar missing" degradation.
+#[tokio::test]
+async fn readiness_fails_when_the_capability_lookup_stalls_past_the_deadline() {
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use futures_util::{StreamExt, stream};
+
+    async fn stalled() -> axum::response::Response {
+        // Headers + one chunk go out immediately, then the body never ends: the
+        // status-only arbiter probe succeeds, and only the capability lookup
+        // can hang.
+        let chunks = stream::once(async {
+            Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"{\"capabilities\":{"))
+        })
+        .chain(stream::pending());
+        axum::body::Body::from_stream(chunks).into_response()
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub");
+    let port = listener.local_addr().expect("stub addr").port();
+    let app = axum::Router::new().route("/session", get(stalled));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve stub");
+    });
+    let base = format!("http://127.0.0.1:{port}");
+    let state = readiness_state(&base, "", Some(("admin", "pw"))).await;
+
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        health_check(State(state)),
+    )
+    .await
+    .expect("readiness must answer within the deadline, not await the body forever");
+    assert_eq!(
+        resp.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a stalled capability lookup is an explicit readiness failure"
+    );
+    assert_eq!(
+        degraded_header(&resp),
+        None,
+        "a lookup timeout is a failure, not a degraded surface"
+    );
+}
+
+// --- ADDITIONAL_TESTS.md B5: metrics exposure -------------------------------
+
+/// B5: `/metrics` is an operator surface on an EXACT route. It must not be
+/// reachable through the protocol fallback (which dispatches anything that
+/// looks like the EAS virtual directory) nor through a trailing-slash or
+/// case-variant path, or an unauthenticated client could read the gateway's
+/// internals.
+#[tokio::test]
+async fn metrics_is_not_reachable_through_the_protocol_fallback() {
+    use tower::ServiceExt;
+
+    let state = state_with_backends("http://127.0.0.1:1", "").await;
+    let service = middleware::from_fn(normalize_protocol_path).layer(build_router(state));
+    for (method, path) in [
+        ("POST", "/METRICS"),
+        ("POST", "/Microsoft-Server-ActiveSync/metrics"),
+        ("GET", "/metrics/"),
+        ("GET", "/Metrics"),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .body(axum::body::Body::empty())
+            .expect("request");
+        let resp = service.clone().oneshot(request).await.expect("response");
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "{method} {path} must not reach the metrics handler"
+        );
+    }
+}
+
+/// B5: the exact route still serves Prometheus text, and the ops endpoints
+/// keep their documented semantics: liveness 200 without touching a backend,
+/// readiness 503 with no backend configured, and a protocol route still
+/// demanding credentials (401) instead of answering data.
+#[tokio::test]
+async fn exact_ops_routes_and_protocol_auth_still_work() {
+    use tower::ServiceExt;
+
+    let state = state_with_backends("", "").await;
+    let service = middleware::from_fn(normalize_protocol_path).layer(build_router(state));
+
+    let resp = service
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/metrics")
+                .body(axum::body::Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/plain; version=0.0.4; charset=utf-8")
+    );
+
+    let resp = service
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/health/live")
+                .body(axum::body::Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = service
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/health/ready")
+                .body(axum::body::Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(
+        resp.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "no backend configured is not ready"
+    );
+
+    let resp = service
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/Microsoft-Server-ActiveSync?Cmd=FolderSync&User=u&DeviceId=d")
+                .body(axum::body::Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "the protocol route must still challenge for credentials"
+    );
+}
+
+/// The metrics layer must sit OUTSIDE the response-size guard, so a refused
+/// (over-ceiling) response is counted as the 500 the client received, not as
+/// the handler's 200. Mutation caught: putting `record_http` inside
+/// `guard_response_size` (the pre-fix order) counts a success.
+#[tokio::test]
+async fn over_ceiling_response_is_recorded_as_500_not_200() {
+    use prometheus::Encoder;
+    use tower::ServiceExt;
+
+    fn probe_count(status: &str) -> f64 {
+        let mut buf = Vec::new();
+        prometheus::TextEncoder::new()
+            .encode(&REGISTRY.gather(), &mut buf)
+            .expect("encode metrics");
+        let text = String::from_utf8(buf).expect("metrics are utf-8");
+        text.lines()
+            .filter(|line| {
+                line.starts_with("http_requests_total{")
+                    && line.contains("path=\"/oversz\"")
+                    && line.contains(&format!("status=\"{status}\""))
+            })
+            .filter_map(|line| line.rsplit(' ').next().and_then(|v| v.parse::<f64>().ok()))
+            .sum()
+    }
+
+    let state = state_with_response_cap(2048).await;
+    let service = middleware::from_fn(normalize_protocol_path).layer(build_router(state));
+    let request = Request::builder()
+        .method("GET")
+        .uri("/oversz?n=4096")
+        .body(axum::body::Body::empty())
+        .expect("request");
+    let resp = service.oneshot(request).await.expect("response");
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        probe_count("500") >= 1.0,
+        "the refused response must be counted as 500"
+    );
+    assert_eq!(
+        probe_count("200"),
+        0.0,
+        "the refused response must NOT be counted as a success"
+    );
+}
+
+/// B4: a JMAP backend that answers `/session` with a 2xx whose body is NOT a
+/// session object breaks every JMAP call, so readiness must answer 503 — the
+/// status-only arbiter probe cannot detect it, and a 200 would route traffic to
+/// a gateway that cannot serve a single request. Mutation caught: treating a
+/// capability-probe error as "not degraded" (the pre-fix `Ok(false)`).
+#[tokio::test]
+async fn readiness_fails_when_the_capability_probe_body_is_malformed() {
+    use axum::routing::get;
+
+    async fn garbage() -> &'static str {
+        "{\"this\":\"is not a JMAP session\""
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub");
+    let port = listener.local_addr().expect("stub addr").port();
+    let app = axum::Router::new().route("/session", get(garbage));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve stub");
+    });
+    let base = format!("http://127.0.0.1:{port}");
+    let state = readiness_state(&base, "", Some(("admin", "pw"))).await;
+
+    let resp = health_check(State(state)).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "an unparseable session body is an outage, not a healthy gateway"
+    );
+    assert_eq!(
+        degraded_header(&resp),
+        None,
+        "an outage is a failure, not a degraded surface"
+    );
+}
+
+/// B4: an admin credential the backend REJECTS is not an outage — mail still
+/// works — so readiness stays 200 and names the calendar surface it could not
+/// verify. Mutation caught: mapping the rejection to 503 (which would take a
+/// working gateway out of rotation over a config typo).
+#[tokio::test]
+async fn readiness_stays_ready_but_names_calendar_when_admin_auth_is_rejected() {
+    use axum::routing::get;
+
+    async fn unauthorized() -> (StatusCode, &'static str) {
+        (StatusCode::UNAUTHORIZED, "no")
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub");
+    let port = listener.local_addr().expect("stub addr").port();
+    let app = axum::Router::new().route("/session", get(unauthorized));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve stub");
+    });
+    let base = format!("http://127.0.0.1:{port}");
+    let state = readiness_state(&base, "", Some(("admin", "pw"))).await;
+
+    let resp = health_check(State(state)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(degraded_header(&resp).as_deref(), Some("calendar"));
 }

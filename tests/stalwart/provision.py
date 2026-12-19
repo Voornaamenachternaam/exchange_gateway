@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Provision a throwaway Stalwart v1.1.0 account for the live contract suite.
+
+This runs against a Stalwart server in *recovery mode* (the management API is
+open on the plain-HTTP listener) and creates exactly the objects the gateway's
+live tests need:
+
+  * a Domain (`--domain`, default `example.com`),
+  * a User account (`--user`, default `user`) in that domain with a password
+    credential, so `user@example.com` can authenticate over JMAP,
+  * the `SystemSettings` default domain/hostname.
+
+The password credential secret is an Argon2id PHC string, which is what
+Stalwart stores and verifies (see the Stalwart v1.1.0 `PasswordCredential`
+schema). It is generated here so the workflow never hard-codes a hash.
+
+Only the Python standard library plus `argon2-cffi` is required.
+"""
+
+import argparse
+import base64
+import json
+import sys
+import urllib.error
+import urllib.request
+
+from argon2 import PasswordHasher
+
+# The management API is the only untrusted-response surface in this script: a
+# hostile or broken server must not be able to make it buffer an unbounded
+# body. The bound is applied BEFORE decode, and the error preview is a small
+# fixed slice of it.
+MAX_MANAGEMENT_BODY_BYTES = 4 * 1024 * 1024
+ERROR_PREVIEW_CHARS = 1024
+
+
+def read_bounded(stream, limit=MAX_MANAGEMENT_BODY_BYTES):
+    """Read at most `limit` bytes; one byte more is a typed refusal."""
+    data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise SystemExit(f"management response body exceeded {limit} bytes")
+    return data
+
+
+def jmap_call(base, user, password, calls, using=("urn:ietf:params:jmap:core", "urn:stalwart:jmap")):
+    body = json.dumps({"using": list(using), "methodCalls": calls}).encode()
+    token = base64.b64encode(f"{user}:{password}".encode()).decode()
+    request = urllib.request.Request(
+        base.rstrip("/") + "/",
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Basic {token}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            payload = json.loads(read_bounded(response))
+    except urllib.error.HTTPError as error:  # noqa: PERF203 - surface the body
+        detail = read_bounded(error).decode(errors="replace")[:ERROR_PREVIEW_CHARS]
+        raise SystemExit(f"JMAP call failed: HTTP {error.code}: {detail}") from error
+    for name, result, _call_id in payload.get("methodResponses", []):
+        if name.endswith("/error"):
+            raise SystemExit(f"{name} failed: {json.dumps(result)}")
+    return payload
+
+
+def first_created_id(payload, method):
+    for name, result, _call_id in payload.get("methodResponses", []):
+        if name == method:
+            created = result.get("created") or {}
+            for value in created.values():
+                return value.get("id")
+    raise SystemExit(f"{method} returned no created id: {json.dumps(payload)}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--base", default="http://127.0.0.1:8080/jmap")
+    parser.add_argument("--admin", default="admin")
+    parser.add_argument("--admin-pass", required=True)
+    parser.add_argument("--domain", default="example.com")
+    parser.add_argument("--hostname", default="mail.example.com")
+    parser.add_argument("--user", default="user")
+    parser.add_argument("--user-pass", required=True)
+    args = parser.parse_args()
+
+    hasher = PasswordHasher(time_cost=2, memory_cost=19456, parallelism=1)
+    secret = hasher.hash(args.user_pass)
+
+    domain = jmap_call(
+        args.base,
+        args.admin,
+        args.admin_pass,
+        [
+            [
+                "x:Domain/set",
+                {"create": {"dom": {"name": args.domain}}},
+                "c1",
+            ]
+        ],
+    )
+    domain_id = first_created_id(domain, "x:Domain/set")
+
+    account = jmap_call(
+        args.base,
+        args.admin,
+        args.admin_pass,
+        [
+            [
+                "x:Account/set",
+                {
+                    "create": {
+                        "usr": {
+                            "@type": "User",
+                            "name": args.user,
+                            "domainId": domain_id,
+                            "credentials": {"0": {"@type": "Password", "secret": secret}},
+                        }
+                    }
+                },
+                "c2",
+            ]
+        ],
+    )
+    account_id = first_created_id(account, "x:Account/set")
+
+    jmap_call(
+        args.base,
+        args.admin,
+        args.admin_pass,
+        [
+            [
+                "x:SystemSettings/set",
+                {
+                    "update": {
+                        "singleton": {
+                            "defaultHostname": args.hostname,
+                            "defaultDomainId": domain_id,
+                        }
+                    }
+                },
+                "c3",
+            ]
+        ],
+    )
+
+    print(f"provisioned {args.user}@{args.domain} (domain={domain_id}, account={account_id})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

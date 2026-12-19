@@ -1,0 +1,109 @@
+name: Coverage
+
+# A3: code-coverage gate. Reports overall and NEW-CODE coverage for every pull
+# request. AGENTS.md Definition-of-Done #8 requires new-code coverage to be
+# reported (tool + %), not just asserted; this workflow is that tool.
+#
+# Enforcement: set the repository variable MIN_NEW_CODE_COVERAGE to a percentage
+# (e.g. 60) to fail the job when changed lines fall below it. Left unset (or 0)
+# the job reports the number without gating, so it can be introduced without
+# blocking unrelated work.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  coverage:
+    name: cargo-llvm-cov (overall + new code)
+    runs-on: ubuntu-latest
+    env:
+      MIN_NEW_CODE_COVERAGE: ${{ vars.MIN_NEW_CODE_COVERAGE || '0' }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+
+      - name: Cache cargo registry and build artifacts
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-coverage-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-coverage-
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cca464275180a539ef6913994985122b9923f8a8
+
+      - name: Generate LCOV coverage
+        run: cargo llvm-cov --locked --all-targets --lcov --output-path lcov.info
+
+      - name: Overall coverage summary
+        run: |
+          set -euo pipefail
+          cargo llvm-cov report --summary-only | tee coverage-summary.txt
+          {
+            echo "### Overall coverage"
+            echo '```'
+            cat coverage-summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: New-code coverage (diff-cover)
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --only-binary :all: diff-cover==12.0.0
+          git fetch --no-tags origin "${{ github.base_ref }}"
+          diff-cover lcov.info \
+            --compare-branch "origin/${{ github.base_ref }}" \
+            --html-report diff-coverage.html \
+            --json-report diff-coverage.json \
+            --fail-under "${MIN_NEW_CODE_COVERAGE}" | tee diff-coverage.txt
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          try:
+              report = json.load(open("diff-coverage.json"))
+          except Exception:
+              print("### New-code coverage\n\n_report unavailable_")
+              raise SystemExit(0)
+          total = report.get("total_percent_covered", 0)
+          print("### New-code coverage")
+          print(f"\nChanged-line coverage: **{total:.1f}%**")
+          print(f"\nEnforcement threshold (MIN_NEW_CODE_COVERAGE): `{report.get('fail_under', 'n/a')}`")
+          print("\n<details><summary>Per-file</summary>\n")
+          for name, info in report.get("src_stats", {}).items():
+              pct = info.get("percent_covered", 0)
+              print(f"- `{name}`: {pct:.1f}%")
+          print("\n</details>")
+          PY
+
+      - name: Upload coverage artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: |
+            lcov.info
+            coverage-summary.txt
+            diff-coverage.html
+            diff-coverage.json
+            diff-coverage.txt
+          if-no-files-found: ignore

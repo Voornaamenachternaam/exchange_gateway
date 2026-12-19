@@ -1,0 +1,36 @@
+name: Deployment connectivity
+
+# A6: real deployment connectivity. Builds the shipped Dockerfile, runs the
+# image with the same loopback-only port mapping docker-compose.yml uses, and
+# asserts the gateway is reachable on loopback and refused on the host's
+# public interface. Also validates the compose file and the documented
+# cloudflared tunnel target. See tests/deployment_connectivity.sh.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      skip_image_build:
+        description: "Run only the static checks (no image build)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  connectivity:
+    name: Loopback-only exposure + tunnel target
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      A6_SKIP_IMAGE_BUILD: ${{ github.event.inputs.skip_image_build == 'true' && '1' || '0' }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Run deployment connectivity gate
+        run: bash tests/deployment_connectivity.sh

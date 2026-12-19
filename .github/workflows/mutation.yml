@@ -1,0 +1,216 @@
+name: Mutation testing
+
+# A4: mutation testing with cargo-mutants over the high-value guard/cancel/
+# teardown modules. A mutant that SURVIVES is a test that cannot fail, which is
+# exactly the property AGENTS.md asks new guard/cancel/teardown tests to prove.
+#
+# A whole-file sweep of these modules is ~1,876 mutants; cargo-mutants rebuilds
+# the crate per mutant (~minutes each), so a full sweep cannot finish in a
+# GitHub-hosted job. The automatic gate is therefore DIFF-SCOPED and
+# COUNT-BOUNDED:
+#   * only the PR's changed lines in the two small security-critical guard
+#     files (`src/auth.rs`, `src/oab.rs`) are mutated (`--in-diff`);
+#   * `cargo mutants --list` counts them first; if the count exceeds
+#     `MUTANTS_MAX_LIST` (default 25) the run is skipped with a notice (too many
+#     to finish), otherwise it runs;
+#   * the weekly run does the same over the last seven days of commits;
+#   * `workflow_dispatch` accepts an explicit `files` list for a full sweep of
+#     any module (run it on a larger/self-hosted runner).
+#
+# Enforcement: fails on a broken baseline, on a mutant timeout, and when
+# survivors exceed `MUTANTS_MAX_MISSED`. Raise/lower the budgets with repository
+# variables as coverage improves.
+
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+  # Pre-merge validation: apply the `run-mutation` label to a PR to mutate the
+  # PR's changed guard code. (workflow_dispatch only becomes available once the
+  # workflow exists on the default branch.)
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      files:
+        description: "Space-separated src files to mutate in full (empty = diff-scoped)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  mutants:
+    name: cargo-mutants (guards, cancellation, teardown)
+    if: github.event_name != 'pull_request' || github.event.label.name == 'run-mutation'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      MUTANTS_MAX_MISSED: ${{ vars.MUTANTS_MAX_MISSED || '200' }}
+      MUTANTS_MAX_LIST: ${{ vars.MUTANTS_MAX_LIST || '25' }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          # --in-diff needs the merge base, which a shallow clone omits.
+          fetch-depth: 0
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+
+      - name: Cache cargo registry and build artifacts
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-mutants-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-mutants-
+
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@c9e463e7e6cfa36ddea45a233b6383e7329f7747
+
+      - name: Determine mutation scope
+        id: scope
+        shell: bash
+        run: |
+          set -uo pipefail
+          if [ -n "${INPUTS_FILES:-}" ]; then
+            echo "scope=files" >> "$GITHUB_OUTPUT"
+            echo "Manual full-file scope: ${INPUTS_FILES}"
+            exit 0
+          fi
+          case "${{ github.event_name }}" in
+            pull_request) BASE="origin/${{ github.base_ref }}" ;;
+            schedule)
+              # Oldest commit touched in the last seven days; fall back to the
+              # branch tip (empty diff -> nothing to mutate this week).
+              BASE="$(git log --since='7 days ago' --format=%H | tail -1)"
+              [ -z "$BASE" ] && BASE="HEAD" ;;
+            *) BASE="origin/main" ;;
+          esac
+          # The automatic gate mutates only the two small security-critical
+          # guard files; a diff over the large modules (sync/caldav/jmap) is
+          # hundreds of mutants and cannot finish on a hosted runner.
+          git diff -U0 "${BASE}...HEAD" -- src/auth.rs src/oab.rs > mutants.diff 2>/dev/null || true
+          if [ -s mutants.diff ]; then
+            echo "scope=diff" >> "$GITHUB_OUTPUT"
+            echo "Diff scope vs ${BASE}: $(grep -c '^@@' mutants.diff) hunk(s)"
+          else
+            echo "scope=none" >> "$GITHUB_OUTPUT"
+            echo "No changed guard code to mutate (diff vs ${BASE} is empty)."
+          fi
+        env:
+          INPUTS_FILES: ${{ github.event.inputs.files }}
+
+      - name: Count diff-scoped mutants
+        if: steps.scope.outputs.scope == 'diff'
+        id: count
+        shell: bash
+        run: |
+          set -uo pipefail
+          cargo mutants --list --in-diff mutants.diff > mutants.list 2>/dev/null || true
+          n=$(grep -c . mutants.list || true)
+          echo "count=${n}" >> "$GITHUB_OUTPUT"
+          echo "Diff-scoped mutants: ${n} (cap ${MUTANTS_MAX_LIST})"
+          if [ "${n}" -eq 0 ]; then
+            echo "run=no" >> "$GITHUB_OUTPUT"
+          elif [ "${n}" -gt "${MUTANTS_MAX_LIST}" ]; then
+            echo "run=no" >> "$GITHUB_OUTPUT"
+            echo "::notice::${n} diff-scoped mutants exceed the cap ${MUTANTS_MAX_LIST}; run a full sweep via workflow_dispatch on a larger runner."
+          else
+            echo "run=yes" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run mutation testing
+        if: steps.scope.outputs.scope == 'files' || steps.count.outputs.run == 'yes'
+        shell: bash
+        run: |
+          set -uo pipefail
+          DEFAULT_FILES="src/auth.rs src/oab.rs src/sync.rs src/caldav.rs src/jmap.rs"
+          # cargo-mutants has no --locked flag; --locked is a cargo-test arg and
+          # must follow `--`. `--lib` keeps the per-mutant run to the unit suite
+          # (the guard tests are lib tests). `--in-place` reuses the shared
+          # `target` (incremental rebuilds) and avoids writing a full crate copy
+          # per mutant, which filled the runner disk on a large diff.
+          ARGS=(--in-place --timeout 120 --output mutants.out)
+          if [ "${{ steps.scope.outputs.scope }}" = "files" ]; then
+            FILES="${INPUTS_FILES:-$DEFAULT_FILES}"
+            for f in $FILES; do ARGS+=(--file "$f"); done
+          else
+            ARGS+=(--in-diff mutants.diff)
+          fi
+          echo "cargo mutants ${ARGS[*]} -- --locked --lib"
+          set +e
+          cargo mutants "${ARGS[@]}" -- --locked --lib
+          rc=$?
+          set -e
+          echo "cargo-mutants exit: ${rc}"
+          # 0 = all caught, 2 = survivors (budgeted in the next step), 1 =
+          # general error, 3 = a mutant timed out, 4 = the baseline suite
+          # failed. Only survivors (2) are budget-judged; everything else is a
+          # hard failure.
+          if [ "${rc}" -ne 0 ] && [ "${rc}" -ne 2 ]; then
+            echo "::error::cargo-mutants failed with exit code ${rc}"
+            exit "${rc}"
+          fi
+        env:
+          INPUTS_FILES: ${{ github.event.inputs.files }}
+
+      - name: Summarize outcomes
+        shell: bash
+        run: |
+          set -euo pipefail
+          count() {
+            local file="mutants.out/$1"
+            if [ -f "$file" ]; then grep -c . "$file" || true; else echo 0; fi
+          }
+          caught=$(count caught.txt)
+          missed=$(count missed.txt)
+          unviable=$(count unviable.txt)
+          timeout=$(count timeout.txt)
+          {
+            echo "### Mutation testing"
+            echo ""
+            echo "Scope: ${{ steps.scope.outputs.scope }}"
+            echo ""
+            if [ "${{ steps.scope.outputs.scope }}" = "diff" ] && [ "${{ steps.count.outputs.run }}" != "yes" ]; then
+              echo "Skipped: ${{ steps.count.outputs.count }} diff-scoped mutant(s) (cap ${MUTANTS_MAX_LIST}); run a full sweep via workflow_dispatch on a larger runner."
+              echo ""
+            fi
+            echo "| Outcome | Count |"
+            echo "| --- | --- |"
+            echo "| caught | ${caught} |"
+            echo "| missed (survived) | ${missed} |"
+            echo "| unviable | ${unviable} |"
+            echo "| timeout | ${timeout} |"
+            echo ""
+            echo "Budget (MUTANTS_MAX_MISSED): ${MUTANTS_MAX_MISSED}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -f mutants.out/missed.txt ]; then
+            echo "### Surviving mutants" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            cat mutants.out/missed.txt >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "${timeout}" -gt 0 ]; then
+            echo "::error::${timeout} mutant(s) timed out"
+            exit 1
+          fi
+          if [ "${missed}" -gt "${MUTANTS_MAX_MISSED}" ]; then
+            echo "::error::${missed} surviving mutants exceeds budget ${MUTANTS_MAX_MISSED}"
+            exit 1
+          fi
+
+      - name: Upload mutation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-report
+          path: mutants.out
+          if-no-files-found: ignore
