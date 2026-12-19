@@ -140,10 +140,7 @@ fn name_blob_decode_survives_junk_bytes() {
     // A zero-length blob is empty, not a panic.
     assert_eq!(decode_name_blob(&[]), "");
     // Trailing NUL and odd tail are both trimmed.
-    assert_eq!(
-        decode_name_blob(&[b'A', 0, b'N', 0, 0, 0]),
-        "AN"
-    );
+    assert_eq!(decode_name_blob(&[b'A', 0, b'N', 0, 0, 0]), "AN");
 }
 
 /// The tag-count cap is `>`, not `>=`: a COMPLETE 4096-tag array decodes and a

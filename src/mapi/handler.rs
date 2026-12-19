@@ -16619,11 +16619,7 @@ async fn try_fetch_contact_rows(
 /// The retained source drops the inline photo payload (see
 /// [`crate::mapi::converters::ContactSource`]), so a folder view of a large
 /// address book holds the contact data but not every avatar's base64.
-fn contact_table_row(
-    href: &str,
-    vcard: &str,
-    photo_cap: usize,
-) -> crate::mapi::session::TableRow {
+fn contact_table_row(href: &str, vcard: &str, photo_cap: usize) -> crate::mapi::session::TableRow {
     let source: std::sync::Arc<dyn std::any::Any + Send + Sync> = std::sync::Arc::new(
         crate::mapi::converters::ContactSource::new(vcard, href, photo_cap),
     );
@@ -16708,9 +16704,7 @@ async fn carddav_contact_rows(
     };
     Ok(contacts
         .into_iter()
-        .map(|c| {
-            contact_table_row(&c.href, &c.vcard, crate::contacts::contact_photo_cap(cfg))
-        })
+        .map(|c| contact_table_row(&c.href, &c.vcard, crate::contacts::contact_photo_cap(cfg)))
         .collect())
 }
 

@@ -4,8 +4,8 @@ use super::{
     mapi_notification_wait_chunked, middleware, normalize_protocol_path, protocol_path_rewrite,
     query_map, request_span_target, smtp_readiness_gate, wants_large_body_budget,
 };
-use exchange_gateway::metrics::REGISTRY;
 use axum::response::Response;
+use exchange_gateway::metrics::REGISTRY;
 use secrecy::SecretString;
 
 async fn state_with_backends(jmap_base: &str, caldav_base: &str) -> Arc<AppState> {

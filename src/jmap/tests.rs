@@ -1,13 +1,13 @@
 use super::{
-    CalendarCapabilityReport, CalendarEventMissing, CannotCalculateChanges, ContactCardDestroyOutcome, CredentialCheck,
-    DEFAULT_MAX_OBJECTS_IN_GET, Deserialize, HashMap, JMAP_CAL_AVAILABILITY_CAPABILITY,
-    JMAP_CAL_CAPABILITY, JMAP_CONTACTS_CAPABILITY, JMAP_CORE_CAPABILITY, JmapCalendar,
-    JmapCalendarEvent, JmapClient, JmapEmail, JmapEmailAddress, JmapMethodCall, JmapRequest,
-    JmapSession, MailboxDestroyOutcome, MailboxListResult, QueryCalendarEventsParams,
-    QueryEmailsParams, Result, SENT_CANDIDATE_MAX_PAGES, SENT_CANDIDATE_PAGE, SecretString,
-    SentCopyMatch, SetCalendarEventParams, SubmissionAck, SubmitEmailParams, VacationResponse,
-    Value, calendar_event_etag, chunk_ids, json, parse_calendar_event_list,
-    session_max_objects_in_get,
+    CalendarCapabilityReport, CalendarEventMissing, CannotCalculateChanges,
+    ContactCardDestroyOutcome, CredentialCheck, DEFAULT_MAX_OBJECTS_IN_GET, Deserialize, HashMap,
+    JMAP_CAL_AVAILABILITY_CAPABILITY, JMAP_CAL_CAPABILITY, JMAP_CONTACTS_CAPABILITY,
+    JMAP_CORE_CAPABILITY, JmapCalendar, JmapCalendarEvent, JmapClient, JmapEmail, JmapEmailAddress,
+    JmapMethodCall, JmapRequest, JmapSession, MailboxDestroyOutcome, MailboxListResult,
+    QueryCalendarEventsParams, QueryEmailsParams, Result, SENT_CANDIDATE_MAX_PAGES,
+    SENT_CANDIDATE_PAGE, SecretString, SentCopyMatch, SetCalendarEventParams, SubmissionAck,
+    SubmitEmailParams, VacationResponse, Value, calendar_event_etag, chunk_ids, json,
+    parse_calendar_event_list, session_max_objects_in_get,
 };
 use base64::Engine;
 
@@ -5462,10 +5462,7 @@ async fn query_email_ids_fails_closed_on_a_malformed_result() {
             .await
             .err()
             .unwrap_or_else(|| panic!("{name}: a malformed result must be a typed error"));
-        assert!(
-            err.to_string().contains("Email/query"),
-            "{name}: {err}"
-        );
+        assert!(err.to_string().contains("Email/query"), "{name}: {err}");
     }
 
     // A genuine empty list is still a valid result.
@@ -5524,7 +5521,10 @@ async fn get_session_error_preview_is_bounded_but_keeps_the_prefix() {
         .await
         .expect_err("a 500 session response must be an error");
     let text = err.to_string();
-    assert!(text.contains("PREFIX-MARKER"), "the preview keeps the prefix: {text}");
+    assert!(
+        text.contains("PREFIX-MARKER"),
+        "the preview keeps the prefix: {text}"
+    );
     assert!(
         !text.contains("TAIL-MARKER"),
         "the preview must be bounded, not the whole body"

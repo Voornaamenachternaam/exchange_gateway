@@ -860,22 +860,22 @@ async fn oversized_calendar_query_falls_back_to_etag_inventory() {
     let handler = {
         let seen = seen.clone();
         move |body: String| {
-        let huge = huge.clone();
-        let etag_body = etag_body.to_string();
-        let seen = seen.clone();
-        async move {
-            seen.lock().expect("record").push(body.clone());
-            let payload = if body.contains("calendar-data") {
-                huge
-            } else {
-                etag_body
-            };
-            axum::response::Response::builder()
-                .status(axum::http::StatusCode::MULTI_STATUS)
-                .header("content-type", "application/xml")
-                .body(axum::body::Body::from(payload))
-                .expect("response")
-        }
+            let huge = huge.clone();
+            let etag_body = etag_body.to_string();
+            let seen = seen.clone();
+            async move {
+                seen.lock().expect("record").push(body.clone());
+                let payload = if body.contains("calendar-data") {
+                    huge
+                } else {
+                    etag_body
+                };
+                axum::response::Response::builder()
+                    .status(axum::http::StatusCode::MULTI_STATUS)
+                    .header("content-type", "application/xml")
+                    .body(axum::body::Body::from(payload))
+                    .expect("response")
+            }
         }
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

@@ -1804,10 +1804,7 @@ async fn calendar_surface_degraded(state: &Arc<AppState>) -> Result<bool, ()> {
         // authoritative rejection of the admin credential leaves mail working
         // and only makes the calendar surface unverifiable, so it is reported
         // as degraded rather than as an outage.
-        match jmap
-            .probe_auth(&state.cfg.admin_username, &password)
-            .await
-        {
+        match jmap.probe_auth(&state.cfg.admin_username, &password).await {
             exchange_gateway::auth::CredentialCheck::Valid => {}
             exchange_gateway::auth::CredentialCheck::Invalid => return Ok(true),
             exchange_gateway::auth::CredentialCheck::BackendError(_) => return Err(()),

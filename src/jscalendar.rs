@@ -333,8 +333,7 @@ fn equivalent_at(expected: &Value, actual: &Value, lenient: bool) -> bool {
                 })
         }
         (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len()
-                && a.iter().zip(b).all(|(x, y)| equivalent_at(x, y, lenient))
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| equivalent_at(x, y, lenient))
         }
         _ => expected == actual,
     }
