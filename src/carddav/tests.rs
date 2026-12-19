@@ -502,3 +502,47 @@ async fn body_cap_boundary_is_exact_and_the_streaming_guard_is_live() {
         assert_eq!(typed.limit, LIMIT);
     }
 }
+
+/// The REPORT path's individual-GET fallback must FAIL CLOSED: a member whose
+/// single-resource body is past the ceiling is not "absent". Dropping it would
+/// make the EAS Contacts diff report a still-existing contact as deleted.
+/// This drives `list_contacts` (the REPORT branch): the REPORT omits
+/// `<address-data>` for `b.vcf`, forcing the per-resource GET for that member.
+#[tokio::test]
+async fn report_listing_propagates_an_oversized_individual_vcard() {
+    use wiremock::matchers::{method, path};
+
+    let server = wiremock::MockServer::start().await;
+    let report = r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">
+        <D:response><D:href>a.vcf</D:href><D:propstat><D:prop><D:getetag>"1"</D:getetag>
+        <C:address-data>BEGIN:VCARD\r\nVERSION:3.0\r\nFN:A\r\nEND:VCARD\r\n</C:address-data>
+        </D:prop></D:propstat></D:response>
+        <D:response><D:href>b.vcf</D:href><D:propstat><D:prop><D:getetag>"2"</D:getetag></D:prop></D:propstat></D:response>
+        </D:multistatus>"#;
+    wiremock::Mock::given(method("REPORT"))
+        .respond_with(wiremock::ResponseTemplate::new(207).set_body_string(report))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(method("GET"))
+        .and(path("/dav/card/u/b.vcf"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_string("x".repeat(super::MAX_CARDDAV_BODY_BYTES + 1)),
+        )
+        .mount(&server)
+        .await;
+
+    let client = CarddavClient {
+        base: format!("{}/dav/card", server.uri()),
+        client: Client::new(),
+    };
+    let err = client
+        .list_contacts("u", "p", None)
+        .await
+        .expect_err("an oversized member GET must fail the listing, not omit the contact");
+    assert!(
+        err.downcast_ref::<crate::caldav::CalDavBodyTooLarge>()
+            .is_some(),
+        "the typed bound must survive the context wrapper, got: {err}"
+    );
+}

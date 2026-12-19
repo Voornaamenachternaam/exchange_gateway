@@ -263,8 +263,8 @@ every pull request.
 
 Local gate on the working tree (Rust 1.100.1), all commands from the repo root:
 
-- `cargo test --no-fail-fast` = **2,494 green, 0 failed**
-  (2,318 lib + 73 bin + 102 integration + 1 doc; integration = 3 + 1 + 14 + 6 +
+- `cargo test --no-fail-fast` = **2,495 green, 0 failed**
+  (2,319 lib + 73 bin + 102 integration + 1 doc; integration = 3 + 1 + 14 + 6 +
   5 + 4 + 10 + 15 + 11 + 16 + 8 + 1 + 8).
 - `cargo clippy --all-targets -- -D warnings` = 0.
 - Never-crash lints (`cargo clippy --lib --bins -- -D clippy::unwrap_used
@@ -278,6 +278,7 @@ Tests added/changed in this round and the mutation each one catches:
 
 | Test | Mutation it catches |
 | --- | --- |
+| `carddav::tests::report_listing_propagates_an_oversized_individual_vcard` | dropping the REPORT branch's member-GET error (`Ok(_) => continue`), which would report a live contact as deleted |
 | `carddav::tests::body_cap_boundary_is_exact_and_the_streaming_guard_is_live` | `>=` instead of `>` at the ceiling; removal of the streaming accumulator (the chunked case has no `Content-Length`) |
 | `ews::tests::category_list_fails_closed_when_email_get_drops_a_row` | dropping the shortfall check, which would publish a truncated master category list |
 | `ews::tests::update_item_preserves_fields_the_request_does_not_name` | rendering a blank `CalendarItem` template for a readable stored event (the vanished-event test only proves NO write) |

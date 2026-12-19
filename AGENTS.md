@@ -2402,8 +2402,8 @@ the source; every finding below was concurred with and fixed. Delivered:
   manifest validator hashes the payload ETag AND the content version, and
   `next_content_version` is monotonic in wall time, so a new version always
   changes the manifest); the readiness calendar-capability probe ALREADY has
-  its own deadline (`READINESS_CALENDAR_DEADLINE`, expiry is an unhealthy
-  result).
+  its own deadline (`READINESS_CAPABILITY_TIMEOUT` = 2s, expiry is an
+  unhealthy result).
 - Deferred (risk register, not silent): `SessionManager::sweep_idle` has no
   test; `list_journal_since_seq` is unbounded (pre-existing, out of scope);
   `RopGetReceiveFolderTable`/non-chunked table encoders remain bounded only by
@@ -2412,6 +2412,36 @@ the source; every finding below was concurred with and fixed. Delivered:
   `SnapshotExpired`, never served); the router response ceiling can veto an EWS
   delta page after its sync state was committed, so an operator must raise
   `GATEWAY_MAX_RESPONSE_BYTES` (or lower `MaxChangesReturned`) to deliver it.
-Gate: 2,318 lib + 73 bin + 103 integration/doc = 2,494 green, clippy
+### Second review on the same head (review `6420849689`)
+7 inline + 3 architecture rows; 2 fixed by the round above, 4 refuted, 1
+accepted residual, 1 fixed here.
+- **FIXED (new test)**: the REPORT branch's individual-GET fallback is now
+  pinned, not just read — `carddav::tests::report_listing_propagates_an_oversized_individual_vcard`
+  serves a REPORT that omits `<address-data>` for one member and an oversized
+  GET for that member, and asserts `list_contacts` answers the typed
+  `CalDavBodyTooLarge` (the mutation it catches is `Ok(_) => continue`, which
+  would report a live contact as deleted). `fallback_listing_propagates_an_unreadable_vcard_body`
+  covers the PROPFIND fallback; the two together cover both listing paths.
+- REFUTED (vCard body cap): `contact_vcard_body_cap` already charges the
+  RFC 6350 §3.2 fold (ceil(base64/74) × 77 + 1 MiB), and
+  `contact_vcard_body_cap_fits_a_max_size_photo` measures a REAL serialized
+  vCard rather than re-deriving the formula. The review's arithmetic matches an
+  older version of the helper that counted base64 only.
+- REFUTED (readiness capability lookup has no deadline): `degraded_surfaces`
+  awaits `calendar_surface_degraded`, whose probe runs under
+  `READINESS_CAPABILITY_TIMEOUT` (2s) and answers `Err(())` → 503 on expiry.
+- REFUTED (probe accepts a JMAP capability when calendars use CalDAV): the
+  probe returns `Ok(false)` (usable) whenever `caldav_base` is configured and
+  `Ok(true)` (degraded) when `!prefer_jmap_calendar` or `state.jmap_client` is
+  `None` (an `email_enabled=false` deployment keeps only the auth client).
+- REFUTED (`sqlite_schema.sql` still overrides `busy_timeout`): the pragmas were
+  removed; line 9 is the comment that documents why.
+- REFUTED (EAS Contacts reply vetoed by the router after its diff committed):
+  `contacts::contacts_sync_budget` sizes the page to
+  `max_response_bytes - envelope - reserved`, and a first command that cannot
+  fit is a typed Status 6 BEFORE any `contact_map`/SyncKey write.
+- ACCEPTED: the OAB versioned filename's process-local identity (risk register
+  row 7) — a cross-process collision is detected by the digest.
+Gate: 2,319 lib + 73 bin + 103 integration/doc = 2,495 green, clippy
 `--all-targets -D warnings` 0, never-crash lints 0, rustfmt clean on every
 touched file, release build warning-free.
