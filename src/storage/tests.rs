@@ -2460,11 +2460,11 @@ fn temp_db_url(tag: &str) -> (std::path::PathBuf, String) {
 
 #[tokio::test]
 async fn new_pool_enables_wal_busy_timeout_and_foreign_keys_on_every_connection() {
-    // busy_timeout and foreign_keys are PER-CONNECTION pragmas: the
-    // sqlite_schema.sql PRAGMA lines only reach the single connection
-    // that ran the schema, so the pool must set them via connect options
-    // or later pooled connections lose the SQLITE_BUSY grace (AUDIT §19).
-    // journal_mode=WAL is file-persistent; assert it took effect too.
+    // busy_timeout and foreign_keys are PER-CONNECTION pragmas, so the pool
+    // must set them via connect options for every connection; journal_mode=WAL
+    // is file-persistent, so assert it took effect too (AUDIT §19). The schema
+    // script deliberately carries neither per-connection pragma — it would
+    // override the configured values on whichever connection ran it.
     let (_dir, url) = temp_db_url("pragmas");
     let storage = Storage::new(&url).await.expect("storage");
     storage.init_schema().await.expect("init schema");
@@ -2495,6 +2495,38 @@ async fn new_pool_enables_wal_busy_timeout_and_foreign_keys_on_every_connection(
             .await
             .expect("foreign_keys");
         assert_eq!(foreign_keys, 1, "foreign keys enabled per connection");
+    }
+}
+
+#[tokio::test]
+async fn init_schema_does_not_override_the_configured_busy_timeout() {
+    // The schema script used to carry `PRAGMA busy_timeout = 5000` (and
+    // `foreign_keys = ON`), which silently replaced the value configured
+    // through the connect options on whichever pooled connection executed the
+    // script — so a deployment that raised or lowered the timeout got 5s back.
+    // A DISTINCT configured value must survive `init_schema` on every
+    // connection.
+    let (_dir, url) = temp_db_url("pragma-override");
+    let configured = std::time::Duration::from_secs(60);
+    let storage = Storage::with_busy_timeout(&url, configured)
+        .await
+        .expect("storage");
+    storage.init_schema().await.expect("init schema");
+
+    let mut conns = Vec::new();
+    for _ in 0..Storage::POOL_SIZE {
+        conns.push(storage.pool().acquire().await.expect("acquire"));
+    }
+    for conn in &mut conns {
+        let busy_timeout: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
+            .fetch_one(&mut **conn)
+            .await
+            .expect("busy_timeout");
+        assert_eq!(
+            busy_timeout,
+            configured.as_millis() as i64,
+            "the schema must not override the configured busy timeout"
+        );
     }
 }
 

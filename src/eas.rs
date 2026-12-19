@@ -9605,6 +9605,11 @@ async fn handle_sync_collections(ctx: &SyncCtx<'_>, collections: &[SyncCollectio
                 None => {
                     // Perform server-side sync to fetch changes (after applying
                     // client mutations), windowed per MS-ASCMD §2.2.3.199.
+                    // The mutation responses are echoed into the SAME reply, so
+                    // their size is reserved out of the Contacts page budget:
+                    // a page the response ceiling would refuse is a page the
+                    // client can never receive, and its committed diff would be
+                    // lost.
                     match crate::contacts::sync_contacts(
                         state,
                         username,
@@ -9612,6 +9617,7 @@ async fn handle_sync_collections(ctx: &SyncCtx<'_>, collections: &[SyncCollectio
                         Some(incoming_key),
                         device_id,
                         Some(effective_collection_window),
+                        contact_mutation_responses.len(),
                     )
                     .await
                     {

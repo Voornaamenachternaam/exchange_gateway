@@ -8056,14 +8056,27 @@ impl PushNotifier for EwsPushNotifier {
                 // The callback's acknowledgement is a tiny SOAP envelope, but it
                 // is CLIENT-authored: bound it rather than buffering whatever
                 // the callback sends.
-                let bytes = read_push_response_bounded(resp).await.map_err(|e| {
-                    tracing::warn!(
-                        target: "ews",
-                        push_url = %redact_url(&url),
-                        error = %e,
-                        "Failed to read push notification response body"
-                    );
-                })?;
+                //
+                // A 2xx means the callback ACCEPTED the notification; the body
+                // only carries the optional `SubscriptionStatus=Unsubscribe`.
+                // An unreadable body (over the ceiling, or truncated) is
+                // therefore DELIVERED, never a delivery failure: counting it as
+                // one would drop a healthy subscription after
+                // `PUSH_MAX_CONSECUTIVE_FAILURES` even though the client
+                // processed every notification, and the batch watermark has
+                // already advanced (there is no replay).
+                let bytes = match read_push_response_bounded(resp).await {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "ews",
+                            push_url = %redact_url(&url),
+                            error = %e,
+                            "Push notification acknowledgement unreadable; treating the 2xx as delivered"
+                        );
+                        return Ok(PushDeliveryStatus::Delivered);
+                    }
+                };
                 // Honour an explicit client `SubscriptionStatus=Unsubscribe`.
                 let text = String::from_utf8_lossy(&bytes);
                 if extract_first_tag_text(&text, b"SubscriptionStatus").as_deref()
@@ -9172,51 +9185,19 @@ async fn load_stored_calendar_item(
 ) -> StoredCalendarLoad {
     let href = &stored_item.resource_href;
     if href.starts_with("jmap://calendar/") {
-        let Some(jmap) = state.jmap_client.as_ref() else {
-            tracing::warn!(
-                item_id = %stored_item.server_id,
-                "UpdateItem: JMAP client is not configured for a JMAP-backed event"
-            );
-            return StoredCalendarLoad::Unavailable;
-        };
-        let account_id = match jmap.get_account_id(owner, password).await {
-            Ok(id) => id,
-            Err(e) => {
-                tracing::warn!(error = %e, "UpdateItem: JMAP account lookup failed");
-                return StoredCalendarLoad::Unavailable;
-            }
-        };
-        let Some(event_id) = href
-            .trim_start_matches("jmap://calendar/")
-            .split('/')
-            .nth(1)
-        else {
-            tracing::warn!(href = %href, "UpdateItem: malformed JMAP calendar href");
-            return StoredCalendarLoad::Unavailable;
-        };
-        let (ics, _id, _etag) = match jmap
-            .get_calendar_event(&account_id, event_id, owner, password)
-            .await
-        {
-            Ok(v) => v,
+        // The event lives in the account its href names, which need not be the
+        // primary mail account: reading the primary account would answer
+        // `Gone`/`Unavailable` for a live event.
+        return match fetch_jmap_calendar_item(state, owner, password.expose_secret(), href).await {
+            Ok((item, _etag)) => StoredCalendarLoad::Loaded(Box::new(item)),
             Err(e)
                 if e.downcast_ref::<crate::jmap::CalendarEventMissing>()
                     .is_some() =>
             {
-                return StoredCalendarLoad::Gone;
+                StoredCalendarLoad::Gone
             }
             Err(e) => {
                 tracing::warn!(error = %e, "UpdateItem: stored event read failed");
-                return StoredCalendarLoad::Unavailable;
-            }
-        };
-        return match parse_ics_event(&ics) {
-            Some(item) => StoredCalendarLoad::Loaded(Box::new(item)),
-            None => {
-                tracing::warn!(
-                    item_id = %stored_item.server_id,
-                    "UpdateItem: stored event payload is unparseable"
-                );
                 StoredCalendarLoad::Unavailable
             }
         };
@@ -14393,6 +14374,18 @@ async fn collect_jmap_category_labels(
             )
             .await
             .context("category list: Email/get failed")?;
+        // FAIL-CLOSED on a shortfall: JMAP answers only the ids that still
+        // exist, so a batch that comes back short means either a concurrent
+        // delete or a backend that dropped rows. Publishing the union of a
+        // PARTIAL sample would silently truncate the master list, which can
+        // make the client drop categories; a rare retry is the cheaper error.
+        if emails.len() != batch.len() {
+            anyhow::bail!(
+                "category list: Email/get returned {} of {} requested messages",
+                emails.len(),
+                batch.len()
+            );
+        }
         for email in &emails {
             for label in email.category_labels() {
                 labels.insert(label);

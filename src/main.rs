@@ -1457,13 +1457,13 @@ fn build_router(app_state: Arc<AppState>) -> Router {
     let router = router
         .route("/__panic_probe", get(panic_probe))
         .route("/__response_size_probe", get(response_size_probe))
+        // Short name on purpose: `metrics::normalize_path` collapses a path
+        // segment of 8+ chars to `{id}`, which would share the metric series
+        // with every other id-shaped probe.
+        .route("/oversz", get(response_size_probe))
         .route("/__streaming_response_probe", get(streaming_response_probe));
 
     router
-        .layer(middleware::from_fn_with_state(
-            app_state.clone(),
-            record_http,
-        ))
         .layer(middleware::from_fn_with_state(
             app_state.clone(),
             validate_request,
@@ -1474,6 +1474,12 @@ fn build_router(app_state: Arc<AppState>) -> Router {
         .layer(middleware::from_fn_with_state(
             app_state.clone(),
             guard_response_size,
+        ))
+        // OUTSIDE the size guard, so a refused response is recorded as the 500
+        // the client actually received (inside it, the success would be counted).
+        .layer(middleware::from_fn_with_state(
+            app_state.clone(),
+            record_http,
         ))
         .layer(middleware::from_fn_with_state(
             app_state.clone(),
@@ -1728,44 +1734,95 @@ fn warn_degraded_directory_surfaces(state: &Arc<AppState>) {
 /// Every surface that is DEGRADED right now (present but limited), as opposed
 /// to absent: the directory surfaces from [`degraded_directory_surfaces`] plus
 /// `calendar` when the backend can serve no calendar at all.
-async fn degraded_surfaces(state: &Arc<AppState>) -> Vec<&'static str> {
+///
+/// `Err(())` means the calendar-capability lookup did not finish within
+/// [`READINESS_CAPABILITY_TIMEOUT`], which readiness answers as an explicit
+/// failure rather than a slow success the container healthcheck would time out.
+async fn degraded_surfaces(state: &Arc<AppState>) -> Result<Vec<&'static str>, ()> {
     let mut surfaces = degraded_directory_surfaces(&state.cfg).to_vec();
-    if calendar_surface_degraded(state).await {
+    if calendar_surface_degraded(state).await? {
         surfaces.push("calendar");
     }
-    surfaces
+    Ok(surfaces)
 }
 
+/// Deadline for the readiness calendar-capability lookup.
+///
+/// Readiness runs inside the shipped 5-second container healthcheck
+/// (`Dockerfile`: `--timeout=5s`), and the status-only arbiter probe above can
+/// spend up to its own 5-second timeout. The capability lookup is a SECOND
+/// network round trip whenever the admin session is not cached (the session
+/// cache TTL is 5 minutes), so it is bounded well below the healthcheck budget
+/// and its expiry is an explicit readiness FAILURE.
+const READINESS_CAPABILITY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether the calendar surface is DEGRADED (`Ok(true)`), usable (`Ok(false)`),
+/// or could not be determined within the readiness budget (`Err`).
+///
 /// Calendar operations are JMAP-first with CalDAV as the fallback
-/// (draft-ietf-jmap-calendars §1.5.1). With no CalDAV configured AND a JMAP
-/// session that does not advertise `urn:ietf:params:jmap:calendars`, there is
-/// NO calendar backend: every EAS/EWS/MAPI calendar read and write fails per
-/// request. That is a degraded SURFACE, not an outage, so readiness stays 200
-/// and names it.
+/// (draft-ietf-jmap-calendars §1.5.1), and the handlers pick the backend with
+/// exactly this condition (`cfg.prefer_jmap_calendar && state.jmap_client`):
+///
+/// * a configured CalDAV backend always serves calendars (it is the fallback
+///   whenever the JMAP path is not selected or cannot serve), so the surface is
+///   usable without any probe;
+/// * with no CalDAV, a deployment that does not PREFER JMAP Calendar — or that
+///   has no email client (`state.jmap_client` is `None` when
+///   `email_enabled=false`, even though the auth client exists) — has no
+///   calendar backend at all, whatever the session advertises;
+/// * otherwise the JMAP session must advertise
+///   `urn:ietf:params:jmap:calendars`.
 ///
 /// The probe uses the warmed admin session (moka-cached, so readiness normally
-/// costs nothing). It cannot run without admin credentials, and a probe
-/// FAILURE is an outage the arbiter check above already answers 503 — neither
-/// is reported as a degraded surface.
-async fn calendar_surface_degraded(state: &Arc<AppState>) -> bool {
+/// costs nothing) and cannot run without admin credentials; in that case the
+/// directory surfaces are already reported degraded and the calendar is left
+/// unreported rather than falsely declared missing. A backend failure — a
+/// transport/5xx error, an unreadable body, or a 2xx whose body is not a JMAP
+/// session object — is an outage (`Err`, 503): every JMAP call would fail, and
+/// the status-only arbiter probe above cannot see it. An authoritative
+/// rejection of the admin credential is NOT an outage (mail keeps working), so
+/// it reports `calendar` as degraded instead. A DEADLINE expiry is `Err`
+/// because a slow success would otherwise blow the healthcheck budget.
+async fn calendar_surface_degraded(state: &Arc<AppState>) -> Result<bool, ()> {
     if !state.cfg.caldav_base.is_empty() {
-        return false;
+        return Ok(false);
+    }
+    if !state.cfg.prefer_jmap_calendar || state.jmap_client.is_none() {
+        return Ok(true);
     }
     let Some(jmap) = state.auth_verifier.shared_jmap_client() else {
-        return false;
+        return Ok(false);
     };
     if state.cfg.admin_username.is_empty() || state.cfg.admin_password.is_empty() {
-        return false;
+        return Ok(false);
     }
     let password = secrecy::SecretString::from(state.cfg.admin_password.clone());
-    match jmap
-        .warm_session(&state.cfg.admin_username, &password)
-        .await
-    {
-        Ok(session) => !session
+    let probe = async {
+        // Classify the admin session BEFORE reading its capabilities: a 2xx
+        // whose body is not a JMAP session object (or any other backend
+        // failure) means every JMAP call fails, so readiness must say 503. An
+        // authoritative rejection of the admin credential leaves mail working
+        // and only makes the calendar surface unverifiable, so it is reported
+        // as degraded rather than as an outage.
+        match jmap
+            .probe_auth(&state.cfg.admin_username, &password)
+            .await
+        {
+            exchange_gateway::auth::CredentialCheck::Valid => {}
+            exchange_gateway::auth::CredentialCheck::Invalid => return Ok(true),
+            exchange_gateway::auth::CredentialCheck::BackendError(_) => return Err(()),
+        }
+        let session = jmap
+            .warm_session(&state.cfg.admin_username, &password)
+            .await
+            .map_err(|_| ())?;
+        Ok(!session
             .capabilities
-            .contains_key(exchange_gateway::jmap::JMAP_CAL_CAPABILITY),
-        Err(_) => false,
+            .contains_key(exchange_gateway::jmap::JMAP_CAL_CAPABILITY))
+    };
+    match tokio::time::timeout(READINESS_CAPABILITY_TIMEOUT, probe).await {
+        Ok(result) => result,
+        Err(_) => Err(()),
     }
 }
 
@@ -1774,8 +1831,23 @@ async fn calendar_surface_degraded(state: &Arc<AppState>) -> bool {
 /// surfaces travel as a header so an operator can see them without a restart
 /// (AUDIT.md §9).
 async fn readiness_ok(state: &Arc<AppState>) -> Response {
+    let surfaces = match degraded_surfaces(state).await {
+        Ok(surfaces) => surfaces,
+        Err(()) => {
+            warn!(
+                target: "health",
+                status = "unhealthy",
+                check = "calendar_capability",
+                "Health check failed - calendar capability lookup exceeded the readiness deadline"
+            );
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Calendar capability lookup timed out",
+            )
+                .into_response();
+        }
+    };
     let mut resp = (StatusCode::OK, "OK").into_response();
-    let surfaces = degraded_surfaces(state).await;
     if !surfaces.is_empty() {
         resp.headers_mut().insert(
             header::HeaderName::from_static("x-degraded-surfaces"),

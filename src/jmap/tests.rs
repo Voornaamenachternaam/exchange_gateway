@@ -1,5 +1,5 @@
 use super::{
-    CalendarCapabilityReport, CannotCalculateChanges, ContactCardDestroyOutcome, CredentialCheck,
+    CalendarCapabilityReport, CalendarEventMissing, CannotCalculateChanges, ContactCardDestroyOutcome, CredentialCheck,
     DEFAULT_MAX_OBJECTS_IN_GET, Deserialize, HashMap, JMAP_CAL_AVAILABILITY_CAPABILITY,
     JMAP_CAL_CAPABILITY, JMAP_CONTACTS_CAPABILITY, JMAP_CORE_CAPABILITY, JmapCalendar,
     JmapCalendarEvent, JmapClient, JmapEmail, JmapEmailAddress, JmapMethodCall, JmapRequest,
@@ -1974,6 +1974,52 @@ async fn get_calendar_events_errors_when_conversion_fails() {
         .get_calendar_events("acct", &ids, None, "u", &pw)
         .await;
     assert!(result.is_err(), "unconvertible batch event must be Err");
+}
+
+#[tokio::test]
+async fn get_calendar_event_missing_requires_the_requested_id_in_not_found() {
+    // RFC 8620 §5.3: only a `notFound` entry naming THIS id is authoritative.
+    // A malformed `notFound` (a string) and one naming another id must stay a
+    // retryable read error, never a false "the event is gone" (EWS would turn
+    // it into ErrorItemNotFound and the client would drop its local copy).
+    for not_found in [json!("e1"), json!(["other"])] {
+        let response = json!({
+            "methodResponses": [
+                ["CalendarEvent/get", { "list": [], "notFound": not_found }, "eg0"]
+            ]
+        });
+        let base = spawn_stub_jmap_api_server(response).await;
+        let client = JmapClient::new(&base).unwrap();
+        let pw = SecretString::from("pw");
+        let err = client
+            .get_calendar_event("acct", "e1", "u", &pw)
+            .await
+            .expect_err("an unrelated notFound must be a read error");
+        assert!(
+            err.downcast_ref::<CalendarEventMissing>().is_none(),
+            "an unrelated/malformed notFound must not be CalendarEventMissing"
+        );
+    }
+}
+
+#[tokio::test]
+async fn get_calendar_event_missing_matches_an_explicit_not_found_entry() {
+    let response = json!({
+        "methodResponses": [
+            ["CalendarEvent/get", { "list": [], "notFound": ["e1"] }, "eg0"]
+        ]
+    });
+    let base = spawn_stub_jmap_api_server(response).await;
+    let client = JmapClient::new(&base).unwrap();
+    let pw = SecretString::from("pw");
+    let err = client
+        .get_calendar_event("acct", "e1", "u", &pw)
+        .await
+        .expect_err("an explicit notFound entry must be Missing");
+    assert!(
+        err.downcast_ref::<CalendarEventMissing>().is_some(),
+        "got {err}"
+    );
 }
 
 #[tokio::test]
@@ -5380,5 +5426,112 @@ async fn query_all_mailboxes_rejects_a_get_that_drops_an_id() {
     assert!(
         err.to_string().contains("Mailbox/get returned"),
         "the dropped-id mismatch surfaces as a typed walk error, got: {err}"
+    );
+}
+
+/// `Email/query`'s `ids` is a REQUIRED String[] (RFC 8621 §5.5). A result that
+/// omits it, or carries a non-string element, is malformed — answering `Ok([])`
+/// would turn a backend bug into a successful "nothing matches" (the EWS
+/// category collector would report an empty category set). Mutation caught:
+/// `.and_then(|v| v.as_array()).unwrap_or_default()`.
+#[tokio::test]
+async fn query_email_ids_fails_closed_on_a_malformed_result() {
+    let pw = SecretString::from("pw");
+    for (name, result) in [
+        ("missing ids", json!({ "queryState": "q" })),
+        ("non-array ids", json!({ "ids": "m1" })),
+        ("non-string element", json!({ "ids": ["m1", 7] })),
+    ] {
+        let response = json!({
+            "methodResponses": [["Email/query", result, "q0"]]
+        });
+        let base = spawn_stub_jmap_api_server(response).await;
+        let client = JmapClient::new(&base).unwrap();
+        let err = client
+            .query_email_ids(QueryEmailsParams {
+                account_id: "a",
+                filter: None,
+                sort: None,
+                position: 0,
+                limit: 100,
+                anchor: None,
+                anchor_offset: 0,
+                username: "u",
+                password: &pw,
+            })
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{name}: a malformed result must be a typed error"));
+        assert!(
+            err.to_string().contains("Email/query"),
+            "{name}: {err}"
+        );
+    }
+
+    // A genuine empty list is still a valid result.
+    let response = json!({
+        "methodResponses": [["Email/query", { "ids": [], "queryState": "q" }, "q0"]]
+    });
+    let base = spawn_stub_jmap_api_server(response).await;
+    let client = JmapClient::new(&base).unwrap();
+    let ids = client
+        .query_email_ids(QueryEmailsParams {
+            account_id: "a",
+            filter: None,
+            sort: None,
+            position: 0,
+            limit: 100,
+            anchor: None,
+            anchor_offset: 0,
+            username: "u",
+            password: &pw,
+        })
+        .await
+        .expect("an empty list is a legitimate result");
+    assert!(ids.is_empty());
+}
+
+/// A non-success session response goes through `read_error_preview`, which
+/// must RETAIN a prefix of the body and stay BOUNDED. Driving `get_session`
+/// (not the reader) is what proves the preview is wired into the real error
+/// path: replacing it with an unbounded `Response::text()` would put the whole
+/// 1 MiB body into the error message and fail the bound below.
+#[tokio::test]
+async fn get_session_error_preview_is_bounded_but_keeps_the_prefix() {
+    use axum::routing::get;
+
+    let body = format!("PREFIX-MARKER{}TAIL-MARKER", "x".repeat(1024 * 1024));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handler = move || {
+        let body = body.clone();
+        async move {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                [(axum::http::header::CONTENT_TYPE, "text/plain")],
+                body,
+            )
+        }
+    };
+    let app = axum::Router::new().route("/session", get(handler));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = JmapClient::new(&format!("http://127.0.0.1:{port}")).unwrap();
+    let err = client
+        .get_session("u", &SecretString::from("pw"))
+        .await
+        .expect_err("a 500 session response must be an error");
+    let text = err.to_string();
+    assert!(text.contains("PREFIX-MARKER"), "the preview keeps the prefix: {text}");
+    assert!(
+        !text.contains("TAIL-MARKER"),
+        "the preview must be bounded, not the whole body"
+    );
+    assert!(
+        text.len() < 8 * 1024,
+        "the error message must stay small, got {} bytes",
+        text.len()
     );
 }

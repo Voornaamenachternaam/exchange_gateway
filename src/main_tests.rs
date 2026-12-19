@@ -4,6 +4,7 @@ use super::{
     mapi_notification_wait_chunked, middleware, normalize_protocol_path, protocol_path_rewrite,
     query_map, request_span_target, smtp_readiness_gate, wants_large_body_budget,
 };
+use exchange_gateway::metrics::REGISTRY;
 use axum::response::Response;
 use secrecy::SecretString;
 
@@ -679,6 +680,16 @@ async fn readiness_state(
     caldav_base: &str,
     admin: Option<(&str, &str)>,
 ) -> Arc<AppState> {
+    readiness_state_with_calendar(jmap_base, caldav_base, admin, true, true).await
+}
+
+async fn readiness_state_with_calendar(
+    jmap_base: &str,
+    caldav_base: &str,
+    admin: Option<(&str, &str)>,
+    email_enabled: bool,
+    prefer_jmap_calendar: bool,
+) -> Arc<AppState> {
     let storage = Storage::new("sqlite::memory:")
         .await
         .expect("in-memory storage");
@@ -690,7 +701,8 @@ async fn readiness_state(
     let cfg = Config {
         jmap_base: jmap_base.to_string(),
         caldav_base: caldav_base.to_string(),
-        email_enabled: true,
+        email_enabled,
+        prefer_jmap_calendar,
         mail_domain: "example.com".to_string(),
         admin_username,
         admin_password,
@@ -767,6 +779,82 @@ async fn readiness_does_not_name_calendar_when_caldav_is_configured() {
     let resp = health_check(State(state)).await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(degraded_header(&resp), None);
+}
+
+/// B4: the calendar handlers only take the JMAP path when the preference is
+/// set, so a deployment with `prefer_jmap_calendar=false` and no CalDAV has NO
+/// calendar backend even though the session advertises the capability.
+/// Mutation caught: reporting on the capability alone.
+#[tokio::test]
+async fn readiness_names_calendar_when_jmap_calendar_is_not_preferred() {
+    let jmap = jmap_session_stub(true).await;
+    let state = readiness_state_with_calendar(&jmap, "", Some(("admin", "pw")), true, false).await;
+    let resp = health_check(State(state)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(degraded_header(&resp).as_deref(), Some("calendar"));
+}
+
+/// B4: with `email_enabled=false` the state has no JMAP email client (only the
+/// shared auth client), so every calendar read falls through to CalDAV. With no
+/// CalDAV there is no calendar path even though the session advertises the
+/// capability. Mutation caught: probing the auth client instead of the client
+/// the calendar operations actually use.
+#[tokio::test]
+async fn readiness_names_calendar_when_the_email_client_is_disabled() {
+    let jmap = jmap_session_stub(true).await;
+    let state = readiness_state_with_calendar(&jmap, "", Some(("admin", "pw")), false, true).await;
+    let resp = health_check(State(state)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(degraded_header(&resp).as_deref(), Some("calendar"));
+}
+
+/// B4: a session body that stalls past the readiness deadline is an explicit
+/// readiness FAILURE (503), not a slow 200 the shipped 5-second healthcheck
+/// turns into a timeout and not a fabricated "calendar missing" degradation.
+#[tokio::test]
+async fn readiness_fails_when_the_capability_lookup_stalls_past_the_deadline() {
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use futures_util::{StreamExt, stream};
+
+    async fn stalled() -> axum::response::Response {
+        // Headers + one chunk go out immediately, then the body never ends: the
+        // status-only arbiter probe succeeds, and only the capability lookup
+        // can hang.
+        let chunks = stream::once(async {
+            Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"{\"capabilities\":{"))
+        })
+        .chain(stream::pending());
+        axum::body::Body::from_stream(chunks).into_response()
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub");
+    let port = listener.local_addr().expect("stub addr").port();
+    let app = axum::Router::new().route("/session", get(stalled));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve stub");
+    });
+    let base = format!("http://127.0.0.1:{port}");
+    let state = readiness_state(&base, "", Some(("admin", "pw"))).await;
+
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        health_check(State(state)),
+    )
+    .await
+    .expect("readiness must answer within the deadline, not await the body forever");
+    assert_eq!(
+        resp.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a stalled capability lookup is an explicit readiness failure"
+    );
+    assert_eq!(
+        degraded_header(&resp),
+        None,
+        "a lookup timeout is a failure, not a degraded surface"
+    );
 }
 
 // --- ADDITIONAL_TESTS.md B5: metrics exposure -------------------------------
@@ -877,4 +965,114 @@ async fn exact_ops_routes_and_protocol_auth_still_work() {
         StatusCode::UNAUTHORIZED,
         "the protocol route must still challenge for credentials"
     );
+}
+
+/// The metrics layer must sit OUTSIDE the response-size guard, so a refused
+/// (over-ceiling) response is counted as the 500 the client received, not as
+/// the handler's 200. Mutation caught: putting `record_http` inside
+/// `guard_response_size` (the pre-fix order) counts a success.
+#[tokio::test]
+async fn over_ceiling_response_is_recorded_as_500_not_200() {
+    use prometheus::Encoder;
+    use tower::ServiceExt;
+
+    fn probe_count(status: &str) -> f64 {
+        let mut buf = Vec::new();
+        prometheus::TextEncoder::new()
+            .encode(&REGISTRY.gather(), &mut buf)
+            .expect("encode metrics");
+        let text = String::from_utf8(buf).expect("metrics are utf-8");
+        text.lines()
+            .filter(|line| {
+                line.starts_with("http_requests_total{")
+                    && line.contains("path=\"/oversz\"")
+                    && line.contains(&format!("status=\"{status}\""))
+            })
+            .filter_map(|line| line.rsplit(' ').next().and_then(|v| v.parse::<f64>().ok()))
+            .sum()
+    }
+
+    let state = state_with_response_cap(2048).await;
+    let service = middleware::from_fn(normalize_protocol_path).layer(build_router(state));
+    let request = Request::builder()
+        .method("GET")
+        .uri("/oversz?n=4096")
+        .body(axum::body::Body::empty())
+        .expect("request");
+    let resp = service.oneshot(request).await.expect("response");
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        probe_count("500") >= 1.0,
+        "the refused response must be counted as 500"
+    );
+    assert_eq!(
+        probe_count("200"),
+        0.0,
+        "the refused response must NOT be counted as a success"
+    );
+}
+
+/// B4: a JMAP backend that answers `/session` with a 2xx whose body is NOT a
+/// session object breaks every JMAP call, so readiness must answer 503 — the
+/// status-only arbiter probe cannot detect it, and a 200 would route traffic to
+/// a gateway that cannot serve a single request. Mutation caught: treating a
+/// capability-probe error as "not degraded" (the pre-fix `Ok(false)`).
+#[tokio::test]
+async fn readiness_fails_when_the_capability_probe_body_is_malformed() {
+    use axum::routing::get;
+
+    async fn garbage() -> &'static str {
+        "{\"this\":\"is not a JMAP session\""
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub");
+    let port = listener.local_addr().expect("stub addr").port();
+    let app = axum::Router::new().route("/session", get(garbage));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve stub");
+    });
+    let base = format!("http://127.0.0.1:{port}");
+    let state = readiness_state(&base, "", Some(("admin", "pw"))).await;
+
+    let resp = health_check(State(state)).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "an unparseable session body is an outage, not a healthy gateway"
+    );
+    assert_eq!(
+        degraded_header(&resp),
+        None,
+        "an outage is a failure, not a degraded surface"
+    );
+}
+
+/// B4: an admin credential the backend REJECTS is not an outage — mail still
+/// works — so readiness stays 200 and names the calendar surface it could not
+/// verify. Mutation caught: mapping the rejection to 503 (which would take a
+/// working gateway out of rotation over a config typo).
+#[tokio::test]
+async fn readiness_stays_ready_but_names_calendar_when_admin_auth_is_rejected() {
+    use axum::routing::get;
+
+    async fn unauthorized() -> (StatusCode, &'static str) {
+        (StatusCode::UNAUTHORIZED, "no")
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub");
+    let port = listener.local_addr().expect("stub addr").port();
+    let app = axum::Router::new().route("/session", get(unauthorized));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve stub");
+    });
+    let base = format!("http://127.0.0.1:{port}");
+    let state = readiness_state(&base, "", Some(("admin", "pw"))).await;
+
+    let resp = health_check(State(state)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(degraded_header(&resp).as_deref(), Some("calendar"));
 }

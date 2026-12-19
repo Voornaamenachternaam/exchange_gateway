@@ -47,32 +47,49 @@ fn record(rdn: &str, smtp: &str, display: &str, alias: &str) -> OabRecordOwned {
 
 #[test]
 fn data_file_version_survives_junk_names() {
+    let digest = "a".repeat(64);
     let mut names: Vec<String> = [
-        "",
-        "oab.oab",
-        "oab-.oab",
-        "oab-abc.oab",
-        "oab-0.oab",
-        "oab-1.oab",
-        "oab-18446744073709551615.oab",
-        "oab-18446744073709551616.oab", // overflows u64 -> None
-        "oab-1.oab.oab",
-        "OAB-1.OAB",
-        "oab-1",
-        "-1.oab",
-        "oab-1.oab ",
-        "\0.oab",
+        String::new(),
+        "oab.oab".to_string(),
+        "oab-.oab".to_string(),
+        "oab-abc.oab".to_string(),
+        "oab-0.oab".to_string(),
+        "oab-1.oab".to_string(),
+        format!("oab-1-{digest}.oab"),
+        format!("oab-18446744073709551615-{digest}.oab"),
+        // Overflows u64 -> None.
+        format!("oab-18446744073709551616-{digest}.oab"),
+        // Digest is missing, short, or not hex -> None.
+        "oab-1-.oab".to_string(),
+        format!("oab-1-{}.oab", &digest[..63]),
+        format!("oab-1-{}.oab", "z".repeat(64)),
+        "oab-1.oab.oab".to_string(),
+        "OAB-1.OAB".to_string(),
+        "oab-1".to_string(),
+        "-1.oab".to_string(),
+        "oab-1.oab ".to_string(),
+        "\0.oab".to_string(),
     ]
     .into_iter()
-    .map(str::to_string)
     .collect();
-    names.push(format!("oab-{}.oab", "9".repeat(4096)));
+    names.push(format!("oab-{}-{digest}.oab", "9".repeat(4096)));
     for name in names {
-        // Must not panic; the result is either a parsed version or `None`.
+        // Must not panic; the result is either a parsed (version, digest) or
+        // `None`.
         let _ = data_file_version(&name);
     }
-    assert_eq!(data_file_version("oab-7.oab"), Some(7));
-    assert_eq!(data_file_version("oab-18446744073709551616.oab"), None);
+    assert_eq!(
+        data_file_version(&format!("oab-7-{digest}.oab")),
+        Some((7, digest.as_str()))
+    );
+    assert_eq!(
+        data_file_version(&format!("oab-18446744073709551616-{digest}.oab")),
+        None
+    );
+    assert_eq!(
+        data_file_version(&format!("oab-7-{}.oab", "z".repeat(64))),
+        None
+    );
 }
 
 #[test]

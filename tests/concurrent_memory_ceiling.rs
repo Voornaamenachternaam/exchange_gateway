@@ -23,12 +23,19 @@ const CAP: usize = 256 * 1024;
 const BODY: usize = 4 * 1024 * 1024;
 const CHUNK: usize = 64 * 1024;
 const CONCURRENCY: usize = 16;
+/// The client's request-permit limit. Only this many transfers can be in
+/// flight at once, so the overlap barrier is sized to it: forcing more would
+/// deadlock the gate (every wave would wait out the barrier timeout).
+const IN_FLIGHT: usize = 4;
 /// `CONCURRENCY × CAP` is 4 MiB; the per-connection HTTP buffers add a few MiB.
 /// An unbounded implementation would buffer `CONCURRENCY × BODY` = 64 MiB.
 const MAX_PEAK_GROWTH_KIB: u64 = 32 * 1024;
 
 /// Read a `VmXXX:` value (KiB) from `/proc/self/status`.
-fn status_kib(field: &str) -> u64 {
+///
+/// `None` when the field cannot be read: a silently-zero sample would let the
+/// growth assertion pass without measuring anything.
+fn status_kib(field: &str) -> Option<u64> {
     std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|s| {
@@ -37,21 +44,18 @@ fn status_kib(field: &str) -> u64 {
                 .and_then(|l| l.split_whitespace().nth(1))
                 .and_then(|v| v.parse::<u64>().ok())
         })
-        .unwrap_or(0)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_capped_downloads_stay_within_the_per_request_bound() {
-    // The shared body is allocated BEFORE the baseline, and every served chunk
-    // is a zero-copy `Bytes` slice of it, so the stub adds no per-request body
-    // memory of its own.
-    let shared = Bytes::from(vec![b'x'; BODY]);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind stub");
     let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let session_base = base.clone();
-    let route_body = shared.clone();
+    // All CONCURRENCY transfers must be live simultaneously (see the download
+    // route), so the peak-RSS measurement covers their combined buffers.
+    let barrier = Arc::new(tokio::sync::Barrier::new(IN_FLIGHT));
     let app = axum::Router::new()
         .route(
             "/session",
@@ -82,16 +86,39 @@ async fn concurrent_capped_downloads_stay_within_the_per_request_bound() {
         .route(
             "/download/{account}/{blob}",
             get(move || {
-                let body = route_body.clone();
+                let barrier = barrier.clone();
                 async move {
                     // Chunked (no Content-Length), so the STREAMING budget is
-                    // what must abort the transfer.
-                    let chunks: Vec<Result<Bytes, std::io::Error>> = (0..body.len() / CHUNK)
-                        .map(|i| Ok(body.slice(i * CHUNK..(i + 1) * CHUNK)))
-                        .collect();
+                    // what must abort the transfer. Every stream serves exactly
+                    // CAP bytes, then waits at a barrier until ALL CONCURRENCY
+                    // transfers have reached the cap, and only then releases
+                    // the over-cap byte. That forces every transfer to hold its
+                    // buffer at the same time: a reader that buffers the whole
+                    // body must retain CONCURRENCY buffers, while a correct one
+                    // aborts on the extra byte. The wait is time-bounded so a
+                    // reader that aborts early cannot hang the other streams.
+                    let stream = stream::unfold((0usize, barrier), |(i, barrier)| async move {
+                        let served = i * CHUNK;
+                        if served >= BODY {
+                            return None;
+                        }
+                        if served == CAP {
+                            // Every transfer that is in flight is at the cap
+                            // before any of them receives the over-cap bytes.
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_millis(500),
+                                barrier.wait(),
+                            )
+                            .await;
+                        }
+                        Some((
+                            Ok::<Bytes, std::io::Error>(Bytes::from(vec![b'x'; CHUNK])),
+                            (i + 1, barrier),
+                        ))
+                    });
                     Response::builder()
                         .status(200)
-                        .body(axum::body::Body::from_stream(stream::iter(chunks)))
+                        .body(axum::body::Body::from_stream(stream))
                         .expect("stub response")
                 }
             }),
@@ -100,7 +127,11 @@ async fn concurrent_capped_downloads_stay_within_the_per_request_bound() {
         axum::serve(listener, app).await.expect("serve stub");
     });
 
-    let client = Arc::new(JmapClient::new(&base).expect("client"));
+    let client = Arc::new(
+        JmapClient::new(&base)
+            .expect("client")
+            .with_concurrency_limit(IN_FLIGHT),
+    );
     let password = SecretString::from("pw");
     client
         .get_session("u@example.com", &password)
@@ -116,7 +147,8 @@ async fn concurrent_capped_downloads_stay_within_the_per_request_bound() {
     // decreases, so a transient spike that happened before this point (for
     // example while the stub body was allocated) must not be attributed to the
     // downloads, and a spike DURING them always shows up.
-    let before = status_kib("VmHWM:");
+    let before = status_kib("VmHWM:")
+        .expect("VmHWM must be readable: without it the growth assertion measures nothing");
     let mut handles = Vec::new();
     for i in 0..CONCURRENCY {
         let client = client.clone();
@@ -138,7 +170,8 @@ async fn concurrent_capped_downloads_stay_within_the_per_request_bound() {
             "expected the typed too-large error, got: {err}"
         );
     }
-    let peak = status_kib("VmHWM:");
+    let peak = status_kib("VmHWM:")
+        .expect("VmHWM must be readable: without it the growth assertion measures nothing");
     let growth = peak.saturating_sub(before);
     assert!(
         growth < MAX_PEAK_GROWTH_KIB,

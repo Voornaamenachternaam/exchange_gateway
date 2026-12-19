@@ -21,6 +21,14 @@ impl TestDb {
             "gw-durability-{tag}-{}-{nanos}.db",
             std::process::id()
         ));
+        // Create the file EXCLUSIVELY: `mode=rwc` alone would silently reuse a
+        // database left by a previous run with the same name, so the test could
+        // pass against stale state instead of exercising a fresh gateway.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("create a fresh durability database");
         let url = format!("sqlite://{}?mode=rwc", path.display());
         Self { path, url }
     }
@@ -169,6 +177,42 @@ async fn restart_preserves_mapi_mailbox_state() {
     assert_eq!(rsvp.sequence, 2);
 }
 
+/// An EWS `SetUserConfiguration` object (a calendar client's working hours, a
+/// category list) is mailbox state: a gateway restart must serve the same
+/// dictionary, not fall back to the gateway default.
+#[tokio::test]
+async fn restart_preserves_ews_user_configuration() {
+    let db = TestDb::new("usercfg");
+    let first_change_key = {
+        let storage = db.open().await;
+        let change_key = storage
+            .put_user_config(
+                "alice@example.com",
+                "calendar",
+                "WorkHours",
+                None,
+                Some("<t:WorkingHours/>"),
+                None,
+            )
+            .await
+            .expect("put user config");
+        close(storage).await;
+        change_key
+    };
+
+    let storage = db.open().await;
+    let row = storage
+        .get_user_config("alice@example.com", "calendar", "WorkHours")
+        .await
+        .expect("read user config")
+        .expect("the object survives the restart");
+    assert_eq!(row.xml_data.as_deref(), Some("<t:WorkingHours/>"));
+    assert_eq!(
+        row.change_key, first_change_key,
+        "the persisted change key must be served unchanged"
+    );
+}
+
 #[tokio::test]
 async fn restart_never_reissues_a_reserved_gid_range() {
     let db = TestDb::new("gid");
@@ -187,8 +231,12 @@ async fn restart_never_reissues_a_reserved_gid_range() {
         .reserve_replica_gids("alice@example.com", 5)
         .await
         .expect("second reservation");
-    assert!(
-        second >= first.saturating_add(5),
-        "a restart must not re-issue a range the client already holds: first={first}, second={second}"
+    // EXACT continuation, not merely "not lower": a reseed (a lost counter)
+    // starts at a fresh random value that is usually HIGHER, so `>=` would
+    // pass while the persisted counter was not honoured at all.
+    assert_eq!(
+        second,
+        first + 5,
+        "a restart must continue the persisted counter exactly: first={first}, second={second}"
     );
 }

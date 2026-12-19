@@ -156,6 +156,12 @@ jobs:
       - name: Fetch the locked dependency set
         run: cargo fetch --locked
 
+      # `fuzz/Cargo.toml` declares its own `[workspace]`, so the root fetch and
+      # metadata never resolve it: without this the final diff would pass with a
+      # stale `fuzz/Cargo.lock`.
+      - name: Fetch the locked fuzz dependency set
+        run: cargo fetch --locked --manifest-path fuzz/Cargo.toml
+
       - name: Resolve metadata under --locked
         run: cargo metadata --locked --format-version 1 >/dev/null
 

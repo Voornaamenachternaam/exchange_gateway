@@ -3276,8 +3276,40 @@ async fn read_stream_on_attachment_download_failure_is_fail_closed() {
     // retry re-attempts the download.
     let (state, sid) = state_with_session();
     install_unfetched_attachment_stream(&state, &sid, 4, "M-att\u{1F}blob-xyz", 0);
-    // An unroutable JMAP base makes `get_account_id`/`download_blob` fail.
-    let jmap = crate::jmap::JmapClient::new("http://127.0.0.1:1").expect("jmap client");
+    // The SESSION must succeed and the BLOB GET must fail: an unroutable base
+    // would fail the session lookup instead, so the download branch this test
+    // exists for would never run.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let base_for_session = base.clone();
+    let app = axum::Router::new()
+        .route(
+            "/session",
+            axum::routing::get(move || {
+                let base = base_for_session.clone();
+                async move {
+                    axum::Json(serde_json::json!({
+                        "apiUrl": base,
+                        "downloadUrl": format!("{base}/download/{{accountId}}/{{blobId}}"),
+                        "uploadUrl": format!("{base}/upload/{{accountId}}"),
+                        "eventSourceUrl": format!("{base}/eventsource"),
+                        "state": "s",
+                        "username": "u@example.com",
+                        "accounts": {"a": {"name": "u@example.com", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+                        "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+                        "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 100}}
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/download/{account}/{blob}",
+            axum::routing::get(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let jmap = crate::jmap::JmapClient::new(&base).expect("jmap client");
     let password = secrecy::SecretString::from("pw");
     // ReadStream: RopId(0x2C) · LogonId(0) · InputHandleIndex(4) · ByteCount(5)
     let body = [0x2C, 0, 4, 5, 0];
@@ -3325,6 +3357,107 @@ async fn read_stream_on_attachment_download_failure_is_fail_closed() {
             );
             assert_eq!(*cursor, 0, "a failed read must not advance the cursor");
         }
+        _ => panic!("expected stream handle"),
+    }
+}
+
+/// Control for the fail-closed test above, on the LAZY path: a successful
+/// download of a genuinely EMPTY blob is a legitimate zero-byte read, and the
+/// fetched (empty) buffer is attached so a second read does not re-download.
+/// The eager control below cannot prove this: it installs `data = Some(vec![])`
+/// and never exercises the download branch at all.
+#[tokio::test]
+async fn read_stream_on_a_lazily_downloaded_empty_blob_succeeds() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let downloads = std::sync::Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let base_for_session = base.clone();
+    let hits = downloads.clone();
+    let app = axum::Router::new()
+        .route(
+            "/session",
+            axum::routing::get(move || {
+                let base = base_for_session.clone();
+                async move {
+                    axum::Json(serde_json::json!({
+                        "apiUrl": base,
+                        "downloadUrl": format!("{base}/download/{{accountId}}/{{blobId}}"),
+                        "uploadUrl": format!("{base}/upload/{{accountId}}"),
+                        "eventSourceUrl": format!("{base}/eventsource"),
+                        "state": "s",
+                        "username": "u@example.com",
+                        "accounts": {"a": {"name": "u@example.com", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+                        "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+                        "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 100}}
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/download/{account}/{blob}",
+            axum::routing::get(move || {
+                let hits = hits.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (axum::http::StatusCode::OK, Vec::<u8>::new())
+                }
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let (state, sid) = state_with_session();
+    install_unfetched_attachment_stream(&state, &sid, 4, "M-att\u{1F}blob-empty", 0);
+    let jmap = crate::jmap::JmapClient::new(&base).expect("jmap client");
+    let password = secrecy::SecretString::from("pw");
+    let body = [0x2C, 0, 4, 5, 0];
+    let mut cur = Buf::new(&body);
+    cur.take_u8().ok();
+    let mut out = Vec::new();
+    let snap = state.sessions.get(&sid).expect("session");
+    execute_one_rop(
+        RopId::ROP_READ_STREAM,
+        &mut cur,
+        &mut out,
+        &RopContext {
+            session_id: &sid,
+            sessions: &state.sessions,
+            snap: &snap,
+            jmap: Some(&jmap),
+            caldav: None,
+            carddav: None,
+            cfg: &Config::default(),
+            username: "u@example.com",
+            password: Some(&password),
+            logon_id: 0,
+            budget: super::MAX_EXECUTE_RESPONSE_BYTES,
+            subscription_manager: None,
+            push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
+            storage: None,
+        },
+    )
+    .await
+    .expect("read stream dispatch");
+
+    assert_eq!(out[0], 0x2C);
+    let rv = u32::from_le_bytes([out[2], out[3], out[4], out[5]]);
+    assert_eq!(RopErrorCode::from_u32(rv), RopErrorCode::Success);
+    assert_eq!(u16::from_le_bytes([out[6], out[7]]), 0);
+    assert_eq!(out.len(), 8, "Success carries the 2-byte DataSize");
+    assert_eq!(downloads.load(Ordering::SeqCst), 1, "one download");
+
+    // The fetched EMPTY buffer is attached, so a second read is served from
+    // memory instead of downloading again.
+    let snap = state.sessions.get(&sid).expect("session");
+    match snap.handles.get(&4).expect("stream handle") {
+        Handle::Stream { data, .. } => assert_eq!(
+            data.as_ref().map(|d| d.read().len()),
+            Some(0),
+            "an empty blob is a successful fetch"
+        ),
         _ => panic!("expected stream handle"),
     }
 }
@@ -6258,7 +6391,11 @@ fn contact_table_row_retains_no_photo_payload() {
     let vcard = format!(
         "BEGIN:VCARD\nVERSION:3.0\nUID:c1\nFN:Jane\nPHOTO;ENCODING=b;TYPE=PNG:{png_b64}\nEND:VCARD\n"
     );
-    let row = contact_table_row("jmap://contacts/c1", &vcard);
+    let row = contact_table_row(
+        "jmap://contacts/c1",
+        &vcard,
+        crate::config::DEFAULT_MAX_ATTACHMENT_BYTES,
+    );
     let src = row
         .source
         .as_ref()

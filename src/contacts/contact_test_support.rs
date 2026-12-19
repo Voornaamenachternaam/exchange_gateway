@@ -971,7 +971,7 @@ async fn sync_contacts_errors_instead_of_falling_back_on_jmap_outage() {
     // JMAP selected but unreachable: sync must surface an error (EAS status
     // 6), never publish a CardDAV snapshot with different ServerIds.
     let state = state_with_config(contacts_cfg("http://127.0.0.1:1", true)).await;
-    let result = sync_contacts(&state, "u", "pw", None, "dev1", None).await;
+    let result = sync_contacts(&state, "u", "pw", None, "dev1", None, 0).await;
     assert!(
         result.is_err(),
         "a JMAP outage must not silently fall back to CardDAV"
@@ -1277,5 +1277,112 @@ async fn list_contacts_jmap_refuses_a_photo_over_the_cap() {
         !contacts[0].vcard.contains("PHOTO"),
         "an over-cap photo must be omitted, not buffered: {}",
         contacts[0].vcard
+    );
+}
+
+/// A Contacts Sync page is bounded by the response ceiling as well as by the
+/// item count. A page the router would refuse is never delivered, and because
+/// this diff compares against the committed contact_map (not the client's
+/// key) its rows would be lost forever. Mutation caught: a count-only window.
+#[tokio::test]
+async fn contacts_delivery_page_is_bounded_by_the_response_budget() {
+    let mut cfg = contacts_cfg("http://127.0.0.1:1", true);
+    cfg.max_response_bytes = 8192;
+    let state = state_with_config(cfg).await;
+
+    let cards: Vec<super::CarddavContact> = (0..40)
+        .map(|i| super::CarddavContact {
+            href: format!("/dav/card/u/c{i}.vcf"),
+            etag: Some(format!("\"{i}\"")),
+            vcard: format!(
+                "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Contact {i}\r\nEMAIL:c{i}@example.com\r\nEND:VCARD\r\n"
+            ),
+        })
+        .collect();
+    let budget = super::contacts_sync_budget(8192, 0);
+
+    let mut page = super::diff_contacts(&state, "u", "dev1", &cards, None, 0)
+        .await
+        .expect("first page");
+    assert!(
+        page.more_available,
+        "a page that cannot hold every contact must be clipped"
+    );
+    assert!(
+        page.commands_xml.len() <= budget,
+        "the fragment ({} bytes) must fit the {budget}-byte page budget",
+        page.commands_xml.len()
+    );
+    let mut delivered = page.commands_xml.matches("<Add>").count();
+    assert!(delivered > 0 && delivered < cards.len());
+    assert_eq!(
+        state
+            .storage
+            .get_all_contacts_for_owner("u")
+            .await
+            .expect("rows")
+            .len(),
+        delivered,
+        "only DELIVERED contacts may enter the diff state"
+    );
+
+    for _ in 0..50 {
+        if !page.more_available {
+            break;
+        }
+        page = super::diff_contacts(&state, "u", "dev1", &cards, None, 0)
+            .await
+            .expect("next page");
+        delivered += page.commands_xml.matches("<Add>").count();
+    }
+    assert!(
+        !page.more_available,
+        "the follow-up pages must drain the set"
+    );
+    assert_eq!(
+        delivered,
+        cards.len(),
+        "every contact is delivered exactly once"
+    );
+    assert_eq!(
+        state
+            .storage
+            .get_all_contacts_for_owner("u")
+            .await
+            .expect("rows")
+            .len(),
+        cards.len()
+    );
+}
+
+/// A single contact larger than the page budget can never be delivered, so it
+/// is a typed error (EAS Status 6) instead of an endless `<MoreAvailable/>`
+/// loop — and nothing is committed, so a raised ceiling delivers it later.
+#[tokio::test]
+async fn a_single_contact_over_the_response_budget_is_a_typed_error() {
+    let mut cfg = contacts_cfg("http://127.0.0.1:1", true);
+    cfg.max_response_bytes = 4096;
+    let state = state_with_config(cfg).await;
+
+    let cards = vec![super::CarddavContact {
+        href: "/dav/card/u/big.vcf".to_string(),
+        etag: Some("\"1\"".to_string()),
+        vcard: format!(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Big\r\nNOTE:{}\r\nEND:VCARD\r\n",
+            "x".repeat(8192)
+        ),
+    }];
+    let err = super::diff_contacts(&state, "u", "dev1", &cards, None, 0)
+        .await
+        .expect_err("an undeliverable contact must fail the sync, not loop");
+    assert!(err.to_string().contains("budget"), "{err}");
+    assert!(
+        state
+            .storage
+            .get_all_contacts_for_owner("u")
+            .await
+            .expect("rows")
+            .is_empty(),
+        "a refused page must commit nothing"
     );
 }

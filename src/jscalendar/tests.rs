@@ -478,3 +478,68 @@ fn verify_write_round_trip_reports_first_failing_property() {
     .unwrap_err();
     assert!(err.to_string().contains("color"), "{err}");
 }
+
+#[test]
+fn verify_write_round_trip_rejects_a_re_added_nested_entry() {
+    // A nested client-controlled MAP keeps EXACT key matching: removing a
+    // keyword/category must survive the round trip, so a backend that re-adds
+    // the removed entry is a FAILED write, not a benign normalisation.
+    // Mutation caught: the old recursive subset compare.
+    let entry = json!({
+        "title": "Kept",
+        "start": "2026-03-02T09:00:00",
+        "keywords": { "Red": true },
+    });
+    let re_added = json!({
+        "title": "Kept",
+        "start": "2026-03-02T09:00:00",
+        "keywords": { "Red": true, "Blue": true },
+    });
+    let err = verify_write_round_trip(&re_added, &entry).unwrap_err();
+    assert_eq!(err.kind(), WriteVerificationFailure::Mismatch);
+    // The exact same map (and the benign top-level server fields) still pass.
+    assert!(
+        verify_write_round_trip(
+            &json!({
+                "id": "e1",
+                "created": "2026-03-01T00:00:00Z",
+                "title": "Kept",
+                "start": "2026-03-02T09:00:00",
+                "keywords": { "Red": true },
+            }),
+            &entry
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn verify_write_round_trip_tolerates_a_server_added_participant() {
+    // Stalwart adds the calendar owner to `participants`; that one map is the
+    // ONLY place extra read-back keys are tolerated.
+    let entry = json!({
+        "title": "Kept",
+        "start": "2026-03-02T09:00:00",
+        "participants": { "p1": { "@type": "Participant", "name": "Ann" } },
+    });
+    let with_owner = json!({
+        "title": "Kept",
+        "start": "2026-03-02T09:00:00",
+        "participants": {
+            "p1": { "@type": "Participant", "name": "Ann", "roles": { "attendee": true } },
+            "owner": { "@type": "Participant", "name": "Owner" }
+        },
+    });
+    assert!(
+        verify_write_round_trip(&with_owner, &entry).is_ok(),
+        "a server-added participant must not fail the write"
+    );
+    // A REMOVED participant still fails.
+    let missing = json!({
+        "title": "Kept",
+        "start": "2026-03-02T09:00:00",
+        "participants": {},
+    });
+    let err = verify_write_round_trip(&missing, &entry).unwrap_err();
+    assert_eq!(err.kind(), WriteVerificationFailure::Mismatch);
+}

@@ -3,7 +3,9 @@
 #
 # Boots the release binary with no reachable backend, then drives a fixed,
 # concurrent request load through the unauthenticated HTTP surface and asserts:
-#   * zero transport errors,
+#   * zero transport errors AND zero unexpected statuses (every response must
+#     match the status the same endpoint returned in a pre-load baseline probe,
+#     so a rate-limited or error-path run cannot pass as healthy),
 #   * a p95 latency budget,
 #   * bounded process memory growth across the run (a per-request leak shows up
 #     as RSS growth).
@@ -40,6 +42,12 @@ export GATEWAY_HMAC_SECRET="$(python3 -c 'import secrets; print(secrets.token_he
 # A syntactically valid but unreachable loopback backend satisfies startup
 # validation without contacting anything; /health/live is process-only.
 export GATEWAY_JMAP_BASE="http://127.0.0.1:1/jmap"
+# The gate measures the request path, not the rate limiter: at the default
+# budget the concurrency below would answer 429 for part of the run and the
+# latency/RSS numbers would describe the limiter instead of the handlers. The
+# gate also asserts the exact baseline status per endpoint, so a limiter (or
+# any other unexpected status) fails it rather than being counted as success.
+export GATEWAY_RATE_LIMIT_ENABLED="false"
 export RUST_LOG="error"
 
 "${GATEWAY_BIN}" >"${LOG}" 2>&1 &
@@ -74,7 +82,6 @@ echo "driving ${PERF_REQUESTS} requests at concurrency ${PERF_CONCURRENCY} again
 python3 - "${BASE}" "${PERF_REQUESTS}" "${PERF_CONCURRENCY}" "${PERF_P95_MS}" <<'PY'
 import http.client
 import json
-import statistics
 import sys
 import threading
 import time
@@ -100,7 +107,42 @@ lock = threading.Lock()
 per_thread = requests // concurrency
 start = time.perf_counter()
 
-def worker(idx):
+AD_HEADERS = {"Content-Type": "text/xml", "Content-Length": str(len(autodiscover_body))}
+
+
+def probe(method, path, body, headers):
+    conn = http.client.HTTPConnection(host, port, timeout=10)
+    try:
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        resp.read()
+        return resp.status
+    finally:
+        conn.close()
+
+
+# Baseline status per endpoint, measured BEFORE the load. Every load response
+# must match it exactly: a 429 from the rate limiter, a 401, or any 5xx is a
+# failure, so the latency numbers can only describe the handlers the gate means
+# to exercise. A non-2xx baseline means the gate is measuring the wrong surface.
+EXPECTED = {
+    "/health/live": probe("GET", "/health/live", None, {}),
+    "/autodiscover/autodiscover.xml": probe(
+        "POST", "/autodiscover/autodiscover.xml", autodiscover_body, AD_HEADERS
+    ),
+}
+if EXPECTED["/health/live"] != 200 or not (
+    200 <= EXPECTED["/autodiscover/autodiscover.xml"] < 300
+):
+    print(
+        f"::error::unexpected baseline status {EXPECTED}; the gate would measure "
+        "an error path instead of the handlers",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+
+def worker():
     global errors
     local = []
     local_errors = 0
@@ -113,7 +155,7 @@ def worker(idx):
                 "POST",
                 "/autodiscover/autodiscover.xml",
                 autodiscover_body,
-                {"Content-Type": "text/xml", "Content-Length": str(len(autodiscover_body))},
+                AD_HEADERS,
             )
         begin = time.perf_counter()
         try:
@@ -122,9 +164,7 @@ def worker(idx):
             resp = conn.getresponse()
             resp.read()
             conn.close()
-            # A 503 is a valid "backend degraded" answer; any other 5xx (a
-            # 500 from the panic guard in particular) is a real fault.
-            if resp.status >= 500 and resp.status != 503:
+            if resp.status != EXPECTED[path]:
                 local_errors += 1
         except Exception:
             local_errors += 1
@@ -133,7 +173,7 @@ def worker(idx):
         latencies.extend(local)
         errors += local_errors
 
-threads = [threading.Thread(target=worker, args=(i,)) for i in range(concurrency)]
+threads = [threading.Thread(target=worker) for _ in range(concurrency)]
 for t in threads:
     t.start()
 for t in threads:

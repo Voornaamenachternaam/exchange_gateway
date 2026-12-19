@@ -640,6 +640,29 @@ fn test_multistatus_delete_confirmed_matrix() {
           <D:status>HTTP/1.1 423 Locked</D:status></D:response></D:multistatus>"#;
     assert!(!multistatus_delete_confirmed(locked));
 
+    // The verdict is over EVERY sub-response, not the first one seen: a
+    // failure AFTER a success (and a success after a failure) must both fail
+    // closed. Mutation caught: returning the first status (or `break`ing on
+    // it) instead of ANDing all of them.
+    let ok_then_locked = r#"<D:multistatus xmlns:D="DAV:">
+          <D:response><D:href>/dav/cal/user/c/a.ics</D:href>
+            <D:status>HTTP/1.1 200 OK</D:status></D:response>
+          <D:response><D:href>/dav/cal/user/c/b.ics</D:href>
+            <D:status>HTTP/1.1 423 Locked</D:status></D:response></D:multistatus>"#;
+    assert!(!multistatus_delete_confirmed(ok_then_locked));
+    let locked_then_ok = r#"<D:multistatus xmlns:D="DAV:">
+          <D:response><D:href>/dav/cal/user/c/a.ics</D:href>
+            <D:status>HTTP/1.1 423 Locked</D:status></D:response>
+          <D:response><D:href>/dav/cal/user/c/b.ics</D:href>
+            <D:status>HTTP/1.1 200 OK</D:status></D:response></D:multistatus>"#;
+    assert!(!multistatus_delete_confirmed(locked_then_ok));
+    let ok_then_gone = r#"<D:multistatus xmlns:D="DAV:">
+          <D:response><D:href>/dav/cal/user/c/a.ics</D:href>
+            <D:status>HTTP/1.1 200 OK</D:status></D:response>
+          <D:response><D:href>/dav/cal/user/c/b.ics</D:href>
+            <D:status>HTTP/1.1 404 Not Found</D:status></D:response></D:multistatus>"#;
+    assert!(multistatus_delete_confirmed(ok_then_gone));
+
     // No status line at all, and malformed/empty bodies, fail closed.
     assert!(!multistatus_delete_confirmed(
         r#"<D:multistatus xmlns:D="DAV:"></D:multistatus>"#
@@ -829,10 +852,19 @@ async fn oversized_calendar_query_falls_back_to_etag_inventory() {
   </D:response>
 </D:multistatus>"#;
 
-    let handler = move |body: String| {
+    // Record the REPORT bodies: without this the test also passes when the
+    // client sends ONLY the etag-only report, i.e. when the oversized response
+    // and the fallback never run (the etag stub answers regardless).
+    let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let handler = {
+        let seen = seen.clone();
+        move |body: String| {
         let huge = huge.clone();
         let etag_body = etag_body.to_string();
+        let seen = seen.clone();
         async move {
+            seen.lock().expect("record").push(body.clone());
             let payload = if body.contains("calendar-data") {
                 huge
             } else {
@@ -843,6 +875,7 @@ async fn oversized_calendar_query_falls_back_to_etag_inventory() {
                 .header("content-type", "application/xml")
                 .body(axum::body::Body::from(payload))
                 .expect("response")
+        }
         }
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -860,6 +893,20 @@ async fn oversized_calendar_query_falls_back_to_etag_inventory() {
         .query_calendar_components("/cal/u/Tasks/", "VTODO", "u", "p")
         .await
         .expect("the fallback must return the etag inventory");
+    let reports = seen.lock().expect("reports").clone();
+    assert_eq!(
+        reports.len(),
+        2,
+        "the oversized report must be followed by exactly one etag-only report"
+    );
+    assert!(
+        reports[0].contains("calendar-data"),
+        "the FIRST report must request calendar-data"
+    );
+    assert!(
+        !reports[1].contains("calendar-data"),
+        "the fallback report must request only getetag"
+    );
     assert!(
         !body.contains("calendar-data"),
         "the fallback REPORT must request only getetag"

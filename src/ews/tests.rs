@@ -6983,7 +6983,25 @@ async fn spawn_category_stub(
                         ]));
                         continue;
                     }
-                    json!({"accountId": "a", "ids": ctl.ids, "total": ctl.ids.len()})
+                    // Honour `position`/`limit` like a real backend: a caller
+                    // that shrinks its scan window must actually see fewer
+                    // messages, or a limit regression goes unnoticed.
+                    let args = call.get(1).cloned().unwrap_or(Value::Null);
+                    let position =
+                        args.get("position").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let limit = args
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .map_or(ctl.ids.len(), |l| l as usize);
+                    let page: Vec<Value> = ctl
+                        .ids
+                        .iter()
+                        .skip(position)
+                        .take(limit)
+                        .cloned()
+                        .map(Value::String)
+                        .collect();
+                    json!({"accountId": "a", "ids": page, "total": ctl.ids.len()})
                 }
                 "Email/get" => {
                     let requested = call
@@ -7037,6 +7055,116 @@ async fn spawn_category_stub(
         axum::serve(listener, app).await.expect("serve stub");
     });
     base
+}
+
+/// B3: a `Email/get` that returns FEWER rows than it was asked for must be a
+/// typed error, never a partial master list (the client treats the served list
+/// as authoritative and can drop the missing categories).
+#[tokio::test]
+async fn category_list_fails_closed_when_email_get_drops_a_row() {
+    use axum::routing::{get, post};
+    use serde_json::{Value, json};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let base_for_session = base.clone();
+    let app = axum::Router::new()
+        .route(
+            "/session",
+            get(move || {
+                let base = base_for_session.clone();
+                async move {
+                    axum::Json(json!({
+                        "apiUrl": base,
+                        "downloadUrl": format!("{base}/download/{{accountId}}/{{blobId}}"),
+                        "uploadUrl": format!("{base}/upload/{{accountId}}"),
+                        "eventSourceUrl": format!("{base}/eventsource"),
+                        "state": "s",
+                        "username": "u",
+                        "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+                        "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+                        "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500}}
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/",
+            post(|body: String| async move {
+                let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let mut responses = Vec::new();
+                for call in req
+                    .get("methodCalls")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default()
+                {
+                    let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+                    let cid = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
+                    let result = match name {
+                        "Email/query" => json!({
+                            "accountId": "a",
+                            "ids": ["m0", "m1"],
+                            "total": 2
+                        }),
+                        // Drops m1: an incomplete batch.
+                        "Email/get" => json!({
+                            "accountId": "a",
+                            "list": [{"id": "m0", "keywords": {"Red": true}}],
+                            "notFound": []
+                        }),
+                        _ => json!({"type": "unknownMethod"}),
+                    };
+                    responses.push(json!([name, result, cid]));
+                }
+                axum::Json(json!({"methodResponses": responses, "sessionState": "s"}))
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let state = category_test_state(&base).await;
+    let auth = meeting_auth();
+    let err = super::collect_jmap_category_labels(&state, &auth)
+        .await
+        .expect_err("a dropped Email/get row must fail the scan");
+    assert!(
+        err.to_string().contains("returned 1 of 2"),
+        "the error must name the shortfall: {err}"
+    );
+}
+
+/// B3: the scan window is exactly `CATEGORY_SCAN_MAX_EMAILS`. The stub now
+/// honours `Email/query.limit`, so this pins the boundary: the 1,000th message
+/// is scanned and the 1,001st is not. Mutation caught: shrinking the limit, or
+/// a stub that ignores it.
+#[tokio::test]
+async fn category_list_stops_at_the_scan_limit() {
+    let ids: Vec<String> = (0..1001).map(|i| format!("m{i}")).collect();
+    let mut keywords = std::collections::HashMap::new();
+    keywords.insert("m999".to_string(), vec!["AtLimit"]);
+    keywords.insert("m1000".to_string(), vec!["BeyondLimit"]);
+    let base = spawn_category_stub(ids, keywords, false).await;
+    let state = category_test_state(&base).await;
+    let auth = meeting_auth();
+
+    let resp = handle_get_user_configuration(
+        &state,
+        &auth,
+        &user_config_body("CategoryList", "msgfolderroot"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let text = response_body(resp).await;
+    assert!(
+        text.contains("AtLimit"),
+        "the last message INSIDE the window must be scanned: {text}"
+    );
+    assert!(
+        !text.contains("BeyondLimit"),
+        "a message past the scan window must not be read: {text}"
+    );
 }
 
 async fn category_test_state(jmap_base: &str) -> Arc<crate::models::AppState> {
@@ -7268,8 +7396,11 @@ async fn stored_user_configuration_is_returned_verbatim_with_its_change_key() {
 /// B3: a NON-UTC / DST working-hours block written through the real
 /// SetUserConfiguration handler is persisted and read back verbatim by
 /// GetUserConfiguration, so a calendar client configured for a non-UTC zone
-/// keeps its hours across clients and restarts instead of being reset to the
-/// gateway's documented UTC default.
+/// keeps its hours across clients instead of being reset to the gateway's
+/// documented UTC default. (The object lives in the mailbox store; the RESTART
+/// half of that claim is covered by
+/// `tests/persistence_durability.rs::restart_preserves_ews_user_configuration`,
+/// not by this in-memory round trip.)
 #[tokio::test]
 async fn set_user_configuration_round_trips_a_non_utc_work_hours_block() {
     let state = meeting_test_state().await;
@@ -7520,21 +7651,122 @@ async fn update_item_treats_a_vanished_caldav_event_as_not_found() {
     use std::sync::Arc as StdArc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    // BOTH statuses the guard accepts: removing `StatusCode::GONE` must fail.
+    for gone in [StatusCode::NOT_FOUND, StatusCode::GONE] {
+        let puts = StdArc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let puts_route = puts.clone();
+        let app = axum::Router::new().route(
+            "/{*path}",
+            axum::routing::get(move || async move { gone })
+                .put(move || {
+                    let puts = puts_route.clone();
+                    async move {
+                        puts.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::CREATED
+                    }
+                })
+                .delete(|| async { StatusCode::NO_CONTENT }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let storage = Arc::new(
+            crate::storage::Storage::new("sqlite::memory:")
+                .await
+                .unwrap(),
+        );
+        storage.init_schema().await.unwrap();
+        let href = "/dav/cal/user@example.com/cal/e2.ics";
+        storage
+            .upsert_item_map("user@example.com", href, href, "sid-2", "uid-2", "etag-2")
+            .await
+            .unwrap();
+        let cfg = crate::config::Config {
+            caldav_base: base,
+            mail_domain: "example.com".to_string(),
+            hmac_secret: SecretString::from("a".repeat(32)),
+            auth_probe_min_interval_ms: 0,
+            ..crate::config::Config::default()
+        };
+        let state = Arc::new(crate::models::AppState::new(cfg, storage));
+        let auth = AuthContext {
+            username: "user@example.com".to_string(),
+            password: SecretString::from("pw"),
+        };
+        let body = r#"<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+  <soap:Body>
+    <m:UpdateItem xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"
+                  xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"
+                  ConflictResolution="AlwaysOverwrite">
+      <m:ItemChanges>
+        <t:ItemChange>
+          <t:ItemId Id="sid-2"/>
+          <t:Updates>
+            <t:SetItemField>
+              <t:CalendarItem><t:Subject>New subject</t:Subject></t:CalendarItem>
+            </t:SetItemField>
+          </t:Updates>
+        </t:ItemChange>
+      </m:ItemChanges>
+    </m:UpdateItem>
+  </soap:Body>
+</soap:Envelope>"#;
+        let response = handle_update_item(&state, &auth, body).await;
+        let status = response.status();
+        let text: String = response_body(response).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(text.contains("ErrorItemNotFound"), "{text}");
+        assert_eq!(
+            puts.load(Ordering::SeqCst),
+            0,
+            "a vanished event must not be recreated: {text}"
+        );
+    }
+}
+
+/// B6 (positive control for the vanished-event case above): when the stored
+/// event IS readable, the `UpdateItem` PUT must be a PATCH of the real object —
+/// the fields the request does not name (UID, DTSTART/DTEND, LOCATION,
+/// DESCRIPTION) survive and only the subject changes. Mutation caught: any
+/// path that renders a blank template and PUTs it, which the not-found test
+/// cannot see because it asserts only that no write happens.
+#[tokio::test]
+async fn update_item_preserves_fields_the_request_does_not_name() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc as StdArc, Mutex};
+
+    const STORED_ICS: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//gateway test//EN\r\nBEGIN:VEVENT\r\nUID:uid-2\r\nDTSTAMP:20250101T000000Z\r\nDTSTART:20250701T090000Z\r\nDTEND:20250701T100000Z\r\nSUMMARY:Old subject\r\nLOCATION:Room 1\r\nDESCRIPTION:Keep me\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+
     let puts = StdArc::new(AtomicUsize::new(0));
+    let put_bodies = StdArc::new(Mutex::new(Vec::<String>::new()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let puts_route = puts.clone();
+    let bodies_route = put_bodies.clone();
     let app = axum::Router::new().route(
         "/{*path}",
-        axum::routing::get(|| async { StatusCode::NOT_FOUND })
-            .put(move || {
-                let puts = puts_route.clone();
-                async move {
-                    puts.fetch_add(1, Ordering::SeqCst);
-                    StatusCode::CREATED
+        axum::routing::get(|| async move {
+            (
+                StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, "text/calendar")],
+                STORED_ICS,
+            )
+        })
+        .put(move |body: String| {
+            let puts = puts_route.clone();
+            let bodies = bodies_route.clone();
+            async move {
+                puts.fetch_add(1, Ordering::SeqCst);
+                if let Ok(mut guard) = bodies.lock() {
+                    guard.push(body);
                 }
-            })
-            .delete(|| async { StatusCode::NO_CONTENT }),
+                StatusCode::CREATED
+            }
+        })
+        .delete(|| async { StatusCode::NO_CONTENT }),
     );
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
@@ -7585,12 +7817,33 @@ async fn update_item_treats_a_vanished_caldav_event_as_not_found() {
     let status = response.status();
     let text: String = response_body(response).await;
     assert_eq!(status, StatusCode::OK, "{text}");
-    assert!(text.contains("ErrorItemNotFound"), "{text}");
-    assert_eq!(
-        puts.load(Ordering::SeqCst),
-        0,
-        "a vanished event must not be recreated: {text}"
+    assert!(text.contains("ResponseClass=\"Success\""), "{text}");
+    assert_eq!(puts.load(Ordering::SeqCst), 1, "exactly one PUT: {text}");
+
+    let sent = put_bodies
+        .lock()
+        .map(|b| b.first().cloned().unwrap_or_default())
+        .unwrap_or_default();
+    assert!(
+        sent.contains("SUMMARY:New subject"),
+        "the subject changes: {sent}"
     );
+    assert!(
+        !sent.contains("Old subject"),
+        "the old subject is gone: {sent}"
+    );
+    for kept in [
+        "UID:uid-2",
+        "DTSTART:20250701T090000Z",
+        "DTEND:20250701T100000Z",
+        "LOCATION:Room 1",
+        "DESCRIPTION:Keep me",
+    ] {
+        assert!(
+            sent.contains(kept),
+            "{kept} must survive the partial update: {sent}"
+        );
+    }
 }
 
 /// B6 (defensive shapes): every OTHER way the stored-event read can fail must
@@ -7878,6 +8131,56 @@ async fn carddav_vcard_read_is_capped_at_the_contact_derived_ceiling() {
     }
 }
 
+/// The push acknowledgement is read under a ceiling WITHOUT waiting for EOF: a
+/// callback that streams past the ceiling and then never ends its body must not
+/// hold the delivery task open. Mutation caught: an unbounded
+/// `Response::bytes()` (which awaits the whole body).
+#[tokio::test]
+async fn push_callback_ack_is_aborted_before_eof() {
+    use crate::notifications::{PushDeliveryStatus, PushNotifier};
+    use futures_util::{StreamExt, stream};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub");
+    let port = listener.local_addr().expect("addr").port();
+    let app = axum::Router::new().fallback(axum::routing::any(|| async {
+        let first = Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![
+            b'x';
+            super::MAX_PUSH_RESPONSE_BYTES
+                + 1
+        ]));
+        axum::response::Response::builder()
+            .status(axum::http::StatusCode::OK)
+            .body(axum::body::Body::from_stream(
+                stream::iter(vec![first]).chain(stream::pending()),
+            ))
+            .expect("stub response")
+    }));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve stub");
+    });
+
+    let notifier = super::EwsPushNotifier::new(reqwest::Client::new());
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        notifier.deliver(PushDelivery {
+            subscription_id: "s1".into(),
+            url: format!("http://127.0.0.1:{port}/push"),
+            caller_data: None,
+            watermark: 0,
+            events: Vec::new(),
+        }),
+    )
+    .await
+    .expect("the acknowledgement must be bounded before EOF, not awaited forever");
+    assert_eq!(
+        outcome,
+        Ok(PushDeliveryStatus::Delivered),
+        "the 2xx accepted the notification even though its acknowledgement was unreadable"
+    );
+}
+
 /// The push callback's acknowledgement is CLIENT-authored: a body past the
 /// 64 KiB ceiling is a delivery failure, never an unbounded buffer; a small
 /// body is still parsed for `SubscriptionStatus=Unsubscribe`.
@@ -7915,11 +8218,21 @@ async fn push_callback_response_body_is_bounded() {
     }
 
     let at_cap = deliver_against(200, "x".repeat(super::MAX_PUSH_RESPONSE_BYTES)).await;
-    assert!(at_cap.is_ok(), "a body at the ceiling is a delivered push");
+    assert_eq!(
+        at_cap,
+        Ok(PushDeliveryStatus::Delivered),
+        "a body at the ceiling is a delivered push"
+    );
+    // One byte past the ceiling is STILL delivered: a 2xx means the callback
+    // accepted the notification, and the body only carries the optional
+    // `Unsubscribe`. Counting an unreadable acknowledgement as a failure would
+    // drop a healthy subscription after PUSH_MAX_CONSECUTIVE_FAILURES even
+    // though the client processed every notification.
     let past_cap = deliver_against(200, "x".repeat(super::MAX_PUSH_RESPONSE_BYTES + 1)).await;
-    assert!(
-        past_cap.is_err(),
-        "a body past the ceiling is a delivery failure, not a buffered success"
+    assert_eq!(
+        past_cap,
+        Ok(PushDeliveryStatus::Delivered),
+        "an oversized acknowledgement is bounded, and the 2xx still counts as delivered"
     );
     let unsub = deliver_against(
         200,

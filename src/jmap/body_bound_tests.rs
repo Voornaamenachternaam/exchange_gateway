@@ -7,6 +7,7 @@
 //! refusal, plus a control proving a normal body still works.
 
 use super::{ApiResponseTooLarge, JmapClient, SecretString, Value, json};
+use crate::auth::CredentialCheck;
 
 /// Small ceiling so the tests stay fast; the production default is 64 MiB.
 const SMALL_CEILING: usize = 4 * 1024;
@@ -36,6 +37,25 @@ enum Mode {
     UploadAck,
     /// `/download/...` answers `200` with `pad` bytes of body.
     Download,
+    /// `/session` answers a valid session padded with whitespace to EXACTLY
+    /// `pad` bytes (the ceiling boundary).
+    SessionExact,
+    /// `/upload/...` answers a valid upload ack padded to EXACTLY `pad` bytes.
+    UploadAckExact,
+    /// `/download/...` answers EXACTLY `pad` bytes (a declared length, not
+    /// chunked) so the `Content-Length` boundary can be driven.
+    DownloadExact,
+    /// `/session` answers `500` with `pad` bytes of body (the error-preview
+    /// path).
+    SessionError,
+}
+
+/// Pad `body` with trailing whitespace (JSON-legal) to EXACTLY `size` bytes.
+fn pad_json_to(mut body: String, size: usize) -> String {
+    if body.len() < size {
+        body.push_str(&" ".repeat(size - body.len()));
+    }
+    body
 }
 
 #[derive(Clone)]
@@ -47,12 +67,18 @@ struct Ctl {
 
 /// A body with NO Content-Length (chunked), so the STREAMING ceiling is what
 /// must catch it rather than the header short-circuit.
-fn chunked_body(pad: usize) -> axum::body::Body {
+fn chunked_body(size: usize) -> axum::body::Body {
     use futures_util::stream;
-    let chunk = "x".repeat(1024);
-    let chunks: Vec<Result<axum::body::Bytes, std::io::Error>> = (0..pad.div_ceil(1024))
-        .map(|_| Ok(axum::body::Bytes::from(chunk.clone())))
-        .collect();
+    // Emit EXACTLY `size` bytes (the last chunk may be partial), so a
+    // boundary test can drive the accumulated-size check without
+    // Content-Length.
+    let mut chunks: Vec<Result<axum::body::Bytes, std::io::Error>> = Vec::new();
+    let mut remaining = size;
+    while remaining > 0 {
+        let n = remaining.min(1024);
+        chunks.push(Ok(axum::body::Bytes::from(vec![b'x'; n])));
+        remaining -= n;
+    }
     axum::body::Body::from_stream(stream::iter(chunks))
 }
 
@@ -62,12 +88,21 @@ async fn spawn_oversize_stub(mode: Mode, pad: usize) -> String {
     use axum::routing::{get, post};
 
     async fn session(axum::Extension(ctl): axum::Extension<Ctl>) -> Response {
-        if ctl.mode == Mode::Session {
-            let mut body = session_json(&ctl.base).to_string();
-            body.push_str(&" ".repeat(ctl.pad));
-            return body.into_response();
+        match ctl.mode {
+            Mode::Session => {
+                let mut body = session_json(&ctl.base).to_string();
+                body.push_str(&" ".repeat(ctl.pad));
+                body.into_response()
+            }
+            Mode::SessionExact => {
+                pad_json_to(session_json(&ctl.base).to_string(), ctl.pad).into_response()
+            }
+            Mode::SessionError => Response::builder()
+                .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+                .body(axum::body::Body::from("x".repeat(ctl.pad)))
+                .expect("stub response"),
+            _ => axum::Json(session_json(&ctl.base)).into_response(),
         }
-        axum::Json(session_json(&ctl.base)).into_response()
     }
     async fn api(axum::Extension(ctl): axum::Extension<Ctl>) -> Response {
         let mut body = json!({"methodResponses": [], "sessionState": "s"}).to_string();
@@ -78,10 +113,20 @@ async fn spawn_oversize_stub(mode: Mode, pad: usize) -> String {
             .expect("stub response")
     }
     async fn upload(axum::Extension(ctl): axum::Extension<Ctl>) -> Response {
-        chunked_body(ctl.pad).into_response()
+        match ctl.mode {
+            Mode::UploadAckExact => pad_json_to(
+                json!({"accountId": "a", "blobId": "b1"}).to_string(),
+                ctl.pad,
+            )
+            .into_response(),
+            _ => chunked_body(ctl.pad).into_response(),
+        }
     }
     async fn download(axum::Extension(ctl): axum::Extension<Ctl>) -> Response {
-        chunked_body(ctl.pad).into_response()
+        match ctl.mode {
+            Mode::DownloadExact => "x".repeat(ctl.pad).into_response(),
+            _ => chunked_body(ctl.pad).into_response(),
+        }
     }
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -285,4 +330,167 @@ async fn truncated_session_json_is_a_typed_error() {
         err.to_string().to_ascii_lowercase().contains("session"),
         "the error must name the session decode: {err}"
     );
+}
+
+/// The ceiling is `>`, not `>=`: a session body of EXACTLY the configured
+/// ceiling is a valid session, one byte past it is refused. Mutation caught: a
+/// guard tightened to `>=` (or to `limit + 1`) rejects legitimate maximum-size
+/// responses, which the `4 × ceiling` refusal tests cannot see.
+#[tokio::test]
+async fn session_body_at_the_ceiling_is_served_and_one_past_is_refused() {
+    for (size, served) in [(SMALL_CEILING, true), (SMALL_CEILING + 1, false)] {
+        let base = spawn_oversize_stub(Mode::SessionExact, size).await;
+        let client = small_client(&base);
+        let outcome = client
+            .get_session("u@example.com", &SecretString::from("pw"))
+            .await;
+        if served {
+            assert_eq!(
+                outcome.expect("a body at the ceiling must parse").username,
+                "u"
+            );
+        } else {
+            let err = outcome.expect_err("one byte past the ceiling must be refused");
+            assert!(
+                err.downcast_ref::<ApiResponseTooLarge>().is_some(),
+                "expected the typed oversized-response error, got: {err}"
+            );
+        }
+    }
+}
+
+/// The upload-acknowledgment ceiling is inclusive. Mutation caught: `>=`.
+#[tokio::test]
+async fn upload_ack_at_the_ceiling_is_served_and_one_past_is_refused() {
+    for (size, served) in [(SMALL_CEILING, true), (SMALL_CEILING + 1, false)] {
+        let base = spawn_oversize_stub(Mode::UploadAckExact, size).await;
+        let client = small_client(&base);
+        let outcome = client
+            .upload_blob_bytes(
+                "a",
+                bytes::Bytes::from_static(b"hello"),
+                "u@example.com",
+                &SecretString::from("pw"),
+            )
+            .await;
+        if served {
+            assert_eq!(outcome.expect("a body at the ceiling must parse"), "b1");
+        } else {
+            let err = outcome.expect_err("one byte past the ceiling must be refused");
+            assert!(
+                err.downcast_ref::<ApiResponseTooLarge>().is_some(),
+                "expected the typed oversized-response error, got: {err}"
+            );
+        }
+    }
+}
+
+/// The blob-download ceiling is inclusive on the DECLARED length. Mutation
+/// caught: `>=`.
+#[tokio::test]
+async fn download_body_at_the_ceiling_is_served_and_one_past_is_refused() {
+    for (size, served) in [(SMALL_CEILING, true), (SMALL_CEILING + 1, false)] {
+        let base = spawn_oversize_stub(Mode::DownloadExact, size).await;
+        let client = small_client(&base);
+        let outcome = client
+            .download_blob("a", "blob-1", "u@example.com", &SecretString::from("pw"))
+            .await;
+        if served {
+            assert_eq!(
+                outcome.expect("a body at the ceiling must be served").len(),
+                SMALL_CEILING
+            );
+        } else {
+            let err = outcome.expect_err("one byte past the ceiling must be refused");
+            assert!(
+                err.downcast_ref::<ApiResponseTooLarge>().is_some(),
+                "expected the typed oversized-response error, got: {err}"
+            );
+        }
+    }
+}
+
+/// `check_credentials` (the probe in front of every EAS/EWS request) bounds a
+/// 2xx session body before decoding: a VALID session padded past the ceiling is
+/// a backend error (never a cached positive), and the same session under the
+/// ceiling is `Valid`. Mutation caught: `Response::json()`, which accepts any
+/// size.
+#[tokio::test]
+async fn credential_probe_bounds_the_successful_session_body() {
+    let base = spawn_oversize_stub(Mode::SessionExact, SMALL_CEILING).await;
+    let client = small_client(&base);
+    assert_eq!(
+        client
+            .check_credentials("u@example.com", &SecretString::from("pw"))
+            .await,
+        CredentialCheck::Valid,
+        "a session at the ceiling is valid credentials"
+    );
+
+    let base = spawn_oversize_stub(Mode::SessionExact, SMALL_CEILING * 4).await;
+    let client = small_client(&base);
+    assert!(
+        matches!(
+            client
+                .check_credentials("u@example.com", &SecretString::from("pw"))
+                .await,
+            CredentialCheck::BackendError(_)
+        ),
+        "an oversized 2xx session body is a backend error, never a cached positive"
+    );
+}
+
+/// The credential probe's ERROR body goes through `read_error_preview`: a 1 MiB
+/// error page must not be buffered whole into the message. Mutation caught:
+/// replacing the preview with `Response::text()`.
+#[tokio::test]
+async fn credential_probe_error_body_is_bounded_to_a_preview() {
+    let base = spawn_oversize_stub(Mode::SessionError, 1024 * 1024).await;
+    let client = small_client(&base);
+    match client
+        .check_credentials("u@example.com", &SecretString::from("pw"))
+        .await
+    {
+        CredentialCheck::BackendError(message) => {
+            assert!(
+                message.len() < 8 * 1024,
+                "the error must carry a bounded preview, saw {} bytes",
+                message.len()
+            );
+            assert!(
+                message.contains("500"),
+                "the message must still name the status: {message}"
+            );
+        }
+        other => panic!("expected a backend error, got {other:?}"),
+    }
+}
+
+/// Without a `Content-Length` the STREAMING accumulator is the only guard: a
+/// chunked body of EXACTLY the ceiling is served, one byte past it is refused.
+/// Mutation caught: a streaming check that fires at `>=` (rejecting a valid
+/// exact-limit body) or a final partial chunk that rounds the size up.
+#[tokio::test]
+async fn chunked_download_at_the_ceiling_is_served_and_one_past_is_refused() {
+    for (size, served) in [(SMALL_CEILING, true), (SMALL_CEILING + 1, false)] {
+        let base = spawn_oversize_stub(Mode::Download, size).await;
+        let client = small_client(&base);
+        let outcome = client
+            .download_blob("a", "blob-1", "u@example.com", &SecretString::from("pw"))
+            .await;
+        if served {
+            assert_eq!(
+                outcome
+                    .expect("a chunked body at the ceiling must be served")
+                    .len(),
+                SMALL_CEILING
+            );
+        } else {
+            let err = outcome.expect_err("one byte past the ceiling must be refused");
+            assert!(
+                err.downcast_ref::<ApiResponseTooLarge>().is_some(),
+                "expected the typed oversized-response error, got: {err}"
+            );
+        }
+    }
 }

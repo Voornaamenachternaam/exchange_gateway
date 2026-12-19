@@ -33,8 +33,16 @@ STALWART_HTTP_PORT="${STALWART_HTTP_PORT:-8080}"
 STALWART_DOMAIN="${STALWART_DOMAIN:-example.com}"
 STALWART_HOSTNAME="${STALWART_HOSTNAME:-mail.example.com}"
 STALWART_USER="${STALWART_USER:-user}"
-STALWART_WORKDIR="${STALWART_WORKDIR:-$(mktemp -d)}"
 STALWART_KEEP="${STALWART_KEEP:-0}"
+# Distinguish a caller-owned workdir (never deleted) from one this script
+# created (removed on teardown unless STALWART_KEEP=1), so a run never leaves
+# scratch config/db/env data behind.
+if [[ -n "${STALWART_WORKDIR:-}" ]]; then
+  STALWART_WORKDIR_OWNED=0
+else
+  STALWART_WORKDIR="$(mktemp -d)"
+  STALWART_WORKDIR_OWNED=1
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BASE_URL="http://127.0.0.1:${STALWART_HTTP_PORT}/jmap"
@@ -49,6 +57,9 @@ teardown() {
     return
   fi
   "${DOCKER[@]}" rm -f "${STALWART_CONTAINER}" >/dev/null 2>&1 || true
+  if [[ "${STALWART_WORKDIR_OWNED}" == "1" ]]; then
+    rm -rf "${STALWART_WORKDIR}"
+  fi
 }
 
 dump_logs() {

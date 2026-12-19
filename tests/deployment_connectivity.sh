@@ -42,6 +42,34 @@ grep -q 'localhost:8134' CLOUDFLARED_SETUP.md || fail "CLOUDFLARED_SETUP.md must
 log "validate compose file"
 "${DOCKER[@]}" compose -f "${COMPOSE_FILE}" config -q || fail "docker compose config rejected ${COMPOSE_FILE}"
 
+# Inspect the NORMALIZED port configuration: a second publication of container
+# port 8134 on another interface (e.g. `0.0.0.0:18134:8134`) does not match the
+# textual patterns above but WOULD expose the gateway publicly.
+compose_json="$("${DOCKER[@]}" compose -f "${COMPOSE_FILE}" config --format json)" \
+  || fail "docker compose config --format json failed"
+printf '%s' "${compose_json}" | python3 -c '
+import json, sys
+cfg = json.load(sys.stdin)
+published = 0
+bad = []
+for name, svc in (cfg.get("services") or {}).items():
+    for port in svc.get("ports") or []:
+        if int(port.get("target", 0)) != 8134:
+            continue
+        published += 1
+        host_ip = (port.get("host_ip") or "").strip()
+        if host_ip not in ("127.0.0.1", "::1"):
+            bad.append(f"{name}: host_ip={host_ip or "<all interfaces>"} "
+                       f"published={port.get("published")} target={port.get("target")}")
+if bad:
+    print("::error::container port 8134 is published on a non-loopback interface: "
+          + "; ".join(bad), file=sys.stderr)
+    sys.exit(1)
+if published == 0:
+    print("::error::no compose publication of container port 8134", file=sys.stderr)
+    sys.exit(1)
+' || fail "compose must publish container port 8134 on loopback only"
+
 if [[ "${A6_SKIP_IMAGE_BUILD}" == "1" ]]; then
   log "A6_SKIP_IMAGE_BUILD=1: skipping image build/run checks"
   echo "deployment connectivity static checks passed"

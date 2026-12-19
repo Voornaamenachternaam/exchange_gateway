@@ -12066,6 +12066,26 @@ async fn find_continuation_serves_a_stable_snapshot_without_requerying() {
         0,
         "a continuation must NOT re-run Email/query (it serves the snapshot)"
     );
+
+    // The LAST page must be the remaining row and must not repeat a row an
+    // earlier page already served: a window that silently re-serves page 1
+    // would still contain "em-b" and pass the assertions above.
+    let xml = find_mailbox_xml(Some("S"), "2-2");
+    let body =
+        find_body_text(super::handle_find(&state, "u", &password, &xml, &wbxml, false, "r3").await)
+            .await;
+    assert!(
+        body.contains("em-c"),
+        "page 3 must serve the last snapshot row: {body}"
+    );
+    assert!(
+        !body.contains("em-a") && !body.contains("em-b"),
+        "page 3 must not repeat an id an earlier page served: {body}"
+    );
+    assert!(
+        body.contains("<Total>3</Total>"),
+        "total must stay pinned at 3: {body}"
+    );
 }
 
 #[tokio::test]
@@ -12085,10 +12105,13 @@ async fn find_rejects_nonzero_start_for_unknown_search_id_without_touching_the_b
         body.contains("<Status>4</Status>"),
         "must be status 4: {body}"
     );
+    // Precisely: no JMAP METHOD call is issued. The session fetch (a GET) may
+    // happen and is expected; `query_calls` counts `Email/query` only, so it
+    // cannot be read as "no backend traffic at all".
     assert_eq!(
         query_calls.load(Ordering::SeqCst),
         0,
-        "status 4 must not touch the backend"
+        "status 4 must not issue Email/query"
     );
 
     // Control: Range 0-0 with the same SearchId reaches the backend (proves the
@@ -13572,7 +13595,9 @@ async fn find_failed_refresh_retains_the_prior_snapshot() {
     assert_eq!(retained.ids, vec!["a".to_string(), "b".to_string()]);
     assert_eq!(retained.total, 2);
 
-    // The retained snapshot still serves a continuation without a backend call.
+    // The retained snapshot still serves a continuation without rerunning
+    // `Email/query` (the row itself is rendered by `Email/get`, so the stub
+    // still answers that).
     let xml = find_mailbox_xml(Some("S"), "1-1");
     let body =
         find_body_text(super::handle_find(&state, "u", &password, &xml, &wbxml, false, "r3").await)

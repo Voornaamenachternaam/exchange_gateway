@@ -9,7 +9,7 @@
 //!     count is `ExcessLength`, not `Vec::with_capacity(huge)`);
 //!   * the request-type parser never panics on junk headers.
 
-use super::{Buf, NspiDecodeError, Stat, decode_pstring, decode_tag_array};
+use super::{Buf, NspiDecodeError, Stat, decode_name_blob, decode_tag_array};
 use crate::mapi::transport::AddressBookRpc;
 
 fn junk_bodies() -> Vec<Vec<u8>> {
@@ -126,16 +126,50 @@ fn tag_array_decode_survives_junk_bodies() {
 }
 
 #[test]
-fn pstring_decode_survives_junk_bytes() {
+fn name_blob_decode_survives_junk_bytes() {
+    // The PRODUCTION decoder `ResolveNames` uses (not the cfg(test) helper), so
+    // a panic in the deployed path fails this sweep.
     for body in junk_bodies() {
-        // Total: any byte sequence decodes to `Some`/`None`, never a panic.
-        let _ = decode_pstring(body);
+        let _ = decode_name_blob(&body);
     }
     // Odd lengths and embedded NULs are handled without an out-of-bounds read.
     for len in 0..64 {
         let bytes = vec![0xFFu8; len];
-        let _ = decode_pstring(bytes);
+        let _ = decode_name_blob(&bytes);
     }
+    // A zero-length blob is empty, not a panic.
+    assert_eq!(decode_name_blob(&[]), "");
+    // Trailing NUL and odd tail are both trimmed.
+    assert_eq!(
+        decode_name_blob(&[b'A', 0, b'N', 0, 0, 0]),
+        "AN"
+    );
+}
+
+/// The tag-count cap is `>`, not `>=`: a COMPLETE 4096-tag array decodes and a
+/// complete 4097-tag array is `ExcessLength`. A truncated body would make both
+/// cases `Insufficient`, so the arrays must be complete to distinguish cap
+/// rejection from truncation.
+#[test]
+fn tag_array_decode_boundary_is_exact() {
+    let body_of = |n: u32| {
+        let mut body = n.to_le_bytes().to_vec();
+        body.extend(std::iter::repeat_n(0u8, n as usize * 4));
+        body
+    };
+
+    let at_cap = body_of(4096);
+    let mut cur = Buf::new(&at_cap);
+    let tags = decode_tag_array(&mut cur).expect("4096 tags is at the cap");
+    assert_eq!(tags.len(), 4096);
+    assert_eq!(cur.remaining(), 0, "the whole array was consumed");
+
+    let over_cap = body_of(4097);
+    let mut cur = Buf::new(&over_cap);
+    assert!(matches!(
+        decode_tag_array(&mut cur),
+        Err(NspiDecodeError::ExcessLength)
+    ));
 }
 
 #[test]

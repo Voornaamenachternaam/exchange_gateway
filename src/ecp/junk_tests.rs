@@ -86,15 +86,32 @@ fn html_escape_output_is_bounded_and_metacharacter_free() {
 
 #[test]
 fn render_ecp_page_stays_resource_free_and_bounded_for_junk() {
-    for host in ["mail.example.com", "", "<x>", &"h".repeat(8192)] {
-        for email in ["user@example.com", "", "<x>", &"e".repeat(8192)] {
+    // Quote-heavy values drive the worst case: `html_escape` expands `"` to
+    // `&quot;` (6x), and the host is rendered THREE times (server text once,
+    // the EWS URL twice), so its coefficient is 18.
+    for host in [
+        "mail.example.com",
+        "",
+        "<x>",
+        &"h".repeat(8192),
+        &"\"".repeat(8192),
+    ] {
+        for email in [
+            "user@example.com",
+            "",
+            "<x>",
+            &"e".repeat(8192),
+            &"\"".repeat(8192),
+        ] {
             for deep in [None, Some(""), Some("<script>"), Some("a/b/c?x=1&y=2")] {
                 let deep_len = deep.map_or(0, str::len);
                 let html = render_ecp_page(host, email, deep);
                 assert_resource_free(&html);
-                // The page is the template plus three escaped values (host is
-                // interpolated twice: as text and inside the EWS URL).
-                let bound = 32 * 1024 + 12 * host.len() + 6 * email.len() + 6 * deep_len;
+                // The page is the template plus three escaped values. The host
+                // is interpolated THREE times — once as server text and twice
+                // through `ews_url` (href + link text) — so its worst-case
+                // coefficient is 18, not 12.
+                let bound = 32 * 1024 + 18 * host.len() + 6 * email.len() + 6 * deep_len;
                 assert!(
                     html.len() <= bound,
                     "ECP page {} bytes exceeds bound {bound}",

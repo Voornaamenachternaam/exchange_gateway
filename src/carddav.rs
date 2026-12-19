@@ -1,6 +1,6 @@
 // src/carddav.rs
 use crate::config::Config;
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use reqwest::{Client, StatusCode};
 use std::time::Duration;
 use tracing::warn;
@@ -712,31 +712,45 @@ impl CarddavClient {
             }
         }
 
-        // If REPORT fails, fall back to individual GETs
+        // If the multiget REPORT is unsupported, oversized, or unparseable,
+        // degrade to per-resource GETs. Each GET is bounded to the vCard
+        // ceiling, and a body that cannot be read is an ERROR: a successful
+        // listing that silently OMITS a synced contact makes the EAS diff
+        // report it as deleted, so a bound or transport failure must never be
+        // read as "this contact does not exist".
         for (href, etag) in items {
             let contact_url = format!("{}{}", home, href);
-            match self
+            let resp = self
                 .client
                 .get(&contact_url)
                 .basic_auth(username, Some(password))
                 .send()
                 .await
-            {
-                Ok(resp) => {
-                    let status = resp.status();
-                    let body = read_body_capped(resp).await.ok();
-                    if let (true, Some(vcard)) =
-                        (status.is_success(), body.filter(|t| !t.is_empty()))
-                    {
-                        contacts.push(Contact {
-                            href,
-                            etag: Some(etag),
-                            vcard,
-                        });
-                    }
-                }
-                _ => continue,
+                .with_context(|| format!("CardDAV GET {href} failed"))?;
+            let status = resp.status();
+            if status == StatusCode::NOT_FOUND || status == StatusCode::GONE {
+                // RFC 9110 §15.5.5: the resource vanished between PROPFIND and
+                // GET, so it is genuinely not part of this listing.
+                continue;
             }
+            if !status.is_success() {
+                // Any other refusal (expired credentials, 5xx) would otherwise
+                // truncate the listing into a partial success.
+                return Err(anyhow!("CardDAV GET {href} returned {}", status));
+            }
+            // `.with_context` keeps the typed `CalDavBodyTooLarge` in the error
+            // chain, so a caller can still downcast the refusal.
+            let vcard = read_body_capped(resp)
+                .await
+                .with_context(|| format!("CardDAV GET {href} body unreadable"))?;
+            if vcard.trim().is_empty() {
+                continue;
+            }
+            contacts.push(Contact {
+                href,
+                etag: Some(etag),
+                vcard,
+            });
         }
 
         Ok((contacts, new_sync_token))

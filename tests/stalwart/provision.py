@@ -26,6 +26,21 @@ import urllib.request
 
 from argon2 import PasswordHasher
 
+# The management API is the only untrusted-response surface in this script: a
+# hostile or broken server must not be able to make it buffer an unbounded
+# body. The bound is applied BEFORE decode, and the error preview is a small
+# fixed slice of it.
+MAX_MANAGEMENT_BODY_BYTES = 4 * 1024 * 1024
+ERROR_PREVIEW_CHARS = 1024
+
+
+def read_bounded(stream, limit=MAX_MANAGEMENT_BODY_BYTES):
+    """Read at most `limit` bytes; one byte more is a typed refusal."""
+    data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise SystemExit(f"management response body exceeded {limit} bytes")
+    return data
+
 
 def jmap_call(base, user, password, calls, using=("urn:ietf:params:jmap:core", "urn:stalwart:jmap")):
     body = json.dumps({"using": list(using), "methodCalls": calls}).encode()
@@ -40,9 +55,9 @@ def jmap_call(base, user, password, calls, using=("urn:ietf:params:jmap:core", "
     )
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
-            payload = json.load(response)
+            payload = json.loads(read_bounded(response))
     except urllib.error.HTTPError as error:  # noqa: PERF203 - surface the body
-        detail = error.read().decode(errors="replace")
+        detail = read_bounded(error).decode(errors="replace")[:ERROR_PREVIEW_CHARS]
         raise SystemExit(f"JMAP call failed: HTTP {error.code}: {detail}") from error
     for name, result, _call_id in payload.get("methodResponses", []):
         if name.endswith("/error"):

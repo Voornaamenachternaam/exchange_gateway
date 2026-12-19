@@ -852,6 +852,10 @@ fn contact_photo_cap_is_the_lower_of_the_configured_and_default_ceilings() {
     cfg.max_attachment_bytes = default_cap * 2;
     assert_eq!(super::contact_photo_cap(&cfg), default_cap);
 
+    // One byte past the default is still clamped TO the default.
+    cfg.max_attachment_bytes = default_cap + 1;
+    assert_eq!(super::contact_photo_cap(&cfg), default_cap);
+
     // The accessor floors a nonsensical value at 1 KiB, and the photo cap
     // must not undercut that floor.
     cfg.max_attachment_bytes = 0;
@@ -859,18 +863,35 @@ fn contact_photo_cap_is_the_lower_of_the_configured_and_default_ceilings() {
 }
 
 /// The single-resource vCard ceiling must FIT a maximum-size photo (base64
-/// inflates by 4/3) while still being derived from — and lowered by — the
-/// configured attachment cap.
+/// inflates by 4/3 and RFC 6350 §3.2 folding adds 3 octets per 74) while still
+/// being derived from — and lowered by — the configured attachment cap.
 #[test]
 fn contact_vcard_body_cap_fits_a_max_size_photo() {
     let cfg = crate::config::Config::default();
     let photo = super::contact_photo_cap(&cfg);
-    let vcard = super::contact_vcard_body_cap(&cfg);
+    let cap = super::contact_vcard_body_cap(&cfg);
     assert!(
-        vcard >= photo.div_ceil(3) * 4,
-        "the vCard cap ({vcard}) must admit a base64-encoded photo of {photo} bytes"
+        cap > photo,
+        "the vCard cap ({cap}) must exceed the {photo}-byte photo ceiling"
     );
-    assert_eq!(vcard, photo.div_ceil(3) * 4 + 1024 * 1024);
+
+    // Measure the REAL worst case instead of re-asserting the cap's own
+    // formula: a vCard carrying a maximum-size photo is base64 (ceil(photo/3)*4
+    // octets) and then folded by the serializer at 75 octets per physical line
+    // (RFC 6350 §3.2), which adds CRLF + space for every continuation line. A
+    // cap that only counted the base64 length rejects a legitimate
+    // maximum-size photo.
+    let base64_len = photo.div_ceil(3) * 4;
+    let card = crate::vcard::Vcard {
+        properties: vec![crate::vcard::Property::Photo("A".repeat(base64_len))],
+    };
+    let serialized = card.to_string();
+    assert!(
+        serialized.len() <= cap,
+        "a serialized maximum-size photo vCard ({} bytes) must fit the {cap}-byte cap \
+         derived for a {photo}-byte photo",
+        serialized.len()
+    );
 
     // A LOWER configured attachment ceiling lowers both caps: the operator's
     // memory bound wins over the fixed default.
@@ -879,9 +900,5 @@ fn contact_vcard_body_cap_fits_a_max_size_photo() {
         ..crate::config::Config::default()
     };
     assert_eq!(super::contact_photo_cap(&cfg), 3 * 1024);
-    assert_eq!(
-        super::contact_vcard_body_cap(&cfg),
-        (3 * 1024usize).div_ceil(3) * 4 + 1024 * 1024
-    );
-    assert!(super::contact_vcard_body_cap(&cfg) < vcard);
+    assert!(super::contact_vcard_body_cap(&cfg) < cap);
 }

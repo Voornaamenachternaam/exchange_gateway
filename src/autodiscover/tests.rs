@@ -672,6 +672,11 @@ fn test_parse_culture_rejects_non_rfc5646_tokens() {
     }
     // A valid tag still parses.
     assert_eq!(parse_culture_from_accept_language(Some("pt-BR")), "pt:br");
+    // The 8-character boundary is ACCEPTED (only 9 is rejected above), and the
+    // worst-case output is 2x + ':' = 17 bytes.
+    let eight = parse_culture_from_accept_language(Some("abcdefgh"));
+    assert_eq!(eight, "abcdefgh:abcdefgh");
+    assert_eq!(eight.len(), 17);
 }
 
 #[test]

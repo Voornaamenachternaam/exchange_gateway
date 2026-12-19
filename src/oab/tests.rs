@@ -522,11 +522,15 @@ async fn no_directory_manifest_names_a_servable_data_file() {
         .expect("empty book");
     assert_eq!(
         versioned_data_file_name(&snapshot),
-        format!("oab-{}.oab", snapshot.content_version)
+        format!(
+            "oab-{}-{}.oab",
+            snapshot.content_version,
+            snapshot.etag.trim_matches('"')
+        )
     );
     assert!(
         cache
-            .snapshot_for_version(snapshot.content_version)
+            .snapshot_for_version(snapshot.content_version, snapshot.etag.trim_matches('"'))
             .is_some(),
         "the data file named by a no-directory manifest must resolve in the cache"
     );
@@ -823,8 +827,8 @@ async fn manifest_and_versioned_data_file_stay_one_snapshot() {
     let hash = manifest_field(&xml, "Hash");
     assert_eq!(
         name,
-        format!("oab-{version}.oab"),
-        "the manifest must pin the data file to its content version"
+        format!("oab-{version}-{hash}.oab"),
+        "the manifest must pin the data file to its content version AND payload digest"
     );
 
     // Another poll adopts a NEWER GAL, evicting the first from `current`.
@@ -838,7 +842,7 @@ async fn manifest_and_versioned_data_file_stay_one_snapshot() {
     );
 
     // The client still downloads the version its manifest named.
-    let data = super::serve_data_file_version(&state, version, &headers).await;
+    let data = super::serve_data_file_version(&state, version, &hash, &headers).await;
     assert_eq!(data.status(), StatusCode::OK);
     assert_eq!(
         data.headers()
@@ -860,12 +864,73 @@ async fn manifest_and_versioned_data_file_stay_one_snapshot() {
     assert_eq!(body.len(), size);
 }
 
+/// A client that cached an old manifest requests a version the cache no longer
+/// retains: the REAL handler must answer a retryable 503 (re-read the
+/// manifest), never another snapshot's bytes. Driving the handler (not
+/// `oab_unavailable_response`) is what proves the evicted-version path is
+/// wired.
 #[tokio::test]
 async fn versioned_data_file_for_an_evicted_snapshot_is_retryable() {
+    let storage = crate::storage::Storage::new("sqlite::memory:")
+        .await
+        .expect("storage");
+    storage.init_schema().await.expect("schema");
+    let cfg = crate::config::Config {
+        hmac_secret: secrecy::SecretString::from("a".repeat(32)),
+        ..Default::default()
+    };
+    let state = crate::models::AppState::new(cfg, Arc::new(storage));
+
+    let evicted = state.oab_cache.adopt(1, vec![1, 2, 3]);
+    let digest = evicted.etag.trim_matches('"').to_string();
+    // Push the first snapshot out of the retained history (a changed payload
+    // per adopt, so each one advances the version).
+    for i in 0..(super::OAB_SNAPSHOT_HISTORY_ENTRIES + 2) {
+        state.oab_cache.adopt(2 + i as u64, vec![i as u8; 8]);
+    }
+
+    let resp = super::serve_data_file_version(
+        &state,
+        evicted.content_version,
+        &digest,
+        &axum::http::HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "an evicted version must be a retryable 503"
+    );
+    assert_eq!(
+        resp.headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("300"),
+        "the client must be told when to retry"
+    );
+}
+
+/// A version REUSED by a restarted process must never serve different bytes:
+/// the data-file identity is the version AND the payload digest, so a stale URL
+/// whose digest no longer matches the retained snapshot answers
+/// `SnapshotExpired` (503, retry the manifest) instead of a mismatched body the
+/// client would validate and discard.
+#[tokio::test]
+async fn a_reused_version_with_a_different_digest_is_snapshot_expired() {
     let cache = OabCache::new();
-    assert!(cache.snapshot_for_version(42).is_none());
-    let resp = super::oab_unavailable_response(OabError::SnapshotExpired);
-    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let snapshot = cache.adopt(1, vec![1, 2, 3]);
+    let digest = snapshot.etag.trim_matches('"').to_string();
+    assert!(
+        cache
+            .snapshot_for_version(snapshot.content_version, &digest)
+            .is_some()
+    );
+    assert!(
+        cache
+            .snapshot_for_version(snapshot.content_version, &"f".repeat(64))
+            .is_none(),
+        "a version must not resolve to a payload with a different digest"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -952,6 +1017,42 @@ fn history_is_trimmed_at_the_byte_budget() {
     );
 }
 
+/// The byte-budget trim must fire ONE BYTE past the ceiling while the entry
+/// count is still legal — the exactly-at-the-ceiling case above never makes the
+/// byte predicate true, so removing it would leave that test green.
+#[test]
+fn history_is_trimmed_one_byte_past_the_byte_budget() {
+    const PER: usize = 8 * 1024 * 1024;
+    let cache = OabCache::new();
+    // History holds the PREVIOUS snapshots: seven full-size payloads plus one
+    // one-byte-larger payload is 64 MiB + 1 across 8 entries (the entry cap).
+    for i in 0..7u8 {
+        cache.adopt(u64::from(i) + 1, vec![i; PER]);
+    }
+    cache.adopt(8, vec![7u8; PER + 1]);
+    let current = cache.adopt(9, vec![8u8; PER]);
+    assert_eq!(current.payload.len(), PER, "the current snapshot survives");
+
+    let guard = cache.state.lock();
+    let bytes: usize = guard.history.iter().map(|s| s.payload.len()).sum();
+    assert!(
+        bytes <= super::OAB_SNAPSHOT_HISTORY_BYTES,
+        "retained history {bytes} exceeds the {} ceiling",
+        super::OAB_SNAPSHOT_HISTORY_BYTES
+    );
+    assert!(
+        guard.history.len() < super::OAB_SNAPSHOT_HISTORY_ENTRIES,
+        "the byte predicate must have trimmed an entry"
+    );
+    assert!(
+        !guard
+            .history
+            .iter()
+            .any(|s| s.payload.first() == Some(&0u8)),
+        "the OLDEST version is the one evicted"
+    );
+}
+
 /// The handler rejects an unknown OAB virtual-directory GUID with 404 before
 /// any authentication, so a probe of `/OAB/anything/...` is not confirmed.
 #[tokio::test]
@@ -973,4 +1074,38 @@ async fn handle_oab_rejects_an_unknown_guid_with_404() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+/// The manifest validator must move when the CONTENT VERSION moves, even for
+/// byte-identical GAL bytes: the manifest body names an immutable
+/// `oab-<version>-<digest>.oab`, so a restart (same bytes, new version) that
+/// answered 304 would leave the client pinned to a data URL the cache no
+/// longer serves. `<Hash>` stays the payload digest.
+/// Mutation caught: validating the manifest with the payload ETag alone.
+#[tokio::test]
+async fn manifest_etag_moves_with_the_content_version() {
+    let make = |version: u64| {
+        let payload = bytes::Bytes::from_static(b"identical");
+        super::OabSnapshot {
+            etag: super::payload_etag(&payload),
+            payload,
+            content_version: version,
+        }
+    };
+    let snapshot_a = make(7);
+    let snapshot_b = make(8);
+    assert_eq!(
+        snapshot_a.etag, snapshot_b.etag,
+        "the payloads are byte-identical, so the payload ETags match"
+    );
+    assert_ne!(
+        super::manifest_etag(&snapshot_a),
+        super::manifest_etag(&snapshot_b),
+        "a new content version must produce a new manifest validator"
+    );
+    assert_eq!(
+        super::manifest_etag(&snapshot_a),
+        super::manifest_etag(&snapshot_a),
+        "an unchanged snapshot keeps a stable validator (so a poll gets 304)"
+    );
 }

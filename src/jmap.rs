@@ -3755,15 +3755,22 @@ impl JmapClient {
 
         for (method, data, _) in response.method_responses {
             if method == "Email/query" {
+                // RFC 8621 §5.5: `ids` is a String[] and is REQUIRED. A
+                // missing/non-array value or a non-string element is a
+                // malformed result, not an empty page: answering `Ok([])` would
+                // turn a backend bug into a successful "no messages match" (the
+                // category collector would report an empty category set).
                 let ids = data
                     .get("ids")
                     .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_str().map(String::from))
-                            .collect()
+                    .ok_or_else(|| anyhow!("Email/query result has no `ids` array: {data}"))?
+                    .iter()
+                    .map(|x| {
+                        x.as_str()
+                            .map(String::from)
+                            .ok_or_else(|| anyhow!("Email/query returned a non-string id: {x}"))
                     })
-                    .unwrap_or_default();
+                    .collect::<Result<Vec<String>>>()?;
                 return Ok(ids);
             }
             // RFC 8620 §3.6.2: a failed invocation comes back as a method-level
@@ -8200,8 +8207,20 @@ impl JmapClient {
             // HTML 200, or any other non-JMAP responder can return one without
             // ever having authenticated anyone. Require the body to be a real
             // RFC 8621 §2 JMAP session object; a parse failure is a backend
-            // error (retryable), never a cached positive.
-            match resp.json::<JmapSession>().await {
+            // error (retryable), never a cached positive. The body is bounded
+            // BEFORE decode like every other backend response: this probe
+            // fronts every EAS/EWS request, so an unbounded read here would be
+            // an unauthenticated-path allocation sink.
+            let body = match read_body_bounded(resp, self.max_response_bytes, false).await {
+                Ok(body) => body,
+                Err(e) => {
+                    return CredentialCheck::BackendError(format!(
+                        "JMAP session response was not readable: {}",
+                        e
+                    ));
+                }
+            };
+            match serde_json::from_slice::<JmapSession>(&body) {
                 Ok(_) => CredentialCheck::Valid,
                 Err(e) => CredentialCheck::BackendError(format!(
                     "JMAP session response was not a valid session object: {}",
@@ -9324,10 +9343,12 @@ impl JmapClient {
                     return Ok((ics, id, etag));
                 }
             }
+            // RFC 8620 §5.3: only an explicit `notFound` entry for THIS id is
+            // authoritative. A malformed `notFound` (or one naming another id)
+            // proves nothing, so it falls through to the retryable read error.
             if method == "CalendarEvent/get"
-                && let Some(not_found) = data.get("notFound")
-                && !not_found.is_null()
-                && not_found.as_array().is_none_or(|a| !a.is_empty())
+                && let Some(ids) = data.get("notFound").and_then(|v| v.as_array())
+                && ids.iter().any(|v| v.as_str() == Some(event_id))
             {
                 return Err(anyhow::Error::new(CalendarEventMissing {
                     id: event_id.to_string(),

@@ -291,7 +291,7 @@ pub fn verify_write_round_trip(
             continue;
         };
         match read_back.get(*key) {
-            Some(actual) if values_equivalent(expected, actual) => {}
+            Some(actual) if values_equivalent(key, expected, actual) => {}
             _ => return Err(WriteVerificationError::mismatch(key)),
         }
     }
@@ -304,12 +304,18 @@ pub fn verify_write_round_trip(
 /// server (Stalwart drops it from `relatedTo` values); and string values are
 /// compared with surrounding whitespace stripped.
 ///
-/// Objects are compared as a SUBSET of the read-back: every field the gateway
-/// wrote must survive unchanged, but a backend may ADD server-managed fields
-/// (Stalwart adds the calendar owner to `participants`). Extra read-back keys
-/// are therefore not a lost write. Arrays keep exact length so a dropped
-/// element (e.g. a removed attendee) still fails.
-fn values_equivalent(expected: &Value, actual: &Value) -> bool {
+/// Every field the gateway wrote must survive unchanged. The read-back may
+/// carry EXTRA keys only in the `participants` map (Stalwart adds the calendar
+/// owner). Every other map — `keywords`, `locations`, `links`, `alerts`, … —
+/// keeps EXACT key matching, so a backend that re-adds a removed entry is a
+/// failed write. Arrays keep exact length so a dropped element (a removed
+/// attendee) still fails.
+fn values_equivalent(property: &str, expected: &Value, actual: &Value) -> bool {
+    equivalent_at(expected, actual, property == "participants")
+}
+
+/// `lenient` marks the `participants` subtree (server-managed additions).
+fn equivalent_at(expected: &Value, actual: &Value, lenient: bool) -> bool {
     match (expected, actual) {
         (Value::String(a), Value::String(b)) => a.trim() == b.trim(),
         (Value::Object(a), Value::Object(b)) => {
@@ -317,11 +323,18 @@ fn values_equivalent(expected: &Value, actual: &Value) -> bool {
             let mut b = b.clone();
             a.remove("@type");
             b.remove("@type");
-            a.iter()
-                .all(|(k, av)| b.get(k).is_some_and(|bv| values_equivalent(av, bv)))
+            let keys_match = a.keys().all(|k| b.contains_key(k))
+                && (lenient || b.keys().all(|k| a.contains_key(k)));
+            keys_match
+                && a.iter().all(|(k, av)| {
+                    let child_lenient = lenient || k == "participants";
+                    b.get(k)
+                        .is_some_and(|bv| equivalent_at(av, bv, child_lenient))
+                })
         }
         (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| values_equivalent(x, y))
+            a.len() == b.len()
+                && a.iter().zip(b).all(|(x, y)| equivalent_at(x, y, lenient))
         }
         _ => expected == actual,
     }

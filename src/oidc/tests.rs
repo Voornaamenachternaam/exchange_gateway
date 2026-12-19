@@ -52,6 +52,25 @@ async fn oversized_jwks_body_is_a_fetch_failure() {
     );
 }
 
+/// A body of EXACTLY the ceiling is fetched: the bound is `>`, not `>=`.
+/// Mutation caught: `>=`, which would refuse a legitimate maximum-size
+/// document. (The body is not valid JSON, so the FETCH succeeds and a later
+/// stage fails — what matters here is that the ceiling did not refuse it.)
+#[tokio::test]
+async fn jwks_body_at_the_ceiling_is_fetched() {
+    // A VALID key set padded with (JSON-legal) whitespace to exactly the
+    // ceiling: `JwksFetch` covers both the read and the parse, so only a
+    // parseable document proves the READER accepted it.
+    let mut body = String::from(r#"{"keys":[]}"#);
+    body.push_str(&" ".repeat(super::MAX_JWKS_BYTES - body.len()));
+    let (verifier, _guard) = jwks_stub(body).await;
+    let err = verifier.verify(&unsigned_token("k1")).await.unwrap_err();
+    assert!(
+        matches!(err, VerifyError::UnknownKid),
+        "a body at the ceiling must be fetched AND parsed, got {err:?}"
+    );
+}
+
 /// Control: a small JWKS is fetched and PARSED, so the ceiling is a bound and
 /// not a blanket refusal — the verification then fails on the unknown kid.
 #[tokio::test]
