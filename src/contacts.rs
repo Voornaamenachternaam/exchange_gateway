@@ -1199,19 +1199,55 @@ pub struct ContactsSyncResult {
     pub more_available: bool,
 }
 
+/// The `<MoreAvailable/>` tag a clipped Contacts Sync page must carry
+/// ([MS-ASCMD] §2.2.3.116). It is NOT part of the fixed envelope: a page that
+/// delivers every pending change does not emit it, so only a page that will
+/// clip has to pay for it (see `diff_contacts`).
+pub(crate) const CONTACTS_MORE_AVAILABLE_TAG: &str = "<MoreAvailable/>";
+
+/// A Contacts Sync page cannot hold even its FIRST pending command.
+///
+/// Typed so the EAS handler can tell this apart from a backend failure: the
+/// client's own mutations have already been applied and their receipts
+/// rendered, so answering a bare Status 6 would discard the only proof the
+/// client gets that its writes succeeded. Nothing has been committed for the
+/// page (the error is raised before the first command), so acknowledging the
+/// mutations and asking for another Sync is safe.
+#[derive(Debug)]
+pub struct ContactsPageBudgetExceeded {
+    /// Bytes the first command needs (including the optional tag when more
+    /// changes remain).
+    pub needed: usize,
+    /// Bytes the page may use (`max_response_bytes` minus the fixed envelope).
+    pub budget: usize,
+}
+
+impl std::fmt::Display for ContactsPageBudgetExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "one contact needs {} bytes but the Contacts Sync response budget is {}",
+            self.needed, self.budget
+        )
+    }
+}
+
+impl std::error::Error for ContactsPageBudgetExceeded {}
+
 /// Bytes a Contacts Sync `<Commands>` fragment may occupy once everything
 /// else in the reply is accounted for.
 ///
 /// `reserved_bytes` MUST be the EXACT fixed size of the rest of the response —
 /// the `Sync` wrapper, this collection's `<Collection>` skeleton (Class,
-/// SyncKey, CollectionId, Status, MoreAvailable and the `<Commands>` wrapper),
-/// the mutation `<Responses>` echoed into the same reply, and every collection
-/// already rendered before this one (see
-/// `eas::contacts_sync_reserved_bytes`). The fragment is plain XML and its
-/// WBXML encoding is never larger (each element costs a one-byte tag token
-/// instead of `2*len(tag)+2` octets, plus a short string-length prefix), so
-/// bounding the XML fragment this way keeps the final body inside the router's
-/// ceiling.
+/// SyncKey, CollectionId, Status and the `<Commands>` wrapper), the mutation
+/// `<Responses>` echoed into the same reply, and every collection already
+/// rendered before this one (see `eas::contacts_sync_reserved_bytes`). The
+/// optional `<MoreAvailable/>` tag is charged by `diff_contacts` only while a
+/// pending change remains, so a page that delivers everything is not refused
+/// for those 16 bytes. The fragment is plain XML and its WBXML encoding is
+/// never larger (each element costs a one-byte tag token instead of
+/// `2*len(tag)+2` octets, plus a short string-length prefix), so bounding the
+/// XML fragment this way keeps the final body inside the router's ceiling.
 ///
 /// A blanket percentage headroom is WRONG in both directions: at a small
 /// ceiling it under-reserves (the real envelope is ~500 bytes, so a page can
@@ -1293,6 +1329,11 @@ async fn diff_contacts(
     // undelivered and re-diffs after `<MoreAvailable/>`.
     let limit = window.unwrap_or(usize::MAX).max(1);
     let budget = contacts_sync_budget(state.cfg.max_response_bytes(), reserved_bytes);
+    // Every pending change, in delivery order. `<MoreAvailable/>` is only
+    // required while something remains UNDELIVERED, so the LAST change may use
+    // those 16 bytes: a page that delivers everything must not be refused for a
+    // tag it will never emit.
+    let total_pending = adds.len() + changes.len() + deletes.len();
     let mut adds = adds.into_iter();
     let mut changes = changes.into_iter();
     let mut deletes = deletes.into_iter();
@@ -1301,18 +1342,28 @@ async fn diff_contacts(
     let mut delivered = 0usize;
     let mut clipped = false;
 
-    // `true` when `rendered` still fits the page budget. A page that cannot
-    // hold even its first command can never make progress, so that case is a
-    // typed error rather than an endless `<MoreAvailable/>` loop.
+    // `Ok(true)` when `rendered` fits the page (together with `<MoreAvailable/>`
+    // while more changes remain); `Ok(false)` when the page must clip BEFORE it;
+    // a typed error when even the FIRST command cannot fit, because such a page
+    // can never make progress (an endless `<MoreAvailable/>` loop otherwise).
     let fits = |response: &str, rendered: &str, delivered: usize| -> anyhow::Result<bool> {
-        if response.len().saturating_add(rendered.len()) <= budget {
+        let required = if delivered + 1 >= total_pending {
+            0
+        } else {
+            CONTACTS_MORE_AVAILABLE_TAG.len()
+        };
+        let needed = response
+            .len()
+            .saturating_add(rendered.len())
+            .saturating_add(required);
+        if needed <= budget {
             return Ok(true);
         }
         if delivered == 0 {
-            anyhow::bail!(
-                "one contact needs {} bytes but the Contacts Sync response budget is {budget}",
-                rendered.len()
-            );
+            return Err(anyhow::Error::new(ContactsPageBudgetExceeded {
+                needed,
+                budget,
+            }));
         }
         Ok(false)
     };

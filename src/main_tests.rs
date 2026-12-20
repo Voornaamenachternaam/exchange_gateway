@@ -683,6 +683,13 @@ fn degraded_header(resp: &Response) -> Option<String> {
         .map(|v| v.to_string())
 }
 
+async fn response_body(resp: Response) -> String {
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("response body");
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 async fn readiness_state(
     jmap_base: &str,
     caldav_base: &str,
@@ -980,6 +987,51 @@ async fn readiness_fails_when_the_capability_lookup_stalls_past_the_deadline() {
         degraded_header(&resp),
         None,
         "a lookup timeout is a failure, not a degraded surface"
+    );
+    assert_eq!(
+        response_body(resp).await,
+        "Calendar capability lookup timed out",
+        "a deadline expiry must be reported as a timeout"
+    );
+}
+
+/// A 2xx `/session` whose body is not a JMAP session object is a BACKEND
+/// OUTAGE (`CredentialCheck::BackendError`), not a slow lookup. Readiness must
+/// still answer 503, but the message must say the lookup FAILED rather than
+/// that it timed out: the operator remedy (a dead backend) is different from a
+/// deadline one, and the old `Err(())` conflated them. Mutation caught:
+/// mapping every probe failure to "timed out".
+#[tokio::test]
+async fn readiness_reports_a_backend_failure_distinctly_from_a_timeout() {
+    use axum::routing::get;
+
+    async fn not_a_session() -> axum::Json<serde_json::Value> {
+        axum::Json(serde_json::json!({"not": "a jmap session"}))
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub");
+    let port = listener.local_addr().expect("stub addr").port();
+    let app = axum::Router::new().route("/session", get(not_a_session));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve stub");
+    });
+    let base = format!("http://127.0.0.1:{port}");
+    let state = readiness_state(&base, "", Some(("admin", "pw"))).await;
+
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        health_check(State(state)),
+    )
+    .await
+    .expect("readiness must answer");
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(degraded_header(&resp), None);
+    assert_eq!(
+        response_body(resp).await,
+        "Calendar capability lookup failed",
+        "a backend error must not be reported as a timeout"
     );
 }
 

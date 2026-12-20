@@ -88,6 +88,13 @@ import time
 from urllib.parse import urlparse
 
 base, requests, concurrency, p95_budget_ms = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4])
+if requests <= 0 or concurrency <= 0:
+    print(
+        f"::error::PERF_REQUESTS ({requests}) and PERF_CONCURRENCY ({concurrency}) "
+        "must both be positive",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 parsed = urlparse(base)
 host, port = parsed.hostname, parsed.port
 
@@ -104,7 +111,11 @@ autodiscover_body = (
 latencies = []
 errors = 0
 lock = threading.Lock()
-per_thread = requests // concurrency
+# Every requested request runs: the remainder is handed to the first workers.
+# A plain `requests // concurrency` drops it, and with concurrency > requests it
+# is 0 for everyone — an empty sample would report p95=0 and pass the gate
+# without touching either endpoint.
+per_thread, remainder = divmod(requests, concurrency)
 start = time.perf_counter()
 
 AD_HEADERS = {"Content-Type": "text/xml", "Content-Length": str(len(autodiscover_body))}
@@ -142,11 +153,11 @@ if EXPECTED["/health/live"] != 200 or not (
     sys.exit(1)
 
 
-def worker():
+def worker(index):
     global errors
     local = []
     local_errors = 0
-    for i in range(per_thread):
+    for i in range(per_thread + (1 if index < remainder else 0)):
         # Alternate the two endpoints.
         if i % 2 == 0:
             method, path, body, headers = "GET", "/health/live", None, {}
@@ -173,7 +184,7 @@ def worker():
         latencies.extend(local)
         errors += local_errors
 
-threads = [threading.Thread(target=worker) for _ in range(concurrency)]
+threads = [threading.Thread(target=worker, args=(i,)) for i in range(concurrency)]
 for t in threads:
     t.start()
 for t in threads:
@@ -182,6 +193,12 @@ for t in threads:
 elapsed = time.perf_counter() - start
 latencies.sort()
 count = len(latencies)
+if count != requests:
+    print(
+        f"::error::completed {count} of {requests} requested request(s)",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 p50 = latencies[count // 2] if count else 0
 p95 = latencies[int(count * 0.95)] if count else 0
 p99 = latencies[min(count - 1, int(count * 0.99))] if count else 0

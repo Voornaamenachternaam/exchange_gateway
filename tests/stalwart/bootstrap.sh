@@ -15,9 +15,14 @@
 # the live tests read, and prints that path on stdout. Run it as a subprocess,
 # then source the env file:
 #
-#   STALWART_KEEP=1 ENV_FILE="$(bash tests/stalwart/bootstrap.sh)"
+#   ENV_FILE="$(STALWART_KEEP=1 bash tests/stalwart/bootstrap.sh)"
 #   . "$ENV_FILE"
 #   cargo test --locked --test stalwart_live_contract -- --nocapture
+#
+# The assignment MUST sit INSIDE the command substitution: prefixing the
+# `ENV_FILE=` assignment does not export STALWART_KEEP to the substituted
+# command, so bootstrap would take its default of 0 and remove the container
+# before the test command runs.
 #
 # With STALWART_KEEP=0 (the default) the container is removed when the script
 # exits, so a caller that wants to run tests afterward must set STALWART_KEEP=1.

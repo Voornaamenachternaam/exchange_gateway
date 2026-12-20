@@ -23,10 +23,13 @@ const CAP: usize = 256 * 1024;
 const BODY: usize = 4 * 1024 * 1024;
 const CHUNK: usize = 64 * 1024;
 const CONCURRENCY: usize = 16;
-/// The client's request-permit limit. Only this many transfers can be in
-/// flight at once, so the overlap barrier is sized to it: forcing more would
-/// deadlock the gate (every wave would wait out the barrier timeout).
-const IN_FLIGHT: usize = 4;
+/// How many transfers must overlap at the cap. Streaming blob DOWNLOADS hold no
+/// request permit (a slow attachment must not starve sync), so this is the
+/// measurement concurrency itself. Every transfer must be in flight at the cap
+/// simultaneously, or the peak-RSS assertion would only cover the overlapping
+/// subset (4 transfers buffering a whole 4 MiB body each is 16 MiB — below the
+/// 32 MiB threshold — so a regressed per-request bound would PASS).
+const IN_FLIGHT: usize = CONCURRENCY;
 /// `CONCURRENCY × CAP` is 4 MiB; the per-connection HTTP buffers add a few MiB.
 /// An unbounded implementation would buffer `CONCURRENCY × BODY` = 64 MiB.
 const MAX_PEAK_GROWTH_KIB: u64 = 32 * 1024;
@@ -53,9 +56,14 @@ async fn concurrent_capped_downloads_stay_within_the_per_request_bound() {
         .expect("bind stub");
     let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let session_base = base.clone();
-    // All CONCURRENCY transfers must be live simultaneously (see the download
+    // Every MEASURED transfer must be live simultaneously (see the download
     // route), so the peak-RSS measurement covers their combined buffers.
     let barrier = Arc::new(tokio::sync::Barrier::new(IN_FLIGHT));
+    // How many measured transfers actually reached the cap before the barrier
+    // released. The warm-up uses a separate path, so a transfer that never
+    // overlapped (a permit/bind failure) cannot be hidden by it.
+    let arrived = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let arrived_route = arrived.clone();
     let app = axum::Router::new()
         .route(
             "/session",
@@ -85,43 +93,59 @@ async fn concurrent_capped_downloads_stay_within_the_per_request_bound() {
         )
         .route(
             "/download/{account}/{blob}",
-            get(move || {
-                let barrier = barrier.clone();
-                async move {
-                    // Chunked (no Content-Length), so the STREAMING budget is
-                    // what must abort the transfer. Every stream serves exactly
-                    // CAP bytes, then waits at a barrier until ALL CONCURRENCY
-                    // transfers have reached the cap, and only then releases
-                    // the over-cap byte. That forces every transfer to hold its
-                    // buffer at the same time: a reader that buffers the whole
-                    // body must retain CONCURRENCY buffers, while a correct one
-                    // aborts on the extra byte. The wait is time-bounded so a
-                    // reader that aborts early cannot hang the other streams.
-                    let stream = stream::unfold((0usize, barrier), |(i, barrier)| async move {
-                        let served = i * CHUNK;
-                        if served >= BODY {
-                            return None;
-                        }
-                        if served == CAP {
-                            // Every transfer that is in flight is at the cap
-                            // before any of them receives the over-cap bytes.
-                            let _ = tokio::time::timeout(
-                                std::time::Duration::from_millis(500),
-                                barrier.wait(),
-                            )
-                            .await;
-                        }
-                        Some((
-                            Ok::<Bytes, std::io::Error>(Bytes::from(vec![b'x'; CHUNK])),
-                            (i + 1, barrier),
-                        ))
-                    });
-                    Response::builder()
-                        .status(200)
-                        .body(axum::body::Body::from_stream(stream))
-                        .expect("stub response")
-                }
-            }),
+            get(
+                move |axum::extract::Path((_account, blob)): axum::extract::Path<(
+                    String,
+                    String,
+                )>| {
+                    let barrier = barrier.clone();
+                    let arrived = arrived_route.clone();
+                    async move {
+                        // Chunked (no Content-Length), so the STREAMING budget is
+                        // what must abort the transfer. Every stream serves exactly
+                        // CAP bytes, then waits at a barrier until ALL CONCURRENCY
+                        // transfers have reached the cap, and only then releases
+                        // the over-cap byte. That forces every transfer to hold its
+                        // buffer at the same time: a reader that buffers the whole
+                        // body must retain CONCURRENCY buffers, while a correct one
+                        // aborts on the extra byte. The wait is time-bounded so a
+                        // reader that aborts early cannot hang the other streams.
+                        //
+                        // The WARM-UP request (`warm-…`) is deliberately kept off
+                        // the measured barrier and counter: it exists only to
+                        // create the connection pool, and letting it take a party
+                        // would make the measured overlap depend on it.
+                        let warm = blob.starts_with("warm-");
+                        let stream = stream::unfold((0usize, barrier), move |(i, barrier)| {
+                            let arrived = arrived.clone();
+                            async move {
+                                let served = i * CHUNK;
+                                if served >= BODY {
+                                    return None;
+                                }
+                                if served == CAP && !warm {
+                                    // Every transfer that is in flight is at the cap
+                                    // before any of them receives the over-cap bytes.
+                                    arrived.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    let _ = tokio::time::timeout(
+                                        std::time::Duration::from_millis(500),
+                                        barrier.wait(),
+                                    )
+                                    .await;
+                                }
+                                Some((
+                                    Ok::<Bytes, std::io::Error>(Bytes::from(vec![b'x'; CHUNK])),
+                                    (i + 1, barrier),
+                                ))
+                            }
+                        });
+                        Response::builder()
+                            .status(200)
+                            .body(axum::body::Body::from_stream(stream))
+                            .expect("stub response")
+                    }
+                },
+            ),
         );
     tokio::spawn(async move {
         axum::serve(listener, app).await.expect("serve stub");
@@ -138,9 +162,10 @@ async fn concurrent_capped_downloads_stay_within_the_per_request_bound() {
         .await
         .expect("session");
     // Warm one capped download so the connection pool and HTTP buffers exist
-    // before the baseline measurement.
+    // before the baseline measurement. The stub serves `warm-…` blobs WITHOUT
+    // the measured barrier, so the warm-up cannot absorb a party.
     let _ = client
-        .download_blob_capped("a", "blob-warm", "u@example.com", &password, CAP)
+        .download_blob_capped("a", "warm-blob", "u@example.com", &password, CAP)
         .await;
 
     // Baseline on the HIGH-WATER MARK, not the current RSS: VmHWM never
@@ -172,6 +197,12 @@ async fn concurrent_capped_downloads_stay_within_the_per_request_bound() {
     }
     let peak = status_kib("VmHWM:")
         .expect("VmHWM must be readable: without it the growth assertion measures nothing");
+    let arrivals = arrived.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        arrivals, CONCURRENCY,
+        "all {CONCURRENCY} measured transfers must reach the cap before the barrier releases; \
+         only {arrivals} did, so the overlap this measurement relies on did not happen"
+    );
     let growth = peak.saturating_sub(before);
     assert!(
         growth < MAX_PEAK_GROWTH_KIB,

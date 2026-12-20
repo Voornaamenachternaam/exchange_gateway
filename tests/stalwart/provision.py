@@ -58,9 +58,29 @@ def jmap_call(base, user, password, calls, using=("urn:ietf:params:jmap:core", "
         detail = read_bounded(error).decode(errors="replace")[:ERROR_PREVIEW_CHARS]
         raise SystemExit(f"JMAP call failed: HTTP {error.code}: {detail}") from error
     for name, result, _call_id in payload.get("methodResponses", []):
-        if name.endswith("/error"):
+        # RFC 8620 §3.6.2: a method-level failure is `["error", {...}, id]`, so
+        # it does NOT end with "/error" and must be rejected explicitly.
+        if name == "error" or name.endswith("/error"):
             raise SystemExit(f"{name} failed: {json.dumps(result)}")
     return payload
+
+
+def require_updated(payload, method, object_id):
+    """Fail unless `method` acknowledged an update of `object_id`.
+
+    A `notUpdated` entry (or a missing `updated` array) means the change was
+    rejected while the HTTP request still succeeded; reporting `provisioned`
+    then would leave the live suite pointing at a half-configured server.
+    """
+    for name, result, _call_id in payload.get("methodResponses", []):
+        if name != method:
+            continue
+        if object_id not in (result.get("updated") or {}):
+            raise SystemExit(
+                f"{method} did not update {object_id!r}: {json.dumps(result)}"
+            )
+        return
+    raise SystemExit(f"{method} missing from the response: {json.dumps(payload)}")
 
 
 def first_created_id(payload, method):
@@ -127,7 +147,7 @@ def main() -> int:
     )
     account_id = first_created_id(account, "x:Account/set")
 
-    jmap_call(
+    settings = jmap_call(
         args.base,
         args.admin,
         args.admin_pass,
@@ -146,6 +166,7 @@ def main() -> int:
             ]
         ],
     )
+    require_updated(settings, "x:SystemSettings/set", "singleton")
 
     print(f"provisioned {args.user}@{args.domain} (domain={domain_id}, account={account_id})")
     return 0

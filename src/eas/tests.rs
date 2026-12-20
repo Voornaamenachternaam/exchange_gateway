@@ -13622,3 +13622,272 @@ async fn find_response_matches_the_16_1_snapshot() {
             .await;
     insta::assert_snapshot!("find_16_1_response", body);
 }
+
+/// A Contacts Sync page that cannot hold its FIRST pending server change must
+/// still deliver the receipts of the client's OWN mutations. They were already
+/// applied, and answering Status 6 without them leaves the client unable to
+/// learn the ServerId of a contact it just created (a later read-only Sync
+/// delivers the server page but never the receipts). The page then reports
+/// `<MoreAvailable/>` so the client comes back for the pending change.
+/// Mutation caught: `?`-ing the page-budget error straight into Status 6.
+#[tokio::test]
+async fn contacts_sync_acknowledges_mutations_when_the_page_cannot_fit() {
+    use crate::config::Config;
+    use crate::models::AppState;
+    use crate::storage::Storage;
+    use serde_json::json;
+    use std::fmt::Write as _;
+
+    const CEILING: usize = 4096;
+    const RECEIPTS: usize = 28;
+    // ONE unmapped card whose rendered `<Add>` cannot share the page with the
+    // receipts of the 28 Add mutations below.
+    let big = json!({
+        "id": "big",
+        "uid": "uid-big",
+        "name": {"@type": "Name", "full": "Big Card"},
+        "emails": {"e1": {"address": "big@example.com"}},
+        "note": "n".repeat(3000),
+    });
+    let (base, _store) =
+        crate::contacts::contact_test_support::spawn_stub_contacts_server(vec![big]).await;
+    let storage = Storage::new("sqlite::memory:").await.expect("storage");
+    storage.init_schema().await.expect("schema");
+    let cfg = Config {
+        jmap_base: base,
+        email_enabled: true,
+        mail_domain: "example.com".to_string(),
+        hmac_secret: SecretString::from("a".repeat(32)),
+        prefer_jmap_contacts: true,
+        max_response_bytes: CEILING,
+        ..Default::default()
+    };
+    let state = Arc::new(AppState::new(cfg, Arc::new(storage)));
+    let wbxml = Wbxml::new();
+    let password = SecretString::from("pw");
+    let ctx = SyncCtx {
+        state: &state,
+        username: "u",
+        password: &password,
+        wbxml: &wbxml,
+        as_wbxml: false,
+        request_id: "req-contacts-budget",
+        device_id: "dev1",
+        global_window_size: None,
+    };
+
+    let mut xml = String::new();
+    for i in 0..RECEIPTS {
+        let _ = write!(
+            xml,
+            "<Add><ClientId>c{i}</ClientId><ApplicationData><Contacts:FirstName>N{i}</Contacts:FirstName>\
+             <Contacts:Email1Address>n{i}@example.com</Contacts:Email1Address></ApplicationData></Add>"
+        );
+    }
+    let coll = SyncCollection {
+        sync_key: Some("0".to_string()),
+        collection_id: Some("8".to_string()),
+        class: Some("Contacts".to_string()),
+        xml: xml.clone(),
+        ..Default::default()
+    };
+    let first = response_text(handle_sync_collections(&ctx, &[coll]).await).await;
+    assert!(
+        first.contains("<Status>1</Status>"),
+        "the applied mutations must be acknowledged: {first}"
+    );
+    assert!(
+        first.contains("<MoreAvailable/>"),
+        "the pending card must be announced: {first}"
+    );
+    assert_eq!(
+        first.matches("<Add><ServerId>").count(),
+        RECEIPTS,
+        "every applied mutation must carry its receipt: {first}"
+    );
+    assert!(
+        !first.contains("Big Card") && !first.contains("big@example.com"),
+        "the over-budget card must not be delivered in this page: {first}"
+    );
+    assert!(
+        first.len() <= CEILING,
+        "the reply ({} bytes) must stay inside the response ceiling",
+        first.len()
+    );
+
+    // The page committed nothing, so the handler echoes the SAME key: the
+    // client's next Sync is still a prime and now delivers the pending card.
+    assert!(
+        first.contains("<SyncKey>0</SyncKey>"),
+        "an undelivered page must not advance the SyncKey: {first}"
+    );
+    let coll = SyncCollection {
+        sync_key: Some("0".to_string()),
+        collection_id: Some("8".to_string()),
+        class: Some("Contacts".to_string()),
+        ..Default::default()
+    };
+    let second = response_text(handle_sync_collections(&ctx, &[coll]).await).await;
+    assert!(
+        second.contains("<Status>1</Status>") && !second.contains("<MoreAvailable/>"),
+        "the pending card must now be delivered and the page complete: {second}"
+    );
+    assert!(
+        second.contains("Big Card") || second.contains("big@example.com"),
+        "the pending card must reach the client: {second}"
+    );
+}
+
+/// The per-collection admission bound is exact: a collection is started when
+/// its minimum envelope still fits, and skipped one byte past. Mutation caught:
+/// `<=` → `<` (refuses an exactly-fitting collection) or dropping the check
+/// (a Contacts page sized against the ceiling is followed by another collection
+/// and the router vetoes the whole reply after the page committed).
+#[test]
+fn sync_reply_admits_a_collection_at_the_envelope_limit_and_refuses_one_past() {
+    let fixed = super::SYNC_RESPONSE_PREFIX.len()
+        + super::SYNC_RESPONSE_SUFFIX.len()
+        + super::SYNC_COLLECTION_MIN_ENVELOPE_BYTES;
+    assert!(
+        super::sync_reply_has_room_for_collection(0, fixed),
+        "an empty reply must admit a collection that exactly fills the ceiling"
+    );
+    assert!(
+        !super::sync_reply_has_room_for_collection(0, fixed - 1),
+        "one byte short of the envelope must refuse the collection"
+    );
+    assert!(
+        super::sync_reply_has_room_for_collection(1, fixed + 1),
+        "one byte of headroom above the envelope must admit it"
+    );
+    assert!(
+        !super::sync_reply_has_room_for_collection(1, fixed),
+        "already-rendered bytes count against the envelope"
+    );
+}
+
+/// A collection whose fixed envelope cannot fit the remaining reply budget is
+/// not PROCESSED: it is omitted from the reply and its state is untouched, so
+/// the client's next Sync re-offers it (MS-ASCMD §2.2.3.199 windowing
+/// semantics). Mutation caught: processing the collection anyway (its Contacts
+/// page would commit `contact_map` rows and a SyncKey into a reply the router
+/// refuses because an EARLIER collection had already filled the ceiling).
+#[tokio::test]
+async fn a_collection_that_cannot_fit_the_reply_is_skipped_before_it_is_processed() {
+    use crate::config::Config;
+    use crate::models::AppState;
+    use crate::storage::Storage;
+    use serde_json::json;
+
+    let big = json!({
+        "id": "big",
+        "uid": "uid-big",
+        // Rendered as FirstName/FileAs, so the `<Add>` itself is ~3 KB and a
+        // second collection cannot share the reply.
+        "name": {"@type": "Name", "full": "N".repeat(3000)},
+        "emails": {"e1": {"address": "big@example.com"}},
+    });
+    let (base, _store) =
+        crate::contacts::contact_test_support::spawn_stub_contacts_server(vec![big]).await;
+    async fn state_with_ceiling(base: &str, ceiling: usize) -> Arc<AppState> {
+        let cfg = Config {
+            jmap_base: base.to_string(),
+            email_enabled: true,
+            mail_domain: "example.com".to_string(),
+            hmac_secret: SecretString::from("a".repeat(32)),
+            prefer_jmap_contacts: true,
+            max_response_bytes: ceiling,
+            ..Default::default()
+        };
+        let storage = Storage::new("sqlite::memory:").await.expect("storage");
+        storage.init_schema().await.expect("schema");
+        Arc::new(AppState::new(cfg, Arc::new(storage)))
+    }
+    let password = SecretString::from("pw");
+    let wbxml = Wbxml::new();
+    let coll = |id: &str| SyncCollection {
+        sync_key: Some("0".to_string()),
+        collection_id: Some(id.to_string()),
+        class: Some("Contacts".to_string()),
+        ..Default::default()
+    };
+
+    // Measure the first collection's fragment with room for the card.
+    let state = state_with_ceiling(&base, 8192).await;
+    let ctx = SyncCtx {
+        state: &state,
+        username: "u",
+        password: &password,
+        wbxml: &wbxml,
+        as_wbxml: false,
+        request_id: "req-sync-admission",
+        device_id: "dev-admission",
+        global_window_size: None,
+    };
+    let first = response_text(handle_sync_collections(&ctx, &[coll("8")]).await).await;
+    assert!(
+        first.contains("<CollectionId>8</CollectionId>"),
+        "the first collection must be delivered: {first}"
+    );
+    let fragment = first
+        .len()
+        .saturating_sub(super::SYNC_RESPONSE_PREFIX.len())
+        .saturating_sub(super::SYNC_RESPONSE_SUFFIX.len());
+    let envelope = super::SYNC_RESPONSE_PREFIX.len()
+        + super::SYNC_RESPONSE_SUFFIX.len()
+        + fragment
+        + super::SYNC_COLLECTION_MIN_ENVELOPE_BYTES;
+    assert!(
+        envelope > 1024,
+        "the fixture must leave less than one collection envelope ({envelope})"
+    );
+
+    // One byte short of a second envelope: collection 9 is skipped.
+    let state = state_with_ceiling(&base, envelope - 1).await;
+    let ctx = SyncCtx {
+        state: &state,
+        username: "u",
+        password: &password,
+        wbxml: &wbxml,
+        as_wbxml: false,
+        request_id: "req-sync-admission",
+        device_id: "dev-admission",
+        global_window_size: None,
+    };
+    let text = response_text(handle_sync_collections(&ctx, &[coll("8"), coll("9")]).await).await;
+    assert!(
+        text.contains("<CollectionId>8</CollectionId>"),
+        "the first collection must still be delivered: {text}"
+    );
+    assert!(
+        !text.contains("<CollectionId>9</CollectionId>"),
+        "a collection without room must be omitted entirely: {text}"
+    );
+    assert!(
+        state
+            .storage
+            .get_sync_key("u", "9::dev-admission")
+            .await
+            .expect("sync key read")
+            .is_none(),
+        "a skipped collection must not commit a SyncKey"
+    );
+
+    // Control: one byte more admits the second collection.
+    let state = state_with_ceiling(&base, envelope).await;
+    let ctx = SyncCtx {
+        state: &state,
+        username: "u",
+        password: &password,
+        wbxml: &wbxml,
+        as_wbxml: false,
+        request_id: "req-sync-admission",
+        device_id: "dev-admission",
+        global_window_size: None,
+    };
+    let text = response_text(handle_sync_collections(&ctx, &[coll("8"), coll("9")]).await).await;
+    assert!(
+        text.contains("<CollectionId>9</CollectionId>"),
+        "a collection that exactly fits the remaining budget must be processed: {text}"
+    );
+}

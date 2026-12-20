@@ -77,6 +77,7 @@ async fn list_contact_hrefs_fails_closed_on_member_errors() {
         base: format!("{}/dav/card", server.uri()),
         client: Client::new(),
         vcard_body_cap: super::MAX_CARDDAV_BODY_BYTES,
+        listing_body_cap: super::MAX_CARDDAV_BODY_BYTES,
     };
 
     // Healthy listing with: a live member, a RESOURCE-level GONE member
@@ -155,6 +156,7 @@ fn addressbook_home_matches_stalwart_layout() {
         base: "http://stalwart:8080/dav/card".to_string(),
         client: Client::new(),
         vcard_body_cap: super::MAX_CARDDAV_BODY_BYTES,
+        listing_body_cap: super::MAX_CARDDAV_BODY_BYTES,
     };
     assert_eq!(
         client.addressbook_home("testuser@redacted.com"),
@@ -177,6 +179,7 @@ async fn get_contact_rejects_off_origin_hrefs() {
         base: format!("{}/dav/card", server.uri()),
         client: Client::new(),
         vcard_body_cap: super::MAX_CARDDAV_BODY_BYTES,
+        listing_body_cap: super::MAX_CARDDAV_BODY_BYTES,
     };
 
     let (body, _) = client
@@ -206,25 +209,40 @@ async fn get_contact_rejects_off_origin_hrefs() {
     }
 }
 
-/// ROADMAP item 18: a CardDAV multistatus is backend-authored and can carry
-/// every vCard (inline photos included), so it is bounded BEFORE decode. The
+/// ROADMAP item 18: a CardDAV listing is backend-authored and can carry every
+/// vCard (inline photos included), so it is bounded BEFORE decode. The
 /// pre-item-14 code called `Response::text()`, which buffers whatever the
 /// server sends.
+///
+/// The ceiling is per BODY, and an oversized `addressbook-query` REPORT now
+/// degrades to the per-resource fallback (every individual card may still fit
+/// its own, larger single-resource ceiling), so the typed refusal is pinned on
+/// the PROPFIND the fallback reads: the listing cannot be read past the cap and
+/// then parsed.
 #[tokio::test]
-async fn oversized_carddav_body_is_refused_before_parse() {
+async fn oversized_listing_body_is_refused_before_parse() {
+    use wiremock::matchers::method;
+
+    const CAP: usize = 512;
     let server = wiremock::MockServer::start().await;
     let client = CarddavClient {
         base: format!("{}/dav/card", server.uri()),
         client: Client::new(),
         vcard_body_cap: super::MAX_CARDDAV_BODY_BYTES,
+        listing_body_cap: CAP,
     };
+    // The multiget REPORT is unsupported, forcing the PROPFIND fallback.
+    wiremock::Mock::given(method("REPORT"))
+        .respond_with(wiremock::ResponseTemplate::new(400))
+        .mount(&server)
+        .await;
     // Valid XML, but past the ceiling: the refusal must come from the size
     // guard, not from a parse error, or the guard is not what protects the
     // allocation.
     let mut body = String::from("<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\">");
-    body.push_str(&" ".repeat(super::MAX_CARDDAV_BODY_BYTES + 1));
+    body.push_str(&" ".repeat(CAP + 1));
     body.push_str("</D:multistatus>");
-    wiremock::Mock::given(wiremock::matchers::method("REPORT"))
+    wiremock::Mock::given(method("PROPFIND"))
         .respond_with(wiremock::ResponseTemplate::new(207).set_body_string(body))
         .mount(&server)
         .await;
@@ -238,8 +256,8 @@ async fn oversized_carddav_body_is_refused_before_parse() {
     let typed = err
         .downcast_ref::<crate::caldav::CalDavBodyTooLarge>()
         .expect("the refusal must be the typed CalDavBodyTooLarge");
-    assert_eq!(typed.limit, super::MAX_CARDDAV_BODY_BYTES);
-    let message = err.to_string();
+    assert_eq!(typed.limit, CAP);
+    let message = format!("{err:#}");
     assert!(
         message.contains("ceiling"),
         "expected the size-guard error, got: {message}"
@@ -255,6 +273,7 @@ async fn carddav_body_within_the_ceiling_still_parses() {
         base: format!("{}/dav/card", server.uri()),
         client: Client::new(),
         vcard_body_cap: super::MAX_CARDDAV_BODY_BYTES,
+        listing_body_cap: super::MAX_CARDDAV_BODY_BYTES,
     };
     let body = "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:carddav\">\
         <D:response><D:href>/dav/card/u/a.vcf</D:href>\
@@ -385,6 +404,7 @@ async fn fallback_listing_propagates_an_unreadable_vcard_body() {
         base: format!("{}/dav/card", server.uri()),
         client: Client::new(),
         vcard_body_cap: RESOURCE_CAP,
+        listing_body_cap: super::MAX_CARDDAV_BODY_BYTES,
     };
     let err = client
         .list_contacts("u", "p", None)
@@ -430,6 +450,7 @@ async fn fallback_listing_succeeds_when_every_vcard_is_readable() {
         base: format!("{}/dav/card", server.uri()),
         client: Client::new(),
         vcard_body_cap: super::MAX_CARDDAV_BODY_BYTES,
+        listing_body_cap: super::MAX_CARDDAV_BODY_BYTES,
     };
     let (contacts, _token) = client
         .list_contacts("u", "p", None)
@@ -548,6 +569,7 @@ async fn report_listing_propagates_an_oversized_individual_vcard() {
         base: format!("{}/dav/card", server.uri()),
         client: Client::new(),
         vcard_body_cap: RESOURCE_CAP,
+        listing_body_cap: super::MAX_CARDDAV_BODY_BYTES,
     };
     let err = client
         .list_contacts("u", "p", None)
@@ -560,6 +582,138 @@ async fn report_listing_propagates_an_oversized_individual_vcard() {
         typed.limit, RESOURCE_CAP,
         "the member GET must be read under the single-resource cap"
     );
+}
+
+/// A 2xx GET with a BLANK body is a backend fault, not "the contact is
+/// absent". Treating it as absent let `list_contacts_fallback` silently drop a
+/// listed member from a SUCCESSFUL listing, which the EAS diff then reports as
+/// a deletion. Mutation caught: the old `if vcard.trim().is_empty() { continue; }`.
+#[tokio::test]
+async fn fallback_listing_fails_on_a_blank_vcard_body() {
+    use wiremock::matchers::{method, path};
+
+    let server = wiremock::MockServer::start().await;
+    let propfind = r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">
+        <D:response><D:href>a.vcf</D:href><D:propstat><D:prop><D:getetag>"1"</D:getetag></D:prop></D:propstat></D:response>
+        </D:multistatus>"#;
+    wiremock::Mock::given(method("PROPFIND"))
+        .respond_with(wiremock::ResponseTemplate::new(207).set_body_string(propfind))
+        .mount(&server)
+        .await;
+    // The multiget REPORT is unsupported, forcing the per-resource GET path.
+    wiremock::Mock::given(method("REPORT"))
+        .respond_with(wiremock::ResponseTemplate::new(400))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(method("GET"))
+        .and(path("/dav/card/u/a.vcf"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(
+            "  
+",
+        ))
+        .mount(&server)
+        .await;
+
+    let client = CarddavClient {
+        base: format!("{}/dav/card", server.uri()),
+        client: Client::new(),
+        vcard_body_cap: super::MAX_CARDDAV_BODY_BYTES,
+        listing_body_cap: super::MAX_CARDDAV_BODY_BYTES,
+    };
+    let err = client
+        .list_contacts("u", "p", None)
+        .await
+        .expect_err("a blank vCard must fail the listing, not omit the contact");
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("empty vCard"),
+        "the failure must name the blank body: {message}"
+    );
+}
+
+/// The REPORT branch's per-member GET has the same rule: a blank body is not
+/// "absent". Mutation caught: `Ok(Some((vcard, _))) if vcard.trim().is_empty()
+/// => continue`, which reported a live contact as deleted.
+#[tokio::test]
+async fn report_listing_fails_on_a_blank_member_vcard() {
+    use wiremock::matchers::{method, path};
+
+    let server = wiremock::MockServer::start().await;
+    let report = r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">
+        <D:response><D:href>a.vcf</D:href><D:propstat><D:prop><D:getetag>"1"</D:getetag></D:prop></D:propstat></D:response>
+        </D:multistatus>"#;
+    wiremock::Mock::given(method("REPORT"))
+        .respond_with(wiremock::ResponseTemplate::new(207).set_body_string(report))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(method("GET"))
+        .and(path("/dav/card/u/a.vcf"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(""))
+        .mount(&server)
+        .await;
+
+    let client = CarddavClient {
+        base: format!("{}/dav/card", server.uri()),
+        client: Client::new(),
+        vcard_body_cap: super::MAX_CARDDAV_BODY_BYTES,
+        listing_body_cap: super::MAX_CARDDAV_BODY_BYTES,
+    };
+    let err = client
+        .list_contacts("u", "p", None)
+        .await
+        .expect_err("a blank member vCard must fail the listing, not omit the contact");
+    let message = format!("{err:#}");
+    assert!(message.contains("empty vCard"), "{message}");
+}
+
+/// A SUCCESSFUL `addressbook-query` REPORT whose aggregate body exceeds the
+/// listing ceiling must DEGRADE to PROPFIND + per-resource GETs, not fail the
+/// collection forever while the backend keeps sending the same listing. Each
+/// individual card is bounded by its own (larger) single-resource ceiling.
+/// Mutation caught: propagating the typed refusal instead of falling back.
+#[tokio::test]
+async fn oversized_report_falls_back_to_per_resource_gets() {
+    use wiremock::matchers::{method, path};
+
+    let server = wiremock::MockServer::start().await;
+    const LISTING_CAP: usize = 256;
+    // The aggregate listing is past the ceiling: one member plus padding.
+    let oversized_report = format!(
+        r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav"><D:response><D:href>a.vcf</D:href><D:propstat><D:prop><D:getetag>"1"</D:getetag></D:prop></D:propstat></D:response>{}</D:multistatus>"#,
+        " ".repeat(LISTING_CAP)
+    );
+    wiremock::Mock::given(method("REPORT"))
+        .respond_with(wiremock::ResponseTemplate::new(207).set_body_string(oversized_report))
+        .mount(&server)
+        .await;
+    let propfind = r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">
+        <D:response><D:href>a.vcf</D:href><D:propstat><D:prop><D:getetag>"1"</D:getetag></D:prop></D:propstat></D:response>
+        </D:multistatus>"#;
+    wiremock::Mock::given(method("PROPFIND"))
+        .respond_with(wiremock::ResponseTemplate::new(207).set_body_string(propfind))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(method("GET"))
+        .and(path("/dav/card/u/a.vcf"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_string("BEGIN:VCARD\r\nVERSION:3.0\r\nFN:A\r\nEND:VCARD\r\n"),
+        )
+        .mount(&server)
+        .await;
+
+    let client = CarddavClient {
+        base: format!("{}/dav/card", server.uri()),
+        client: Client::new(),
+        vcard_body_cap: super::MAX_CARDDAV_BODY_BYTES,
+        listing_body_cap: LISTING_CAP,
+    };
+    let (contacts, _token) = client
+        .list_contacts("u", "p", None)
+        .await
+        .expect("an oversized aggregate REPORT must fall back, not fail the listing");
+    assert_eq!(contacts.len(), 1);
+    assert!(contacts[0].vcard.contains("FN:A"));
 }
 
 /// The declared-length guard must fire BEFORE the body arrives. Mutation
@@ -648,6 +802,7 @@ async fn single_resource_get_boundary_is_exact() {
         base: format!("{}/dav/card", server.uri()),
         client: Client::new(),
         vcard_body_cap: RESOURCE_CAP,
+        listing_body_cap: super::MAX_CARDDAV_BODY_BYTES,
     };
 
     let (exact, _etag) = client
@@ -702,6 +857,7 @@ async fn fallback_listing_resolves_a_root_relative_href() {
         base: format!("{}/dav/card", server.uri()),
         client: Client::new(),
         vcard_body_cap: 4096,
+        listing_body_cap: super::MAX_CARDDAV_BODY_BYTES,
     };
     let (contacts, _token) = client
         .list_contacts("u", "p", None)

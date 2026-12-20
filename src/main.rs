@@ -1731,17 +1731,41 @@ fn warn_degraded_directory_surfaces(state: &Arc<AppState>) {
     );
 }
 
+/// Why the readiness calendar-capability lookup could not answer.
+///
+/// Both variants are readiness FAILURES (503), but they are NOT the same fact:
+/// an expired deadline says nothing about the backend, while a backend error
+/// means the backend is down. Reporting the second as "timed out" hides a real
+/// outage and points the operator at the wrong knob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadinessProbeError {
+    /// The per-phase cap or the overall readiness budget expired.
+    Timeout,
+    /// The backend answered with a failure: a transport/5xx error, an
+    /// unreadable body, or a 2xx that is not a JMAP session object.
+    Backend,
+}
+
+impl ReadinessProbeError {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Timeout => "timed out",
+            Self::Backend => "failed",
+        }
+    }
+}
+
 /// Every surface that is DEGRADED right now (present but limited), as opposed
 /// to absent: the directory surfaces from [`degraded_directory_surfaces`] plus
 /// `calendar` when the backend can serve no calendar at all.
 ///
-/// `Err(())` means the calendar-capability lookup did not finish within
-/// [`READINESS_CAPABILITY_TIMEOUT`], which readiness answers as an explicit
-/// failure rather than a slow success the container healthcheck would time out.
+/// `Err` carries WHY the calendar-capability lookup could not answer; readiness
+/// reports it as an explicit failure (503) rather than a slow success the
+/// container healthcheck would time out.
 async fn degraded_surfaces(
     state: &Arc<AppState>,
     deadline: std::time::Instant,
-) -> Result<Vec<&'static str>, ()> {
+) -> Result<Vec<&'static str>, ReadinessProbeError> {
     let mut surfaces = degraded_directory_surfaces(&state.cfg).to_vec();
     if calendar_surface_degraded(state, deadline).await? {
         surfaces.push("calendar");
@@ -1806,7 +1830,7 @@ fn remaining_readiness_budget(deadline: std::time::Instant) -> std::time::Durati
 async fn calendar_surface_degraded(
     state: &Arc<AppState>,
     deadline: std::time::Instant,
-) -> Result<bool, ()> {
+) -> Result<bool, ReadinessProbeError> {
     if !state.cfg.caldav_base.is_empty() {
         return Ok(false);
     }
@@ -1830,23 +1854,25 @@ async fn calendar_surface_degraded(
         match jmap.probe_auth(&state.cfg.admin_username, &password).await {
             exchange_gateway::auth::CredentialCheck::Valid => {}
             exchange_gateway::auth::CredentialCheck::Invalid => return Ok(true),
-            exchange_gateway::auth::CredentialCheck::BackendError(_) => return Err(()),
+            exchange_gateway::auth::CredentialCheck::BackendError(_) => {
+                return Err(ReadinessProbeError::Backend);
+            }
         }
         let session = jmap
             .warm_session(&state.cfg.admin_username, &password)
             .await
-            .map_err(|_| ())?;
+            .map_err(|_| ReadinessProbeError::Backend)?;
         Ok(!session
             .capabilities
             .contains_key(exchange_gateway::jmap::JMAP_CAL_CAPABILITY))
     };
     let budget = READINESS_CAPABILITY_TIMEOUT.min(remaining_readiness_budget(deadline));
     if budget.is_zero() {
-        return Err(());
+        return Err(ReadinessProbeError::Timeout);
     }
     match tokio::time::timeout(budget, probe).await {
         Ok(result) => result,
-        Err(_) => Err(()),
+        Err(_) => Err(ReadinessProbeError::Timeout),
     }
 }
 
@@ -1857,16 +1883,17 @@ async fn calendar_surface_degraded(
 async fn readiness_ok(state: &Arc<AppState>, deadline: std::time::Instant) -> Response {
     let surfaces = match degraded_surfaces(state, deadline).await {
         Ok(surfaces) => surfaces,
-        Err(()) => {
+        Err(reason) => {
             warn!(
                 target: "health",
                 status = "unhealthy",
                 check = "calendar_capability",
-                "Health check failed - calendar capability lookup exceeded the readiness deadline"
+                reason = reason.as_str(),
+                "Health check failed - calendar capability lookup did not complete"
             );
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
-                "Calendar capability lookup timed out",
+                format!("Calendar capability lookup {}", reason.as_str()),
             )
                 .into_response();
         }

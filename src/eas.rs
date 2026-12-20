@@ -8994,6 +8994,28 @@ async fn handle_sync_collections(ctx: &SyncCtx<'_>, collections: &[SyncCollectio
             continue;
         }
 
+        // Response-byte admission: a collection whose FIXED envelope no longer
+        // fits the configured ceiling is not processed at all. Its state stays
+        // untouched (so the client's next Sync re-offers it), and the reply
+        // that IS built cannot be vetoed by the router because of a collection
+        // appended after an earlier one had already committed its page. This
+        // mirrors the WindowSize rule above ([MS-ASCMD] §2.2.3.199: unprocessed
+        // collections' changes are picked up in the next synchronization).
+        let already_rendered_bytes: usize = collection_responses.iter().map(String::len).sum();
+        if !sync_reply_has_room_for_collection(
+            already_rendered_bytes,
+            state.cfg.max_response_bytes(),
+        ) {
+            tracing::warn!(
+                request_id = %request_id,
+                collection_id = %coll.collection_id.as_deref().unwrap_or("1"),
+                rendered = already_rendered_bytes,
+                ceiling = state.cfg.max_response_bytes(),
+                "Sync reply budget exhausted; skipping this collection (its changes are re-offered next Sync)"
+            );
+            continue;
+        }
+
         let collection_id = coll.collection_id.as_deref().unwrap_or("1");
         let state_collection_id = scoped_collection_id(collection_id, device_id);
         let incoming_key = coll.sync_key.as_deref().unwrap_or("0");
@@ -9662,12 +9684,46 @@ async fn handle_sync_collections(ctx: &SyncCtx<'_>, collections: &[SyncCollectio
                             )
                         }
                         Err(e) => {
-                            tracing::error!(error = %e, "Contacts sync failed");
-                            format!(
-                                "<Collection><Class>Contacts</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>6</Status></Collection>",
-                                xml_escape(incoming_key),
-                                xml_escape(collection_id)
-                            )
+                            // A page that cannot hold even its first pending
+                            // command is not a backend failure: the client's
+                            // own mutations were already applied and their
+                            // receipts rendered above. Answering a bare Status
+                            // 6 would discard the only acknowledgement those
+                            // writes will ever get (a later read-only Sync
+                            // delivers the server page but never the receipts).
+                            // Acknowledge them and ask for another Sync — but
+                            // only when that reply fits the ceiling; otherwise
+                            // nothing at all can be delivered and Status 6 is
+                            // the honest answer.
+                            let receipts_fit = reserved_bytes
+                                .saturating_add(crate::contacts::CONTACTS_MORE_AVAILABLE_TAG.len())
+                                <= state.cfg.max_response_bytes();
+                            if !contact_mutation_responses.is_empty()
+                                && receipts_fit
+                                && e.downcast_ref::<crate::contacts::ContactsPageBudgetExceeded>()
+                                    .is_some()
+                            {
+                                tracing::warn!(
+                                    request_id = %request_id,
+                                    collection_id = %collection_id,
+                                    error = %e,
+                                    "Contacts Sync page cannot hold its first change; acknowledging the client's mutations and deferring the page"
+                                );
+                                format!(
+                                    "<Collection><Class>Contacts</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>1</Status>{}{}<Commands></Commands></Collection>",
+                                    xml_escape(incoming_key),
+                                    xml_escape(collection_id),
+                                    crate::contacts::CONTACTS_MORE_AVAILABLE_TAG,
+                                    contact_mutation_responses
+                                )
+                            } else {
+                                tracing::error!(error = %e, "Contacts sync failed");
+                                format!(
+                                    "<Collection><Class>Contacts</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>6</Status></Collection>",
+                                    xml_escape(incoming_key),
+                                    xml_escape(collection_id)
+                                )
+                            }
                         }
                     }
                 }
@@ -10374,9 +10430,17 @@ const CONTACTS_SYNC_KEY_LEN: usize = 32;
 /// mutation `<Responses>`, and every collection already rendered before it.
 ///
 /// The generated SyncKey is a 32-character simple UUID; `sync_key_len` lets a
-/// caller reserve that (an upper bound is used, never less). Callers pass the
-/// result as `reserved_bytes` to `contacts::sync_contacts`, so the fragment
-/// budget plus this reservation can never exceed `max_response_bytes`.
+/// caller reserve that (an upper bound is used, never less). The OPTIONAL
+/// `<MoreAvailable/>` tag is deliberately NOT included: a page that delivers
+/// every pending change does not emit it, and `contacts::diff_contacts` charges
+/// it only while a change remains undelivered (a page that would otherwise be
+/// refused for those 16 bytes is deliverable). Callers that build a response
+/// which DOES carry the tag (the receipts-only reply below) must add
+/// `contacts::CONTACTS_MORE_AVAILABLE_TAG.len()` themselves.
+///
+/// Callers pass the result as `reserved_bytes` to `contacts::sync_contacts`, so
+/// the fragment budget plus this reservation can never exceed
+/// `max_response_bytes`.
 pub(crate) fn contacts_sync_reserved_bytes(
     collection_id: &str,
     sync_key_len: usize,
@@ -10384,7 +10448,7 @@ pub(crate) fn contacts_sync_reserved_bytes(
     already_rendered: usize,
 ) -> usize {
     let skeleton = format!(
-        "<Collection><Class>Contacts</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>1</Status><MoreAvailable/><Commands></Commands></Collection>",
+        "<Collection><Class>Contacts</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>1</Status><Commands></Commands></Collection>",
         "0".repeat(sync_key_len),
         crate::util::xml_escape(collection_id),
     );
@@ -10394,6 +10458,34 @@ pub(crate) fn contacts_sync_reserved_bytes(
         .saturating_add(skeleton.len())
         .saturating_add(mutation_responses)
         .saturating_add(already_rendered)
+}
+
+/// Upper bound on the FIXED bytes one `<Collection>` fragment adds to a Sync
+/// reply: `<Collection><Class>…</Class><SyncKey>32</SyncKey><CollectionId>…`
+/// `</CollectionId><Status>1</Status><MoreAvailable/><Commands></Commands>`
+/// `</Collection>` with a 64-byte (the validated maximum) CollectionId and a
+/// 10-byte class name, rounded up.
+///
+/// Used to decide whether a collection may be STARTED at all: a collection
+/// whose minimum envelope no longer fits the configured response ceiling is not
+/// processed (its state stays untouched and the client's next Sync picks it
+/// up), exactly as MS-ASCMD §2.2.3.199 already prescribes once the global
+/// `WindowSize` is filled. Without this check a Contacts page sized against the
+/// ceiling could be followed by another collection that pushes the complete
+/// reply past the ceiling, and the router would refuse a reply whose
+/// `contact_map` rows and SyncKey were already committed.
+const SYNC_COLLECTION_MIN_ENVELOPE_BYTES: usize = 256;
+
+/// Whether one more `<Collection>` fragment can be started without the fixed
+/// envelope alone exceeding the ceiling. `rendered_bytes` is the sum of the
+/// fragments already produced for this reply.
+fn sync_reply_has_room_for_collection(rendered_bytes: usize, ceiling: usize) -> bool {
+    SYNC_RESPONSE_PREFIX
+        .len()
+        .saturating_add(SYNC_RESPONSE_SUFFIX.len())
+        .saturating_add(rendered_bytes)
+        .saturating_add(SYNC_COLLECTION_MIN_ENVELOPE_BYTES)
+        <= ceiling
 }
 
 /// Effective EAS Sync `WindowSize` for a collection (MS-ASCMD §2.2.3.199).

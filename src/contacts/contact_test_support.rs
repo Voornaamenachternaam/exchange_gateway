@@ -1470,3 +1470,177 @@ async fn contacts_page_reserves_the_real_envelope_at_the_response_floor() {
         "a refused page must commit nothing"
     );
 }
+
+/// `<MoreAvailable/>` is charged only while a change remains UNDELIVERED: the
+/// last command of a page may use those 16 bytes. Mutation caught: always
+/// reserving the tag in the fixed envelope, which refuses a page that would
+/// have delivered everything (Status 6 for a command that fits).
+#[tokio::test]
+async fn the_more_available_tag_is_charged_only_while_changes_remain() {
+    const CEILING: usize = 4096;
+    let (base, _store) = spawn_stub_contacts_server(Vec::new()).await;
+    let mut cfg = contacts_cfg(&base, true);
+    cfg.max_response_bytes = CEILING;
+    let state = state_with_config(cfg).await;
+    let reserved = crate::eas::contacts_sync_reserved_bytes("8", 32, 0, 0);
+    let budget = super::contacts_sync_budget(CEILING, reserved);
+
+    let card = |href: &str, note_len: usize| super::CarddavContact {
+        href: href.to_string(),
+        etag: Some("\"1\"".to_string()),
+        vcard: format!(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Edge\r\nNOTE:{}\r\nEND:VCARD\r\n",
+            "n".repeat(note_len)
+        ),
+    };
+    let rendered_len = |href: &str, note_len: usize| {
+        super::render_eas_add(&super::contact_server_id(href), &card(href, note_len)).len()
+    };
+    let mut note_len = 0usize;
+    while rendered_len("/dav/card/u/a.vcf", note_len) < budget {
+        note_len += 1;
+    }
+    if rendered_len("/dav/card/u/a.vcf", note_len) > budget {
+        note_len -= 1;
+    }
+    let edge = rendered_len("/dav/card/u/a.vcf", note_len);
+    assert!(
+        edge <= budget && edge + super::CONTACTS_MORE_AVAILABLE_TAG.len() > budget,
+        "the fixture must sit between budget-tag and budget ({edge} vs {budget})"
+    );
+
+    // A page that delivers EVERYTHING: the exact-fit command is served.
+    let single = vec![card("/dav/card/u/a.vcf", note_len)];
+    let result = super::diff_contacts(&state, "u", "dev1", &single, None, reserved)
+        .await
+        .expect("a final command that fits the budget must be delivered");
+    assert!(
+        !result.more_available,
+        "the page delivered everything, so no <MoreAvailable/> is emitted"
+    );
+
+    // The SAME command with a second change pending must reserve the tag, so it
+    // no longer fits and NOTHING is committed.
+    let mut cfg = contacts_cfg(&base, true);
+    cfg.max_response_bytes = CEILING;
+    let state = state_with_config(cfg).await;
+    let two = vec![
+        card("/dav/card/u/a.vcf", note_len),
+        card("/dav/card/u/b.vcf", note_len),
+    ];
+    let err = super::diff_contacts(&state, "u", "dev1", &two, None, reserved)
+        .await
+        .expect_err("the tag must be charged while a change remains");
+    assert!(
+        err.downcast_ref::<super::ContactsPageBudgetExceeded>()
+            .is_some(),
+        "the refusal must be the typed page-budget error: {err}"
+    );
+    assert!(
+        state
+            .storage
+            .get_all_contacts_for_owner("u")
+            .await
+            .expect("rows")
+            .is_empty(),
+        "a refused page must commit nothing"
+    );
+}
+
+/// The SINGLE-card read bounds its photo blob by the caller's cap, exactly like
+/// the listing: a photo past the cap is omitted, never buffered whole.
+/// Mutation caught: the unbounded `download_blob` this path used before (which
+/// accepted the 8-byte image under a 4-byte cap).
+#[tokio::test]
+async fn single_card_read_bounds_the_photo_blob() {
+    use axum::response::Response;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let session_base = base.clone();
+    let app = axum::Router::new()
+        .route(
+            "/session",
+            axum::routing::get(move || {
+                let base = session_base.clone();
+                async move {
+                    axum::Json(serde_json::json!({
+                        "apiUrl": base.clone(),
+                        "downloadUrl": format!("{base}/download/{{accountId}}/{{blobId}}"),
+                        "uploadUrl": format!("{base}/upload/{{accountId}}"),
+                        "eventSourceUrl": format!("{base}/eventsource"),
+                        "state": "s",
+                        "username": "u",
+                        "accounts": {},
+                        "primaryAccounts": { crate::jmap::JMAP_CONTACTS_CAPABILITY: "acct" },
+                        "capabilities": { crate::jmap::JMAP_CONTACTS_CAPABILITY: {} }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/",
+            axum::routing::post(
+                |axum::Json(req): axum::Json<serde_json::Value>| async move {
+                    let mut responses = Vec::new();
+                    for call in req
+                        .get("methodCalls")
+                        .and_then(|c| c.as_array())
+                        .cloned()
+                        .unwrap_or_default()
+                    {
+                        let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+                        let id = call.get(2).and_then(|v| v.as_str()).unwrap_or("x");
+                        let result = serde_json::json!({
+                            "accountId": "acct",
+                            "state": "s",
+                            "list": [{
+                                "id": "c1",
+                                "fullName": "Jane Doe",
+                                "media": { "p": { "kind": "photo", "blobId": "b0" } }
+                            }],
+                            "notFound": []
+                        });
+                        responses.push(serde_json::json!([name, result, id]));
+                    }
+                    axum::Json(
+                        serde_json::json!({ "methodResponses": responses, "sessionState": "s" }),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/download/{account}/{blob}",
+            axum::routing::get(|| async {
+                // Minimal structurally valid JPEG: SOI, SOF0, EOI.
+                let jpeg = [0xFFu8, 0xD8, 0xFF, 0xC0, 0x00, 0x02, 0xFF, 0xD9];
+                Response::builder()
+                    .status(200)
+                    .body(axum::body::Body::from(jpeg.to_vec()))
+                    .unwrap()
+            }),
+        );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let state = state_for(&base).await;
+    let client = state.jmap_client.as_ref().unwrap();
+    let under =
+        super::get_contact_vcard_jmap_opt(client, "u", "pw", "jmap://contacts/c1", true, 64)
+            .await
+            .expect("read")
+            .expect("card");
+    assert!(
+        under.contains("PHOTO"),
+        "a photo under the cap must be inlined: {under}"
+    );
+    let over = super::get_contact_vcard_jmap_opt(client, "u", "pw", "jmap://contacts/c1", true, 4)
+        .await
+        .expect("read")
+        .expect("card");
+    assert!(
+        !over.contains("PHOTO"),
+        "a photo past the cap must be omitted, not buffered: {over}"
+    );
+}

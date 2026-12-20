@@ -88,10 +88,17 @@ jobs:
           case "${{ github.event_name }}" in
             pull_request) BASE="origin/${{ github.base_ref }}" ;;
             schedule)
-              # Oldest commit touched in the last seven days; fall back to the
-              # branch tip (empty diff -> nothing to mutate this week).
-              BASE="$(git log --since='7 days ago' --format=%H | tail -1)"
-              [ -z "$BASE" ] && BASE="HEAD" ;;
+              # The diff must INCLUDE the oldest commit of the window, so the
+              # boundary is that commit's PARENT (a diff from the commit itself
+              # excludes its own changes, and a window holding a single commit
+              # would mutate nothing). No commit in the window -> empty scope.
+              OLDEST="$(git log --since='7 days ago' --format=%H | tail -1)"
+              if [ -z "${OLDEST}" ]; then
+                echo "scope=none" >> "$GITHUB_OUTPUT"
+                echo "No commit in the last seven days; nothing to mutate this week."
+                exit 0
+              fi
+              BASE="$(git rev-parse "${OLDEST}^" 2>/dev/null || echo "${OLDEST}")" ;;
             *) BASE="origin/main" ;;
           esac
           # The automatic gate mutates only the two small security-critical
@@ -114,7 +121,13 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
-          cargo mutants --list --in-diff mutants.diff > mutants.list 2>/dev/null || true
+          # A failed enumeration (cargo-mutants cannot parse the diff or the
+          # crate) must FAIL the job: swallowing it with `|| true` would look
+          # like a successful zero-mutant run and silently skip the baseline.
+          if ! cargo mutants --list --in-diff mutants.diff > mutants.list; then
+            echo "::error::cargo-mutants --list failed; the mutation scope could not be enumerated"
+            exit 1
+          fi
           n=$(grep -c . mutants.list || true)
           echo "count=${n}" >> "$GITHUB_OUTPUT"
           echo "Diff-scoped mutants: ${n} (cap ${MUTANTS_MAX_LIST})"
@@ -138,7 +151,11 @@ jobs:
           # (the guard tests are lib tests). `--in-place` reuses the shared
           # `target` (incremental rebuilds) and avoids writing a full crate copy
           # per mutant, which filled the runner disk on a large diff.
-          ARGS=(--in-place --timeout 120 --output mutants.out)
+          # No `--output`: cargo-mutants creates `mutants.out` in the CURRENT
+          # directory by default, and `--output` names a PARENT directory (so
+          # `--output mutants.out` would write `mutants.out/mutants.out` and the
+          # summary below would read nothing).
+          ARGS=(--in-place --timeout 120)
           if [ "${{ steps.scope.outputs.scope }}" = "files" ]; then
             FILES="${INPUTS_FILES:-$DEFAULT_FILES}"
             for f in $FILES; do ARGS+=(--file "$f"); done

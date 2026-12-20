@@ -22,6 +22,11 @@ pub struct CarddavClient {
     /// (derived from the contact-photo cap) rather than by the listing
     /// ceiling, which would refuse a legitimate maximum-size photo.
     pub vcard_body_cap: usize,
+    /// Ceiling on a LISTING body (an `addressbook-query` REPORT or the
+    /// fallback PROPFIND multistatus). Defaults to
+    /// [`MAX_CARDDAV_BODY_BYTES`]; injectable so a test can drive the
+    /// oversized-listing fallback without materialising a 32 MiB body.
+    pub listing_body_cap: usize,
 }
 
 /// Represents a contact entry from CardDAV.
@@ -42,9 +47,12 @@ fn dav_status_code(text: &str) -> Option<u16> {
 /// An `addressbook-query` multistatus carries every vCard of the address book
 /// (inline photos included) and is entirely backend-authored, so it is bounded
 /// BEFORE decode. The value IS CalDAV's `MAX_CALDAV_BODY_BYTES` — one ceiling
-/// for every DAV body — and a larger listing is reported as the typed
-/// [`crate::caldav::CalDavBodyTooLarge`] instead of buffered whole.
-const MAX_CARDDAV_BODY_BYTES: usize = crate::caldav::MAX_CALDAV_BODY_BYTES;
+/// for every DAV body — and a larger listing is refused with the typed
+/// [`crate::caldav::CalDavBodyTooLarge`] instead of buffered whole. An
+/// oversized `addressbook-query` REPORT then degrades to the per-resource
+/// fallback (each card has its own, larger single-resource ceiling); an
+/// oversized PROPFIND is a hard refusal.
+pub(crate) const MAX_CARDDAV_BODY_BYTES: usize = crate::caldav::MAX_CALDAV_BODY_BYTES;
 
 /// Read a CardDAV response body, refusing one past `limit` with the typed
 /// [`crate::caldav::CalDavBodyTooLarge`].
@@ -80,11 +88,6 @@ pub(crate) async fn read_body_capped_to(
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// Read a CardDAV LISTING body under [`MAX_CARDDAV_BODY_BYTES`].
-async fn read_body_capped(resp: reqwest::Response) -> Result<String> {
-    read_body_capped_to(resp, MAX_CARDDAV_BODY_BYTES).await
-}
-
 impl CarddavClient {
     /// Construct a new CardDAV client from configuration.
     pub fn new(cfg: &Config) -> Result<Self> {
@@ -94,6 +97,7 @@ impl CarddavClient {
             base,
             client,
             vcard_body_cap: crate::contacts::contact_vcard_body_cap(cfg),
+            listing_body_cap: MAX_CARDDAV_BODY_BYTES,
         })
     }
 
@@ -109,6 +113,7 @@ impl CarddavClient {
             base,
             client,
             vcard_body_cap,
+            listing_body_cap: MAX_CARDDAV_BODY_BYTES,
         })
     }
 
@@ -295,10 +300,16 @@ impl CarddavClient {
             .get("ETag")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
-        Ok(Some((
-            read_body_capped_to(resp, self.vcard_body_cap).await?,
-            etag,
-        )))
+        let body = read_body_capped_to(resp, self.vcard_body_cap).await?;
+        // A 2xx with a blank body is NOT a contact: a vCard is delimited by
+        // BEGIN:VCARD/END:VCARD (RFC 6350 §3.3), so an empty resource is a
+        // backend fault. Reporting it as "absent" would drop a listed member
+        // from a SUCCESSFUL listing, which the EAS diff then reports as a
+        // deletion — fail closed instead.
+        if body.trim().is_empty() {
+            return Err(anyhow!("CardDAV GET returned an empty vCard for {}", href));
+        }
+        Ok(Some((body, etag)))
     }
 
     /// Create or update a contact.
@@ -447,7 +458,7 @@ impl CarddavClient {
         if resp.status() != reqwest::StatusCode::MULTI_STATUS {
             return Ok(None);
         }
-        let xml = read_body_capped(resp).await?;
+        let xml = read_body_capped_to(resp, self.listing_body_cap).await?;
         let doc =
             roxmltree::Document::parse(&xml).map_err(|e| anyhow!("XML parse error: {}", e))?;
         let mut hrefs = Vec::new();
@@ -556,7 +567,27 @@ impl CarddavClient {
             return self.list_contacts_fallback(username, password).await;
         }
 
-        let xml = read_body_capped(resp).await?;
+        let xml = match read_body_capped_to(resp, self.listing_body_cap).await {
+            Ok(xml) => xml,
+            // A SUCCESSFUL REPORT whose aggregate body exceeds the listing
+            // ceiling is not an unusable address book: every individual card
+            // may still fit its own (base64-inflated) ceiling. Degrade to
+            // PROPFIND + per-resource GETs — the same fallback the Tasks/Notes
+            // `calendar-query` path uses for an oversized aggregate — instead
+            // of failing the collection forever while the backend keeps
+            // sending the same listing.
+            Err(e)
+                if e.downcast_ref::<crate::caldav::CalDavBodyTooLarge>()
+                    .is_some() =>
+            {
+                tracing::warn!(
+                    target: "carddav",
+                    "addressbook-query REPORT exceeds the listing ceiling; falling back to per-resource GETs"
+                );
+                return self.list_contacts_fallback(username, password).await;
+            }
+            Err(e) => return Err(e),
+        };
         let doc =
             roxmltree::Document::parse(&xml).map_err(|e| anyhow!("XML parse error: {}", e))?;
 
@@ -660,7 +691,7 @@ impl CarddavClient {
             return Err(anyhow!("CardDAV PROPFIND failed: {}", resp.status()));
         }
 
-        let xml = read_body_capped(resp).await?;
+        let xml = read_body_capped_to(resp, self.listing_body_cap).await?;
         let doc =
             roxmltree::Document::parse(&xml).map_err(|e| anyhow!("XML parse error: {}", e))?;
 
@@ -707,7 +738,7 @@ impl CarddavClient {
                 .await?;
 
             if resp.status().is_success()
-                && let Ok(xml) = read_body_capped(resp).await
+                && let Ok(xml) = read_body_capped_to(resp, self.listing_body_cap).await
                 && let Ok(doc) = roxmltree::Document::parse(&xml)
             {
                 for resp_elem in doc.descendants().filter(|n| n.has_tag_name("response")) {
@@ -761,9 +792,6 @@ impl CarddavClient {
                 // error chain, so a caller can still downcast the refusal.
                 Err(e) => return Err(e.context(format!("CardDAV GET {href} failed"))),
             };
-            if vcard.trim().is_empty() {
-                continue;
-            }
             contacts.push(Contact {
                 href,
                 etag: Some(etag),

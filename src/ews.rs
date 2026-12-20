@@ -10121,6 +10121,17 @@ async fn send_draft_item(
         .await
     {
         Ok((v, _)) => v,
+        // A stored draft past the message-size ceiling can never be sent: the
+        // same download fails identically on every retry, so a retryable
+        // `ErrorServerBusy` would loop the client forever. Report the permanent
+        // size failure the send contract uses (`email::ews_send_error`).
+        Err(e) if e.downcast_ref::<crate::jmap::BlobTooLarge>().is_some() => {
+            tracing::warn!(error = %e, item_id = %jmap_id, "SendItem: draft exceeds the message-size ceiling");
+            return Some((
+                "ErrorMessageSizeExceeded",
+                "The message exceeds the maximum permitted size",
+            ));
+        }
         Err(e) => {
             tracing::warn!(error = %e, item_id = %jmap_id, "SendItem: draft download failed");
             return Some((

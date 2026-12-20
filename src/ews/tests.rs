@@ -8144,6 +8144,7 @@ async fn carddav_vcard_read_is_capped_at_the_contact_derived_ceiling() {
             base: format!("http://127.0.0.1:{port}/dav/card"),
             client: reqwest::Client::new(),
             vcard_body_cap: cap,
+            listing_body_cap: crate::carddav::MAX_CARDDAV_BODY_BYTES,
         };
         let got = super::fetch_carddav_vcard(&client, "u@example.com", "p", "/c1.vcard").await;
         if served {
@@ -8275,5 +8276,99 @@ async fn push_callback_response_body_is_bounded() {
         unsub,
         Ok(PushDeliveryStatus::Unsubscribed),
         "a small acknowledgement is still parsed"
+    );
+}
+
+/// A stored draft past the message-size ceiling can never be sent: the same
+/// download fails identically on every retry, so answering the retryable
+/// `ErrorServerBusy` would loop the client forever. Mutation caught: mapping
+/// every `download_blob_capped` failure to `ErrorServerBusy`.
+#[tokio::test]
+async fn send_item_reports_an_oversized_draft_as_a_permanent_size_error() {
+    use axum::routing::{get, post};
+    use serde_json::{Value, json};
+
+    async fn api() -> axum::Json<Value> {
+        axum::Json(json!({
+            "methodResponses": [["Email/get", {
+                "accountId": "acct",
+                "state": "s",
+                "list": [{"id": "m1", "blobId": "blob-big", "mailboxIds": {"drafts": true}}],
+                "notFound": []
+            }, "g0"]],
+            "sessionState": "s"
+        }))
+    }
+
+    async fn blob() -> Vec<u8> {
+        vec![b'x'; 4096]
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub");
+    let port = listener.local_addr().expect("addr").port();
+    let base = format!("http://127.0.0.1:{port}");
+    // The session body is rendered per request; the base is passed through a
+    // header-free route so the same stub serves both shapes.
+    let session_base = base.clone();
+    let app = axum::Router::new()
+        .route(
+            "/session",
+            get(move || {
+                let base = session_base.clone();
+                async move {
+                    axum::Json(json!({
+                        "apiUrl": base,
+                        "downloadUrl": format!("{base}/download/{{accountId}}/{{blobId}}"),
+                        "uploadUrl": format!("{base}/upload/{{accountId}}"),
+                        "eventSourceUrl": format!("{base}/eventsource"),
+                        "state": "s",
+                        "username": "u@example.com",
+                        "accounts": {"acct": {"name": "u@example.com", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+                        "primaryAccounts": {"urn:ietf:params:jmap:mail": "acct"},
+                        "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500}}
+                    }))
+                }
+            }),
+        )
+        .route("/", post(api))
+        .route("/download/{account}/{blob}", get(blob));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve stub");
+    });
+
+    // The ceiling is BELOW the stored blob, so the download is refused before
+    // the bytes are retained.
+    let storage = crate::storage::Storage::new("sqlite::memory:")
+        .await
+        .expect("storage");
+    storage.init_schema().await.expect("schema");
+    let cfg = crate::config::Config {
+        jmap_base: base,
+        email_enabled: true,
+        max_body_bytes: 512,
+        mail_domain: "example.com".to_string(),
+        hmac_secret: SecretString::from("a".repeat(32)),
+        ..Default::default()
+    };
+    let state = Arc::new(crate::models::AppState::new(cfg, Arc::new(storage)));
+    let jmap = state.jmap_client.as_ref().expect("jmap client").clone();
+    let password = SecretString::from("pw");
+    let err = super::send_draft_item(
+        &state,
+        &jmap,
+        "acct",
+        "u@example.com",
+        &password,
+        "m1",
+        Some("drafts"),
+        false,
+    )
+    .await
+    .expect("an oversized draft must be reported, not sent");
+    assert_eq!(
+        err.0, "ErrorMessageSizeExceeded",
+        "a permanent size failure must not be reported as a retryable backend outage"
     );
 }
