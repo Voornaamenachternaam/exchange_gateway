@@ -323,40 +323,45 @@ fn smime_partial_load_is_reloaded_after_the_deadline() {
 /// a non-atomic lookup-then-insert would pass it; here the key is absent when
 /// every task is released together, so two callers that each create their own
 /// mutex would surface as more than one distinct pointer. `DashMap::entry`
-/// (used by `lock_ews_delta`) is a single atomic get-or-insert.
+/// (used by `ews_delta_mutex`) is a single atomic get-or-insert.
+///
+/// The tasks call the get-or-insert DIRECTLY rather than `lock_ews_delta`: a
+/// guard prunes its entry as soon as its last reference drops, so a task that
+/// acquired and released its guard before a later task registered would
+/// legitimately create a fresh mutex — comparing pointer identities across
+/// such an interleaving would fail on CORRECT code. Without the async lock the
+/// registrations overlap for the whole test (every task holds its `Arc`), which
+/// is exactly the epoch whose identity this asserts.
 /// Mutation caught: replacing the atomic entry with a lookup-then-insert.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_first_acquisitions_of_an_absent_key_share_one_mutex() {
     use std::collections::HashSet;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const TASKS: usize = 8;
     let state = state_for(Config::default()).await;
     let barrier = Arc::new(tokio::sync::Barrier::new(TASKS));
-    let inside = Arc::new(AtomicUsize::new(0));
-    let max_inside = Arc::new(AtomicUsize::new(0));
 
     let mut tasks = Vec::new();
     for _ in 0..TASKS {
         let state = state.clone();
         let barrier = barrier.clone();
-        let inside = inside.clone();
-        let max_inside = max_inside.clone();
         tasks.push(tokio::spawn(async move {
             barrier.wait().await;
-            let guard = state.lock_ews_delta("fresh@example.com", "inbox").await;
-            let ptr = guard.mutex_ptr().expect("mutex");
-            let now_inside = inside.fetch_add(1, Ordering::SeqCst) + 1;
-            max_inside.fetch_max(now_inside, Ordering::SeqCst);
+            let mutex = state.ews_delta_mutex("fresh@example.com:inbox");
+            let ptr = Arc::as_ptr(&mutex) as usize;
             tokio::task::yield_now().await;
-            inside.fetch_sub(1, Ordering::SeqCst);
-            ptr
+            // Keep the reference alive until the task ends so the map entry
+            // cannot be pruned mid-comparison.
+            (ptr, mutex)
         }));
     }
 
     let mut pointers = HashSet::new();
+    let mut held = Vec::new();
     for task in tasks {
-        pointers.insert(task.await.expect("task"));
+        let (ptr, mutex) = task.await.expect("task");
+        pointers.insert(ptr);
+        held.push(mutex);
     }
     assert_eq!(
         pointers.len(),
@@ -364,14 +369,9 @@ async fn concurrent_first_acquisitions_of_an_absent_key_share_one_mutex() {
         "every first acquirer of an absent key must share ONE mutex"
     );
     assert_eq!(
-        max_inside.load(Ordering::SeqCst),
-        1,
-        "the shared mutex must serialize its holders"
-    );
-    assert_eq!(
         state.ews_delta_locks.len(),
-        0,
-        "the entry is pruned once every guard is dropped"
+        1,
+        "one key has exactly one map entry"
     );
 }
 

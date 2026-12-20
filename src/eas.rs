@@ -9562,6 +9562,16 @@ async fn handle_sync_collections(ctx: &SyncCtx<'_>, collections: &[SyncCollectio
             // server-page envelope below.
             let already_rendered: usize = collection_responses.iter().map(String::len).sum();
 
+            // The key a Contacts reply can echo: a delivered page carries the
+            // 32-byte key it just minted, but the receipts-only fallback (the
+            // page could not hold its first change) echoes the client's
+            // INCOMING key, which the parser accepts far longer than 32 bytes.
+            // Reserving only the generated length would let that reply exceed
+            // the ceiling AFTER its writes committed, so every budget below
+            // reserves the larger of the two. A normal generated-key response
+            // is unchanged (the incoming key is "0" on a prime).
+            let sync_key_reservation = CONTACTS_SYNC_KEY_LEN.max(xml_escape(incoming_key).len());
+
             // Apply client mutations if present
             if has_mutations {
                 // Permission checks similar to calendar
@@ -9612,7 +9622,7 @@ async fn handle_sync_collections(ctx: &SyncCtx<'_>, collections: &[SyncCollectio
                     // the router would refuse.
                     let envelope_no_receipts = contacts_sync_reserved_bytes(
                         collection_id,
-                        CONTACTS_SYNC_KEY_LEN,
+                        sync_key_reservation,
                         0,
                         already_rendered,
                     );
@@ -9674,7 +9684,7 @@ async fn handle_sync_collections(ctx: &SyncCtx<'_>, collections: &[SyncCollectio
                     // refuses a deliverable command at a large one.
                     let reserved_bytes = contacts_sync_reserved_bytes(
                         collection_id,
-                        CONTACTS_SYNC_KEY_LEN,
+                        sync_key_reservation,
                         contact_mutation_responses.len(),
                         already_rendered,
                     );

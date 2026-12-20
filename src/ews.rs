@@ -2031,6 +2031,80 @@ pub(crate) fn soap_ok(inner: String) -> Response {
     ews_response(StatusCode::OK, xml)
 }
 
+/// Bytes of a rendered response body when the length is known exactly.
+///
+/// This is the SAME measure `validation::guard_response_size` applies: an
+/// in-memory body carries its length in the size hint (hyper adds the header
+/// only while writing), so comparing this against `max_response_bytes` tells a
+/// handler whether the router would refuse the reply.
+fn response_body_len(response: &Response) -> Option<usize> {
+    axum::body::HttpBody::size_hint(response.body())
+        .exact()
+        .and_then(|n| usize::try_from(n).ok())
+}
+
+/// Success acknowledgement for a `CreateItem`/`UpdateItem` whose write has
+/// ALREADY committed.
+///
+/// The full acknowledgement echoes the created/updated item, and that render
+/// can exceed `max_response_bytes` on its own (a large `Body`, a contact photo,
+/// a long description). By the time it is rendered the write is durable, and a
+/// CalDAV `CreateItem` mints a fresh href on every attempt — so letting the
+/// router answer 500 would lose the only acknowledgement of a durable write and
+/// the retry would create a SECOND item. Every child of `ItemType` is
+/// `minOccurs="0"` ([MS-OXWSCORE] §2.2.4.24, and every `CalendarItemType` /
+/// `MessageType` / `ContactItemType` extension likewise), so an over-ceiling
+/// full acknowledgement is replaced by the minimal schema-valid item carrying
+/// only `ItemId`+`ChangeKey` — the fields a client needs to address the item.
+/// When even that cannot fit (an id longer than the whole ceiling), the write's
+/// acknowledgement is impossible and a PERMANENT `ErrorMessageSizeExceeded` is
+/// the honest answer.
+fn item_mutation_ack(
+    action: &EwsAction,
+    item_tag: &str,
+    item_id: &str,
+    change_key: &str,
+    full_items_xml: &str,
+    ceiling: usize,
+) -> Response {
+    let resp_msg = action.response_message_name();
+    let operation = &resp_msg[..resp_msg.len().saturating_sub("ResponseMessage".len())];
+    let build = |items: &str| {
+        soap_ok(format!(
+            r#"<m:{operation}Response xmlns:m="{msg_ns}" xmlns:t="{type_ns}"><m:ResponseMessages><m:{resp_msg} ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Items>{items}</m:Items></m:{resp_msg}></m:ResponseMessages></m:{operation}Response>"#,
+            msg_ns = EWS_MSG_NS,
+            type_ns = EWS_TYPE_NS,
+        ))
+    };
+    let full = build(full_items_xml);
+    if response_body_len(&full).is_none_or(|len| len <= ceiling) {
+        return full;
+    }
+    let minimal_items = format!(
+        r#"<t:{item_tag}><t:ItemId Id="{}" ChangeKey="{}"/></t:{item_tag}>"#,
+        xml_escape(item_id),
+        xml_escape(change_key)
+    );
+    let minimal = build(&minimal_items);
+    match response_body_len(&minimal) {
+        Some(len) if len <= ceiling => {
+            tracing::warn!(
+                operation = %operation,
+                size = response_body_len(&full).unwrap_or(0),
+                limit = ceiling,
+                "The item acknowledgement exceeds the response ceiling; sending the minimal ItemId-only form so the committed write is still acknowledged"
+            );
+            minimal
+        }
+        _ => operation_error_response(
+            action,
+            "ErrorMessageSizeExceeded",
+            "The item acknowledgement exceeds the response size limit; raise the gateway response ceiling",
+            StatusCode::OK,
+        ),
+    }
+}
+
 /// SOAP 1.1 fault for a non-success EWS response.
 ///
 /// The `<faultcode>` is derived from the HTTP status: `s:Server` for a 5xx
@@ -6638,14 +6712,15 @@ async fn handle_sync_contacts_folder_items(
 
     let includes_last = if truncated { "false" } else { "true" };
     let new_sync_state = encode_contact_sync_state(&next_state);
-    if let Err(e) = state
-        .storage
-        .set_ews_sync_state(owner, &folder_id, &new_sync_state)
-        .await
-    {
-        tracing::warn!(folder_id = %folder_id, error = %e, "Failed to persist contacts sync state");
-    }
-
+    // Build the reply BEFORE persisting the new state. The cursor carries the
+    // `(server_id, change_key)` pair of EVERY contact the client knows, so a
+    // large address book can exceed `max_response_bytes` on its own — reducing
+    // `MaxChangesReturned` does not shrink it. Persisting first would leave the
+    // stored state advanced past a reply the router then refuses (an HTTP 500),
+    // which reports progress the client never received. Measured first, nothing
+    // is persisted and the failure is answered as the PERMANENT
+    // `ErrorMessageSizeExceeded` it is (the client must not spin on a retry that
+    // recomputes the same cursor).
     let response = format!(
         r#"<m:SyncFolderItemsResponse xmlns:m="{}" xmlns:t="{}"><m:ResponseMessages><m:SyncFolderItemsResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:SyncState>{}</m:SyncState><m:IncludesLastItemInRange>{}</m:IncludesLastItemInRange><m:Changes>{}</m:Changes></m:SyncFolderItemsResponseMessage></m:ResponseMessages></m:SyncFolderItemsResponse>"#,
         EWS_MSG_NS,
@@ -6654,7 +6729,30 @@ async fn handle_sync_contacts_folder_items(
         includes_last,
         changes_xml
     );
-    soap_ok(response)
+    let rendered = soap_ok(response);
+    let response_len = response_body_len(&rendered).unwrap_or(0);
+    if response_len > state.cfg.max_response_bytes() {
+        tracing::warn!(
+            folder_id = %folder_id,
+            size = response_len,
+            limit = state.cfg.max_response_bytes(),
+            "EWS contacts sync reply exceeds the response ceiling (the SyncState grows with the address book); refusing it without persisting the cursor"
+        );
+        return operation_error_response(
+            &EwsAction::SyncFolderItems,
+            "ErrorMessageSizeExceeded",
+            "The contact sync state exceeds the response size limit; raise the gateway response ceiling",
+            StatusCode::OK,
+        );
+    }
+    if let Err(e) = state
+        .storage
+        .set_ews_sync_state(owner, &folder_id, &new_sync_state)
+        .await
+    {
+        tracing::warn!(folder_id = %folder_id, error = %e, "Failed to persist contacts sync state");
+    }
+    rendered
 }
 
 /// Encode a contact snapshot as the opaque EWS `SyncState`: base64 of
@@ -7408,6 +7506,38 @@ async fn handle_sync_folder_items(
         crate::storage::EwsPrimeCursor::Clear
     };
     let new_sync_state = encode_sync_state_cursor(next_seen_seq, next_upper_bound);
+    // Build the response BEFORE committing anything: the router refuses a body
+    // past `max_response_bytes`, and a refused reply whose delivery ledger and
+    // prime cursor were already committed can never be re-delivered. For a
+    // delta that means events recorded as delivered but never received (a
+    // retry from the old cursor reports `<t:Update>` for them); for a prime
+    // continuation it means the stored keyset cursor advanced past a page the
+    // client never got. Measuring first (exactly as the email delta does) leaves
+    // both untouched, so the retry recomputes a page that fits.
+    let response = format!(
+        r#"<m:SyncFolderItemsResponse xmlns:m="{}" xmlns:t="{}"><m:ResponseMessages><m:SyncFolderItemsResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:SyncState>{}</m:SyncState><m:IncludesLastItemInRange>{}</m:IncludesLastItemInRange><m:Changes>{}</m:Changes></m:SyncFolderItemsResponseMessage></m:ResponseMessages></m:SyncFolderItemsResponse>"#,
+        EWS_MSG_NS,
+        EWS_TYPE_NS,
+        xml_escape(&new_sync_state),
+        includes_last,
+        changes_xml
+    );
+    let rendered = soap_ok(response);
+    let response_len = response_body_len(&rendered).unwrap_or(0);
+    if response_len > state.cfg.max_response_bytes() {
+        tracing::warn!(
+            folder_id = %folder_id,
+            size = response_len,
+            limit = state.cfg.max_response_bytes(),
+            "EWS calendar sync page exceeds the response ceiling; refusing it without committing state so a smaller page can make progress"
+        );
+        return operation_error_response(
+            &EwsAction::SyncFolderItems,
+            "ErrorServerBusy",
+            "The calendar sync page exceeds the response size limit; retry with a smaller MaxChangesReturned",
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
+    }
     // Fail CLOSED: the delivery ledger and the cited cursor must commit
     // together. A ledger advanced past an unpersisted cursor would make the
     // client's retry report `<t:Update>` for items it never received.
@@ -7433,15 +7563,7 @@ async fn handle_sync_folder_items(
             StatusCode::SERVICE_UNAVAILABLE,
         );
     }
-    let response = format!(
-        r#"<m:SyncFolderItemsResponse xmlns:m="{}" xmlns:t="{}"><m:ResponseMessages><m:SyncFolderItemsResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:SyncState>{}</m:SyncState><m:IncludesLastItemInRange>{}</m:IncludesLastItemInRange><m:Changes>{}</m:Changes></m:SyncFolderItemsResponseMessage></m:ResponseMessages></m:SyncFolderItemsResponse>"#,
-        EWS_MSG_NS,
-        EWS_TYPE_NS,
-        xml_escape(&new_sync_state),
-        includes_last,
-        changes_xml
-    );
-    soap_ok(response)
+    rendered
 }
 
 /// Render one user-created mail folder as a `SyncFolderHierarchy` change.
@@ -8821,11 +8943,14 @@ async fn handle_create_item(state: &Arc<AppState>, auth: &AuthContext, body: &st
                             change_key: change_key.clone(),
                         },
                     );
-                    let response = format!(
-                        r#"<m:CreateItemResponse xmlns:m="{}" xmlns:t="{}"><m:ResponseMessages><m:CreateItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Items>{}</m:Items></m:CreateItemResponseMessage></m:ResponseMessages></m:CreateItemResponse>"#,
-                        EWS_MSG_NS, EWS_TYPE_NS, items_xml
+                    return item_mutation_ack(
+                        &EwsAction::CreateItem,
+                        "Message",
+                        &server_id,
+                        &change_key,
+                        &items_xml,
+                        state.cfg.max_response_bytes(),
                     );
-                    return soap_ok(response);
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "sending failed for CreateItem email");
@@ -8884,11 +9009,14 @@ async fn handle_create_item(state: &Arc<AppState>, auth: &AuthContext, body: &st
             Ok((server_id, change_key)) => {
                 let items_xml =
                     crate::email::render_ews_message_item_xml(&server_id, &change_key, &msg);
-                let response = format!(
-                    r#"<m:CreateItemResponse xmlns:m="{}" xmlns:t="{}"><m:ResponseMessages><m:CreateItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Items>{}</m:Items></m:CreateItemResponseMessage></m:ResponseMessages></m:CreateItemResponse>"#,
-                    EWS_MSG_NS, EWS_TYPE_NS, items_xml
+                return item_mutation_ack(
+                    &EwsAction::CreateItem,
+                    "Message",
+                    &server_id,
+                    &change_key,
+                    &items_xml,
+                    state.cfg.max_response_bytes(),
                 );
-                return soap_ok(response);
             }
             Err(e) => {
                 tracing::error!(error = %e, "CreateItem SaveOnly: draft save failed");
@@ -9070,13 +9198,15 @@ async fn handle_create_item(state: &Arc<AppState>, auth: &AuthContext, body: &st
             change_key: change_key.clone(),
         },
     );
-    let response = format!(
-        r#"<m:CreateItemResponse xmlns:m="{}" xmlns:t="{}"><m:ResponseMessages><m:CreateItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Items>{}</m:Items></m:CreateItemResponseMessage></m:ResponseMessages></m:CreateItemResponse>"#,
-        EWS_MSG_NS,
-        EWS_TYPE_NS,
-        render_ews_calendar_item_xml(&server_id, &change_key, &item)
-    );
-    soap_ok(response)
+    let items_xml = render_ews_calendar_item_xml(&server_id, &change_key, &item);
+    item_mutation_ack(
+        &EwsAction::CreateItem,
+        "CalendarItem",
+        &server_id,
+        &change_key,
+        &items_xml,
+        state.cfg.max_response_bytes(),
+    )
 }
 
 /// Handle EWS UpdateItem for email messages via JMAP Email/set.
@@ -9640,17 +9770,16 @@ async fn handle_update_item(state: &Arc<AppState>, auth: &AuthContext, body: &st
             change_key: changekey_for_item(&response_row),
         },
     );
-    let response = format!(
-        r#"<m:UpdateItemResponse xmlns:m="{}" xmlns:t="{}"><m:ResponseMessages><m:UpdateItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Items>{}</m:Items></m:UpdateItemResponseMessage></m:ResponseMessages></m:UpdateItemResponse>"#,
-        EWS_MSG_NS,
-        EWS_TYPE_NS,
-        render_ews_calendar_item_xml(
-            &stored_item.server_id,
-            &changekey_for_item(&response_row),
-            &new_item
-        )
-    );
-    soap_ok(response)
+    let change_key = changekey_for_item(&response_row);
+    let items_xml = render_ews_calendar_item_xml(&stored_item.server_id, &change_key, &new_item);
+    item_mutation_ack(
+        &EwsAction::UpdateItem,
+        "CalendarItem",
+        &stored_item.server_id,
+        &change_key,
+        &items_xml,
+        state.cfg.max_response_bytes(),
+    )
 }
 
 /// Delete an email item via JMAP Email/set.

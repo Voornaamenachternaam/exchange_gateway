@@ -204,6 +204,65 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   It disables rate limiting (`GATEWAY_RATE_LIMIT_ENABLED=false`) and requires
   every load response to match a PRE-LOAD baseline status per endpoint, so a
   429/401/5xx run fails instead of passing with limiter latencies.
+- **A CardDAV listing NEVER omits a member the server could not answer for.**
+  `carddav::classify_dav_response` is the ONE classifier for every multistatus
+  parse (the primary `addressbook-query` REPORT, the secondary multiget, and
+  the PROPFIND fallback inventory): only a RESOURCE-level 404/410 means the
+  contact is gone ([MS-OXWSCMD]/RFC 4918 §13.1.2 — a propstat 404 only means the
+  PROPERTY is missing), and ANY other non-2xx — including the collection-level
+  507 a truncated multistatus carries (RFC 6352 §8.6.2) — fails the listing
+  with a typed error. Dropping such a member from a SUCCESSFUL listing is
+  indistinguishable from a deleted contact, and the EAS diff then deletes it on
+  the device. Hrefs are compared by RESOLVED identity
+  (`carddav::href_identity`, RFC 4918 §9.1 lets one resource be spelled
+  `a.vcf` or `/dav/card/u/a.vcf`), so the multiget/PROPFIND reconciliation
+  cannot list one contact twice under two ServerIds (the id is a hash of the
+  href). Pinned by `fallback_listing_fails_closed_on_a_truncated_propfind`,
+  `fallback_listing_skips_a_resource_level_gone_member`,
+  `fallback_listing_matches_a_report_href_to_its_propfind_spelling`.
+- **A Sync reply that CARRIES durable progress is measured BEFORE that progress
+  commits.** The email delta, the calendar delta (delivery ledger + prime
+  cursor via `commit_ews_calendar_sync`) and the contacts sync (the
+  `(server_id, change_key)` cursor) all build the response, check
+  `response_body_len` against `max_response_bytes`, and only then persist. A
+  refused reply whose state advanced is a page the client never receives: the
+  email/calendar retry reports `<t:Update>` for items the client never got (or
+  resumes past a prime page), and the contacts cursor carries every contact so
+  reducing `MaxChangesReturned` cannot shrink it (that refusal is the PERMANENT
+  `ErrorMessageSizeExceeded`, not a retry loop). Pinned by
+  `sync_email_folder_items_refuses_an_oversized_page_without_committing_state`,
+  `sync_calendar_folder_items_refuses_an_oversized_page_without_committing_state`,
+  `sync_contacts_folder_items_refuses_an_oversized_cursor_without_persisting`.
+- **A committed EWS item mutation is ALWAYS acknowledged.** `ews::item_mutation_ack`
+  is the single CreateItem/UpdateItem success renderer for the email and
+  calendar paths: it echoes the full item while it fits the response ceiling and
+  otherwise the MINIMAL schema-valid item (`ItemId`+`ChangeKey` only — every
+  `ItemType` child is `minOccurs="0"`, [MS-OXWSCORE] §2.2.4.24). The write is
+  already durable, and a CalDAV `CreateItem` mints a fresh href per attempt, so
+  a router-refused acknowledgement would make a retry create a SECOND item; when
+  even the minimal item cannot fit the answer is the PERMANENT
+  `ErrorMessageSizeExceeded`. Pinned by `item_ack_falls_back_to_the_minimal_item_over_the_ceiling`,
+  `item_ack_returns_the_full_item_when_it_fits`,
+  `item_ack_reports_a_permanent_size_error_when_even_the_minimal_item_overflows`.
+- **A Contacts Sync receipt bound covers BOTH outcomes, and the page reserves
+  the key it will ECHO.** `contacts::contacts_mutation_receipt_bound` takes, per
+  mutation, the larger of the minted `contact-<32 hex>` id (an `Add` that
+  succeeds) and the CLIENT-SUPPLIED id (an `Add` that fails echoes it, and the
+  parser accepts it unbounded), because the renderer escapes each id
+  independently. The EAS Contacts branch reserves
+  `max(CONTACTS_SYNC_KEY_LEN, xml_escape(incoming_key).len())` as the SyncKey
+  width: the receipts-only fallback echoes the client's INCOMING key, which the
+  Contacts branch accepts far longer than the 32 bytes the gateway mints, so
+  sizing the page against 32 bytes let the reply exceed the ceiling AFTER the
+  writes committed. Pinned by
+  `receipt_bound_covers_the_client_server_id_a_failed_add_echoes`,
+  `receipt_bound_covers_the_minted_id_of_a_successful_add`,
+  `contacts_receipt_budget_reserves_the_incoming_sync_key`.
+- **`tests/performance_gate.sh` alternates its two endpoints by the GLOBAL
+  request ordinal** (`index + i * concurrency`), not the worker-local index: with
+  `PERF_REQUESTS == PERF_CONCURRENCY` every worker ran a single request at
+  `i == 0`, so the whole load hit `/health/live` and Autodiscover saw only its
+  baseline probe.
 - **A partial EWS `UpdateItem` never renders a template.** The base event is
   loaded by `ews::load_stored_calendar_item`, a tri-state
   (`Loaded`/`Gone`/`Unavailable`): a backend read/parse failure is a retryable

@@ -13816,6 +13816,91 @@ async fn contacts_receipt_budget_refuses_the_batch_before_any_write() {
     );
 }
 
+/// The receipts-only fallback echoes the client's INCOMING SyncKey, and the
+/// Contacts branch accepts a key far longer than the 32 bytes the gateway
+/// mints. Sizing the page against a 32-byte key let a 512-byte key plus ONE
+/// `Add` receipt produce a 1,029-byte reply at the 1,024-byte ceiling: the
+/// router refused it AFTER the `Add` had committed, so the ServerId that write
+/// was acknowledged with never reached the client. Reserving the incoming
+/// key's own length refuses the batch BEFORE any write. Mutation caught:
+/// reserving `CONTACTS_SYNC_KEY_LEN` unconditionally.
+#[tokio::test]
+async fn contacts_receipt_budget_reserves_the_incoming_sync_key() {
+    use crate::config::Config;
+    use crate::models::AppState;
+    use crate::storage::Storage;
+    use serde_json::json;
+
+    const CEILING: usize = 1024;
+    // A pending card that cannot share the page with the receipts, so the
+    // handler takes the receipts-only fallback (the reply that echoes the
+    // incoming key).
+    let big = json!({
+        "id": "big",
+        "uid": "uid-big",
+        "name": {"@type": "Name", "full": "Big Card"},
+        "emails": {"e1": {"address": "big@example.com"}},
+        "note": "n".repeat(3000),
+    });
+    let (base, store) =
+        crate::contacts::contact_test_support::spawn_stub_contacts_server(vec![big]).await;
+    let storage = Storage::new("sqlite::memory:").await.expect("storage");
+    storage.init_schema().await.expect("schema");
+    let cfg = Config {
+        jmap_base: base,
+        email_enabled: true,
+        mail_domain: "example.com".to_string(),
+        hmac_secret: SecretString::from("a".repeat(32)),
+        prefer_jmap_contacts: true,
+        max_response_bytes: CEILING,
+        ..Default::default()
+    };
+    let state = Arc::new(AppState::new(cfg, Arc::new(storage)));
+    // The stub starts with the seeded card, so "no write" is "length unchanged".
+    let seeded = store.lock().unwrap().len();
+    let wbxml = Wbxml::new();
+    let password = SecretString::from("pw");
+    let ctx = SyncCtx {
+        state: &state,
+        username: "u",
+        password: &password,
+        wbxml: &wbxml,
+        as_wbxml: false,
+        request_id: "req-contacts-key-reservation",
+        device_id: "dev1",
+        global_window_size: None,
+    };
+
+    let coll = SyncCollection {
+        sync_key: Some("k".repeat(512)),
+        collection_id: Some("8".to_string()),
+        class: Some("Contacts".to_string()),
+        xml: "<Add><ClientId>c0</ClientId><ApplicationData><Contacts:FirstName>N0</Contacts:FirstName>\
+              <Contacts:Email1Address>n0@example.com</Contacts:Email1Address></ApplicationData></Add>"
+            .to_string(),
+        ..Default::default()
+    };
+    let body = response_text(handle_sync_collections(&ctx, &[coll]).await).await;
+    assert!(
+        body.contains("<Status>6</Status>"),
+        "a batch whose receipts only fit a 32-byte key must be refused: {body}"
+    );
+    assert!(
+        !body.contains("<Add><ServerId>"),
+        "no receipt may be echoed for a refused batch: {body}"
+    );
+    assert!(
+        body.len() <= CEILING,
+        "the refusal ({}) must fit the ceiling",
+        body.len()
+    );
+    assert_eq!(
+        store.lock().unwrap().len(),
+        seeded,
+        "the batch must be refused BEFORE any contact is written"
+    );
+}
+
 /// The per-collection admission bound is exact: a collection is started when
 /// its minimum envelope still fits, and skipped one byte past. Mutation caught:
 /// `<=` → `<` (refuses an exactly-fitting collection) or dropping the check

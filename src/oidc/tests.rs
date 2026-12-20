@@ -143,8 +143,12 @@ async fn chunked_jwks_body_is_bounded_at_the_ceiling() {
         "a chunked body at the ceiling must be read and parsed"
     );
     assert!(
-        verify_chunked(super::MAX_JWKS_BYTES + 1).await.is_err(),
-        "a chunked body one byte past the ceiling must be refused"
+        matches!(
+            verify_chunked(super::MAX_JWKS_BYTES + 1).await,
+            Err(VerifyError::JwksFetch)
+        ),
+        "a chunked body one byte past the ceiling must be refused by the reader \
+         (JwksFetch), not merely fail verification"
     );
 }
 

@@ -8684,3 +8684,297 @@ async fn send_item_reports_an_oversized_draft_as_a_permanent_size_error() {
         "a permanent size failure must not be reported as a retryable backend outage"
     );
 }
+
+/// The full `CreateItem`/`UpdateItem` acknowledgement echoes the item, and that
+/// render can exceed the response ceiling on its own. The write has already
+/// committed by then, and a CalDAV `CreateItem` mints a fresh href on every
+/// attempt, so letting the router answer 500 would lose the only
+/// acknowledgement of a durable write and a retry would create a SECOND item.
+/// Mutation caught: returning the full acknowledgement unconditionally.
+#[tokio::test]
+async fn item_ack_falls_back_to_the_minimal_item_over_the_ceiling() {
+    const CEILING: usize = 2048;
+    let full = format!(
+        "<t:CalendarItem><t:ItemId Id=\"sid-1\" ChangeKey=\"ck-1\"/><t:Subject>{}</t:Subject></t:CalendarItem>",
+        "s".repeat(4000)
+    );
+    let resp = super::item_mutation_ack(
+        &EwsAction::CreateItem,
+        "CalendarItem",
+        "sid-1",
+        "ck-1",
+        &full,
+        CEILING,
+    );
+    let body = super::response_body_len(&resp).expect("in-memory body");
+    assert!(
+        body <= CEILING,
+        "the fallback acknowledgement ({body} bytes) must fit the ceiling"
+    );
+    let text = response_body(resp).await;
+    assert!(
+        text.contains("<m:CreateItemResponseMessage ResponseClass=\"Success\">"),
+        "the write is still acknowledged as a success: {text}"
+    );
+    assert!(
+        text.contains(
+            r#"<t:CalendarItem><t:ItemId Id="sid-1" ChangeKey="ck-1"/></t:CalendarItem>"#
+        ),
+        "the minimal schema-valid item carries the ItemId the client needs: {text}"
+    );
+    assert!(
+        !text.contains("ssss"),
+        "the over-ceiling render must not be echoed: {text}"
+    );
+}
+
+/// Control: a full acknowledgement that FITS is returned verbatim, so the
+/// fallback is not a blanket minimal reply.
+#[tokio::test]
+async fn item_ack_returns_the_full_item_when_it_fits() {
+    let full = r#"<t:CalendarItem><t:ItemId Id="sid-1" ChangeKey="ck-1"/><t:Subject>Hi</t:Subject></t:CalendarItem>"#;
+    let resp = super::item_mutation_ack(
+        &EwsAction::UpdateItem,
+        "CalendarItem",
+        "sid-1",
+        "ck-1",
+        full,
+        64 * 1024,
+    );
+    let text = response_body(resp).await;
+    assert!(
+        text.contains("<m:UpdateItemResponseMessage ResponseClass=\"Success\">"),
+        "{text}"
+    );
+    assert!(text.contains("<t:Subject>Hi</t:Subject>"), "{text}");
+}
+
+/// When even the minimal item cannot fit (an id longer than the whole ceiling),
+/// the acknowledgement is impossible: a PERMANENT `ErrorMessageSizeExceeded` is
+/// the honest answer, never a router 500 that a retry would turn into a second
+/// item.
+#[tokio::test]
+async fn item_ack_reports_a_permanent_size_error_when_even_the_minimal_item_overflows() {
+    let id = "i".repeat(4096);
+    let full = format!(
+        "<t:CalendarItem><t:Subject>{}</t:Subject></t:CalendarItem>",
+        "s".repeat(4000)
+    );
+    let resp = super::item_mutation_ack(
+        &EwsAction::CreateItem,
+        "CalendarItem",
+        &id,
+        &id,
+        &full,
+        1024,
+    );
+    let status = resp.status();
+    let text = response_body(resp).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(
+        text.contains("ErrorMessageSizeExceeded"),
+        "an unacknowledgeable write must be a permanent size error: {text}"
+    );
+}
+
+/// A calendar sync page the router would refuse must NOT commit its delivery
+/// ledger or its cursor: a refused page whose ledger advanced would make the
+/// client's retry report `<t:Update>` for events it never received, and a
+/// refused PRIME continuation would resume past a page the client never got.
+/// Mutation caught: committing `commit_ews_calendar_sync` before measuring.
+#[tokio::test]
+async fn sync_calendar_folder_items_refuses_an_oversized_page_without_committing_state() {
+    use axum::routing::{get, post};
+    use serde_json::{Value, json};
+    use std::sync::Arc as StdArc;
+
+    async fn session(axum::Extension(base): axum::Extension<String>) -> axum::Json<Value> {
+        axum::Json(json!({
+            "apiUrl": base,
+            "downloadUrl": format!("{base}/download/{{accountId}}/{{blobId}}"),
+            "uploadUrl": format!("{base}/upload/{{accountId}}"),
+            "eventSourceUrl": format!("{base}/eventsource"),
+            "state": "s",
+            "username": "user@example.com",
+            "accounts": {"a": {"name": "user@example.com", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+            "primaryAccounts": {
+                "urn:ietf:params:jmap:mail": "a",
+                "urn:ietf:params:jmap:calendars": "a"
+            },
+            "capabilities": {
+                "urn:ietf:params:jmap:core": {"maxObjectsInGet": 500},
+                "urn:ietf:params:jmap:calendars": {}
+            }
+        }))
+    }
+
+    async fn api(body: String) -> axum::response::Response {
+        let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let event = json!({
+            "@type": "Event",
+            "id": "e1",
+            "uid": "uid-1",
+            "title": "Big",
+            "description": "d".repeat(4000),
+            "start": "2026-01-05T09:00:00",
+            "timeZone": "Etc/UTC",
+            "duration": "PT1H",
+            "calendarIds": {"c": true},
+            "iCalendar": {"convertedProperties": {"duration": {"name": "dtend"}}, "name": "vevent"}
+        });
+        let mut responses = Vec::new();
+        for call in req
+            .get("methodCalls")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+            let cid = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
+            let result = match name {
+                "CalendarEvent/query" => json!({
+                    "accountId": "a",
+                    "queryState": "QS0",
+                    "ids": ["e1"],
+                    "total": 1,
+                    "position": 0
+                }),
+                "CalendarEvent/get" => json!({
+                    "accountId": "a",
+                    "state": "S0",
+                    "list": [event],
+                    "notFound": []
+                }),
+                _ => json!({"accountId": "a"}),
+            };
+            responses.push(json!([name, result, cid]));
+        }
+        let resp = json!({"methodResponses": responses, "sessionState": "s"});
+        axum::response::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(serde_json::to_vec(&resp).unwrap()))
+            .unwrap()
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let app = axum::Router::new()
+        .route("/session", get(session))
+        .route("/", post(api))
+        .layer(axum::Extension(base.clone()));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let storage = crate::storage::Storage::new("sqlite::memory:")
+        .await
+        .unwrap();
+    storage.init_schema().await.unwrap();
+    let cfg = crate::config::Config {
+        jmap_base: base.clone(),
+        email_enabled: true,
+        mail_domain: "example.com".to_string(),
+        hmac_secret: SecretString::from("a".repeat(32)),
+        max_response_bytes: 4096,
+        auth_probe_min_interval_ms: 0,
+        ..Default::default()
+    };
+    let state = StdArc::new(crate::models::AppState::new(cfg, StdArc::new(storage)));
+
+    let owner = owner_from_username("user@example.com");
+    let folder_id = folder_id_for(owner, DistinguishedFolder::Calendar);
+
+    // A fresh prime: no SyncState element.
+    let body = r#"<m:SyncFolderItems><m:ItemShape/><m:SyncFolderId><t:DistinguishedFolderId Id="calendar"/></m:SyncFolderId><m:MaxChangesReturned>100</m:MaxChangesReturned></m:SyncFolderItems>"#;
+    let resp = handle_sync_folder_items(&state, &meeting_auth(), body).await;
+    let status = resp.status();
+    let text = response_body(resp).await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "an over-ceiling calendar page must be a retryable error, not a router 500; body: {text}"
+    );
+    assert!(
+        text.contains("exceeds the response size limit"),
+        "the refusal must come from the size guard, not an unrelated failure: {text}"
+    );
+    assert_eq!(
+        state
+            .storage
+            .get_ews_sync_state(owner, &folder_id)
+            .await
+            .unwrap(),
+        None,
+        "a refused calendar page must NOT persist a cursor (the delivery ledger advanced with it \
+         would report the event as an <t:Update> the client never received)"
+    );
+}
+
+/// The EWS contacts `SyncState` carries every contact's `(server_id,
+/// change_key)` pair, so a large address book can exceed the response ceiling on
+/// its own — reducing `MaxChangesReturned` does not shrink it. The reply must be
+/// measured BEFORE the cursor is persisted: the old order stored an advanced
+/// state and then let the router refuse the body (a 500), reporting progress the
+/// client never received, and every retry recomputed the same cursor. The
+/// failure is PERMANENT, so it is answered as `ErrorMessageSizeExceeded` rather
+/// than a retryable `ErrorServerBusy` the client would spin on.
+/// Mutation caught: `set_ews_sync_state` before measuring the reply.
+#[tokio::test]
+async fn sync_contacts_folder_items_refuses_an_oversized_cursor_without_persisting() {
+    use crate::config::Config;
+    use crate::models::AppState;
+    use crate::storage::Storage;
+    use serde_json::json;
+    use std::sync::Arc as StdArc;
+
+    let seed: Vec<serde_json::Value> = (0..40)
+        .map(|i| {
+            json!({
+                "id": format!("c{i}"),
+                "uid": format!("uid-{i}"),
+                "name": {"@type": "Name", "full": format!("Contact {i}")},
+                "emails": {"e1": {"address": format!("c{i}@example.com")}},
+            })
+        })
+        .collect();
+    let (base, _store) =
+        crate::contacts::contact_test_support::spawn_stub_contacts_server(seed).await;
+    let storage = Storage::new("sqlite::memory:").await.expect("storage");
+    storage.init_schema().await.expect("schema");
+    let cfg = Config {
+        jmap_base: base,
+        email_enabled: true,
+        mail_domain: "example.com".to_string(),
+        hmac_secret: SecretString::from("a".repeat(32)),
+        prefer_jmap_contacts: true,
+        max_response_bytes: 1024,
+        ..Default::default()
+    };
+    let state = StdArc::new(AppState::new(cfg, StdArc::new(storage)));
+    let owner = owner_from_username("user@example.com");
+    let folder_id = folder_id_for(owner, DistinguishedFolder::Contacts);
+
+    let body = r#"<m:SyncFolderItems><m:ItemShape/><m:SyncFolderId><t:DistinguishedFolderId Id="contacts"/></m:SyncFolderId><m:MaxChangesReturned>512</m:MaxChangesReturned></m:SyncFolderItems>"#;
+    let resp = handle_sync_folder_items(&state, &meeting_auth(), body).await;
+    let status = resp.status();
+    let text = response_body(resp).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "an oversized cursor is a permanent per-operation error, not a transport failure: {text}"
+    );
+    assert!(
+        text.contains("ErrorMessageSizeExceeded"),
+        "the refusal must be the permanent size error: {text}"
+    );
+    assert_eq!(
+        state
+            .storage
+            .get_ews_sync_state(owner, &folder_id)
+            .await
+            .unwrap(),
+        None,
+        "a refused contacts page must NOT persist a cursor the client never received"
+    );
+}

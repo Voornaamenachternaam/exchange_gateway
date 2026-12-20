@@ -1268,11 +1268,16 @@ impl std::error::Error for ContactsReceiptBudgetExceeded {}
 /// Exact upper bound on the bytes the receipts for `mutations` add to a Sync
 /// reply (the `<Responses>…</Responses>` fragment).
 ///
-/// An `Add` mints a `contact-<32 hex>` ServerId (40 bytes, all XML-safe), so
-/// its receipt is a fixed size; `Change`/`Delete` echo the client's ServerId,
-/// escaped exactly as [`render_contacts_mutation_responses`] will. A failure
-/// status (`"6"`) is the same one byte as success (`"1"`), so this bound holds
-/// for any outcome. Built with the real renderer so it cannot drift.
+/// An `Add` that SUCCEEDS mints a `contact-<32 hex>` ServerId (40 bytes, all
+/// XML-safe), but an `Add` that FAILS echoes the ServerId the client SUPPLIED
+/// (a `Responses/Add` receipt carries `ServerId`, [MS-ASCMD] §2.2.3.7.2, and
+/// [`mutation_failure`] repeats the request's id), which the parser accepts
+/// without a length check and which only the request body ceiling bounds. The
+/// bound therefore takes, per mutation, the larger of the two rendered ids: the
+/// renderer escapes each id independently, so summing the per-item maximum is an
+/// exact upper bound for ANY mix of successes and failures. `Change`/`Delete`
+/// echo the client's ServerId in both outcomes, and every status is one byte, so
+/// those are already exact. Built with the real renderer so it cannot drift.
 pub fn contacts_mutation_receipt_bound(mutations: &[ContactsMutation]) -> usize {
     if mutations.is_empty() {
         return 0;
@@ -1281,14 +1286,21 @@ pub fn contacts_mutation_receipt_bound(mutations: &[ContactsMutation]) -> usize 
     let results: Vec<ContactsMutationResult> = mutations
         .iter()
         .map(|m| {
-            let (server_id, op_kind) = match m {
-                ContactsMutation::Add { .. } => (placeholder.clone(), ContactsOpKind::Add),
+            let (success_id, failure_id, op_kind) = match m {
+                ContactsMutation::Add { server_id, .. } => {
+                    (placeholder.clone(), server_id.clone(), ContactsOpKind::Add)
+                }
                 ContactsMutation::Change { server_id, .. } => {
-                    (server_id.clone(), ContactsOpKind::Change)
+                    (server_id.clone(), server_id.clone(), ContactsOpKind::Change)
                 }
                 ContactsMutation::Delete { server_id } => {
-                    (server_id.clone(), ContactsOpKind::Delete)
+                    (server_id.clone(), server_id.clone(), ContactsOpKind::Delete)
                 }
+            };
+            let server_id = if xml_escape(&failure_id).len() > xml_escape(&success_id).len() {
+                failure_id
+            } else {
+                success_id
             };
             ContactsMutationResult {
                 server_id,

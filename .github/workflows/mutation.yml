@@ -104,7 +104,14 @@ jobs:
           # The automatic gate mutates only the two small security-critical
           # guard files; a diff over the large modules (sync/caldav/jmap) is
           # hundreds of mutants and cannot finish on a hosted runner.
-          git diff -U0 "${BASE}...HEAD" -- src/auth.rs src/oab.rs > mutants.diff 2>/dev/null || true
+          # A FAILED comparison (no merge base with the base branch, an
+          # unresolvable ref) leaves an empty file that is indistinguishable
+          # from a genuinely empty scope, so it must fail the job rather than
+          # silently skip mutation testing with a green run.
+          if ! git diff -U0 "${BASE}...HEAD" -- src/auth.rs src/oab.rs > mutants.diff; then
+            echo "::error::git diff ${BASE}...HEAD failed; the mutation scope could not be determined"
+            exit 1
+          fi
           if [ -s mutants.diff ]; then
             echo "scope=diff" >> "$GITHUB_OUTPUT"
             echo "Diff scope vs ${BASE}: $(grep -c '^@@' mutants.diff) hunk(s)"

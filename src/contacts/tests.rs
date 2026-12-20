@@ -932,3 +932,78 @@ fn render_contacts_mutation_responses_escapes_client_server_ids() {
     );
     assert!(xml.starts_with("<Responses>") && xml.ends_with("</Responses>"));
 }
+
+/// The receipt bound must cover the id a FAILED `Add` echoes.
+///
+/// A successful `Add` is acknowledged with the gateway-minted
+/// `contact-<32 hex>` ServerId, but a failed one repeats the id the client
+/// SUPPLIED (the parser accepts it unbounded). Sizing the bound on the minted
+/// placeholder alone under-reserves the failure receipt, and the receipts-only
+/// Sync fallback would then exceed the response ceiling after its writes had
+/// committed. Mutation caught: bounding every `Add` receipt by the placeholder.
+#[test]
+fn receipt_bound_covers_the_client_server_id_a_failed_add_echoes() {
+    let supplied = "s".repeat(300);
+    let mutations = vec![ContactsMutation::Add {
+        client_id: Some("c1".to_string()),
+        server_id: supplied.clone(),
+        vcard: "BEGIN:VCARD\r\nFN:A\r\nEND:VCARD\r\n".to_string(),
+    }];
+    let bound = super::contacts_mutation_receipt_bound(&mutations);
+    // The WORST-CASE receipt for this mutation is the FAILURE echo of the
+    // client's own id (an escaping-heavy id expands further still).
+    let failure = super::render_contacts_mutation_responses(&[ContactsMutationResult {
+        server_id: supplied.clone(),
+        status: "6",
+        op_kind: ContactsOpKind::Add,
+    }]);
+    assert!(
+        failure.len() <= bound,
+        "the bound ({bound}) must cover a failed Add's echoed id ({} bytes)",
+        failure.len()
+    );
+    // An escaping-heavy id is the true worst case: the bound must cover it too.
+    let escaped = "<&>".repeat(100);
+    let mutations = vec![ContactsMutation::Add {
+        client_id: Some("c1".to_string()),
+        server_id: escaped.clone(),
+        vcard: "BEGIN:VCARD\r\nFN:A\r\nEND:VCARD\r\n".to_string(),
+    }];
+    let bound = super::contacts_mutation_receipt_bound(&mutations);
+    let failure = super::render_contacts_mutation_responses(&[ContactsMutationResult {
+        server_id: escaped,
+        status: "6",
+        op_kind: ContactsOpKind::Add,
+    }]);
+    assert!(
+        failure.len() <= bound,
+        "the bound ({bound}) must cover an escaping-heavy failed Add id ({} bytes)",
+        failure.len()
+    );
+}
+
+/// Control: a successful `Add` receipt (the minted `contact-<32 hex>` form) also
+/// fits the bound, so the larger of the two outcomes really is what is reserved.
+#[test]
+fn receipt_bound_covers_the_minted_id_of_a_successful_add() {
+    let mutations = vec![ContactsMutation::Add {
+        client_id: Some("c1".to_string()),
+        server_id: "short".to_string(),
+        vcard: "BEGIN:VCARD\r\nFN:A\r\nEND:VCARD\r\n".to_string(),
+    }];
+    let bound = super::contacts_mutation_receipt_bound(&mutations);
+    let success = super::render_contacts_mutation_responses(&[ContactsMutationResult {
+        server_id: format!("contact-{}", "0".repeat(32)),
+        status: "1",
+        op_kind: ContactsOpKind::Add,
+    }]);
+    assert!(
+        success.len() <= bound,
+        "the bound ({bound}) must cover a successful Add's minted id ({} bytes)",
+        success.len()
+    );
+    assert!(
+        bound <= success.len() + 8,
+        "the bound must stay tight (one byte of status + wrappers): {bound}"
+    );
+}

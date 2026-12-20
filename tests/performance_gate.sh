@@ -157,9 +157,15 @@ def worker(index):
     global errors
     local = []
     local_errors = 0
-    for i in range(per_thread + (1 if index < remainder else 0)):
-        # Alternate the two endpoints.
-        if i % 2 == 0:
+    count = per_thread + (1 if index < remainder else 0)
+    for i in range(count):
+        # Alternate the two endpoints by the GLOBAL request ordinal. A
+        # worker-local index leaves every worker on `i=0` when each one runs a
+        # single request (PERF_REQUESTS == PERF_CONCURRENCY), so the whole load
+        # would hit `/health/live` and Autodiscover would see only its baseline
+        # probe. `index + i * concurrency` is a bijection over 0..requests.
+        ordinal = index + i * concurrency
+        if ordinal % 2 == 0:
             method, path, body, headers = "GET", "/health/live", None, {}
         else:
             method, path, body, headers = (

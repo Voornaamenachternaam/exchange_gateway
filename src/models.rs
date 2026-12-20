@@ -632,14 +632,7 @@ impl AppState {
     /// (ROADMAP item 14).
     pub async fn lock_ews_delta(&self, owner: &str, folder_id: &str) -> EwsDeltaLockGuard {
         let key = format!("{owner}:{folder_id}");
-        let mutex = match self.ews_delta_locks.entry(key.clone()) {
-            dashmap::mapref::entry::Entry::Occupied(entry) => entry.get().clone(),
-            dashmap::mapref::entry::Entry::Vacant(entry) => {
-                let mutex = Arc::new(tokio::sync::Mutex::new(()));
-                entry.insert(mutex.clone());
-                mutex
-            }
-        };
+        let mutex = self.ews_delta_mutex(&key);
         let mut guard = EwsDeltaLockGuard {
             key,
             locks: self.ews_delta_locks.clone(),
@@ -648,6 +641,27 @@ impl AppState {
         };
         guard.guard = Some(mutex.lock_owned().await);
         guard
+    }
+
+    /// The ONE mutex for `key`, created atomically if absent.
+    ///
+    /// `DashMap::entry` is a single shard-locked get-or-insert, so two callers
+    /// that both find the key absent cannot each install their own mutex (a
+    /// lookup-then-insert would let them, and the two deltas would then run
+    /// concurrently on one folder). Split out of [`Self::lock_ews_delta`] so the
+    /// atomicity can be asserted WITHOUT the async lock: a guard is pruned as
+    /// soon as its last reference drops, so a test that acquired and released
+    /// guards in turn could legitimately observe a fresh mutex for a later
+    /// acquisition.
+    fn ews_delta_mutex(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        match self.ews_delta_locks.entry(key.to_string()) {
+            dashmap::mapref::entry::Entry::Occupied(entry) => entry.get().clone(),
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                let mutex = Arc::new(tokio::sync::Mutex::new(()));
+                entry.insert(mutex.clone());
+                mutex
+            }
+        }
     }
 }
 

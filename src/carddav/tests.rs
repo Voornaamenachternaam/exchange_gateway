@@ -946,3 +946,156 @@ async fn fallback_listing_resolves_a_root_relative_href() {
     );
     assert!(contacts[0].vcard.contains("FN:A"));
 }
+
+/// A PROPFIND multistatus that reports a per-member error (the collection-level
+/// 507 of a TRUNCATED multistatus, RFC 6352 §8.6.2) must FAIL the fallback
+/// listing: the individual GETs are driven by this inventory, so a silently
+/// omitted member would vanish from a SUCCESSFUL listing and the EAS diff would
+/// report it as deleted. Mutation caught: parsing only the responses that carry
+/// `href`+`getetag`, which turns a backend failure into a shrunken listing.
+#[tokio::test]
+async fn fallback_listing_fails_closed_on_a_truncated_propfind() {
+    use wiremock::matchers::{method, path};
+
+    let server = wiremock::MockServer::start().await;
+    let propfind = r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">
+        <D:response><D:href>a.vcf</D:href><D:propstat><D:prop><D:getetag>"1"</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+        <D:response><D:href>/dav/card/u/</D:href><D:status>HTTP/1.1 507 Insufficient Storage</D:status></D:response>
+        </D:multistatus>"#;
+    wiremock::Mock::given(method("PROPFIND"))
+        .respond_with(wiremock::ResponseTemplate::new(207).set_body_string(propfind))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(method("REPORT"))
+        .respond_with(wiremock::ResponseTemplate::new(400))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(method("GET"))
+        .and(path("/dav/card/u/a.vcf"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_string("BEGIN:VCARD\r\nFN:A\r\nEND:VCARD\r\n"),
+        )
+        .mount(&server)
+        .await;
+
+    let client = CarddavClient {
+        base: format!("{}/dav/card", server.uri()),
+        client: Client::new(),
+        vcard_body_cap: 4096,
+        listing_body_cap: super::MAX_CARDDAV_BODY_BYTES,
+    };
+    let err = client
+        .list_contacts("u", "p", None)
+        .await
+        .expect_err("a truncated PROPFIND inventory must fail the listing, not shrink it");
+    assert!(
+        format!("{err:#}").contains("incomplete"),
+        "the refusal must name the incomplete inventory, got: {err:#}"
+    );
+}
+
+/// Control for the truncated-inventory rule: a PROPFIND whose ONLY non-2xx
+/// status is a resource-level 404 (the member vanished, RFC 9110 §15.5.5) is a
+/// complete inventory of the survivors, so the listing succeeds.
+#[tokio::test]
+async fn fallback_listing_skips_a_resource_level_gone_member() {
+    use wiremock::matchers::{method, path};
+
+    let server = wiremock::MockServer::start().await;
+    let propfind = r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">
+        <D:response><D:href>a.vcf</D:href><D:propstat><D:prop><D:getetag>"1"</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+        <D:response><D:href>gone.vcf</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>
+        </D:multistatus>"#;
+    wiremock::Mock::given(method("PROPFIND"))
+        .respond_with(wiremock::ResponseTemplate::new(207).set_body_string(propfind))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(method("REPORT"))
+        .respond_with(wiremock::ResponseTemplate::new(400))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(method("GET"))
+        .and(path("/dav/card/u/a.vcf"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_string("BEGIN:VCARD\r\nFN:A\r\nEND:VCARD\r\n"),
+        )
+        .mount(&server)
+        .await;
+
+    let client = CarddavClient {
+        base: format!("{}/dav/card", server.uri()),
+        client: Client::new(),
+        vcard_body_cap: 4096,
+        listing_body_cap: super::MAX_CARDDAV_BODY_BYTES,
+    };
+    let (contacts, _token) = client
+        .list_contacts("u", "p", None)
+        .await
+        .expect("a resource-level 404 is a complete inventory of the survivors");
+    assert_eq!(contacts.len(), 1, "only the live member is listed");
+    assert_eq!(contacts[0].href, "a.vcf");
+}
+
+/// The multiget REPORT and the PROPFIND may spell ONE resource differently
+/// (`a.vcf` vs `/dav/card/u/a.vcf`, RFC 4918 §9.1). The fallback must recognise
+/// them as the same member: otherwise it fetches the contact a second time and
+/// returns it twice, and `contacts::contact_server_id` (a hash of the href)
+/// hands the client two ServerIds for one contact. Mutation caught: comparing
+/// raw href strings in `served`.
+#[tokio::test]
+async fn fallback_listing_matches_a_report_href_to_its_propfind_spelling() {
+    use wiremock::matchers::{body_string_contains, method, path};
+
+    let server = wiremock::MockServer::start().await;
+    let propfind = r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">
+        <D:response><D:href>a.vcf</D:href><D:propstat><D:prop><D:getetag>"propfind-a"</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+        </D:multistatus>"#;
+    wiremock::Mock::given(method("PROPFIND"))
+        .respond_with(wiremock::ResponseTemplate::new(207).set_body_string(propfind))
+        .mount(&server)
+        .await;
+    // The SECONDARY multiget serves the SAME resource under its absolute path.
+    let multiget = r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">
+        <D:response><D:href>/dav/card/u/a.vcf</D:href><D:propstat><D:prop><D:getetag>"report-a"</D:getetag><C:address-data xmlns:C="urn:ietf:params:xml:ns:carddav">BEGIN:VCARD
+FN:A
+END:VCARD
+</C:address-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+        </D:multistatus>"#;
+    wiremock::Mock::given(method("REPORT"))
+        .and(body_string_contains("<C:filter/>"))
+        .respond_with(wiremock::ResponseTemplate::new(207).set_body_string(multiget))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(method("REPORT"))
+        .respond_with(wiremock::ResponseTemplate::new(400))
+        .mount(&server)
+        .await;
+    // The individual GET must NOT happen: the member was already served.
+    wiremock::Mock::given(method("GET"))
+        .and(path("/dav/card/u/a.vcf"))
+        .respond_with(wiremock::ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+
+    let client = CarddavClient {
+        base: format!("{}/dav/card", server.uri()),
+        client: Client::new(),
+        vcard_body_cap: 4096,
+        listing_body_cap: super::MAX_CARDDAV_BODY_BYTES,
+    };
+    let (contacts, _token) = client
+        .list_contacts("u", "p", None)
+        .await
+        .expect("the two spellings are ONE member");
+    assert_eq!(
+        contacts.len(),
+        1,
+        "one resource must not be listed twice: {contacts:?}"
+    );
+    assert_eq!(
+        contacts[0].href, "/dav/card/u/a.vcf",
+        "the REPORT's own spelling is preserved"
+    );
+}
