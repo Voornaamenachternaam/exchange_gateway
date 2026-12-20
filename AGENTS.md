@@ -2583,3 +2583,54 @@ replies (resolve via code/push).
 Gate: 2,512 green (2,333 lib + 76 bin + 3 + 1 + 14 + 6 + 5 + 4 + 10 + 15 + 11 +
 16 + 8 + 1 + 8 + 1 doc), `cargo clippy --all-targets -D warnings` 0, never-crash
 lints 0, rustfmt clean on every touched file, release build warning-free.
+
+## Session notes — PR #2130 review triage after `d2739e0` (head `58f4d0a`, 2026-12-20)
+Audited every review thread created after `d2739e0` (12 unresolved inline) plus
+the 2 architecture findings in review `6430771428`; all 12 + both arch findings
+concurred and fixed, none refuted, 10 threads resolved via GraphQL, 2 already
+resolved. The performance-gate protocol workload is a documented residual.
+- **Contacts receipts: refuse the batch BEFORE any write when the receipts alone
+  cannot fit.** `apply_contacts_mutations` takes `max_receipt_bytes`;
+  `contacts_mutation_receipt_bound(mutations)` (built with the REAL
+  `render_contacts_mutation_responses`, an Add using the minted
+  `contact-<32hex>` placeholder) > budget → typed `ContactsReceiptBudgetExceeded`
+  → EAS Status 6 with NOTHING written. This removes the Status-6-after-writes
+  path (a committed write whose receipt the router refused, lost forever). Pinned
+  by `eas::tests::contacts_receipt_budget_refuses_the_batch_before_any_write`.
+- **EWS email delta: build → measure → THEN commit.** `handle_sync_email_folder_items`
+  renders the `SyncFolderItemsResponse`, measures `HttpBody::size_hint().exact()`,
+  and answers a retryable `ErrorServerBusy` (503) BEFORE
+  `set_ews_sync_state_with_seeds` / the replay cache / the flag baseline. The old
+  order committed the state and CACHED the oversized page, so reducing
+  `MaxChangesReturned` could never make progress. Pinned by
+  `sync_email_folder_items_refuses_an_oversized_page_without_committing_state`
+  (asserts the stored SyncState stays unchanged).
+- **CardDAV oversized/partial-REPORT fallback: fetch every unserved member and
+  pair the body with the GET's OWN ETag.** Track the multiget-served hrefs; every
+  PROPFIND member NOT in that set is fetched via `get_contact_optional`, and the
+  stored ETag is `get_etag.or(Some(propfind_etag))`. A partial REPORT cannot drop
+  a live contact, and a concurrent edit between PROPFIND and GET cannot leave a
+  stale revision the next diff suppresses. Pinned by
+  `carddav::tests::fallback_listing_fetches_members_the_multiget_report_omits`.
+- **`internalize_template` splits the authority on the first of `/ ? #`**, not
+  `/` alone — a query-only template (`http://host?upload=/raw/{accountId}`) keeps
+  its query when rebased onto the backend origin.
+- **Readiness reports `calendar` degradation when the JMAP calendar WRITE gate is
+  disabled and there is no CalDAV** (no writable backend). Reads still work, so it
+  is degradation, not an outage.
+- **Category scan is bounded by BYTES** (`CATEGORY_SCAN_MAX_LABEL_BYTES`, 1 MiB)
+  as well as the 1,000-message count; over-budget fails the read closed.
+- **Test-validity lessons:** the push-ack ceiling test must pad an `Unsubscribe`
+  to EXACTLY the ceiling (require `Unsubscribed`) and one past (require
+  `Delivered`) on both declared-length and chunked paths, else a `>`→`>=`
+  mutation passes; the models lock-identity test must release contenders on an
+  ABSENT key (a seeded entry hides a lookup-then-insert); the main response
+  ceiling needs a 2049-vs-2048 (one-past) case, not 4096-vs-2048.
+- **Residual (perf gate):** the load workers exercise only `/health/live` +
+  Autodiscover; the required concurrent Ping/Sync/MAPI workload needs the A2
+  live-Stalwart fixture (EAS Ping long-polls, MAPI is binary). Tracked in
+  ADDITIONAL_TESTS.md A5 + ROADMAP item 22, not claimed done.
+Gate: 2,523 green (2,342 lib + 78 bin + 3 + 1 + 14 + 6 + 5 + 4 + 10 + 15 + 11 +
+16 + 8 + 1 + 8 + 1 doc), `cargo clippy --all-targets -D warnings` 0, never-crash
+lints 0, rustfmt clean on every touched file, release build warning-free, CI
+run `50653748139` green.
