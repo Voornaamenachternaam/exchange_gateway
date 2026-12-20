@@ -944,6 +944,7 @@ async fn test_ping_tasks_folder_survives_backend_outage_and_fires_on_local_chang
         coll: &coll,
         kind: LocalContentKind::Tasks,
         global_budget: None,
+        already_rendered: 0,
     })
     .await;
     assert!(
@@ -2763,6 +2764,7 @@ async fn test_local_content_sync_survives_backend_outage() {
         coll: &coll,
         kind: LocalContentKind::Tasks,
         global_budget: None,
+        already_rendered: 0,
     })
     .await;
     assert!(
@@ -6269,6 +6271,130 @@ fn test_parse_request_window_size_clamps_legacy_path() {
     assert_eq!(req.window_size, None, "absent WindowSize stays absent");
 }
 
+/// A Tasks/Notes page must be bounded by BYTES before its SyncKey and journal
+/// watermark commit. The router refuses an over-ceiling body AFTER those
+/// writes, so the client's retry would be answered Status 3 and the collection
+/// would resync from scratch — with a ceiling the page can never satisfy, that
+/// is an endless loop. `WindowSize` is only an upper bound, so the page is
+/// clipped instead, exactly like the Contacts page.
+///
+/// Mutation caught: committing the key/watermark and then rendering a page that
+/// the router vetoes (the pre-fix order), or ignoring the byte budget entirely.
+#[tokio::test]
+async fn local_content_sync_page_is_byte_bounded_before_it_commits() {
+    let mut state = test_sync_state().await;
+    // A ceiling that fits a handful of tasks but not all of them.
+    Arc::get_mut(&mut state)
+        .expect("sole owner")
+        .cfg
+        .max_response_bytes = 4096;
+    let user = "byte-budget-user@example.com";
+    let device = "test-device";
+    let state_coll = scoped_collection_id(crate::tasks::TASKS_COLLECTION_ID, device);
+    // Each task carries a body large enough that only a few fit the ceiling.
+    for i in 0..20 {
+        state
+            .storage
+            .upsert_task(
+                user,
+                &format!("task-{i:03}"),
+                &crate::storage::TaskFields {
+                    subject: Some(&format!("Task {i}")),
+                    importance: Some(1),
+                    sensitivity: Some(0),
+                    start_date: None,
+                    due_date: None,
+                    utc_start_date: None,
+                    utc_due_date: None,
+                    complete: 0,
+                    date_completed: None,
+                    reminder_set: 0,
+                    reminder_time: None,
+                    categories: None,
+                    body: Some(&"b".repeat(700)),
+                    caldav_href: None,
+                    etag: None,
+                    uid: None,
+                },
+            )
+            .await
+            .expect("seed task");
+    }
+
+    // A window far larger than the ceiling allows: the byte budget clips it.
+    let coll = tasks_collection("0", Some(100));
+    let xml = handle_local_content_sync(&LocalContentSyncCtx {
+        state: &state,
+        username: user,
+        password: "",
+        collection_id: crate::tasks::TASKS_COLLECTION_ID,
+        state_collection_id: &state_coll,
+        incoming_key: "0",
+        coll: &coll,
+        kind: LocalContentKind::Tasks,
+        global_budget: None,
+        already_rendered: 0,
+    })
+    .await;
+    let fragment_len = xml.len();
+    let total = crate::eas::SYNC_RESPONSE_PREFIX.len()
+        + fragment_len
+        + crate::eas::SYNC_RESPONSE_SUFFIX.len();
+    assert!(
+        total <= 4096,
+        "the page must fit the ceiling before its key commits ({total} bytes)"
+    );
+    assert!(
+        xml.contains("<Status>1</Status>"),
+        "a clipped page is still a success: {xml}"
+    );
+    assert!(
+        xml.contains("<MoreAvailable/>"),
+        "the clipped remainder must be announced: {xml}"
+    );
+    let adds = xml.matches("<Add>").count();
+    assert!(
+        adds > 0 && adds < 20,
+        "the page must deliver a PREFIX of the live set, not all or nothing: {adds}"
+    );
+
+    // The committed key is the one the client was told, and the next Sync
+    // resumes from the cursor and delivers the remainder.
+    let key = first_sync_key(&xml);
+    assert_eq!(
+        state
+            .storage
+            .get_sync_key(user, &state_coll)
+            .await
+            .unwrap()
+            .map(|(k, _)| k),
+        Some(key.clone()),
+        "the acknowledged key must be the committed one"
+    );
+    let coll = tasks_collection(&key, Some(100));
+    let next = handle_local_content_sync(&LocalContentSyncCtx {
+        state: &state,
+        username: user,
+        password: "",
+        collection_id: crate::tasks::TASKS_COLLECTION_ID,
+        state_collection_id: &state_coll,
+        incoming_key: &key,
+        coll: &coll,
+        kind: LocalContentKind::Tasks,
+        global_budget: None,
+        already_rendered: 0,
+    })
+    .await;
+    assert!(
+        next.contains("<Status>1</Status>"),
+        "the continuation must be accepted, not rejected as a stale key: {next}"
+    );
+    assert!(
+        next.matches("<Add>").count() > 0,
+        "the continuation must deliver the remainder: {next}"
+    );
+}
+
 #[tokio::test]
 async fn test_local_content_sync_initial_windows_across_requests() {
     let state = test_sync_state().await;
@@ -6289,6 +6415,7 @@ async fn test_local_content_sync_initial_windows_across_requests() {
         coll: &coll,
         kind: LocalContentKind::Tasks,
         global_budget: None,
+        already_rendered: 0,
     })
     .await;
     assert!(xml.contains("<Status>1</Status>"), "first window: {xml}");
@@ -6312,6 +6439,7 @@ async fn test_local_content_sync_initial_windows_across_requests() {
         coll: &coll,
         kind: LocalContentKind::Tasks,
         global_budget: None,
+        already_rendered: 0,
     })
     .await;
     assert!(xml.contains("<Status>1</Status>"), "second window: {xml}");
@@ -6335,6 +6463,7 @@ async fn test_local_content_sync_initial_windows_across_requests() {
         coll: &coll,
         kind: LocalContentKind::Tasks,
         global_budget: None,
+        already_rendered: 0,
     })
     .await;
     assert!(xml.contains("<Status>1</Status>"), "third window: {xml}");
@@ -6357,6 +6486,7 @@ async fn test_local_content_sync_initial_windows_across_requests() {
         coll: &coll,
         kind: LocalContentKind::Tasks,
         global_budget: None,
+        already_rendered: 0,
     })
     .await;
     assert!(xml.contains("<Status>1</Status>"), "steady state: {xml}");
@@ -6391,6 +6521,7 @@ async fn test_local_content_sync_continuation_preserves_journal_changes() {
         coll: &coll,
         kind: LocalContentKind::Tasks,
         global_budget: None,
+        already_rendered: 0,
     })
     .await;
     assert!(xml.contains("<Status>1</Status>"), "window 1: {xml}");
@@ -6457,6 +6588,7 @@ async fn test_local_content_sync_continuation_preserves_journal_changes() {
         coll: &coll,
         kind: LocalContentKind::Tasks,
         global_budget: None,
+        already_rendered: 0,
     })
     .await;
     assert!(xml.contains("<Status>1</Status>"), "window 2: {xml}");
@@ -6491,6 +6623,7 @@ async fn test_local_content_sync_continuation_preserves_journal_changes() {
         coll: &coll,
         kind: LocalContentKind::Tasks,
         global_budget: None,
+        already_rendered: 0,
     })
     .await;
     assert!(xml.contains("<Status>1</Status>"), "window 3: {xml}");
@@ -6523,6 +6656,7 @@ async fn test_local_content_sync_continuation_preserves_journal_changes() {
         coll: &coll,
         kind: LocalContentKind::Tasks,
         global_budget: None,
+        already_rendered: 0,
     })
     .await;
     assert!(xml.contains("<Status>1</Status>"), "delta: {xml}");
@@ -6569,6 +6703,7 @@ async fn test_local_content_sync_reprime_with_key_zero_restarts_from_beginning()
         coll: &coll,
         kind: LocalContentKind::Tasks,
         global_budget: None,
+        already_rendered: 0,
     })
     .await;
     assert_eq!(xml.matches("<Add>").count(), 2, "window 1: {xml}");
@@ -6594,6 +6729,7 @@ async fn test_local_content_sync_reprime_with_key_zero_restarts_from_beginning()
         coll: &coll,
         kind: LocalContentKind::Tasks,
         global_budget: None,
+        already_rendered: 0,
     })
     .await;
     assert!(xml.contains("task-000"), "re-prime restarts at zero: {xml}");
@@ -6625,6 +6761,7 @@ async fn test_local_content_sync_reprime_with_key_zero_restarts_from_beginning()
         coll: &coll,
         kind: LocalContentKind::Tasks,
         global_budget: None,
+        already_rendered: 0,
     })
     .await;
     assert!(xml.contains("task-002"), "continuation: {xml}");
@@ -6654,6 +6791,7 @@ async fn test_local_content_sync_delta_delivers_journal_changes() {
         coll: &coll,
         kind: LocalContentKind::Tasks,
         global_budget: None,
+        already_rendered: 0,
     })
     .await;
     assert_eq!(xml.matches("<Add>").count(), 2, "initial: {xml}");
@@ -6704,6 +6842,7 @@ async fn test_local_content_sync_delta_delivers_journal_changes() {
         coll: &coll,
         kind: LocalContentKind::Tasks,
         global_budget: None,
+        already_rendered: 0,
     })
     .await;
     assert!(xml.contains("<Status>1</Status>"), "delta: {xml}");
@@ -6739,6 +6878,7 @@ async fn test_local_content_sync_invalid_key_returns_status_3() {
         coll: &coll,
         kind: LocalContentKind::Tasks,
         global_budget: None,
+        already_rendered: 0,
     })
     .await;
     assert_eq!(xml.matches("<Add>").count(), 1, "initial: {xml}");
@@ -6755,6 +6895,7 @@ async fn test_local_content_sync_invalid_key_returns_status_3() {
         coll: &coll,
         kind: LocalContentKind::Tasks,
         global_budget: None,
+        already_rendered: 0,
     })
     .await;
     assert!(
@@ -6835,6 +6976,7 @@ async fn test_local_content_sync_stale_watermark_forces_status_3() {
         coll: &coll,
         kind: LocalContentKind::Tasks,
         global_budget: None,
+        already_rendered: 0,
     })
     .await;
     assert!(
@@ -6863,6 +7005,7 @@ async fn test_local_content_sync_stale_watermark_forces_status_3() {
         coll: &coll,
         kind: LocalContentKind::Tasks,
         global_budget: None,
+        already_rendered: 0,
     })
     .await;
     assert!(xml.contains("<Status>1</Status>"), "re-prime: {xml}");
@@ -6927,6 +7070,7 @@ async fn test_local_content_sync_stale_key_with_mutations_applies_nothing() {
         coll: &coll,
         kind: LocalContentKind::Tasks,
         global_budget: None,
+        already_rendered: 0,
     })
     .await;
     assert!(
@@ -6973,6 +7117,7 @@ async fn test_local_content_sync_watermark_at_pruned_floor_still_deltas() {
         coll: &coll,
         kind: LocalContentKind::Tasks,
         global_budget: None,
+        already_rendered: 0,
     })
     .await;
     assert!(xml.contains("<Status>1</Status>"), "initial: {xml}");
@@ -7024,6 +7169,7 @@ async fn test_local_content_sync_watermark_at_pruned_floor_still_deltas() {
         coll: &coll,
         kind: LocalContentKind::Tasks,
         global_budget: None,
+        already_rendered: 0,
     })
     .await;
     assert!(
@@ -7055,6 +7201,7 @@ async fn test_local_content_sync_get_changes_zero_rotates_key_only() {
         coll: &coll,
         kind: LocalContentKind::Tasks,
         global_budget: None,
+        already_rendered: 0,
     })
     .await;
     let key = first_sync_key(&xml);
@@ -7073,6 +7220,7 @@ async fn test_local_content_sync_get_changes_zero_rotates_key_only() {
         coll: &coll,
         kind: LocalContentKind::Tasks,
         global_budget: None,
+        already_rendered: 0,
     })
     .await;
     assert!(xml.contains("<Status>1</Status>"), "getchanges=0: {xml}");
@@ -7114,6 +7262,7 @@ async fn test_local_content_sync_get_changes_zero_rotates_key_only() {
         coll: &coll,
         kind: LocalContentKind::Tasks,
         global_budget: None,
+        already_rendered: 0,
     })
     .await;
     assert_eq!(
@@ -7135,6 +7284,7 @@ async fn test_local_content_sync_get_changes_zero_rotates_key_only() {
         coll: &coll,
         kind: LocalContentKind::Tasks,
         global_budget: None,
+        already_rendered: 0,
     })
     .await;
     assert!(
@@ -13738,6 +13888,95 @@ async fn contacts_sync_acknowledges_mutations_when_the_page_cannot_fit() {
     );
 }
 
+/// A client mutation whose receipt is DROPPED is a lost write: the client
+/// cannot learn the minted ServerId of an `Add` (it retries, creating a
+/// second contact) and has no acknowledgement for a `Change`/`Delete`. So the
+/// receipts ride along even when the server page cannot be read at all — the
+/// collection still reports the failure (Status 6, key unchanged) so the
+/// client retries the page later, but the writes it already committed are
+/// acknowledged in the same reply ([MS-ASCMD] §2.2.3.154: `Responses` is
+/// present whenever the server processed client operations).
+///
+/// Mutation caught: the `Status 6` branch discarding `contact_mutation_responses`
+/// (the previous behavior for every non-page-budget failure).
+#[tokio::test]
+async fn contacts_sync_acknowledges_mutations_when_the_listing_fails() {
+    use crate::config::Config;
+    use crate::models::AppState;
+    use crate::storage::Storage;
+    use serde_json::json;
+    use std::fmt::Write as _;
+
+    // The `boomquery` sentinel makes the backend LISTING fail while
+    // `ContactCard/set` still succeeds, so the mutations below are applied.
+    let (base, store) = crate::contacts::contact_test_support::spawn_stub_contacts_server(vec![
+        json!({"id": "boomquery", "uid": "uid-boom"}),
+    ])
+    .await;
+    let storage = Storage::new("sqlite::memory:").await.expect("storage");
+    storage.init_schema().await.expect("schema");
+    let cfg = Config {
+        jmap_base: base,
+        email_enabled: true,
+        mail_domain: "example.com".to_string(),
+        hmac_secret: SecretString::from("a".repeat(32)),
+        prefer_jmap_contacts: true,
+        max_response_bytes: 64 * 1024,
+        ..Default::default()
+    };
+    let state = Arc::new(AppState::new(cfg, Arc::new(storage)));
+    let wbxml = Wbxml::new();
+    let password = SecretString::from("pw");
+    let ctx = SyncCtx {
+        state: &state,
+        username: "u",
+        password: &password,
+        wbxml: &wbxml,
+        as_wbxml: false,
+        request_id: "req-contacts-listing-fail",
+        device_id: "dev1",
+        global_window_size: None,
+    };
+
+    let mut xml = String::new();
+    for i in 0..2 {
+        let _ = write!(
+            xml,
+            "<Add><ClientId>c{i}</ClientId><ApplicationData><Contacts:FirstName>N{i}</Contacts:FirstName>\
+             <Contacts:Email1Address>n{i}@example.com</Contacts:Email1Address></ApplicationData></Add>"
+        );
+    }
+    let coll = SyncCollection {
+        sync_key: Some("0".to_string()),
+        collection_id: Some("8".to_string()),
+        class: Some("Contacts".to_string()),
+        xml,
+        ..Default::default()
+    };
+    let text = response_text(handle_sync_collections(&ctx, &[coll]).await).await;
+    assert!(
+        text.contains("<Status>6</Status>"),
+        "the failed page must be reported: {text}"
+    );
+    assert_eq!(
+        text.matches("<Add><ServerId>").count(),
+        2,
+        "both applied mutations must be acknowledged even though the page failed: {text}"
+    );
+    assert!(
+        text.contains("<SyncKey>0</SyncKey>"),
+        "a failed page must not advance the SyncKey: {text}"
+    );
+    assert!(
+        !text.contains("<MoreAvailable/>"),
+        "a failed page promises no progress, so it must not ask for an immediate re-sync: {text}"
+    );
+    assert!(
+        store.lock().unwrap().len() >= 3,
+        "the mutations really were applied to the backend"
+    );
+}
+
 /// A mutation batch whose RECEIPTS alone cannot fit the response ceiling is
 /// refused with Status 6 BEFORE any write commits: a write whose receipt the
 /// router then refuses loses the only acknowledgement the client gets (an
@@ -13968,10 +14207,20 @@ async fn a_collection_that_cannot_fit_the_reply_is_skipped_before_it_is_processe
     }
     let password = SecretString::from("pw");
     let wbxml = Wbxml::new();
+    // Collection 9 carries a DISTINCT `<Options>` block: the handler persists
+    // sticky options under the ACTUAL collection id (`9::{device}`), so their
+    // presence is the mechanism that proves collection 9 was processed. Its
+    // SyncKey cannot be used — `contacts::diff_contacts` always commits under
+    // `8::{device}` — so a key assertion would pass even if collection 9 ran.
     let coll = |id: &str| SyncCollection {
         sync_key: Some("0".to_string()),
         collection_id: Some(id.to_string()),
         class: Some("Contacts".to_string()),
+        options: (id == "9").then(|| crate::eas_sync_options::EasSyncCollectionOptions {
+            filter_type: Some(3),
+            explicitly_set: true,
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
@@ -14029,11 +14278,11 @@ async fn a_collection_that_cannot_fit_the_reply_is_skipped_before_it_is_processe
     assert!(
         state
             .storage
-            .get_sync_key("u", "9::dev-admission")
+            .get_sync_collection_options("u", "9::dev-admission")
             .await
-            .expect("sync key read")
+            .expect("options read")
             .is_none(),
-        "a skipped collection must not commit a SyncKey"
+        "a skipped collection must not persist its sticky options (it was never processed)"
     );
 
     // Control: one byte more admits the second collection.
@@ -14052,5 +14301,15 @@ async fn a_collection_that_cannot_fit_the_reply_is_skipped_before_it_is_processe
     assert!(
         text.contains("<CollectionId>9</CollectionId>"),
         "a collection that exactly fits the remaining budget must be processed: {text}"
+    );
+    assert_eq!(
+        state
+            .storage
+            .get_sync_collection_options("u", "9::dev-admission")
+            .await
+            .expect("options read")
+            .and_then(|o| o.filter_type),
+        Some(3),
+        "the admitted control must have processed collection 9 (its options were persisted)"
     );
 }

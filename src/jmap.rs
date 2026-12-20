@@ -2209,6 +2209,13 @@ const ERROR_BODY_PREVIEW_BYTES: usize = 4 * 1024;
 /// Unlike [`read_body_bounded`], a body LARGER than `limit` is not an error:
 /// the prefix is kept and the rest discarded, so an oversized error page still
 /// yields its explanation without an unbounded allocation.
+/// Read at most `limit` bytes of an error body into a lossy string.
+///
+/// Bounds: at most `limit` INPUT bytes are buffered (the chunk is sliced, so a
+/// single huge chunk cannot over-allocate), and `String::from_utf8_lossy`
+/// expands each invalid byte to a 3-byte U+FFFD — so the returned string is
+/// `<= 3 * limit` bytes. `limit` is a constant (`ERROR_BODY_PREVIEW_BYTES`), so
+/// the worst case is a fixed 12 KiB per error, never the server's body size.
 async fn read_error_preview(mut resp: reqwest::Response, limit: usize) -> String {
     let mut buf: Vec<u8> = Vec::new();
     loop {

@@ -5505,6 +5505,69 @@ async fn query_email_ids_fails_closed_on_a_malformed_result() {
     assert!(ids.is_empty());
 }
 
+/// `read_error_preview` retains EXACTLY `limit` input bytes: a body at the
+/// limit is kept whole, one byte past it is clipped to the limit (the tail is
+/// absent). A `>`/`>=` change to the slice, or an off-by-one in the chunk
+/// accounting, moves the boundary and is caught here.
+///
+/// The worst-case OUTPUT is also asserted: `from_utf8_lossy` expands each
+/// invalid byte to a 3-byte U+FFFD, so a body of invalid UTF-8 at the limit
+/// produces `3 * limit` bytes — never the body's own size.
+#[tokio::test]
+async fn error_preview_is_exact_at_the_limit_and_bounded_for_invalid_utf8() {
+    use axum::routing::get;
+
+    const LIMIT: usize = 4096;
+    async fn preview_of(body: Vec<u8>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handler = move || {
+            let body = body.clone();
+            async move { (axum::http::StatusCode::INTERNAL_SERVER_ERROR, body) }
+        };
+        let app = axum::Router::new().route("/x", get(handler));
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let resp = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{port}/x"))
+            .send()
+            .await
+            .expect("stub responds");
+        super::read_error_preview(resp, LIMIT).await
+    }
+
+    // Exactly at the limit: the whole body is retained.
+    let at = preview_of(vec![b'a'; LIMIT]).await;
+    assert_eq!(
+        at.len(),
+        LIMIT,
+        "a body exactly at the preview limit must be retained in full"
+    );
+
+    // One byte past: the prefix is retained, the last byte is dropped.
+    let mut past = vec![b'a'; LIMIT];
+    past.push(b'Z');
+    let clipped = preview_of(past).await;
+    assert_eq!(
+        clipped.len(),
+        LIMIT,
+        "a body one byte past the limit must be clipped to exactly the limit"
+    );
+    assert!(
+        !clipped.contains('Z'),
+        "the byte past the limit must not be retained"
+    );
+
+    // Invalid UTF-8 at the limit: 3 output bytes per retained byte, bounded.
+    let lossy = preview_of(vec![0xFF; LIMIT]).await;
+    assert_eq!(
+        lossy.len(),
+        3 * LIMIT,
+        "the documented worst case is 3 bytes of U+FFFD per retained input byte"
+    );
+}
+
 /// A non-success session response goes through `read_error_preview`, which
 /// must RETAIN a prefix of the body and stay BOUNDED. Driving `get_session`
 /// (not the reader) is what proves the preview is wired into the real error

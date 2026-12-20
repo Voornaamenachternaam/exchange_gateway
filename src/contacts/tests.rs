@@ -1040,7 +1040,7 @@ fn plan_contact_diff_classifies_add_change_and_delete() {
         row("gone.vcf", "contact-gone", "\"e0\""),
     ];
 
-    let plan = super::plan_contact_diff(&current, &delivered);
+    let plan = super::plan_contact_diff(&current, &delivered, None);
     assert_eq!(plan.adds.len(), 1, "only the unseen href is an Add");
     assert_eq!(plan.adds[0].0, super::contact_server_id("new.vcf"));
     assert_eq!(plan.changes.len(), 1, "only the changed ETag is a Change");
@@ -1050,4 +1050,68 @@ fn plan_contact_diff_classifies_add_change_and_delete() {
         vec!["contact-gone".to_string()],
         "only the vanished href is a Delete"
     );
+}
+
+/// A CardDAV spelling change between two listings (`a.vcf` vs
+/// `/dav/card/u/a.vcf`, RFC 4918 §9.1) must NOT churn the delivered ServerId:
+/// the same resource matches by RESOLVED identity, so it is an unchanged entry
+/// (or a Change when the ETag moved), never a Delete + Add pair.
+///
+/// Mutation caught: dropping `href_base` from the comparison (raw hrefs), which
+/// emits a Delete for the stored spelling and an Add under a NEW ServerId for
+/// the same contact — a full contact churn whenever an oversized REPORT falls
+/// back to PROPFIND.
+#[test]
+fn plan_contact_diff_keeps_the_server_id_across_an_href_spelling_change() {
+    let row = |href: &str, server_id: &str, etag: &str| crate::storage::ContactRow {
+        id: 0,
+        owner: "u".to_string(),
+        carddav_href: href.to_string(),
+        server_id: server_id.to_string(),
+        etag: Some(etag.to_string()),
+        vcard: None,
+        updated_at: None,
+    };
+    let contact = |href: &str, etag: &str| CarddavContact {
+        href: href.to_string(),
+        etag: Some(etag.to_string()),
+        vcard: "BEGIN:VCARD\r\nFN:A\r\nEND:VCARD\r\n".to_string(),
+    };
+    let base = Some("http://dav.example/dav/card/u/");
+    let current = vec![
+        contact("a.vcf", "\"e1\""),
+        contact("/dav/card/u/b.vcf", "\"e2-new\""),
+    ];
+    let delivered = vec![
+        row("/dav/card/u/a.vcf", "contact-a", "\"e1\""),
+        row("b.vcf", "contact-b", "\"e2-old\""),
+    ];
+
+    let plan = super::plan_contact_diff(&current, &delivered, base);
+    assert!(
+        plan.adds.is_empty(),
+        "a spelling change is not a new contact: {:?}",
+        plan.adds.iter().map(|(id, _)| id).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        plan.deletes,
+        Vec::<String>::new(),
+        "the stored spelling must not be reported as deleted"
+    );
+    assert_eq!(plan.changes.len(), 1, "only the ETag change is a Change");
+    assert_eq!(
+        plan.changes[0].0, "contact-b",
+        "the delivered ServerId is preserved across the spelling change"
+    );
+    assert!(
+        plan.changes[0].1.href.contains("b.vcf"),
+        "the CURRENT spelling is delivered"
+    );
+
+    // Control: without a base the two spellings are different resources, so the
+    // same input DOES churn — this is exactly what the identity comparison
+    // prevents on the CardDAV path.
+    let raw = super::plan_contact_diff(&current, &delivered, None);
+    assert_eq!(raw.adds.len(), 2);
+    assert_eq!(raw.deletes.len(), 2);
 }

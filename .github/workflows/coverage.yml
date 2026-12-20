@@ -15,9 +15,11 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# Least privilege: every step only reads the repository and writes the job
+# summary / uploaded artifacts. No step comments on or updates the pull request,
+# so `pull-requests: write` (removed) was unused authority on this token.
 permissions:
   contents: read
-  pull-requests: write
 
 jobs:
   coverage:

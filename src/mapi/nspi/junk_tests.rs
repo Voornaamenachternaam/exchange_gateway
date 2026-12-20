@@ -9,8 +9,13 @@
 //!     count is `ExcessLength`, not `Vec::with_capacity(huge)`);
 //!   * the request-type parser never panics on junk headers.
 
-use super::{Buf, NspiDecodeError, Stat, decode_name_blob, decode_tag_array};
-use crate::mapi::transport::AddressBookRpc;
+use super::{
+    Buf, GalEntry, NspiDecodeError, Stat, decode_name_blob, decode_tag_array, handle_bind,
+    handle_compare_mids, handle_dn_to_min_id, handle_get_matches, handle_get_prop_list,
+    handle_get_props, handle_get_special_table, handle_query_columns, handle_query_rows,
+    handle_resolve_names, handle_seek_entries, handle_unbind, handle_update_stat,
+};
+use crate::mapi::transport::{AddressBookRpc, MapiRequest, RpcKind};
 
 fn junk_bodies() -> Vec<Vec<u8>> {
     let mut bodies = vec![
@@ -180,5 +185,96 @@ fn buf_take_operations_survive_junk() {
         let _ = cur.take_bytes(usize::MAX);
         let _ = cur.take_bytes(0);
         assert!(cur.pos() <= body.len());
+    }
+}
+
+/// Every NSPI request handler is a PURE function of the request body and the
+/// GAL snapshot, so the whole dispatcher can be swept with junk bodies without
+/// an authenticated session. Each handler must answer a typed response (never
+/// panic) for every junk body, including a hostile declared count, a
+/// length-prefixed DN whose length runs past the body, and an oversized DN.
+///
+/// This is the handler-level half of the A7 sweep: the decoder tests above
+/// cover `Stat`/tag-array/name-blob in isolation, this drives the real
+/// `handle_*` entry points (the DN loop in `handle_dn_to_min_id`, the
+/// restriction walk in `handle_get_matches`, the row renderers, ...).
+#[test]
+fn every_nspi_handler_survives_junk_bodies() {
+    fn gal() -> Vec<GalEntry> {
+        vec![GalEntry {
+            mid: 1,
+            display_name: "Ada".to_string(),
+            email: "ada@example.com".to_string(),
+            dn: "/o=Example/ou=Exchange Administrative Group/cn=Recipients/cn=ada".to_string(),
+            title: None,
+            company: None,
+            department: None,
+            phone: None,
+        }]
+    }
+    type Handler = fn(&MapiRequest, &[GalEntry]) -> super::MapiResponse;
+    let handlers: [(&str, Handler); 12] = [
+        ("Bind", handle_bind),
+        ("Unbind", handle_unbind),
+        ("UpdateStat", handle_update_stat),
+        ("QueryRows", handle_query_rows),
+        ("DnToMinId", handle_dn_to_min_id),
+        ("ResolveNames", handle_resolve_names),
+        ("GetMatches", handle_get_matches),
+        ("GetProps", handle_get_props),
+        ("GetPropList", handle_get_prop_list),
+        ("GetSpecialTable", handle_get_special_table),
+        ("SeekEntries", handle_seek_entries),
+        ("QueryColumns", handle_query_columns),
+    ];
+    // A hostile DN list: count 1, a DN length that runs past the body, then a
+    // DN length above MAX_DN.
+    let mut hostile_dn = Vec::new();
+    hostile_dn.extend_from_slice(&0u32.to_le_bytes()); // flags
+    hostile_dn.extend_from_slice(&1u32.to_le_bytes()); // dn_count
+    hostile_dn.extend_from_slice(&1024u32.to_le_bytes()); // n, but no bytes
+    let mut oversized_dn = Vec::new();
+    oversized_dn.extend_from_slice(&0u32.to_le_bytes());
+    oversized_dn.extend_from_slice(&1u32.to_le_bytes());
+    oversized_dn.extend_from_slice(&(16 * 1024u32).to_le_bytes());
+    oversized_dn.extend_from_slice(&[b'a'; 32]);
+
+    let mut bodies = junk_bodies();
+    bodies.push(hostile_dn);
+    bodies.push(oversized_dn);
+
+    for body in bodies {
+        for (rt, handler) in handlers {
+            let req = MapiRequest {
+                kind: RpcKind::AddressBook(AddressBookRpc::Bind),
+                request_id: format!("{{G}}:1:{rt}"),
+                client_application: None,
+                client_info: None,
+                cookies: Vec::new(),
+                username: None,
+                password: None,
+                body: body.clone().into(),
+            };
+            // Empty GAL and a populated one: the container-dependent loops
+            // (matching, row rendering) must be total in both.
+            let empty: Vec<GalEntry> = Vec::new();
+            let _ = handler(&req, &empty);
+            let _ = handler(&req, &gal());
+        }
+    }
+    // CompareMIds has a different arity in the dispatch table above only
+    // because it reads two MIds; sweep it the same way.
+    for body in [Vec::new(), vec![0xFF; 8], vec![0x00; 4]] {
+        let req = MapiRequest {
+            kind: RpcKind::AddressBook(AddressBookRpc::CompareMIds),
+            request_id: "{G}:1:CompareMIds".to_string(),
+            client_application: None,
+            client_info: None,
+            cookies: Vec::new(),
+            username: None,
+            password: None,
+            body: body.into(),
+        };
+        let _ = handle_compare_mids(&req, &gal());
     }
 }

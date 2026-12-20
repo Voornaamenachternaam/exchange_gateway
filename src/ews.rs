@@ -2031,6 +2031,17 @@ pub(crate) fn soap_ok(inner: String) -> Response {
     ews_response(StatusCode::OK, xml)
 }
 
+/// `MessageText` for every size-limit error a handler answers.
+///
+/// The complete SOAP envelope of an `ErrorMessageSizeExceeded` reply already
+/// costs ~962 bytes (`SyncFolderItemsResponseMessage`, the version header and
+/// the schema-required `DescriptiveLinkKey`), while `max_response_bytes()`
+/// floors at 1024 — so a longer text would make `validation::guard_response_size`
+/// replace the honest error with a bare HTTP 500 (and a 500 on a path whose
+/// write already committed is what these errors exist to avoid). The
+/// `ResponseCode` carries the meaning; the text only needs to be diagnosable.
+const SIZE_LIMIT_MESSAGE: &str = "Response exceeds size limit";
+
 /// Bytes of a rendered response body when the length is known exactly.
 ///
 /// This is the SAME measure `validation::guard_response_size` applies: an
@@ -2099,7 +2110,7 @@ fn item_mutation_ack(
         _ => operation_error_response(
             action,
             "ErrorMessageSizeExceeded",
-            "The item acknowledgement exceeds the response size limit; raise the gateway response ceiling",
+            SIZE_LIMIT_MESSAGE,
             StatusCode::OK,
         ),
     }
@@ -5869,7 +5880,48 @@ async fn handle_sync_email_folder_items(
                 includes_last,
                 changes_xml
             );
-            return soap_ok(response);
+            let rendered = soap_ok(response);
+            let response_len = response_body_len(&rendered).unwrap_or(0);
+            if response_len <= state.cfg.max_response_bytes() {
+                return rendered;
+            }
+            // A stored replay was written under an EARLIER ceiling (or before
+            // this bound existed), and the router refuses it — so the client's
+            // retry with the same cursor would select the same replay forever.
+            // Reducing `MaxChangesReturned` cannot shrink a page that is
+            // already rendered, so DROP the replay and recompute from the
+            // client's cursor below: the recomputed page honours the current
+            // ceiling (and `MaxChangesReturned`) and commits the same state.
+            // ACCEPTED trade-off: the dropped page's flag baseline was already
+            // advanced, so a flag-only `<t:Update>` it carried is not
+            // reproduced — an unresponsive loop is worse than a flag refresh
+            // the client recovers on its next full resync.
+            tracing::warn!(
+                folder_id = %folder_id,
+                size = response_len,
+                limit = state.cfg.max_response_bytes(),
+                "Stored EWS email delta replay exceeds the response ceiling; dropping it and recomputing a page that fits"
+            );
+            if let Err(e) = state
+                .storage
+                .clear_ews_delta_replay(owner, &folder_id)
+                .await
+            {
+                // A replay that cannot be dropped would shadow the recompute on
+                // the next request, so fail retryably instead of letting the
+                // router answer a bare 500.
+                tracing::error!(
+                    folder_id = %folder_id,
+                    error = %e,
+                    "Failed to drop the oversized EWS email delta replay"
+                );
+                return operation_error_response(
+                    &EwsAction::SyncFolderItems,
+                    "ErrorServerBusy",
+                    SIZE_LIMIT_MESSAGE,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                );
+            }
         }
         Ok(None) => {}
         Err(e) => {
@@ -6445,7 +6497,7 @@ async fn handle_sync_email_folder_items(
         return operation_error_response(
             &EwsAction::SyncFolderItems,
             "ErrorServerBusy",
-            "The email sync page exceeds the response size limit; retry with a smaller MaxChangesReturned",
+            SIZE_LIMIT_MESSAGE,
             StatusCode::SERVICE_UNAVAILABLE,
         );
     }
@@ -6616,6 +6668,121 @@ async fn handle_sync_contacts_folder_items(
         .collect();
     let current_ids: HashSet<&str> = current.iter().map(|c| c.server_id.as_str()).collect();
 
+    // The cursor carries every contact the client knows, so it grows with the
+    // address book: a cursor that cannot fit the ceiling on its OWN can never
+    // be delivered, no matter how small the page — that is the permanent
+    // `ErrorMessageSizeExceeded`. A page that is merely too big is shrunk
+    // below, because `MaxChangesReturned` is only an upper bound.
+    let full_cursor: Vec<(String, String)> = current
+        .iter()
+        .map(|e| (e.server_id.clone(), e.change_key.clone()))
+        .chain(
+            previous
+                .iter()
+                .filter(|(id, _)| !current_ids.contains(id.as_str()))
+                .map(|(id, ck)| (id.clone(), ck.clone())),
+        )
+        .collect();
+    let cursor_only =
+        render_contacts_sync_response(&encode_contact_sync_state(&full_cursor), false, "");
+    if response_body_len(&cursor_only).unwrap_or(0) > state.cfg.max_response_bytes() {
+        tracing::warn!(
+            folder_id = %folder_id,
+            limit = state.cfg.max_response_bytes(),
+            "EWS contacts sync cursor alone exceeds the response ceiling; no page can be delivered"
+        );
+        return operation_error_response(
+            &EwsAction::SyncFolderItems,
+            "ErrorMessageSizeExceeded",
+            SIZE_LIMIT_MESSAGE,
+            StatusCode::OK,
+        );
+    }
+
+    let mut page_limit = max_changes;
+    let (page, rendered) = loop {
+        let page = match build_contacts_sync_page(
+            state,
+            owner,
+            &current,
+            &current_ids,
+            &previous,
+            page_limit,
+            shape,
+            photo_requested,
+            has_picture_requested,
+        )
+        .await
+        {
+            Ok(page) => page,
+            Err(resp) => return resp,
+        };
+        let rendered = render_contacts_sync_response(
+            &encode_contact_sync_state(&page.next_state),
+            !page.truncated,
+            &page.changes_xml,
+        );
+        let response_len = response_body_len(&rendered).unwrap_or(0);
+        if response_len <= state.cfg.max_response_bytes() {
+            break (page, rendered);
+        }
+        if page_limit == 1 {
+            // The cursor fits (checked above) and the page is a single change,
+            // so the change itself cannot be delivered at this ceiling. That is
+            // a size limit the CLIENT can work around only by raising nothing
+            // it owns — report it as retryable so the operator can raise
+            // `GATEWAY_MAX_RESPONSE_BYTES`, and keep the cursor uncommitted.
+            tracing::warn!(
+                folder_id = %folder_id,
+                size = response_len,
+                limit = state.cfg.max_response_bytes(),
+                "A single EWS contact change exceeds the response ceiling; refusing the page without persisting the cursor"
+            );
+            return operation_error_response(
+                &EwsAction::SyncFolderItems,
+                "ErrorServerBusy",
+                SIZE_LIMIT_MESSAGE,
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
+        }
+        // Halve the page: the contacts are enumerated in a stable order, so a
+        // smaller page delivers the SAME prefix and the remainder re-delivers
+        // on the next call (`IncludesLastItemInRange=false`).
+        page_limit = (page_limit / 2).max(1);
+    };
+
+    if let Err(e) = state
+        .storage
+        .set_ews_sync_state(
+            owner,
+            &folder_id,
+            &encode_contact_sync_state(&page.next_state),
+        )
+        .await
+    {
+        tracing::warn!(folder_id = %folder_id, error = %e, "Failed to persist contacts sync state");
+    }
+    rendered
+}
+
+/// Build one EWS Contacts `SyncFolderItems` page: the `<t:Create>`/
+/// `<t:Update>`/`<t:Delete>` fragment plus the cursor state that describes
+/// exactly what the client now knows.
+///
+/// A contact whose mapping cannot be stored is a retryable error with the
+/// cursor untouched (the client could not open an acknowledged contact).
+#[allow(clippy::too_many_arguments)]
+async fn build_contacts_sync_page(
+    state: &Arc<AppState>,
+    owner: &str,
+    current: &[ContactSyncEntry],
+    current_ids: &HashSet<&str>,
+    previous: &HashMap<String, String>,
+    max_changes: usize,
+    shape: ItemShape,
+    photo_requested: bool,
+    has_picture_requested: bool,
+) -> Result<ContactsSyncPage, Response> {
     let mut changes_xml = String::new();
     let mut emitted = 0usize;
     let mut truncated = false;
@@ -6647,12 +6814,12 @@ async fn handle_sync_contacts_folder_items(
                 error = %e,
                 "SyncFolderItems: failed to upsert contact mapping; failing closed"
             );
-            return operation_error_response(
+            return Err(operation_error_response(
                 &EwsAction::SyncFolderItems,
                 "ErrorServerBusy",
                 "Failed to persist the contact mapping",
                 StatusCode::SERVICE_UNAVAILABLE,
-            );
+            ));
         }
 
         let prior_change_key = previous.get(&entry.server_id);
@@ -6710,49 +6877,37 @@ async fn handle_sync_contacts_folder_items(
         emitted += 1;
     }
 
-    let includes_last = if truncated { "false" } else { "true" };
-    let new_sync_state = encode_contact_sync_state(&next_state);
-    // Build the reply BEFORE persisting the new state. The cursor carries the
-    // `(server_id, change_key)` pair of EVERY contact the client knows, so a
-    // large address book can exceed `max_response_bytes` on its own — reducing
-    // `MaxChangesReturned` does not shrink it. Persisting first would leave the
-    // stored state advanced past a reply the router then refuses (an HTTP 500),
-    // which reports progress the client never received. Measured first, nothing
-    // is persisted and the failure is answered as the PERMANENT
-    // `ErrorMessageSizeExceeded` it is (the client must not spin on a retry that
-    // recomputes the same cursor).
+    Ok(ContactsSyncPage {
+        changes_xml,
+        next_state,
+        truncated,
+    })
+}
+
+/// One EWS Contacts `SyncFolderItems` page, before it is rendered.
+struct ContactsSyncPage {
+    changes_xml: String,
+    next_state: Vec<(String, String)>,
+    truncated: bool,
+}
+
+/// Render an EWS Contacts `SyncFolderItems` reply for `sync_state` and
+/// `changes_xml`.
+fn render_contacts_sync_response(
+    sync_state: &str,
+    includes_last: bool,
+    changes_xml: &str,
+) -> Response {
+    let includes_last = if includes_last { "true" } else { "false" };
     let response = format!(
         r#"<m:SyncFolderItemsResponse xmlns:m="{}" xmlns:t="{}"><m:ResponseMessages><m:SyncFolderItemsResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:SyncState>{}</m:SyncState><m:IncludesLastItemInRange>{}</m:IncludesLastItemInRange><m:Changes>{}</m:Changes></m:SyncFolderItemsResponseMessage></m:ResponseMessages></m:SyncFolderItemsResponse>"#,
         EWS_MSG_NS,
         EWS_TYPE_NS,
-        xml_escape(&new_sync_state),
+        xml_escape(sync_state),
         includes_last,
         changes_xml
     );
-    let rendered = soap_ok(response);
-    let response_len = response_body_len(&rendered).unwrap_or(0);
-    if response_len > state.cfg.max_response_bytes() {
-        tracing::warn!(
-            folder_id = %folder_id,
-            size = response_len,
-            limit = state.cfg.max_response_bytes(),
-            "EWS contacts sync reply exceeds the response ceiling (the SyncState grows with the address book); refusing it without persisting the cursor"
-        );
-        return operation_error_response(
-            &EwsAction::SyncFolderItems,
-            "ErrorMessageSizeExceeded",
-            "The contact sync state exceeds the response size limit; raise the gateway response ceiling",
-            StatusCode::OK,
-        );
-    }
-    if let Err(e) = state
-        .storage
-        .set_ews_sync_state(owner, &folder_id, &new_sync_state)
-        .await
-    {
-        tracing::warn!(folder_id = %folder_id, error = %e, "Failed to persist contacts sync state");
-    }
-    rendered
+    soap_ok(response)
 }
 
 /// Encode a contact snapshot as the opaque EWS `SyncState`: base64 of
@@ -7534,7 +7689,7 @@ async fn handle_sync_folder_items(
         return operation_error_response(
             &EwsAction::SyncFolderItems,
             "ErrorServerBusy",
-            "The calendar sync page exceeds the response size limit; retry with a smaller MaxChangesReturned",
+            SIZE_LIMIT_MESSAGE,
             StatusCode::SERVICE_UNAVAILABLE,
         );
     }

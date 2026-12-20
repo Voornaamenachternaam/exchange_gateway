@@ -1346,20 +1346,43 @@ struct ContactDiffPlan {
     deletes: Vec<String>,
 }
 
+/// The identity of a contact href for diffing: the absolute URL it resolves to
+/// against the addressbook home, else the href itself.
+///
+/// RFC 4918 §9.1 lets one resource be spelled `a.vcf` or `/dav/card/u/a.vcf`,
+/// and an `addressbook-query` REPORT and the PROPFIND fallback may answer
+/// different spellings for the SAME card — so comparing raw strings would
+/// delete the delivered row and re-add the contact under a new ServerId.
+/// `None` (the JMAP backend, whose hrefs are opaque `jmap://` ids) compares raw.
+fn contact_href_identity(href_base: Option<&str>, href: &str) -> String {
+    match href_base {
+        Some(base) => crate::carddav::href_identity(base, href),
+        None => href.to_string(),
+    }
+}
+
 /// Diff `current` (the backend snapshot) against `delivered` (the gateway's
 /// `contact_map` rows, one per DELIVERED contact).
 ///
 /// An href the map has never seen is an Add (its ServerId is derived from the
 /// href, so a re-list yields the same id), a seen href with a different ETag is
 /// a Change, and a mapped row whose href is absent from the snapshot is a
-/// Delete.
-fn plan_contact_diff(current: &[CarddavContact], delivered: &[ContactRow]) -> ContactDiffPlan {
-    let by_href: std::collections::HashMap<&str, &ContactRow> = delivered
+/// Delete. Hrefs are compared by RESOLVED identity (`href_base` is the CardDAV
+/// addressbook home), so a spelling change between two listings keeps the
+/// contact's delivered ServerId instead of Delete+Add churn.
+fn plan_contact_diff(
+    current: &[CarddavContact],
+    delivered: &[ContactRow],
+    href_base: Option<&str>,
+) -> ContactDiffPlan {
+    let by_href: std::collections::HashMap<String, &ContactRow> = delivered
         .iter()
-        .map(|row| (row.carddav_href.as_str(), row))
+        .map(|row| (contact_href_identity(href_base, &row.carddav_href), row))
         .collect();
-    let current_hrefs: std::collections::HashSet<&str> =
-        current.iter().map(|c| c.href.as_str()).collect();
+    let current_hrefs: std::collections::HashSet<String> = current
+        .iter()
+        .map(|c| contact_href_identity(href_base, &c.href))
+        .collect();
 
     let mut plan = ContactDiffPlan {
         adds: Vec::new(),
@@ -1367,7 +1390,7 @@ fn plan_contact_diff(current: &[CarddavContact], delivered: &[ContactRow]) -> Co
         deletes: Vec::new(),
     };
     for contact in current {
-        match by_href.get(contact.href.as_str()) {
+        match by_href.get(&contact_href_identity(href_base, &contact.href)) {
             Some(row) if row.etag.as_deref() != contact.etag.as_deref() => {
                 plan.changes.push((row.server_id.clone(), contact.clone()));
             }
@@ -1379,7 +1402,7 @@ fn plan_contact_diff(current: &[CarddavContact], delivered: &[ContactRow]) -> Co
     }
     plan.deletes = delivered
         .iter()
-        .filter(|row| !current_hrefs.contains(row.carddav_href.as_str()))
+        .filter(|row| !current_hrefs.contains(&contact_href_identity(href_base, &row.carddav_href)))
         .map(|row| row.server_id.clone())
         .collect();
     plan
@@ -1395,6 +1418,7 @@ async fn diff_contacts(
     current: &[CarddavContact],
     window: Option<usize>,
     reserved_bytes: usize,
+    href_base: Option<&str>,
 ) -> anyhow::Result<ContactsSyncResult> {
     let state_collection_id = format!("8::{}", device_id);
 
@@ -1409,7 +1433,7 @@ async fn diff_contacts(
         adds,
         changes,
         deletes,
-    } = plan_contact_diff(current, &delivered_rows);
+    } = plan_contact_diff(current, &delivered_rows, href_base);
 
     // ---- Window the delivery set (MS-ASCMD §2.2.3.199 / §2.2.3.116) -----
     // The gateway's diff state (contact_map) is only mutated for DELIVERED
@@ -1577,8 +1601,16 @@ pub async fn sync_contacts(
     match jmap_contacts_backend(state, username, password).await {
         ContactsBackend::Jmap => match collect_jmap_contacts(state, username, password).await {
             Ok(cards) => {
-                return diff_contacts(state, username, device_id, &cards, window, reserved_bytes)
-                    .await;
+                return diff_contacts(
+                    state,
+                    username,
+                    device_id,
+                    &cards,
+                    window,
+                    reserved_bytes,
+                    None,
+                )
+                .await;
             }
             // JMAP was selected: a transient read failure must surface as a
             // retryable error, not a CardDAV snapshot whose href-derived
@@ -2613,6 +2645,7 @@ async fn sync_contacts_carddav(
         .as_ref()
         .ok_or_else(|| anyhow!("CardDAV client not configured"))?;
     let (contacts, _sync_token) = carddav.list_contacts(username, password, None).await?;
+    let home = carddav.addressbook_home(username);
     diff_contacts(
         state,
         username,
@@ -2620,6 +2653,7 @@ async fn sync_contacts_carddav(
         &contacts,
         window,
         reserved_bytes,
+        Some(&home),
     )
     .await
 }

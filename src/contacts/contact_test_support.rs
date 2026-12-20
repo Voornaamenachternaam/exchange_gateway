@@ -72,6 +72,17 @@ async fn api(
                 ]));
                 continue;
             }
+            // Test hook: a stored `boomquery` card makes the LISTING fail
+            // (method-level error), so the EAS Contacts Sync can be driven
+            // through its "mutations applied, listing failed" path.
+            "ContactCard/query" if store.lock().unwrap().contains_key("boomquery") => {
+                responses.push(serde_json::json!([
+                    "error",
+                    serde_json::json!({"type": "serverFail", "description": "query boom"}),
+                    id
+                ]));
+                continue;
+            }
             "ContactCard/get" => stub_contact_card_get(&store, &args),
             "AddressBook/get" => serde_json::json!({
                 "accountId": "acct",
@@ -1304,7 +1315,7 @@ async fn contacts_delivery_page_is_bounded_by_the_response_budget() {
     let reserved = crate::eas::contacts_sync_reserved_bytes("8", 32, 0, 0);
     let budget = super::contacts_sync_budget(8192, reserved);
 
-    let mut page = super::diff_contacts(&state, "u", "dev1", &cards, None, reserved)
+    let mut page = super::diff_contacts(&state, "u", "dev1", &cards, None, reserved, None)
         .await
         .expect("first page");
     assert!(
@@ -1338,7 +1349,7 @@ async fn contacts_delivery_page_is_bounded_by_the_response_budget() {
         if !page.more_available {
             break;
         }
-        page = super::diff_contacts(&state, "u", "dev1", &cards, None, reserved)
+        page = super::diff_contacts(&state, "u", "dev1", &cards, None, reserved, None)
             .await
             .expect("next page");
         delivered += page.commands_xml.matches("<Add>").count();
@@ -1381,7 +1392,7 @@ async fn a_single_contact_over_the_response_budget_is_a_typed_error() {
         ),
     }];
     let reserved = crate::eas::contacts_sync_reserved_bytes("8", 32, 0, 0);
-    let err = super::diff_contacts(&state, "u", "dev1", &cards, None, reserved)
+    let err = super::diff_contacts(&state, "u", "dev1", &cards, None, reserved, None)
         .await
         .expect_err("an undeliverable contact must fail the sync, not loop");
     assert!(err.to_string().contains("budget"), "{err}");
@@ -1431,7 +1442,7 @@ async fn contacts_page_reserves_the_real_envelope_at_the_response_floor() {
         rendered <= budget,
         "the control Add ({rendered} bytes) must fit the {budget}-byte budget"
     );
-    let page = super::diff_contacts(&state, "u", "dev1", &[control], None, reserved)
+    let page = super::diff_contacts(&state, "u", "dev1", &[control], None, reserved, None)
         .await
         .expect("a deliverable contact must be delivered");
     assert!(!page.more_available);
@@ -1456,7 +1467,7 @@ async fn contacts_page_reserves_the_real_envelope_at_the_response_floor() {
         too_big_len < 1024,
         "the contact alone ({too_big_len} bytes) fits the ceiling: the refusal must come from the envelope reservation"
     );
-    let err = super::diff_contacts(&state, "u", "dev1", &[too_big], None, reserved)
+    let err = super::diff_contacts(&state, "u", "dev1", &[too_big], None, reserved, None)
         .await
         .expect_err("a command that cannot fit the real envelope is a typed error");
     assert!(err.to_string().contains("budget"), "{err}");
@@ -1511,7 +1522,7 @@ async fn the_more_available_tag_is_charged_only_while_changes_remain() {
 
     // A page that delivers EVERYTHING: the exact-fit command is served.
     let single = vec![card("/dav/card/u/a.vcf", note_len)];
-    let result = super::diff_contacts(&state, "u", "dev1", &single, None, reserved)
+    let result = super::diff_contacts(&state, "u", "dev1", &single, None, reserved, None)
         .await
         .expect("a final command that fits the budget must be delivered");
     assert!(
@@ -1528,7 +1539,7 @@ async fn the_more_available_tag_is_charged_only_while_changes_remain() {
         card("/dav/card/u/a.vcf", note_len),
         card("/dav/card/u/b.vcf", note_len),
     ];
-    let err = super::diff_contacts(&state, "u", "dev1", &two, None, reserved)
+    let err = super::diff_contacts(&state, "u", "dev1", &two, None, reserved, None)
         .await
         .expect_err("the tag must be charged while a change remains");
     assert!(

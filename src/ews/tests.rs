@@ -4041,6 +4041,68 @@ async fn sync_email_folder_items_replays_cached_response_for_same_cursor() {
     );
 }
 
+/// A replay cached under an EARLIER (larger) ceiling must not be served after
+/// the operator lowers `GATEWAY_MAX_RESPONSE_BYTES`: the router would refuse
+/// the body with a bare 500, and the client's retry carries the same cursor,
+/// so it would select the same oversized replay forever. The replay is dropped
+/// and the delta recomputed from the client's cursor (honouring the current
+/// ceiling), which commits the same state.
+///
+/// Mutation caught: returning the stored replay without measuring it.
+#[tokio::test]
+async fn sync_email_folder_items_drops_an_oversized_replay_and_recomputes() {
+    let base = spawn_flag_delta_stub(1).await;
+    let (mut state, owner, folder_id) = flag_delta_state(base, 1).await;
+    std::sync::Arc::get_mut(&mut state)
+        .expect("sole owner")
+        .cfg
+        .max_response_bytes = 2048;
+
+    // A replay written when the ceiling was larger: one giant marker Update.
+    let oversized = format!(
+        "<t:Update><t:ItemId Id=\"stale-marker\"/><t:Subject>{}</t:Subject></t:Update>",
+        "x".repeat(8192)
+    );
+    state
+        .storage
+        .set_ews_delta_replay(owner, &folder_id, "S0", "S1", &oversized, true)
+        .await
+        .expect("seed replay");
+
+    let body = r#"<m:SyncFolderItems><m:ItemShape/><m:SyncFolderId><t:DistinguishedFolderId Id="inbox"/></m:SyncFolderId><m:SyncState>S0</m:SyncState><m:MaxChangesReturned>100</m:MaxChangesReturned></m:SyncFolderItems>"#;
+    let resp = response_body(handle_sync_folder_items(&state, &meeting_auth(), body).await).await;
+    assert!(
+        resp.len() <= 2048,
+        "the reply must fit the ceiling instead of being vetoed by the router: {} bytes",
+        resp.len()
+    );
+    assert!(
+        !resp.contains("stale-marker"),
+        "the oversized replay must be dropped, not served: {resp}"
+    );
+    assert!(
+        resp.contains("<m:ResponseCode>NoError</m:ResponseCode>"),
+        "the recomputed delta must succeed: {resp}"
+    );
+    assert_eq!(
+        resp.matches("<t:Update>").count(),
+        1,
+        "the recompute must deliver the real flag change: {resp}"
+    );
+    // The stale replay is gone (the recompute may cache its own, smaller one).
+    let stored = state
+        .storage
+        .get_ews_delta_replay(owner, &folder_id, "S0")
+        .await
+        .unwrap();
+    assert!(
+        stored
+            .as_ref()
+            .is_none_or(|(_, changes, _)| !changes.contains("stale-marker")),
+        "the stale replay must not survive the recompute"
+    );
+}
+
 /// Two CONCURRENT deltas carrying the SAME incoming cursor must not race the
 /// replay cache: without the per-(owner, folder) lock, both could miss the
 /// cache, run the keyword scan, and the second's replay write could replace
@@ -7510,6 +7572,40 @@ async fn category_list_covers_the_bounded_scan_window() {
     );
 }
 
+/// A retained-label set EXACTLY at `CATEGORY_SCAN_MAX_LABEL_BYTES` is served:
+/// the ceiling is `>`, so the maximum legitimate set must survive. A `>`→`>=`
+/// mutation silently refuses it (the client would then be told its categories
+/// are gone), which the one-past refusal test alone cannot see.
+#[tokio::test]
+async fn category_list_retained_bytes_are_exact_at_the_ceiling() {
+    let at_limit: &'static str = Box::leak(
+        "x".repeat(super::CATEGORY_SCAN_MAX_LABEL_BYTES)
+            .into_boxed_str(),
+    );
+    let ids = vec!["m0".to_string()];
+    let mut keywords = std::collections::HashMap::new();
+    keywords.insert("m0".to_string(), vec![at_limit]);
+    let base = spawn_category_stub(ids, keywords, false, false).await;
+    let state = category_test_state(&base).await;
+    let auth = meeting_auth();
+
+    let resp = handle_get_user_configuration(
+        &state,
+        &auth,
+        &user_config_body("CategoryList", "msgfolderroot"),
+    )
+    .await;
+    let text = response_body(resp).await;
+    assert!(
+        text.contains("ResponseClass=\"Success\""),
+        "an at-ceiling label set is legitimate and must be served: {text}"
+    );
+    assert!(
+        text.contains(&format!("<t:Value>{at_limit}</t:Value>")),
+        "the at-ceiling label must be returned intact"
+    );
+}
+
 /// A single attacker-authored keyword longer than the retained-label ceiling
 /// must fail the read closed: a bounded email COUNT does not bound the labels,
 /// so the union is bounded as it is built. Mutation caught: retaining every
@@ -8896,8 +8992,14 @@ async fn sync_calendar_folder_items_refuses_an_oversized_page_without_committing
         "an over-ceiling calendar page must be a retryable error, not a router 500; body: {text}"
     );
     assert!(
-        text.contains("exceeds the response size limit"),
+        text.contains("<m:ResponseCode>ErrorServerBusy</m:ResponseCode>"),
         "the refusal must come from the size guard, not an unrelated failure: {text}"
+    );
+    assert!(
+        text.len() <= 1024,
+        "the refusal itself must fit the 1024-byte response floor, or the router replaces it with a \
+         bare 500 and the client sees a non-diagnosable failure: {} bytes",
+        text.len()
     );
     assert_eq!(
         state
@@ -8908,6 +9010,131 @@ async fn sync_calendar_folder_items_refuses_an_oversized_page_without_committing
         None,
         "a refused calendar page must NOT persist a cursor (the delivery ledger advanced with it \
          would report the event as an <t:Update> the client never received)"
+    );
+}
+
+/// Every size-limit refusal must FIT the 1024-byte response floor on its own.
+/// `validation::guard_response_size` replaces an over-ceiling body with a bare
+/// HTTP 500 — and these errors exist precisely on paths whose write already
+/// committed, where a 500 is both non-diagnosable and indistinguishable from a
+/// crash. The envelope (SOAP wrapper + version header + `DescriptiveLinkKey`)
+/// is ~962 bytes, so `MessageText` must stay short.
+///
+/// Mutation caught: lengthening `SIZE_LIMIT_MESSAGE` (or any per-site text)
+/// past the floor.
+#[tokio::test]
+async fn size_error_responses_fit_the_response_floor() {
+    let floor = crate::config::Config::default()
+        .max_response_bytes()
+        .max(1024);
+    for action in [EwsAction::SyncFolderItems, EwsAction::CreateItem] {
+        for code in ["ErrorMessageSizeExceeded", "ErrorServerBusy"] {
+            let resp = super::operation_error_response(
+                &action,
+                code,
+                super::SIZE_LIMIT_MESSAGE,
+                StatusCode::OK,
+            );
+            let text = response_body(resp).await;
+            assert!(
+                text.len() <= floor,
+                "a {code} reply for {action:?} is {} bytes, over the {floor}-byte floor: {text}",
+                text.len()
+            );
+        }
+    }
+}
+
+/// A Contacts page that is merely TOO BIG must be shrunk, not refused: the
+/// `MaxChangesReturned` value is an upper bound, so the gateway delivers a
+/// prefix and reports `IncludesLastItemInRange=false`. Only a CURSOR that
+/// cannot fit on its own is the permanent `ErrorMessageSizeExceeded`
+/// (`sync_contacts_folder_items_refuses_an_oversized_cursor_without_persisting`).
+///
+/// Mutation caught: treating every over-ceiling page as a permanent cursor
+/// error (the pre-fix behavior), which stalls a client whose address book is
+/// fine but whose page is large.
+#[tokio::test]
+async fn sync_contacts_folder_items_shrinks_an_oversized_page_instead_of_failing() {
+    use crate::config::Config;
+    use crate::models::AppState;
+    use crate::storage::Storage;
+    use serde_json::json;
+    use std::sync::Arc as StdArc;
+
+    let seed: Vec<serde_json::Value> = (0..20)
+        .map(|i| {
+            json!({
+                "id": format!("c{i:02}"),
+                "uid": format!("uid-{i}"),
+                "name": { "@type": "Name", "full": format!("Contact {i}") },
+                "emails": { "e1": { "address": format!("c{i}@example.com") } },
+                "note": "n".repeat(400),
+            })
+        })
+        .collect();
+    let (base, _store) =
+        crate::contacts::contact_test_support::spawn_stub_contacts_server(seed).await;
+    let storage = Storage::new("sqlite::memory:").await.expect("storage");
+    storage.init_schema().await.expect("schema");
+    let cfg = Config {
+        jmap_base: base,
+        email_enabled: true,
+        mail_domain: "example.com".to_string(),
+        hmac_secret: SecretString::from("a".repeat(32)),
+        prefer_jmap_contacts: true,
+        // Big enough for the cursor plus a few contacts, not for all twenty.
+        max_response_bytes: 4096,
+        ..Default::default()
+    };
+    let state = StdArc::new(AppState::new(cfg, StdArc::new(storage)));
+    let auth = AuthContext {
+        username: "user@example.com".to_string(),
+        password: SecretString::from("pw"),
+    };
+
+    let prime =
+        response_body(handle_sync_folder_items(&state, &auth, &sync_contacts_request(None)).await)
+            .await;
+    assert!(
+        prime.contains("<m:ResponseCode>NoError</m:ResponseCode>"),
+        "an oversized page must be shrunk, not refused: {prime}"
+    );
+    assert!(
+        prime.len() <= 4096,
+        "the shrunk page must fit the ceiling: {} bytes",
+        prime.len()
+    );
+    assert!(
+        prime.contains("<m:IncludesLastItemInRange>false</m:IncludesLastItemInRange>"),
+        "a clipped page must tell the client to sync again: {prime}"
+    );
+    let created = prime.matches("<t:Create>").count();
+    assert!(
+        created > 0 && created < 20,
+        "the page must deliver a PREFIX of the address book: {created} creates"
+    );
+
+    // The returned cursor covers exactly what was delivered, so the next Sync
+    // delivers the remainder instead of repeating the prefix.
+    let token = extract_contact_sync_state(&prime);
+    let next = response_body(
+        handle_sync_folder_items(&state, &auth, &sync_contacts_request(Some(&token))).await,
+    )
+    .await;
+    assert!(
+        next.contains("<m:ResponseCode>NoError</m:ResponseCode>"),
+        "the continuation must succeed: {next}"
+    );
+    let more = next.matches("<t:Create>").count();
+    assert!(
+        more > 0 && more + created <= 20,
+        "the continuation delivers only the remainder: {more} after {created}"
+    );
+    let first_body = prime.contains("Contact 0");
+    assert!(
+        !(first_body && next.contains("Contact 0")),
+        "an already-delivered contact must not be re-sent"
     );
 }
 

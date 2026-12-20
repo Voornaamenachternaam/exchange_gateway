@@ -121,6 +121,12 @@ jobs:
     name: Supported-client protocol acceptance (A1 wire-level proxy)
     runs-on: ubuntu-latest
 
+    # Read-only: this job only checks out and runs tests. The workflow-level
+    # `contents: write` is needed by `test` (it commits the fuzz lockfile), so
+    # every other job narrows it explicitly.
+    permissions:
+      contents: read
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -153,6 +159,10 @@ jobs:
   lockfile-reproducibility:
     name: Locked dependency set (A8)
     runs-on: ubuntu-latest
+
+    # Read-only: it fetches and diffs the lockfiles, never writes to the repo.
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout code

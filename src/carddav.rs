@@ -102,13 +102,15 @@ fn classify_dav_response(resp_elem: &roxmltree::Node<'_, '_>) -> DavMember {
 /// The identity of a listing href: the absolute URL it resolves to against the
 /// addressbook home.
 ///
-/// Used ONLY for membership comparison. RFC 4918 §9.1 lets a multistatus answer
-/// a bare leaf name (`a.vcf`) or a path (`/dav/card/u/a.vcf`) for the SAME
-/// resource, so comparing raw strings would treat one contact as two — and
-/// `contacts::contact_server_id` hashes the href, so the client would be handed
-/// two ServerIds for it. An href that cannot be resolved compares against
-/// itself.
-fn href_identity(home: &str, href: &str) -> String {
+/// Used for membership comparison (listing dedup, the multiget-served set) AND
+/// by `contacts::plan_contact_diff`, so a contact keeps its ServerId when a
+/// later listing spells the SAME resource differently. RFC 4918 §9.1 lets a
+/// multistatus answer a bare leaf name (`a.vcf`) or a path
+/// (`/dav/card/u/a.vcf`) for the same resource, so comparing raw strings would
+/// treat one contact as two — and `contacts::contact_server_id` hashes the
+/// href, so the client would be handed two ServerIds for it. An href that
+/// cannot be resolved compares against itself.
+pub(crate) fn href_identity(home: &str, href: &str) -> String {
     reqwest::Url::parse(home)
         .and_then(|base| base.join(href))
         .map(|url| url.to_string())

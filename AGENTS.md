@@ -158,6 +158,34 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   the UNCHANGED SyncKey
   (`contacts_sync_acknowledges_mutations_when_the_page_cannot_fit`) — a Status 6
   there would discard the only acknowledgement those writes ever get.
+- **A Contacts mutation's receipt rides on EVERY answer, not just the budget
+  one.** The mutations are applied BEFORE the delivery snapshot is read, so ANY
+  later failure (a backend listing error, a CardDAV inventory that exceeds its
+  read cap, a typed page-budget refusal) must still echo the receipts: a
+  dropped `Add` receipt loses the minted ServerId (the retry creates a SECOND
+  contact) and a dropped `Change`/`Delete` receipt is an unacknowledged write.
+  `Responses` is present whenever the server processed client operations
+  ([MS-ASCMD] §2.2.3.154), independent of the collection Status. Only the
+  page-budget case promises progress (Status 1 + `<MoreAvailable/>`, key
+  unchanged); every other failure is Status 6 + the receipts, the incoming key
+  unchanged and NO `<MoreAvailable/>` (a failed page promises nothing)
+  (`contacts_sync_acknowledges_mutations_when_the_listing_fails`). The receipts
+  are charged against the ceiling first (`contacts_receipt_budget_…`), so this
+  branch is only taken when they fit.
+- **A Tasks/Notes Sync page is bounded by BYTES before its key commits.**
+  `handle_local_content_sync` sizes its `<Commands>` fragment from the EXACT
+  envelope (`SYNC_RESPONSE_PREFIX`/`_SUFFIX` + every already-rendered collection
+  + this collection's skeleton with the NEW SyncKey + the echoed
+  `<Responses>`), and `push_page_item` charges each rendered item PLUS the
+  `<MoreAvailable/>` tag while anything remains undelivered. A page that would
+  exceed `max_response_bytes` is CLIPPED: the cursor/journal position stops at
+  the last delivered row, so the next Sync resumes exactly there. Committing
+  first and letting the router veto the body would answer the client's retry
+  with Status 3 and force a full resync of a healthy collection
+  (`local_content_sync_page_is_byte_bounded_before_it_commits`). A page whose
+  FIRST item alone cannot fit commits nothing and answers a fitting Status 6
+  with the incoming key — that item is undeliverable at this ceiling, and
+  `<MoreAvailable/>` there would spin without progress.
 - **A Sync reply refuses to START a collection that cannot fit.**
   `sync_reply_has_room_for_collection` compares the fixed
   `SYNC_RESPONSE_PREFIX`/`_SUFFIX` + every already-rendered fragment +
@@ -233,6 +261,24 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   `sync_email_folder_items_refuses_an_oversized_page_without_committing_state`,
   `sync_calendar_folder_items_refuses_an_oversized_page_without_committing_state`,
   `sync_contacts_folder_items_refuses_an_oversized_cursor_without_persisting`.
+  The Contacts page SHRINKS instead of failing: `MaxChangesReturned` is an upper
+  bound, so `build_contacts_sync_page` is retried with a smaller `page_limit`
+  and the reply reports `IncludesLastItemInRange=false`; the PERMANENT
+  `ErrorMessageSizeExceeded` is reserved for a CURSOR that cannot fit without
+  changes (`sync_contacts_folder_items_shrinks_an_oversized_page_instead_of_failing`).
+  The EMAIL delta's durable REPLAY is measured too: a replay stored under an
+  earlier (larger) ceiling is DROPPED and the delta recomputed from the client's
+  cursor, because the client's retry carries the same cursor and would select
+  the same oversized replay forever
+  (`sync_email_folder_items_drops_an_oversized_replay_and_recomputes`).
+- **A size-limit refusal must FIT the response floor on its own.**
+  `validation::guard_response_size` replaces an over-ceiling body with a bare
+  HTTP 500, and these refusals exist precisely on paths whose write already
+  committed — a 500 there is non-diagnosable and indistinguishable from a
+  crash. The SOAP envelope of an `ErrorMessageSizeExceeded` response is ~962
+  bytes, so `ews::SIZE_LIMIT_MESSAGE` is a short constant and EVERY size error
+  is pinned against the 1024-byte `max_response_bytes()` floor
+  (`size_error_responses_fit_the_response_floor`).
 - **A committed EWS item mutation is ALWAYS acknowledged.** `ews::item_mutation_ack`
   is the single CreateItem/UpdateItem success renderer for the email and
   calendar paths: it echoes the full item while it fits the response ceiling and
