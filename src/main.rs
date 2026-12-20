@@ -1837,6 +1837,16 @@ async fn calendar_surface_degraded(
     if !state.cfg.prefer_jmap_calendar || state.jmap_client.is_none() {
         return Ok(true);
     }
+    // The runtime write gate is part of the calendar surface: the EWS
+    // create/update handlers also require `jmap_calendar_writes_enabled()`, so
+    // with no CalDAV a session that advertises calendars but whose JMAP write
+    // path was disabled by deploy-time verification has NO writable calendar
+    // backend. Reporting it healthy would hide a read-only calendar from the
+    // operator. Reads (free/busy, Find, Get) still work, so this is
+    // degradation, not an outage.
+    if !state.jmap_calendar_writes_enabled() {
+        return Ok(true);
+    }
     let Some(jmap) = state.auth_verifier.shared_jmap_client() else {
         return Ok(false);
     };

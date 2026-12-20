@@ -1234,6 +1234,72 @@ impl std::fmt::Display for ContactsPageBudgetExceeded {
 
 impl std::error::Error for ContactsPageBudgetExceeded {}
 
+/// The receipts for the client's own Sync mutations cannot fit the response
+/// ceiling, so the batch must be REFUSED before any write commits.
+///
+/// A receipt is the ONLY proof the client gets that a write succeeded (an
+/// `Add`'s receipt carries the minted ServerId the client needs to change or
+/// delete the contact later). A write whose receipt the router's response
+/// ceiling then refuses has committed with no deliverable acknowledgement, and
+/// a retry would rebuild the same over-ceiling receipts — an endless loop. The
+/// handler therefore checks this bound BEFORE applying any mutation and answers
+/// a retryable Status 6 with nothing written.
+#[derive(Debug)]
+pub struct ContactsReceiptBudgetExceeded {
+    /// Bytes the batch's receipts need.
+    pub needed: usize,
+    /// Bytes the reply may spend on them (`max_response_bytes` minus the fixed
+    /// envelope and the optional `<MoreAvailable/>`).
+    pub budget: usize,
+}
+
+impl std::fmt::Display for ContactsReceiptBudgetExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the mutation receipts need {} bytes but the Contacts Sync response budget for them is {}",
+            self.needed, self.budget
+        )
+    }
+}
+
+impl std::error::Error for ContactsReceiptBudgetExceeded {}
+
+/// Exact upper bound on the bytes the receipts for `mutations` add to a Sync
+/// reply (the `<Responses>…</Responses>` fragment).
+///
+/// An `Add` mints a `contact-<32 hex>` ServerId (40 bytes, all XML-safe), so
+/// its receipt is a fixed size; `Change`/`Delete` echo the client's ServerId,
+/// escaped exactly as [`render_contacts_mutation_responses`] will. A failure
+/// status (`"6"`) is the same one byte as success (`"1"`), so this bound holds
+/// for any outcome. Built with the real renderer so it cannot drift.
+pub fn contacts_mutation_receipt_bound(mutations: &[ContactsMutation]) -> usize {
+    if mutations.is_empty() {
+        return 0;
+    }
+    let placeholder = format!("contact-{}", "0".repeat(32));
+    let results: Vec<ContactsMutationResult> = mutations
+        .iter()
+        .map(|m| {
+            let (server_id, op_kind) = match m {
+                ContactsMutation::Add { .. } => (placeholder.clone(), ContactsOpKind::Add),
+                ContactsMutation::Change { server_id, .. } => {
+                    (server_id.clone(), ContactsOpKind::Change)
+                }
+                ContactsMutation::Delete { server_id } => {
+                    (server_id.clone(), ContactsOpKind::Delete)
+                }
+            };
+            ContactsMutationResult {
+                server_id,
+                status: "1",
+                op_kind,
+            }
+        })
+        .collect();
+    render_contacts_mutation_responses(&results).len()
+}
+
 /// Bytes a Contacts Sync `<Commands>` fragment may occupy once everything
 /// else in the reply is accounted for.
 ///
@@ -2538,8 +2604,22 @@ pub async fn apply_contacts_mutations(
     username: &str,
     password: &str,
     mutations_xml: &str,
+    max_receipt_bytes: usize,
 ) -> anyhow::Result<Vec<ContactsMutationResult>> {
     let mutations = parse_contacts_mutations(mutations_xml)?;
+    // Refuse the WHOLE batch before any write if its receipts cannot fit the
+    // response ceiling. Committing a write whose receipt the router then
+    // refuses loses the only acknowledgement the client gets (an `Add`'s
+    // minted ServerId is lost) and a retry rebuilds the same over-ceiling
+    // receipts, so the batch would never drain. Nothing has been written yet,
+    // so a retryable Status 6 is safe and honest.
+    let receipt_bound = contacts_mutation_receipt_bound(&mutations);
+    if receipt_bound > max_receipt_bytes {
+        return Err(anyhow::Error::new(ContactsReceiptBudgetExceeded {
+            needed: receipt_bound,
+            budget: max_receipt_bytes,
+        }));
+    }
     let mut results = Vec::new();
 
     // JMAP-first: use it whenever the configured client is present and the

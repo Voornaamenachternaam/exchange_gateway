@@ -13738,6 +13738,84 @@ async fn contacts_sync_acknowledges_mutations_when_the_page_cannot_fit() {
     );
 }
 
+/// A mutation batch whose RECEIPTS alone cannot fit the response ceiling is
+/// refused with Status 6 BEFORE any write commits: a write whose receipt the
+/// router then refuses loses the only acknowledgement the client gets (an
+/// `Add`'s minted ServerId), and a retry would rebuild the same over-ceiling
+/// receipts. Mutation caught: applying the mutations first and only then
+/// discovering the receipts do not fit (nothing is written here).
+#[tokio::test]
+async fn contacts_receipt_budget_refuses_the_batch_before_any_write() {
+    use crate::config::Config;
+    use crate::models::AppState;
+    use crate::storage::Storage;
+    use std::fmt::Write as _;
+
+    const CEILING: usize = 1024;
+    const MUTATIONS: usize = 20;
+    let (base, store) =
+        crate::contacts::contact_test_support::spawn_stub_contacts_server(Vec::new()).await;
+    let storage = Storage::new("sqlite::memory:").await.expect("storage");
+    storage.init_schema().await.expect("schema");
+    let cfg = Config {
+        jmap_base: base,
+        email_enabled: true,
+        mail_domain: "example.com".to_string(),
+        hmac_secret: SecretString::from("a".repeat(32)),
+        prefer_jmap_contacts: true,
+        max_response_bytes: CEILING,
+        ..Default::default()
+    };
+    let state = Arc::new(AppState::new(cfg, Arc::new(storage)));
+    let wbxml = Wbxml::new();
+    let password = SecretString::from("pw");
+    let ctx = SyncCtx {
+        state: &state,
+        username: "u",
+        password: &password,
+        wbxml: &wbxml,
+        as_wbxml: false,
+        request_id: "req-contacts-receipts",
+        device_id: "dev1",
+        global_window_size: None,
+    };
+
+    let mut xml = String::new();
+    for i in 0..MUTATIONS {
+        let _ = write!(
+            xml,
+            "<Add><ClientId>c{i}</ClientId><ApplicationData><Contacts:FirstName>N{i}</Contacts:FirstName>\
+             <Contacts:Email1Address>n{i}@example.com</Contacts:Email1Address></ApplicationData></Add>"
+        );
+    }
+    let coll = SyncCollection {
+        sync_key: Some("0".to_string()),
+        collection_id: Some("8".to_string()),
+        class: Some("Contacts".to_string()),
+        xml,
+        ..Default::default()
+    };
+    let body = response_text(handle_sync_collections(&ctx, &[coll]).await).await;
+    assert!(
+        body.contains("<Status>6</Status>"),
+        "an unfittable receipt batch must be refused: {body}"
+    );
+    assert!(
+        !body.contains("<Add><ServerId>"),
+        "no receipt may be echoed for a refused batch: {body}"
+    );
+    assert!(
+        body.len() <= CEILING,
+        "the refusal ({}) must fit the ceiling",
+        body.len()
+    );
+    assert_eq!(
+        store.lock().unwrap().len(),
+        0,
+        "the batch must be refused BEFORE any contact is written"
+    );
+}
+
 /// The per-collection admission bound is exact: a collection is started when
 /// its minimum envelope still fits, and skipped one byte past. Mutation caught:
 /// `<=` → `<` (refuses an exactly-fitting collection) or dropping the check

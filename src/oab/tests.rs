@@ -1109,3 +1109,67 @@ async fn manifest_etag_moves_with_the_content_version() {
         "an unchanged snapshot keeps a stable validator (so a poll gets 304)"
     );
 }
+
+/// The REAL handler must revalidate with the version-aware validator: an old
+/// manifest ETag (same payload, earlier version) gets a 200 naming the CURRENT
+/// versioned data file, and the current ETag gets a 304. A pure-function test
+/// alone cannot catch `serve_manifest` regressing to the payload ETag.
+/// Mutation caught: `serve_manifest` validating with `snapshot.etag`.
+#[tokio::test]
+async fn serve_manifest_revalidates_with_the_version_aware_etag() {
+    let storage = crate::storage::Storage::new("sqlite::memory:")
+        .await
+        .expect("storage");
+    storage.init_schema().await.expect("schema");
+    let cfg = crate::config::Config {
+        hmac_secret: secrecy::SecretString::from("a".repeat(32)),
+        ..Default::default()
+    };
+    let state = crate::models::AppState::new(cfg, Arc::new(storage));
+
+    let snapshot_a = state.oab_cache.adopt(1, b"identical".to_vec());
+    let _snapshot_b = state.oab_cache.adopt(2, b"changed".to_vec());
+    let snapshot_c = state.oab_cache.adopt(3, b"identical".to_vec());
+    assert_eq!(
+        snapshot_a.etag, snapshot_c.etag,
+        "the payloads are byte-identical, so the payload ETags match"
+    );
+    let old_etag = super::manifest_etag(&snapshot_a);
+    let current_etag = super::manifest_etag(&snapshot_c);
+    assert_ne!(old_etag, current_etag);
+
+    // The OLD validator must NOT 304 (it would pin the client to an obsolete
+    // data URL); it must serve a manifest naming the CURRENT versioned file.
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::IF_NONE_MATCH,
+        old_etag.parse().expect("etag header"),
+    );
+    let resp = super::serve_manifest(&state, &headers).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "an old manifest validator must revalidate to the current manifest"
+    );
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("manifest body");
+    let body = String::from_utf8(body.to_vec()).expect("utf8");
+    assert!(
+        body.contains(&format!("oab-{}-", snapshot_c.content_version)),
+        "the current versioned file must be advertised: {body}"
+    );
+
+    // The CURRENT validator gets a 304.
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::IF_NONE_MATCH,
+        current_etag.parse().expect("etag header"),
+    );
+    let resp = super::serve_manifest(&state, &headers).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_MODIFIED,
+        "the current validator must answer 304"
+    );
+}

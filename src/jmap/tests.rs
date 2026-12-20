@@ -1123,6 +1123,23 @@ fn internalize_template_swaps_only_the_origin_not_the_base_path() {
         .as_deref(),
         Some("http://127.0.0.1:8080/jmap/download/{accountId}/{blobId}")
     );
+    // A query-only template keeps its query: the first '/' is INSIDE the
+    // query, so a naive "path starts at the first slash" split would drop the
+    // `?upload=` and post to `/raw/...`. Mutation caught: splitting on '/'
+    // alone.
+    assert_eq!(
+        JmapClient::internalize_template(
+            "https://mail.example.com?upload=/raw/{accountId}",
+            "http://stalwart:8080/jmap",
+        )
+        .as_deref(),
+        Some("http://stalwart:8080?upload=/raw/{accountId}")
+    );
+    // A fragment-only template is preserved the same way.
+    assert_eq!(
+        JmapClient::internalize_template("https://h#frag", "http://stalwart:8080/jmap").as_deref(),
+        Some("http://stalwart:8080#frag")
+    );
     // Non-http(s) bases are refused rather than producing a `null` origin.
     assert_eq!(
         JmapClient::internalize_template("https://h/x", "file:///tmp"),

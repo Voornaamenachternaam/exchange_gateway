@@ -713,8 +713,14 @@ impl CarddavClient {
             }
         }
 
+        // The hrefs the multiget REPORT actually served. Every PROPFIND item
+        // NOT in this set is fetched individually below, so a REPORT that
+        // omits a member's `<address-data>` (or answers a partial multistatus)
+        // cannot make a live contact vanish from a successful listing.
+        let mut served: std::collections::HashSet<String> = std::collections::HashSet::new();
+
         // Batch fetch vCards in a single multiget REPORT for remaining items
-        // (More efficient than individual GETs)
+        // (More efficient than individual GETs).
         if !items.is_empty() {
             // Build a multi-get REPORT using <address-data> requests
             let report_body = r#"<?xml version="1.0"?>
@@ -757,6 +763,7 @@ impl CarddavClient {
                             .trim()
                             .to_string();
                         if !vcard.is_empty() && !href.is_empty() && etag != "\"\"" {
+                            served.insert(href.clone());
                             contacts.push(Contact {
                                 href,
                                 etag: Some(etag),
@@ -765,17 +772,20 @@ impl CarddavClient {
                         }
                     }
                 }
-                return Ok((contacts, new_sync_token));
             }
         }
 
-        // If the multiget REPORT is unsupported, oversized, or unparseable,
-        // degrade to per-resource GETs. Each GET is bounded to the vCard
-        // ceiling, and a body that cannot be read is an ERROR: a successful
-        // listing that silently OMITS a synced contact makes the EAS diff
-        // report it as deleted, so a bound or transport failure must never be
-        // read as "this contact does not exist".
+        // Fetch every item the multiget did NOT serve (the REPORT was
+        // unsupported, oversized, unparseable, or simply omitted the member)
+        // through an individual GET. Each GET is bounded to the vCard ceiling,
+        // and a body that cannot be read is an ERROR: a successful listing that
+        // silently OMITS a synced contact makes the EAS diff report it as
+        // deleted, so a bound or transport failure must never be read as "this
+        // contact does not exist".
         for (href, etag) in items {
+            if served.contains(&href) {
+                continue;
+            }
             // Route through `get_contact_optional`: it resolves the href with
             // `Url::join` (RFC 4918 §9.1 lets a REPORT answer a bare leaf name
             // OR an absolute path, and plain concatenation would double a
@@ -783,18 +793,24 @@ impl CarddavClient {
             // contact reported as deleted), enforces the configured origin
             // before attaching the user's credentials, and applies the
             // single-resource vCard ceiling.
-            let vcard = match self.get_contact_optional(username, password, &href).await {
+            let (vcard, get_etag) = match self.get_contact_optional(username, password, &href).await
+            {
                 // RFC 9110 §15.5.5: the resource vanished between PROPFIND and
                 // GET, so it is genuinely not part of this listing.
                 Ok(None) => continue,
-                Ok(Some((vcard, _))) => vcard,
+                Ok(Some((vcard, get_etag))) => (vcard, get_etag),
                 // `.with_context` keeps the typed `CalDavBodyTooLarge` in the
                 // error chain, so a caller can still downcast the refusal.
                 Err(e) => return Err(e.context(format!("CardDAV GET {href} failed"))),
             };
+            // Pair the body with the ETag from the SAME read. Using the earlier
+            // PROPFIND ETag would store a revision that may not match the body
+            // (a concurrent edit between PROPFIND and GET), and the next diff
+            // could then suppress the correction. Fall back to the PROPFIND
+            // ETag only when the GET omits one.
             contacts.push(Contact {
                 href,
-                etag: Some(etag),
+                etag: get_etag.or(Some(etag)),
                 vcard,
             });
         }

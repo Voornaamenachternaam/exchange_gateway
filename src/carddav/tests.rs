@@ -460,6 +460,82 @@ async fn fallback_listing_succeeds_when_every_vcard_is_readable() {
     assert!(contacts[0].vcard.contains("FN:A"));
 }
 
+/// A secondary multiget REPORT that omits one member's `<address-data>` must
+/// NOT drop that member from a successful listing: the missing href is fetched
+/// individually, and its body is paired with the ETag from that SAME GET (not
+/// the earlier PROPFIND ETag). Mutation caught: returning the multiget's
+/// contacts without reconciling against the PROPFIND inventory, which makes the
+/// EAS diff report a live contact as deleted; and reusing the PROPFIND ETag
+/// beside a GET body, which lets the next diff suppress a real change.
+#[tokio::test]
+async fn fallback_listing_fetches_members_the_multiget_report_omits() {
+    use wiremock::matchers::{body_string_contains, method, path};
+
+    let server = wiremock::MockServer::start().await;
+    let propfind = r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">
+        <D:response><D:href>a.vcf</D:href><D:propstat><D:prop><D:getetag>"propfind-a"</D:getetag></D:prop></D:propstat></D:response>
+        <D:response><D:href>b.vcf</D:href><D:propstat><D:prop><D:getetag>"propfind-b"</D:getetag></D:prop></D:propstat></D:response>
+        </D:multistatus>"#;
+    wiremock::Mock::given(method("PROPFIND"))
+        .respond_with(wiremock::ResponseTemplate::new(207).set_body_string(propfind))
+        .mount(&server)
+        .await;
+    // The SECONDARY multiget REPORT (has the empty <C:filter/>) serves ONLY
+    // a.vcf — b.vcf's <address-data> is omitted.
+    let multiget = r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">
+        <D:response><D:href>a.vcf</D:href><D:propstat><D:prop><D:getetag>"report-a"</D:getetag><C:address-data xmlns:C="urn:ietf:params:xml:ns:carddav">BEGIN:VCARD
+FN:A
+END:VCARD
+</C:address-data></D:prop></D:propstat></D:response>
+        </D:multistatus>"#;
+    wiremock::Mock::given(method("REPORT"))
+        .and(body_string_contains("<C:filter/>"))
+        .respond_with(wiremock::ResponseTemplate::new(207).set_body_string(multiget))
+        .mount(&server)
+        .await;
+    // The PRIMARY REPORT (no empty filter) is unsupported -> fallback.
+    wiremock::Mock::given(method("REPORT"))
+        .respond_with(wiremock::ResponseTemplate::new(400))
+        .mount(&server)
+        .await;
+    // b.vcf is fetched individually and reports its OWN ETag.
+    wiremock::Mock::given(method("GET"))
+        .and(path("/dav/card/u/b.vcf"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .insert_header("ETag", "\"get-b\"")
+                .set_body_string("BEGIN:VCARD\r\nFN:B\r\nEND:VCARD\r\n"),
+        )
+        .mount(&server)
+        .await;
+
+    let client = CarddavClient {
+        base: format!("{}/dav/card", server.uri()),
+        client: Client::new(),
+        vcard_body_cap: super::MAX_CARDDAV_BODY_BYTES,
+        listing_body_cap: super::MAX_CARDDAV_BODY_BYTES,
+    };
+    let (contacts, _token) = client
+        .list_contacts("u", "p", None)
+        .await
+        .expect("a fallback listing must not drop a member the multiget omitted");
+    assert_eq!(
+        contacts.len(),
+        2,
+        "every PROPFIND member must survive a partial multiget"
+    );
+    let b = contacts
+        .iter()
+        .find(|c| c.href == "b.vcf")
+        .expect("the omitted member must be fetched individually");
+    assert!(b.vcard.contains("FN:B"));
+    assert_eq!(
+        b.etag.as_deref(),
+        Some("\"get-b\""),
+        "the GET body must be paired with the GET's own ETag, not the PROPFIND one"
+    );
+}
+
 /// The ceiling is `>`, not `>=`, and it is enforced on BOTH paths: the
 /// `Content-Length` short-circuit and the streaming running total (a chunked
 /// response carries no length). Removing either guard leaves a case red.

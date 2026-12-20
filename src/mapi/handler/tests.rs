@@ -3282,6 +3282,11 @@ async fn read_stream_on_attachment_download_failure_is_fail_closed() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let base_for_session = base.clone();
+    // Counts blob GETs so the test proves the DOWNLOAD branch ran: an earlier
+    // failure (e.g. a bad session) would also yield NetworkError without ever
+    // reaching this route, and the old assertions could not tell them apart.
+    let downloads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let downloads_for_route = downloads.clone();
     let app = axum::Router::new()
         .route(
             "/session",
@@ -3304,7 +3309,13 @@ async fn read_stream_on_attachment_download_failure_is_fail_closed() {
         )
         .route(
             "/download/{account}/{blob}",
-            axum::routing::get(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+            axum::routing::get(move || {
+                let downloads = downloads_for_route.clone();
+                async move {
+                    downloads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                }
+            }),
         );
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
@@ -3359,6 +3370,10 @@ async fn read_stream_on_attachment_download_failure_is_fail_closed() {
         }
         _ => panic!("expected stream handle"),
     }
+    assert!(
+        downloads.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "the failing BLOB GET must actually have been attempted, not skipped by an earlier failure"
+    );
 }
 
 /// Control for the fail-closed test above, on the LAZY path: a successful
@@ -11697,6 +11712,10 @@ struct HierarchyStubCtl {
     base: String,
     fail: bool,
     share_with: Option<serde_json::Value>,
+    /// Number of JMAP API POSTs the stub received. A test that expects a
+    /// backend FAILURE asserts this is non-zero, so an earlier failure (e.g. a
+    /// session lookup) cannot masquerade as the branch under test.
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 async fn hierarchy_stub_session(
@@ -11719,6 +11738,7 @@ async fn hierarchy_stub_api(
     axum::Extension(ctl): axum::Extension<HierarchyStubCtl>,
     body: String,
 ) -> axum::response::Response {
+    ctl.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if ctl.fail {
         return axum::response::Response::builder()
             .status(500)
@@ -11756,6 +11776,15 @@ async fn hierarchy_stub_api(
 }
 
 async fn spawn_hierarchy_stub(fail: bool, share_with: Option<serde_json::Value>) -> String {
+    spawn_hierarchy_stub_counted(fail, share_with).await.0
+}
+
+/// Like [`spawn_hierarchy_stub`], but also returns a counter of API POSTs so a
+/// test can prove the backend was actually reached.
+async fn spawn_hierarchy_stub_counted(
+    fail: bool,
+    share_with: Option<serde_json::Value>,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     use axum::routing::{get, post};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -11764,10 +11793,12 @@ async fn spawn_hierarchy_stub(fail: bool, share_with: Option<serde_json::Value>)
         "http://127.0.0.1:{}",
         listener.local_addr().expect("addr").port()
     );
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let ctl = HierarchyStubCtl {
         base: base.clone(),
         fail,
         share_with,
+        calls: calls.clone(),
     };
     let app = axum::Router::new()
         .route("/session", get(hierarchy_stub_session))
@@ -11776,7 +11807,7 @@ async fn spawn_hierarchy_stub(fail: bool, share_with: Option<serde_json::Value>)
     tokio::spawn(async move {
         axum::serve(listener, app).await.expect("serve");
     });
-    base
+    (base, calls)
 }
 
 fn mapi_state_with_jmap(base: &str) -> MapiState {
@@ -11846,7 +11877,7 @@ fn response_code(out: &[u8]) -> RopErrorCode {
 
 #[tokio::test]
 async fn permission_table_backend_failure_is_disk_error_not_empty() {
-    let base = spawn_hierarchy_stub(true, None).await;
+    let (base, calls) = spawn_hierarchy_stub_counted(true, None).await;
     let state = mapi_state_with_jmap(&base);
     let jmap = crate::jmap::JmapClient::new(&base).expect("client");
     let sid = state
@@ -11866,6 +11897,10 @@ async fn permission_table_backend_failure_is_disk_error_not_empty() {
         "a hierarchy outage must not be reported as an empty permission table"
     );
     assert_eq!(out.len(), 6, "failure is the 6-byte ROP error envelope");
+    assert!(
+        calls.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "the failing backend must have been reached, not short-circuited earlier"
+    );
 }
 
 #[tokio::test]
@@ -11893,7 +11928,7 @@ async fn permission_table_without_sharing_is_a_valid_empty_table() {
 
 #[tokio::test]
 async fn open_message_backend_failure_is_retryable_not_not_found() {
-    let base = spawn_hierarchy_stub(true, None).await;
+    let (base, calls) = spawn_hierarchy_stub_counted(true, None).await;
     let state = mapi_state_with_jmap(&base);
     let jmap = crate::jmap::JmapClient::new(&base).expect("client");
     let sid = state
@@ -11920,6 +11955,10 @@ async fn open_message_backend_failure_is_retryable_not_not_found() {
         response_code(&out),
         RopErrorCode::DiskError,
         "a failed Email/query must be retryable, not a false NotFound"
+    );
+    assert!(
+        calls.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "the failing Email/query must have been reached, not short-circuited earlier"
     );
 }
 

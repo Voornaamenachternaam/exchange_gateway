@@ -92,6 +92,62 @@ async fn small_jwks_body_is_parsed_and_the_cap_is_not_a_blanket_refusal() {
     );
 }
 
+/// The streaming guard (no `Content-Length`) is the ONLY bound for a chunked
+/// JWKS: a body of EXACTLY the ceiling is read and parsed, one byte past it is
+/// refused. Mutation caught: removing the in-loop running-total check, which
+/// the declared-length tests above cannot see.
+#[tokio::test]
+async fn chunked_jwks_body_is_bounded_at_the_ceiling() {
+    use axum::body::Body;
+    use futures_util::stream;
+
+    async fn verify_chunked(total: usize) -> Result<(), VerifyError> {
+        let mut body = String::from(r#"{"keys":[]}"#);
+        body.push_str(&" ".repeat(total - body.len()));
+        let bytes = body.into_bytes();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let port = listener.local_addr().expect("addr").port();
+        let app = axum::Router::new().fallback(axum::routing::get(move || {
+            let bytes = bytes.clone();
+            async move {
+                // A streamed body has no Content-Length, so only the reader
+                // bounds it. Build the chunks per call (an `io::Error` is not
+                // `Clone`, so the closure cannot capture a pre-built vector).
+                let chunks: Vec<Result<axum::body::Bytes, std::io::Error>> = bytes
+                    .chunks(16 * 1024)
+                    .map(|c| Ok(axum::body::Bytes::copy_from_slice(c)))
+                    .collect();
+                axum::response::Response::builder()
+                    .status(axum::http::StatusCode::OK)
+                    .body(Body::from_stream(stream::iter(chunks)))
+                    .expect("chunked response")
+            }
+        }));
+        let guard = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve stub");
+        });
+        let verifier = TokenVerifier::new(format!("http://127.0.0.1:{port}"), "aud".into())
+            .expect("token verifier");
+        let out = verifier.verify(&unsigned_token("k1")).await.map(|_| ());
+        guard.abort();
+        out
+    }
+
+    assert!(
+        matches!(
+            verify_chunked(super::MAX_JWKS_BYTES).await,
+            Err(VerifyError::UnknownKid)
+        ),
+        "a chunked body at the ceiling must be read and parsed"
+    );
+    assert!(
+        verify_chunked(super::MAX_JWKS_BYTES + 1).await.is_err(),
+        "a chunked body one byte past the ceiling must be refused"
+    );
+}
+
 /// Serve `body` at `/discovery/v2.0/keys` and build a verifier for that issuer.
 async fn jwks_stub(body: String) -> (TokenVerifier, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

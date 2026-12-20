@@ -72,14 +72,20 @@ fn html_escape_output_is_bounded_and_metacharacter_free() {
         for c in ['<', '>', '"', '\''] {
             assert!(!escaped.contains(c), "escape left {c:?} raw in {escaped:?}");
         }
-        assert!(
-            !escaped.contains('&')
-                || escaped.contains("&amp;")
-                || escaped.contains("&lt;")
-                || escaped.contains("&gt;")
-                || escaped.contains("&quot;")
-                || escaped.contains("&#39;"),
-            "escape produced a bare ampersand: {escaped:?}"
+        // Every `&` must be escaped, not just one: unescaping the output
+        // must restore the input EXACTLY. A "contains a recognized entity"
+        // check is too weak — `&amp;&lt;&gt;` with only the first `&` escaped
+        // (`&amp;amp;&lt;&gt;`) still contains valid entities and would pass.
+        // Only the round-trip catches a partial escape.
+        let decoded = escaped
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&amp;", "&");
+        assert_eq!(
+            decoded, value,
+            "escape is not a faithful round-trip (a partial escape leaves the input changed): {escaped:?}"
         );
     }
 }

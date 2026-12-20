@@ -3002,6 +3002,200 @@ async fn sync_email_folder_items_prime_seeds_keyword_baseline() {
     );
 }
 
+/// A page the router's response ceiling would refuse must NOT be committed or
+/// cached: the handler builds the response, measures it, and answers a
+/// retryable `ErrorServerBusy` with the sync state untouched. A retry with a
+/// smaller `MaxChangesReturned` then recomputes a fitting page — the old order
+/// committed the state and cached the oversized page, so reducing
+/// `MaxChangesReturned` could never make progress and a later prime would
+/// resume from an undelivered state.
+#[tokio::test]
+async fn sync_email_folder_items_refuses_an_oversized_page_without_committing_state() {
+    use axum::routing::{get, post};
+    use serde_json::{Value, json};
+    use std::sync::Arc as StdArc;
+
+    #[derive(Clone)]
+    struct Ctl {
+        base: String,
+        n: usize,
+        subject: String,
+        // The page the most recent `Email/query` returned; `Email/get` reaches
+        // its ids by BACK-REFERENCE (`#ids`), so the stub must remember them.
+        last_page: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    async fn session(axum::Extension(ctl): axum::Extension<Ctl>) -> axum::Json<Value> {
+        axum::Json(json!({
+            "apiUrl": ctl.base,
+            "downloadUrl": format!("{}/download/{{accountId}}/{{blobId}}", ctl.base),
+            "uploadUrl": format!("{}/upload/{{accountId}}", ctl.base),
+            "eventSourceUrl": format!("{}/eventsource", ctl.base),
+            "state": "s",
+            "username": "u",
+            "accounts": {"a": {"name": "u", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+            "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+            "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500}}
+        }))
+    }
+
+    async fn api(
+        axum::Extension(ctl): axum::Extension<Ctl>,
+        body: String,
+    ) -> axum::response::Response {
+        let req: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let all_ids: Vec<String> = (0..ctl.n).map(|i| format!("m{i}")).collect();
+        let mut responses = Vec::new();
+        for call in req
+            .get("methodCalls")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
+            let cid = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
+            let args = call.get(1).cloned().unwrap_or(Value::Null);
+            let result = match name {
+                "Mailbox/query" => json!({"accountId":"a","ids":["mbx-inbox"],"total":1}),
+                "Email/queryChanges" => {
+                    let added: Vec<Value> = all_ids
+                        .iter()
+                        .enumerate()
+                        .map(|(i, id)| json!({"id": id, "index": i}))
+                        .collect();
+                    json!({
+                        "accountId": "a",
+                        "oldQueryState": "S0",
+                        "newQueryState": "S1",
+                        "added": added,
+                        "removed": [],
+                        "updated": [],
+                    })
+                }
+                "Email/query" => {
+                    let position =
+                        args.get("position").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let limit = args
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .map_or(ctl.n, |l| l as usize);
+                    let page: Vec<String> =
+                        all_ids.iter().skip(position).take(limit).cloned().collect();
+                    *ctl.last_page.lock().unwrap() = page.clone();
+                    json!({"accountId":"a","queryState":"QS0","ids":page,"total":ctl.n,"position":position})
+                }
+                "Email/get" => {
+                    // `Email/get` reaches the query's ids by BACK-REFERENCE
+                    // (`#ids`), not an explicit `ids` array; fall back to the
+                    // page the preceding `Email/query` stored.
+                    let requested = args
+                        .get("ids")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            ctl.last_page
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .cloned()
+                                .map(Value::String)
+                                .collect()
+                        });
+                    let only_keywords = args
+                        .get("properties")
+                        .and_then(Value::as_array)
+                        .map(|a| a.len() == 1 && a[0].as_str() == Some("keywords"))
+                        .unwrap_or(false);
+                    let list: Vec<Value> = requested
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|id| {
+                            if only_keywords {
+                                json!({"id": id, "keywords": {"$seen": true}})
+                            } else {
+                                json!({"id": id, "mailboxIds": {"mbx-inbox": true}, "keywords": {"$seen": true}, "subject": ctl.subject, "receivedAt": "2026-01-01T00:00:00Z"})
+                            }
+                        })
+                        .collect();
+                    json!({"accountId":"a","state":"D0","list":list})
+                }
+                _ => json!({"accountId":"a"}),
+            };
+            responses.push(json!([name, result, cid]));
+        }
+        let resp = json!({"methodResponses": responses, "sessionState": "s"});
+        axum::response::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(serde_json::to_vec(&resp).unwrap()))
+            .unwrap()
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let ctl = Ctl {
+        base: base.clone(),
+        n: 20,
+        subject: "s".repeat(400),
+        last_page: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+    };
+    let app = axum::Router::new()
+        .route("/session", get(session))
+        .route("/", post(api))
+        .layer(axum::Extension(ctl));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let storage = crate::storage::Storage::new("sqlite::memory:")
+        .await
+        .unwrap();
+    storage.init_schema().await.unwrap();
+    let cfg = crate::config::Config {
+        jmap_base: base.clone(),
+        email_enabled: true,
+        mail_domain: "example.com".to_string(),
+        hmac_secret: SecretString::from("a".repeat(32)),
+        max_response_bytes: 4096,
+        ..Default::default()
+    };
+    let state = StdArc::new(crate::models::AppState::new(cfg, StdArc::new(storage)));
+
+    let owner = owner_from_username("user@example.com");
+    let folder_id = folder_id_for(owner, DistinguishedFolder::Inbox);
+    // Seed the delta state the request echoes, so this exercises the DELTA path
+    // (the one that commits delivery state and caches the page) rather than the
+    // prime path.
+    state
+        .storage
+        .set_ews_sync_state(owner, &folder_id, "S0")
+        .await
+        .expect("persist delta state");
+
+    let big = r#"<m:SyncFolderItems><m:ItemShape/><m:SyncFolderId><t:DistinguishedFolderId Id="inbox"/></m:SyncFolderId><m:SyncState>S0</m:SyncState><m:MaxChangesReturned>100</m:MaxChangesReturned></m:SyncFolderItems>"#;
+    let resp = handle_sync_folder_items(&state, &meeting_auth(), big).await;
+    let status = resp.status();
+    let text = response_body(resp).await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "an over-ceiling delta page must be a retryable error, not a 500 from the router; body: {text}"
+    );
+    assert!(text.contains("ErrorServerBusy"), "{text}");
+    assert_eq!(
+        state
+            .storage
+            .get_ews_sync_state(owner, &folder_id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("S0"),
+        "a refused delta page must NOT advance the sync state (the old order committed it and \
+         cached the oversized page, so a retry could never make progress and a later prime would \
+         resume from an undelivered state)"
+    );
+}
+
 /// A message that leaves the mailbox between `Email/query` and `Email/get`
 /// is a GHOST: it sits inside the prime's query state, so no later delta
 /// ever reports its departure and the client would keep an item it cannot
@@ -7316,6 +7510,41 @@ async fn category_list_covers_the_bounded_scan_window() {
     );
 }
 
+/// A single attacker-authored keyword longer than the retained-label ceiling
+/// must fail the read closed: a bounded email COUNT does not bound the labels,
+/// so the union is bounded as it is built. Mutation caught: retaining every
+/// label without a byte budget (the accumulated set grows with the sender's
+/// keyword data, not with the sample size).
+#[tokio::test]
+async fn category_list_retained_bytes_are_bounded() {
+    let huge: &'static str = Box::leak(
+        "x".repeat(super::CATEGORY_SCAN_MAX_LABEL_BYTES + 1)
+            .into_boxed_str(),
+    );
+    let ids = vec!["m0".to_string()];
+    let mut keywords = std::collections::HashMap::new();
+    keywords.insert("m0".to_string(), vec![huge]);
+    let base = spawn_category_stub(ids, keywords, false, false).await;
+    let state = category_test_state(&base).await;
+    let auth = meeting_auth();
+
+    let resp = handle_get_user_configuration(
+        &state,
+        &auth,
+        &user_config_body("CategoryList", "msgfolderroot"),
+    )
+    .await;
+    let text = response_body(resp).await;
+    assert!(
+        text.contains("ResponseClass=\"Error\""),
+        "an over-budget label set must fail closed, got: {text}"
+    );
+    assert!(
+        !text.contains(&"x".repeat(1024)),
+        "no over-budget label may be served: {text}"
+    );
+}
+
 /// B3: a backend FAILURE while deriving the category list is a typed error,
 /// never an empty list. An empty `StringArray` (or no entry at all) under
 /// `NoError` tells the client its categories are gone.
@@ -8276,6 +8505,89 @@ async fn push_callback_response_body_is_bounded() {
         unsub,
         Ok(PushDeliveryStatus::Unsubscribed),
         "a small acknowledgement is still parsed"
+    );
+
+    // The AT-ceiling case must be an `Unsubscribe` so the assertion
+    // distinguishes ACCEPTANCE from REFUSAL: a `>`->`>=` mutation would
+    // refuse the at-ceiling body and answer `Delivered`, failing this. The
+    // over-ceiling case stays `Delivered` (a 2xx is delivered regardless).
+    fn padded_unsubscribe(total: usize) -> String {
+        let head = "<Envelope><Body><SendNotificationResponse><SubscriptionStatus>Unsubscribe</SubscriptionStatus>";
+        let tail = "</SendNotificationResponse></Body></Envelope>";
+        let pad = total - head.len() - tail.len();
+        format!("{head}{}{tail}", " ".repeat(pad))
+    }
+    let at_cap_unsub =
+        deliver_against(200, padded_unsubscribe(super::MAX_PUSH_RESPONSE_BYTES)).await;
+    assert_eq!(
+        at_cap_unsub,
+        Ok(PushDeliveryStatus::Unsubscribed),
+        "an Unsubscribe body AT the ceiling must be read and honoured (guards are `>`, not `>=`)"
+    );
+    let past_cap_unsub =
+        deliver_against(200, padded_unsubscribe(super::MAX_PUSH_RESPONSE_BYTES + 1)).await;
+    assert_eq!(
+        past_cap_unsub,
+        Ok(PushDeliveryStatus::Delivered),
+        "an Unsubscribe one byte past the ceiling is bounded (Delivered), not honoured"
+    );
+}
+
+/// The same at/one-past boundary on the NO-`Content-Length` (chunked) path,
+/// where only the streaming accumulator bounds the body. Mutation caught:
+/// removing the in-loop running-total check (the declared-length tests above
+/// cannot see it).
+#[tokio::test]
+async fn push_callback_chunked_ack_is_bounded_at_the_ceiling() {
+    use crate::notifications::{PushDeliveryStatus, PushNotifier};
+    use futures_util::stream;
+
+    async fn deliver_chunked(total: usize) -> Result<PushDeliveryStatus, ()> {
+        let head = "<Envelope><Body><SendNotificationResponse><SubscriptionStatus>Unsubscribe</SubscriptionStatus>";
+        let tail = "</SendNotificationResponse></Body></Envelope>";
+        let pad = total - head.len() - tail.len();
+        let body = format!("{head}{}{tail}", " ".repeat(pad)).into_bytes();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
+        let port = listener.local_addr().expect("addr").port();
+        let app = axum::Router::new().fallback(axum::routing::any(move || {
+            let body = body.clone();
+            async move {
+                let chunks: Vec<Result<axum::body::Bytes, std::io::Error>> = body
+                    .chunks(16 * 1024)
+                    .map(|c| Ok(axum::body::Bytes::copy_from_slice(c)))
+                    .collect();
+                axum::response::Response::builder()
+                    .status(axum::http::StatusCode::OK)
+                    .body(axum::body::Body::from_stream(stream::iter(chunks)))
+                    .expect("chunked response")
+            }
+        }));
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve stub");
+        });
+        let notifier = super::EwsPushNotifier::new(reqwest::Client::new());
+        notifier
+            .deliver(PushDelivery {
+                subscription_id: "s1".into(),
+                url: format!("http://127.0.0.1:{port}/push"),
+                caller_data: None,
+                watermark: 0,
+                events: Vec::new(),
+            })
+            .await
+    }
+
+    assert_eq!(
+        deliver_chunked(super::MAX_PUSH_RESPONSE_BYTES).await,
+        Ok(PushDeliveryStatus::Unsubscribed),
+        "a chunked Unsubscribe AT the ceiling must be read and honoured"
+    );
+    assert_eq!(
+        deliver_chunked(super::MAX_PUSH_RESPONSE_BYTES + 1).await,
+        Ok(PushDeliveryStatus::Delivered),
+        "a chunked Unsubscribe one byte past the ceiling is bounded (Delivered), not honoured"
     );
 }
 

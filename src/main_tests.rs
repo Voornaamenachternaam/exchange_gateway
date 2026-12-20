@@ -577,6 +577,27 @@ async fn response_body_past_the_ceiling_is_refused() {
     );
 }
 
+/// One byte past the ceiling is refused. The large-oversize case above would
+/// also pass a `len > limit + 1` guard, so this pins the exact boundary.
+#[tokio::test]
+async fn response_body_one_byte_past_the_ceiling_is_refused() {
+    use tower::ServiceExt;
+
+    let state = state_with_response_cap(2048).await;
+    let service = middleware::from_fn(normalize_protocol_path).layer(build_router(state));
+    let request = Request::builder()
+        .method("GET")
+        .uri("/__response_size_probe?n=2049")
+        .body(axum::body::Body::empty())
+        .expect("request");
+    let resp = service.oneshot(request).await.expect("response");
+    assert_eq!(
+        resp.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "a response one byte past the ceiling must be refused"
+    );
+}
+
 /// Exactly at the ceiling is allowed: the guard is `>`, not `>=`, so a
 /// legitimate maximum-sized response is not refused.
 #[tokio::test]
@@ -936,6 +957,21 @@ async fn readiness_names_calendar_when_jmap_calendar_is_not_preferred() {
 async fn readiness_names_calendar_when_the_email_client_is_disabled() {
     let jmap = jmap_session_stub(true).await;
     let state = readiness_state_with_calendar(&jmap, "", Some(("admin", "pw")), false, true).await;
+    let resp = health_check(State(state)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(degraded_header(&resp).as_deref(), Some("calendar"));
+}
+
+/// The runtime JMAP calendar WRITE gate is part of the calendar surface: with
+/// no CalDAV and the write path disabled (deploy-time verification proved it
+/// lossy), the EWS create/update handlers have no backend, so readiness must
+/// name `calendar` even though the session advertises the capability.
+/// Mutation caught: reporting on the capability alone and ignoring the gate.
+#[tokio::test]
+async fn readiness_names_calendar_when_the_jmap_write_gate_is_disabled() {
+    let jmap = jmap_session_stub(true).await;
+    let state = readiness_state(&jmap, "", Some(("admin", "pw"))).await;
+    state.disable_jmap_calendar_writes();
     let resp = health_check(State(state)).await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(degraded_header(&resp).as_deref(), Some("calendar"));

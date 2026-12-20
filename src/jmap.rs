@@ -2453,12 +2453,19 @@ impl JmapClient {
             return None;
         }
         let origin = base.origin().ascii_serialization();
-        // Find where the path begins (3rd '/' after the scheme, or first '/' overall).
+        // The authority ends at the first '/', '?', or '#' after the scheme.
+        // Using the first '/' alone is wrong for a query-only template such as
+        // `http://host?upload=/raw/{accountId}`: the first slash is INSIDE the
+        // query, so the origin rebase would drop the `?upload=` and post to the
+        // wrong path. Splitting on any of the three keeps a query-only template
+        // query-only and preserves a path+query template verbatim.
         let scheme_end = template.find("://")?;
         let after_scheme = &template[scheme_end + 3..];
-        let path_start = after_scheme.find('/').map(|p| scheme_end + 3 + p)?;
-        let template_path = &template[path_start..];
-        Some(format!("{origin}{template_path}"))
+        let rest = match after_scheme.find(['/', '?', '#']) {
+            Some(i) => &after_scheme[i..],
+            None => "",
+        };
+        Some(format!("{origin}{rest}"))
     }
 
     /// Build the download URL for a blob, validating that `blob_id` conforms

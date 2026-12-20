@@ -168,6 +168,16 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   another collection and the router would veto the whole reply after the page
   committed. NOTE the 1 KiB `max_response_bytes()` floor: the envelope alone is
   ~600 bytes, so only a LATER collection can ever be refused.
+  **RESIDUAL (documented, NOT fully solved):** the check reserves only a later
+  collection's MIN envelope (256 bytes), not its ACTUAL rendered size, and the
+  Contacts page is sized without reserving room for later collections. So a
+  Contacts page that leaves >= 256 bytes, followed by a later collection whose
+  real response exceeds the remaining space, can still push the reply over the
+  ceiling AFTER Contacts committed — the router 500s and the client retries the
+  same request (the committed `contact_map` rows suppress the Adds). A robust
+  fix needs per-collection byte budgets (or a render-then-commit split) for
+  EVERY collection type, which is a larger redesign; it is tracked as a residual
+  in ROADMAP item 18 (d), not claimed solved.
 - **Readiness answers inside ONE overall budget.** `/health/ready` (and the
   `/health` alias) runs several sequential network probes (SMTP TCP connect,
   status-only arbiter probe, calendar-capability lookup). Per-phase deadlines
@@ -2242,7 +2252,9 @@ boundary). ROADMAP item 12 documents the Find round-3/round-4 behavior.
   acceptance execution) and A2 (digest-pinned live Stalwart qualification
   matrix) remain OPEN.
 - OAB hardening (B9/B10): the manifest advertises an immutable
-  `oab-<version>.oab`; `OabCache` retains a bounded snapshot history (8
+  `oab-<version>-<sha256>.oab` (the payload digest is part of the identity, so
+  a version reused by a restarted process never resolves to different bytes);
+  `OabCache` retains a bounded snapshot history (8
   entries / one `MAX_OAB_BYTES`) so manifest→data is one snapshot even across a
   refresh; an evicted version is `OabError::SnapshotExpired` (503, retry the
   manifest). Adoption is ordered by a monotonic START ticket

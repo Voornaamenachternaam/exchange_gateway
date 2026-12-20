@@ -1,8 +1,9 @@
 use super::{
-    CarddavContact, CarddavPhoto, ContactsMutation, EAS_CONTACT_PICTURE_MAX_BASE64,
-    EasContactFields, HashSet, K_NAME, K_NOTE, classify_carddav_photo, contact_address_records,
-    decode_photo_data_capped, jscard_has_email, merge_vcards, parse_contacts_mutations,
-    photo_blob_id, picture_exceeds_eas_limit, picture_media_type, render_eas_contact,
+    CarddavContact, CarddavPhoto, ContactsMutation, ContactsMutationResult, ContactsOpKind,
+    EAS_CONTACT_PICTURE_MAX_BASE64, EasContactFields, HashSet, K_NAME, K_NOTE,
+    classify_carddav_photo, contact_address_records, decode_photo_data_capped, jscard_has_email,
+    merge_vcards, parse_contacts_mutations, photo_blob_id, picture_exceeds_eas_limit,
+    picture_media_type, render_contacts_mutation_responses, render_eas_contact,
     validate_image_structure, vcard, vcard_from_eas, verify_contact_photo_round_trip,
     verify_contact_round_trip,
 };
@@ -901,4 +902,33 @@ fn contact_vcard_body_cap_fits_a_max_size_photo() {
     };
     assert_eq!(super::contact_photo_cap(&cfg), 3 * 1024);
     assert!(super::contact_vcard_body_cap(&cfg) < cap);
+}
+
+/// A receipt echoes a client-supplied ServerId, which can contain XML-special
+/// characters (`&`, `<`, quotes). It MUST be escaped so the Sync reply stays
+/// well-formed. Pinned so a future renderer change cannot drop the escaping.
+#[test]
+fn render_contacts_mutation_responses_escapes_client_server_ids() {
+    let results = vec![
+        ContactsMutationResult {
+            server_id: "contact-a&b<c>\"d".to_string(),
+            status: "1",
+            op_kind: ContactsOpKind::Change,
+        },
+        ContactsMutationResult {
+            server_id: "contact-e&f".to_string(),
+            status: "6",
+            op_kind: ContactsOpKind::Delete,
+        },
+    ];
+    let xml = render_contacts_mutation_responses(&results);
+    assert!(
+        !xml.contains("a&b") && xml.contains("a&amp;b&lt;c&gt;"),
+        "the ServerId must be XML-escaped: {xml}"
+    );
+    assert!(
+        xml.contains("e&amp;f"),
+        "the delete id must be escaped: {xml}"
+    );
+    assert!(xml.starts_with("<Responses>") && xml.ends_with("</Responses>"));
 }

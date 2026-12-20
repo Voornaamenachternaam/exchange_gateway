@@ -6312,26 +6312,6 @@ async fn handle_sync_email_folder_items(
         .cloned()
         .collect();
     departed_ids.extend(left_ids);
-    if let Err(e) = state
-        .storage
-        .set_ews_sync_state_with_seeds(
-            owner,
-            &folder_id,
-            &changes.new_state,
-            &pending_seeds,
-            &seeded_ids.iter().cloned().collect::<Vec<_>>(),
-            &departed_ids,
-        )
-        .await
-    {
-        tracing::error!(folder_id = %folder_id, error = %e, "Failed to set EWS email sync state; failing closed");
-        return operation_error_response(
-            &EwsAction::SyncFolderItems,
-            "ErrorServerBusy",
-            "Failed to persist the email sync state",
-            StatusCode::SERVICE_UNAVAILABLE,
-        );
-    }
 
     // A page that reported no change is the end of the change set; a page that
     // came back at the `maxChanges` cap (`has_more_changes`) was clipped, so
@@ -6358,6 +6338,67 @@ async fn handle_sync_email_folder_items(
         &changes.new_state,
         &uuid::Uuid::new_v4().simple().to_string(),
     );
+
+    // Build the response BEFORE committing anything, so a page the router's
+    // response ceiling would refuse is never committed, cached, or baselined.
+    // Committing the state first (the old order) left the replay cache serving
+    // the oversized page for every retry — a client that reduced
+    // `MaxChangesReturned` could not make progress — and a later prime would
+    // resume from a state whose changes were never delivered. With the size
+    // checked up front, a refused page leaves the cursor and the flag baseline
+    // untouched, so a retry (with a smaller `MaxChangesReturned`) recomputes a
+    // page that fits.
+    let response = format!(
+        r#"<m:SyncFolderItemsResponse xmlns:m="{}" xmlns:t="{}"><m:ResponseMessages><m:SyncFolderItemsResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:SyncState>{}</m:SyncState><m:IncludesLastItemInRange>{}</m:IncludesLastItemInRange><m:Changes>{}</m:Changes></m:SyncFolderItemsResponseMessage></m:ResponseMessages></m:SyncFolderItemsResponse>"#,
+        EWS_MSG_NS,
+        EWS_TYPE_NS,
+        xml_escape(&outgoing_sync_state),
+        includes_last,
+        changes_xml
+    );
+    let resp = soap_ok(response);
+    let response_len = axum::body::HttpBody::size_hint(resp.body())
+        .exact()
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0);
+    if response_len > state.cfg.max_response_bytes() {
+        tracing::warn!(
+            folder_id = %folder_id,
+            size = response_len,
+            limit = state.cfg.max_response_bytes(),
+            "EWS email sync page exceeds the response ceiling; refusing it without committing state so a smaller page can make progress"
+        );
+        return operation_error_response(
+            &EwsAction::SyncFolderItems,
+            "ErrorServerBusy",
+            "The email sync page exceeds the response size limit; retry with a smaller MaxChangesReturned",
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
+    }
+
+    // The page FITS, so its durable side effects may now commit. Ordering below
+    // is unchanged: state + seeds atomically, then the replay record, then the
+    // flag baseline (only when the replay write succeeded).
+    if let Err(e) = state
+        .storage
+        .set_ews_sync_state_with_seeds(
+            owner,
+            &folder_id,
+            &changes.new_state,
+            &pending_seeds,
+            &seeded_ids.iter().cloned().collect::<Vec<_>>(),
+            &departed_ids,
+        )
+        .await
+    {
+        tracing::error!(folder_id = %folder_id, error = %e, "Failed to set EWS email sync state; failing closed");
+        return operation_error_response(
+            &EwsAction::SyncFolderItems,
+            "ErrorServerBusy",
+            "Failed to persist the email sync state",
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
+    }
 
     // Cache the EXACT response for the incoming cursor BEFORE advancing the flag
     // baseline, so a retry that echoes `old_state_token` (e.g. the HTTP response
@@ -6428,15 +6469,7 @@ async fn handle_sync_email_folder_items(
         }
     }
 
-    let response = format!(
-        r#"<m:SyncFolderItemsResponse xmlns:m="{}" xmlns:t="{}"><m:ResponseMessages><m:SyncFolderItemsResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:SyncState>{}</m:SyncState><m:IncludesLastItemInRange>{}</m:IncludesLastItemInRange><m:Changes>{}</m:Changes></m:SyncFolderItemsResponseMessage></m:ResponseMessages></m:SyncFolderItemsResponse>"#,
-        EWS_MSG_NS,
-        EWS_TYPE_NS,
-        xml_escape(&outgoing_sync_state),
-        includes_last,
-        changes_xml
-    );
-    soap_ok(response)
+    resp
 }
 
 /// One contact in an EWS contacts sync snapshot.
@@ -14327,6 +14360,15 @@ async fn build_user_configuration_dictionary(
 const CATEGORY_SCAN_MAX_EMAILS: usize = 1000;
 /// `Email/get` explicit-id ceiling (RFC 8621 §5.1 `maxObjectsInGet` default).
 const CATEGORY_SCAN_GET_BATCH: usize = 500;
+/// Ceiling on the total RETAINED label bytes across the scan.
+///
+/// A bounded email count does not bound the labels: every keyword is
+/// attacker-authored (a sender writes it) and arbitrarily long, and one email
+/// can carry many, so the union is bounded here as it is built. Exceeding it
+/// fails closed (a truncated list would silently drop categories, which the
+/// client then deletes) — a mailbox with more than this much keyword data is
+/// pathological and a retry is the cheaper error.
+const CATEGORY_SCAN_MAX_LABEL_BYTES: usize = 1024 * 1024;
 
 /// Collect the union of the account's JMAP email `keywords` (excluding the
 /// `$`-prefixed system keywords) to serve as the master category list.
@@ -14378,6 +14420,9 @@ async fn collect_jmap_category_labels(
     }
 
     let mut labels = std::collections::BTreeSet::new();
+    // Running total so the byte bound is O(1) per inserted label, not a
+    // re-sum over the whole set (which would be O(n²) on a hostile mailbox).
+    let mut retained_bytes = 0usize;
     for batch in ids.chunks(CATEGORY_SCAN_GET_BATCH) {
         let emails = jmap
             .get_emails(
@@ -14404,7 +14449,16 @@ async fn collect_jmap_category_labels(
         }
         for email in &emails {
             for label in email.category_labels() {
-                labels.insert(label);
+                let len = label.len();
+                if labels.insert(label) {
+                    retained_bytes = retained_bytes.saturating_add(len);
+                    if retained_bytes > CATEGORY_SCAN_MAX_LABEL_BYTES {
+                        anyhow::bail!(
+                            "category list: retained label bytes exceed the {} byte ceiling",
+                            CATEGORY_SCAN_MAX_LABEL_BYTES
+                        );
+                    }
+                }
             }
         }
     }

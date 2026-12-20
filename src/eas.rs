@@ -9557,6 +9557,11 @@ async fn handle_sync_collections(ctx: &SyncCtx<'_>, collections: &[SyncCollectio
             // change delivery below.
             let mut error_xml: Option<String> = None;
 
+            // Bytes the collections already rendered before this one occupy.
+            // Used both to size the client-mutation receipts and to reserve the
+            // server-page envelope below.
+            let already_rendered: usize = collection_responses.iter().map(String::len).sum();
+
             // Apply client mutations if present
             if has_mutations {
                 // Permission checks similar to calendar
@@ -9597,12 +9602,32 @@ async fn handle_sync_collections(ctx: &SyncCtx<'_>, collections: &[SyncCollectio
                         xml_escape(collection_id)
                     ));
                 } else {
+                    // The receipts for these mutations are echoed into THIS
+                    // reply, so they must fit the ceiling BEFORE any write
+                    // commits. Reserve the fixed envelope (without receipts)
+                    // AND the optional `<MoreAvailable/>` the page-budget
+                    // fallback below may need; a batch that cannot fit is
+                    // refused (Status 6, nothing written) so the client retries
+                    // instead of the gateway committing writes whose receipts
+                    // the router would refuse.
+                    let envelope_no_receipts = contacts_sync_reserved_bytes(
+                        collection_id,
+                        CONTACTS_SYNC_KEY_LEN,
+                        0,
+                        already_rendered,
+                    );
+                    let receipt_budget = state
+                        .cfg
+                        .max_response_bytes()
+                        .saturating_sub(envelope_no_receipts)
+                        .saturating_sub(crate::contacts::CONTACTS_MORE_AVAILABLE_TAG.len());
                     // Apply the client mutations
                     match crate::contacts::apply_contacts_mutations(
                         state,
                         username,
                         password.expose_secret(),
                         coll_xml_ref,
+                        receipt_budget,
                     )
                     .await
                     {
@@ -9611,7 +9636,18 @@ async fn handle_sync_collections(ctx: &SyncCtx<'_>, collections: &[SyncCollectio
                                 crate::contacts::render_contacts_mutation_responses(&results);
                         }
                         Err(e) => {
-                            tracing::error!(request_id = %request_id, error = %e, "Failed to apply contacts mutations");
+                            if e.downcast_ref::<crate::contacts::ContactsReceiptBudgetExceeded>()
+                                .is_some()
+                            {
+                                tracing::warn!(
+                                    request_id = %request_id,
+                                    collection_id = %collection_id,
+                                    error = %e,
+                                    "Contacts mutation receipts cannot fit the response ceiling; refusing the batch before any write"
+                                );
+                            } else {
+                                tracing::error!(request_id = %request_id, error = %e, "Failed to apply contacts mutations");
+                            }
                             error_xml = Some(format!(
                                 "<Collection><Class>Contacts</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>6</Status></Collection>",
                                 xml_escape(incoming_key),
@@ -9636,8 +9672,6 @@ async fn handle_sync_collections(ctx: &SyncCtx<'_>, collections: &[SyncCollectio
                     // suppress the redelivery. A guess (a percentage of the
                     // ceiling) either under-reserves at a small ceiling or
                     // refuses a deliverable command at a large one.
-                    let already_rendered: usize =
-                        collection_responses.iter().map(String::len).sum();
                     let reserved_bytes = contacts_sync_reserved_bytes(
                         collection_id,
                         CONTACTS_SYNC_KEY_LEN,

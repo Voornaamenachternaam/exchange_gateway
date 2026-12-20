@@ -318,6 +318,63 @@ fn smime_partial_load_is_reloaded_after_the_deadline() {
 
 // --- ROADMAP item 14: EWS delta lock identity, cancellation and reclamation ---
 
+/// Competing FIRST acquisitions of an ABSENT key must resolve to ONE mutex.
+/// The test above seeds the entry with `holder` before the contenders start, so
+/// a non-atomic lookup-then-insert would pass it; here the key is absent when
+/// every task is released together, so two callers that each create their own
+/// mutex would surface as more than one distinct pointer. `DashMap::entry`
+/// (used by `lock_ews_delta`) is a single atomic get-or-insert.
+/// Mutation caught: replacing the atomic entry with a lookup-then-insert.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_first_acquisitions_of_an_absent_key_share_one_mutex() {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const TASKS: usize = 8;
+    let state = state_for(Config::default()).await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(TASKS));
+    let inside = Arc::new(AtomicUsize::new(0));
+    let max_inside = Arc::new(AtomicUsize::new(0));
+
+    let mut tasks = Vec::new();
+    for _ in 0..TASKS {
+        let state = state.clone();
+        let barrier = barrier.clone();
+        let inside = inside.clone();
+        let max_inside = max_inside.clone();
+        tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            let guard = state.lock_ews_delta("fresh@example.com", "inbox").await;
+            let ptr = guard.mutex_ptr().expect("mutex");
+            let now_inside = inside.fetch_add(1, Ordering::SeqCst) + 1;
+            max_inside.fetch_max(now_inside, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            inside.fetch_sub(1, Ordering::SeqCst);
+            ptr
+        }));
+    }
+
+    let mut pointers = HashSet::new();
+    for task in tasks {
+        pointers.insert(task.await.expect("task"));
+    }
+    assert_eq!(
+        pointers.len(),
+        1,
+        "every first acquirer of an absent key must share ONE mutex"
+    );
+    assert_eq!(
+        max_inside.load(Ordering::SeqCst),
+        1,
+        "the shared mutex must serialize its holders"
+    );
+    assert_eq!(
+        state.ews_delta_locks.len(),
+        0,
+        "the entry is pruned once every guard is dropped"
+    );
+}
+
 /// High-cardinality `(owner, folder)` churn must not grow `ews_delta_locks`:
 /// the guard prunes its entry once nothing references the mutex.
 /// Mutation caught: leaving entries in place (the pre-item-14 behaviour) makes
