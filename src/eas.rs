@@ -9605,11 +9605,23 @@ async fn handle_sync_collections(ctx: &SyncCtx<'_>, collections: &[SyncCollectio
                 None => {
                     // Perform server-side sync to fetch changes (after applying
                     // client mutations), windowed per MS-ASCMD §2.2.3.199.
-                    // The mutation responses are echoed into the SAME reply, so
-                    // their size is reserved out of the Contacts page budget:
-                    // a page the response ceiling would refuse is a page the
-                    // client can never receive, and its committed diff would be
-                    // lost.
+                    // The page is sized against the EXACT fixed bytes of the
+                    // rest of the reply — the Sync wrapper, this collection's
+                    // `<Collection>` skeleton, the echoed mutation responses
+                    // and every collection already rendered — because a page
+                    // the response ceiling refuses is a page the client can
+                    // never receive, and its committed `contact_map` rows then
+                    // suppress the redelivery. A guess (a percentage of the
+                    // ceiling) either under-reserves at a small ceiling or
+                    // refuses a deliverable command at a large one.
+                    let already_rendered: usize =
+                        collection_responses.iter().map(String::len).sum();
+                    let reserved_bytes = contacts_sync_reserved_bytes(
+                        collection_id,
+                        CONTACTS_SYNC_KEY_LEN,
+                        contact_mutation_responses.len(),
+                        already_rendered,
+                    );
                     match crate::contacts::sync_contacts(
                         state,
                         username,
@@ -9617,7 +9629,7 @@ async fn handle_sync_collections(ctx: &SyncCtx<'_>, collections: &[SyncCollectio
                         Some(incoming_key),
                         device_id,
                         Some(effective_collection_window),
-                        contact_mutation_responses.len(),
+                        reserved_bytes,
                     )
                     .await
                     {
@@ -9713,9 +9725,7 @@ async fn handle_sync_collections(ctx: &SyncCtx<'_>, collections: &[SyncCollectio
 
     // Build multi-collection response
     let collections_xml = collection_responses.join("");
-    let resp_xml = format!(
-        r#"<?xml version="1.0" encoding="utf-8"?><Sync xmlns="AirSync:" xmlns:Email="Email:" xmlns:Email2="Email2:" xmlns:Calendar="Calendar:" xmlns:Contacts="Contacts:" xmlns:Tasks="Tasks:" xmlns:Notes="Notes:" xmlns:AirSyncBase="AirSyncBase:"><Collections>{collections_xml}</Collections></Sync>"#
-    );
+    let resp_xml = format!("{SYNC_RESPONSE_PREFIX}{collections_xml}{SYNC_RESPONSE_SUFFIX}");
     xml_or_wbxml_response(wbxml, as_wbxml, &resp_xml, request_id)
 }
 
@@ -10344,6 +10354,46 @@ async fn handle_local_content_sync(ctx: &LocalContentSyncCtx<'_>) -> String {
         mutation_responses,
         commands
     )
+}
+
+/// Fixed XML around every Sync collection fragment.
+///
+/// Split out so the Contacts page budget can reserve the EXACT envelope the
+/// final response will carry (a percentage guess either under-reserves at a
+/// small ceiling — committing a page the router then refuses — or
+/// over-reserves at a large one and refuses a command that would have fit).
+const SYNC_RESPONSE_PREFIX: &str = r#"<?xml version="1.0" encoding="utf-8"?><Sync xmlns="AirSync:" xmlns:Email="Email:" xmlns:Email2="Email2:" xmlns:Calendar="Calendar:" xmlns:Contacts="Contacts:" xmlns:Tasks="Tasks:" xmlns:Notes="Notes:" xmlns:AirSyncBase="AirSyncBase:"><Collections>"#;
+const SYNC_RESPONSE_SUFFIX: &str = "</Collections></Sync>";
+
+/// Length of the Contacts SyncKey the gateway generates: a simple (hyphen-free)
+/// UUID, `Uuid::new_v4().simple().to_string()`.
+const CONTACTS_SYNC_KEY_LEN: usize = 32;
+
+/// Exact bytes a Contacts Sync reply spends OUTSIDE its `<Commands>` fragment:
+/// the `Sync` wrapper, this collection's `<Collection>` skeleton, the echoed
+/// mutation `<Responses>`, and every collection already rendered before it.
+///
+/// The generated SyncKey is a 32-character simple UUID; `sync_key_len` lets a
+/// caller reserve that (an upper bound is used, never less). Callers pass the
+/// result as `reserved_bytes` to `contacts::sync_contacts`, so the fragment
+/// budget plus this reservation can never exceed `max_response_bytes`.
+pub(crate) fn contacts_sync_reserved_bytes(
+    collection_id: &str,
+    sync_key_len: usize,
+    mutation_responses: usize,
+    already_rendered: usize,
+) -> usize {
+    let skeleton = format!(
+        "<Collection><Class>Contacts</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>1</Status><MoreAvailable/><Commands></Commands></Collection>",
+        "0".repeat(sync_key_len),
+        crate::util::xml_escape(collection_id),
+    );
+    SYNC_RESPONSE_PREFIX
+        .len()
+        .saturating_add(SYNC_RESPONSE_SUFFIX.len())
+        .saturating_add(skeleton.len())
+        .saturating_add(mutation_responses)
+        .saturating_add(already_rendered)
 }
 
 /// Effective EAS Sync `WindowSize` for a collection (MS-ASCMD §2.2.3.199).

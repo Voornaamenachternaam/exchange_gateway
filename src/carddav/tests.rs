@@ -44,7 +44,7 @@ fn derive_base_from_caldav_ignores_host_containing_dav() {
 #[test]
 fn from_caldav_base_sets_dav_card_root() {
     let client =
-        CarddavClient::from_caldav_base("http://stalwart:8080/dav/").expect("carddav client");
+        CarddavClient::from_caldav_base("http://stalwart:8080/dav/", 4096).expect("carddav client");
     assert_eq!(client.base, "http://stalwart:8080/dav/card");
 }
 
@@ -76,6 +76,7 @@ async fn list_contact_hrefs_fails_closed_on_member_errors() {
     let client = CarddavClient {
         base: format!("{}/dav/card", server.uri()),
         client: Client::new(),
+        vcard_body_cap: super::MAX_CARDDAV_BODY_BYTES,
     };
 
     // Healthy listing with: a live member, a RESOURCE-level GONE member
@@ -153,6 +154,7 @@ fn addressbook_home_matches_stalwart_layout() {
     let client = CarddavClient {
         base: "http://stalwart:8080/dav/card".to_string(),
         client: Client::new(),
+        vcard_body_cap: super::MAX_CARDDAV_BODY_BYTES,
     };
     assert_eq!(
         client.addressbook_home("testuser@redacted.com"),
@@ -174,6 +176,7 @@ async fn get_contact_rejects_off_origin_hrefs() {
     let client = CarddavClient {
         base: format!("{}/dav/card", server.uri()),
         client: Client::new(),
+        vcard_body_cap: super::MAX_CARDDAV_BODY_BYTES,
     };
 
     let (body, _) = client
@@ -213,6 +216,7 @@ async fn oversized_carddav_body_is_refused_before_parse() {
     let client = CarddavClient {
         base: format!("{}/dav/card", server.uri()),
         client: Client::new(),
+        vcard_body_cap: super::MAX_CARDDAV_BODY_BYTES,
     };
     // Valid XML, but past the ceiling: the refusal must come from the size
     // guard, not from a parse error, or the guard is not what protects the
@@ -250,6 +254,7 @@ async fn carddav_body_within_the_ceiling_still_parses() {
     let client = CarddavClient {
         base: format!("{}/dav/card", server.uri()),
         client: Client::new(),
+        vcard_body_cap: super::MAX_CARDDAV_BODY_BYTES,
     };
     let body = "<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:carddav\">\
         <D:response><D:href>/dav/card/u/a.vcf</D:href>\
@@ -363,12 +368,15 @@ async fn fallback_listing_propagates_an_unreadable_vcard_body() {
         )
         .mount(&server)
         .await;
-    // The second vCard is past the single-resource ceiling.
+    // The second vCard is past the SINGLE-RESOURCE ceiling, which is far below
+    // the 32 MiB listing ceiling. Mutation caught: reading the GET under the
+    // listing reader would accept this body (a supported 25 MiB photo needs
+    // more than 32 MiB once base64-inflated and folded).
+    const RESOURCE_CAP: usize = 64;
     wiremock::Mock::given(method("GET"))
         .and(path("/dav/card/u/b.vcf"))
         .respond_with(
-            wiremock::ResponseTemplate::new(200)
-                .set_body_string("x".repeat(super::MAX_CARDDAV_BODY_BYTES + 1)),
+            wiremock::ResponseTemplate::new(200).set_body_string("x".repeat(RESOURCE_CAP + 1)),
         )
         .mount(&server)
         .await;
@@ -376,15 +384,18 @@ async fn fallback_listing_propagates_an_unreadable_vcard_body() {
     let client = CarddavClient {
         base: format!("{}/dav/card", server.uri()),
         client: Client::new(),
+        vcard_body_cap: RESOURCE_CAP,
     };
     let err = client
         .list_contacts("u", "p", None)
         .await
         .expect_err("an unreadable vCard must fail the whole listing, not omit the contact");
-    assert!(
-        err.downcast_ref::<crate::caldav::CalDavBodyTooLarge>()
-            .is_some(),
-        "the typed bound must survive the context wrapper, got: {err}"
+    let typed = err
+        .downcast_ref::<crate::caldav::CalDavBodyTooLarge>()
+        .expect("the typed bound must survive the context wrapper");
+    assert_eq!(
+        typed.limit, RESOURCE_CAP,
+        "the GET must be read under the single-resource cap"
     );
 }
 
@@ -418,6 +429,7 @@ async fn fallback_listing_succeeds_when_every_vcard_is_readable() {
     let client = CarddavClient {
         base: format!("{}/dav/card", server.uri()),
         client: Client::new(),
+        vcard_body_cap: super::MAX_CARDDAV_BODY_BYTES,
     };
     let (contacts, _token) = client
         .list_contacts("u", "p", None)
@@ -523,11 +535,11 @@ async fn report_listing_propagates_an_oversized_individual_vcard() {
         .respond_with(wiremock::ResponseTemplate::new(207).set_body_string(report))
         .mount(&server)
         .await;
+    const RESOURCE_CAP: usize = 64;
     wiremock::Mock::given(method("GET"))
         .and(path("/dav/card/u/b.vcf"))
         .respond_with(
-            wiremock::ResponseTemplate::new(200)
-                .set_body_string("x".repeat(super::MAX_CARDDAV_BODY_BYTES + 1)),
+            wiremock::ResponseTemplate::new(200).set_body_string("x".repeat(RESOURCE_CAP + 1)),
         )
         .mount(&server)
         .await;
@@ -535,14 +547,170 @@ async fn report_listing_propagates_an_oversized_individual_vcard() {
     let client = CarddavClient {
         base: format!("{}/dav/card", server.uri()),
         client: Client::new(),
+        vcard_body_cap: RESOURCE_CAP,
     };
     let err = client
         .list_contacts("u", "p", None)
         .await
         .expect_err("an oversized member GET must fail the listing, not omit the contact");
-    assert!(
-        err.downcast_ref::<crate::caldav::CalDavBodyTooLarge>()
-            .is_some(),
-        "the typed bound must survive the context wrapper, got: {err}"
+    let typed = err
+        .downcast_ref::<crate::caldav::CalDavBodyTooLarge>()
+        .expect("the typed bound must survive the context wrapper");
+    assert_eq!(
+        typed.limit, RESOURCE_CAP,
+        "the member GET must be read under the single-resource cap"
     );
+}
+
+/// The declared-length guard must fire BEFORE the body arrives. Mutation
+/// caught: removing the `Content-Length` short-circuit leaves a complete
+/// oversized body to the running-total check, so a test that only serves a
+/// complete body cannot see the guard go away. Here the response DECLARES a
+/// length past the ceiling and then never sends its body: only the early guard
+/// can answer, and it must do so within the deadline.
+#[tokio::test]
+async fn declared_over_cap_body_is_refused_before_the_body_arrives() {
+    use axum::body::Body;
+    use axum::routing::get;
+    use futures_util::StreamExt;
+
+    const LIMIT: usize = 64;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let app = axum::Router::new().route(
+        "/stall",
+        get(|| async {
+            // Declares more than the ceiling, sends one byte, then stalls
+            // forever: the running-total guard can never complete.
+            let chunks: Vec<Result<Vec<u8>, std::io::Error>> = vec![Ok(vec![b'x'])];
+            axum::response::Response::builder()
+                .status(axum::http::StatusCode::OK)
+                .header(axum::http::header::CONTENT_LENGTH, (LIMIT + 1).to_string())
+                .body(Body::from_stream(
+                    futures_util::stream::iter(chunks).chain(futures_util::stream::pending()),
+                ))
+                .expect("stub response")
+        }),
+    );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let resp = reqwest::Client::new()
+        .get(format!("{base}/stall"))
+        .send()
+        .await
+        .expect("headers arrive");
+    assert_eq!(
+        resp.content_length(),
+        Some(LIMIT as u64 + 1),
+        "the stub must declare the oversized length"
+    );
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        super::read_body_capped_to(resp, LIMIT),
+    )
+    .await
+    .expect("the declared length must be refused without awaiting the body")
+    .expect_err("a declared length past the ceiling is refused");
+    let typed = err
+        .downcast_ref::<crate::caldav::CalDavBodyTooLarge>()
+        .expect("the refusal must be the typed CalDavBodyTooLarge");
+    assert_eq!(typed.limit, LIMIT);
+}
+
+/// A single-resource GET boundary is EXACT: a body of exactly the resource cap
+/// is served, one byte past is refused with that cap. Mutation caught: reading
+/// the GET under the listing ceiling (`>=`, or the wrong limit), which would
+/// both accept an over-cap resource and report the wrong ceiling.
+#[tokio::test]
+async fn single_resource_get_boundary_is_exact() {
+    use wiremock::matchers::{method, path};
+
+    const RESOURCE_CAP: usize = 64;
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(method("GET"))
+        .and(path("/dav/card/u/exact.vcf"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_string("x".repeat(RESOURCE_CAP)),
+        )
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(method("GET"))
+        .and(path("/dav/card/u/over.vcf"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_string("x".repeat(RESOURCE_CAP + 1)),
+        )
+        .mount(&server)
+        .await;
+    let client = CarddavClient {
+        base: format!("{}/dav/card", server.uri()),
+        client: Client::new(),
+        vcard_body_cap: RESOURCE_CAP,
+    };
+
+    let (exact, _etag) = client
+        .get_contact("u", "p", "exact.vcf")
+        .await
+        .expect("a body at the resource cap is served");
+    assert_eq!(exact.len(), RESOURCE_CAP);
+
+    let err = client
+        .get_contact("u", "p", "over.vcf")
+        .await
+        .expect_err("one byte past the resource cap is refused");
+    let typed = err
+        .downcast_ref::<crate::caldav::CalDavBodyTooLarge>()
+        .expect("the typed bound is preserved");
+    assert_eq!(typed.limit, RESOURCE_CAP);
+}
+
+/// The fallback's per-resource GET must resolve the REPORT/PROPFIND href the
+/// way RFC 4918 §9.1 allows: a ROOT-RELATIVE path is absolute on the same
+/// host, not a leaf appended to the addressbook home. Mutation caught: plain
+/// concatenation (`{home}{href}`) requests `<home>/dav/card/u/a.vcf`, gets a
+/// 404 and silently omits a live contact — which the EAS diff reports as
+/// deleted on the device.
+#[tokio::test]
+async fn fallback_listing_resolves_a_root_relative_href() {
+    use wiremock::matchers::{method, path};
+
+    let server = wiremock::MockServer::start().await;
+    let propfind = r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">
+        <D:response><D:href>/dav/card/u/a.vcf</D:href><D:propstat><D:prop><D:getetag>"1"</D:getetag></D:prop></D:propstat></D:response>
+        </D:multistatus>"#;
+    wiremock::Mock::given(method("PROPFIND"))
+        .respond_with(wiremock::ResponseTemplate::new(207).set_body_string(propfind))
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(method("REPORT"))
+        .respond_with(wiremock::ResponseTemplate::new(400))
+        .mount(&server)
+        .await;
+    // ONLY the resolved path is served; a concatenated path would 404.
+    wiremock::Mock::given(method("GET"))
+        .and(path("/dav/card/u/a.vcf"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_string("BEGIN:VCARD\r\nFN:A\r\nEND:VCARD\r\n"),
+        )
+        .mount(&server)
+        .await;
+
+    let client = CarddavClient {
+        base: format!("{}/dav/card", server.uri()),
+        client: Client::new(),
+        vcard_body_cap: 4096,
+    };
+    let (contacts, _token) = client
+        .list_contacts("u", "p", None)
+        .await
+        .expect("a root-relative href must resolve, not 404");
+    assert_eq!(
+        contacts.len(),
+        1,
+        "the live contact must not be dropped: {contacts:?}"
+    );
+    assert!(contacts[0].vcard.contains("FN:A"));
 }

@@ -528,6 +528,18 @@ async fn oversized_live_response_is_a_typed_error_not_an_empty_result() {
     let Some((client, user, pass)) = live() else {
         return skip("oversized_live_response_is_a_typed_error_not_an_empty_result");
     };
+    // WARM the session cache at the NORMAL ceiling first: otherwise the 1 KiB
+    // cap could be refusing the `/session` document itself and the test would
+    // never exercise the oversized `Mailbox/query`+`Mailbox/get` body it claims
+    // to pin. The cache is shared across the `with_max_response_bytes` move.
+    client
+        .get_account_id(&user, &pass)
+        .await
+        .expect("warm the session cache at the default ceiling");
+    assert!(
+        client.session_cache_entries() >= 1,
+        "the session must be cached before the ceiling is lowered"
+    );
     let capped = client.with_max_response_bytes(1024);
     let err = capped
         .query_mailboxes(&user, &pass)
@@ -927,9 +939,20 @@ async fn email_query_pages_past_five_hundred_objects() {
         .await
         .expect("Email/query page 2");
     assert_eq!(total2, TOTAL as u64);
-    let mut seen: std::collections::HashSet<String> = first.into_iter().collect();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    assert_eq!(first.len(), 500, "the first page carries 500 ids");
+    for id in first {
+        assert!(
+            seen.insert(id),
+            "the first page must not repeat an id (a short page would)"
+        );
+    }
+    assert_eq!(seen.len(), 500, "the first page holds 500 DISTINCT ids");
     for id in second {
-        seen.insert(id);
+        assert!(
+            seen.insert(id),
+            "paging delivered a DUPLICATE id (anchorOffset 0 instead of 1?)"
+        );
     }
     assert_eq!(
         seen.len(),

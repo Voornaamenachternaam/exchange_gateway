@@ -42,9 +42,18 @@ fn jwks_uri_well_formed() {
 
 /// A JWKS document is backend-authored: one past the 1 MiB ceiling is a fetch
 /// failure (fail closed, no keys), never an unbounded buffer.
+///
+/// The body is VALID JSON (`{"keys":[]}` padded with whitespace), so the only
+/// thing that can produce `JwksFetch` here is the size guard: without it the
+/// document parses and verification reaches `UnknownKid`. Mutation caught:
+/// removing the ceiling. (An invalid-JSON fixture would fail the same way
+/// without the guard, so it could never see the guard go away.)
 #[tokio::test]
 async fn oversized_jwks_body_is_a_fetch_failure() {
-    let (verifier, _guard) = jwks_stub("x".repeat(super::MAX_JWKS_BYTES + 1)).await;
+    let mut body = String::from(r#"{"keys":[]}"#);
+    body.push_str(&" ".repeat(super::MAX_JWKS_BYTES + 1 - body.len()));
+    assert_eq!(body.len(), super::MAX_JWKS_BYTES + 1);
+    let (verifier, _guard) = jwks_stub(body).await;
     let err = verifier.verify(&unsigned_token("k1")).await.unwrap_err();
     assert!(
         matches!(err, VerifyError::JwksFetch),

@@ -3449,8 +3449,50 @@ async fn read_stream_on_a_lazily_downloaded_empty_blob_succeeds() {
     assert_eq!(out.len(), 8, "Success carries the 2-byte DataSize");
     assert_eq!(downloads.load(Ordering::SeqCst), 1, "one download");
 
-    // The fetched EMPTY buffer is attached, so a second read is served from
-    // memory instead of downloading again.
+    // The fetched EMPTY buffer is attached, so a SECOND read of the same stream
+    // is served from memory instead of downloading again. Dispatching the read
+    // is what proves the download predicate (`!stream_meta.4`) is honoured:
+    // inspecting the handle alone would still pass if every read re-downloaded.
+    let body = [0x2C, 0, 4, 5, 0];
+    let mut cur = Buf::new(&body);
+    cur.take_u8().ok();
+    let mut out2 = Vec::new();
+    let snap = state.sessions.get(&sid).expect("session");
+    execute_one_rop(
+        RopId::ROP_READ_STREAM,
+        &mut cur,
+        &mut out2,
+        &RopContext {
+            session_id: &sid,
+            sessions: &state.sessions,
+            snap: &snap,
+            jmap: Some(&jmap),
+            caldav: None,
+            carddav: None,
+            cfg: &Config::default(),
+            username: "u@example.com",
+            password: Some(&password),
+            logon_id: 0,
+            budget: super::MAX_EXECUTE_RESPONSE_BYTES,
+            subscription_manager: None,
+            push_registry: &std::sync::Arc::new(crate::jmap_push::PushMonitorRegistry::new()),
+            storage: None,
+        },
+    )
+    .await
+    .expect("second read stream dispatch");
+    let rv2 = u32::from_le_bytes([out2[2], out2[3], out2[4], out2[5]]);
+    assert_eq!(RopErrorCode::from_u32(rv2), RopErrorCode::Success);
+    assert_eq!(
+        u16::from_le_bytes([out2[6], out2[7]]),
+        0,
+        "the second read is a successful EOF"
+    );
+    assert_eq!(
+        downloads.load(Ordering::SeqCst),
+        1,
+        "the attached buffer must not be re-downloaded"
+    );
     let snap = state.sessions.get(&sid).expect("session");
     match snap.handles.get(&4).expect("stream handle") {
         Handle::Stream { data, .. } => assert_eq!(

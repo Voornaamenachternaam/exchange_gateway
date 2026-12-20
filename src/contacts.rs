@@ -1199,25 +1199,28 @@ pub struct ContactsSyncResult {
     pub more_available: bool,
 }
 
-/// Headroom reserved in a Contacts Sync reply for everything that is not a
-/// rendered command: the WBXML envelope, the `<Collection>` element and the
-/// echoed mutation `<Responses>`.
+/// Bytes a Contacts Sync `<Commands>` fragment may occupy once everything
+/// else in the reply is accounted for.
 ///
-/// The fragment is plain XML and its WBXML encoding is never larger (each
-/// element costs a one-byte tag token instead of `2*len(tag)+2` octets, plus a
-/// short string-length prefix), so bounding the FRAGMENT at
-/// `max_response_bytes - envelope - echoed mutations` keeps the final body
-/// inside the router's ceiling.
-const CONTACTS_SYNC_ENVELOPE_MARGIN: usize = 64 * 1024;
-
-/// Bytes a Contacts Sync `<Commands>` fragment may occupy, after the envelope
-/// headroom (never more than a quarter of a small ceiling) and the mutation
-/// responses already rendered for this request.
+/// `reserved_bytes` MUST be the EXACT fixed size of the rest of the response —
+/// the `Sync` wrapper, this collection's `<Collection>` skeleton (Class,
+/// SyncKey, CollectionId, Status, MoreAvailable and the `<Commands>` wrapper),
+/// the mutation `<Responses>` echoed into the same reply, and every collection
+/// already rendered before this one (see
+/// `eas::contacts_sync_reserved_bytes`). The fragment is plain XML and its
+/// WBXML encoding is never larger (each element costs a one-byte tag token
+/// instead of `2*len(tag)+2` octets, plus a short string-length prefix), so
+/// bounding the XML fragment this way keeps the final body inside the router's
+/// ceiling.
+///
+/// A blanket percentage headroom is WRONG in both directions: at a small
+/// ceiling it under-reserves (the real envelope is ~500 bytes, so a page can
+/// be committed and then refused with a 500, and the committed `contact_map`
+/// rows suppress the redelivery on the client's retry), and at a large one it
+/// over-reserves (a command that would fit the whole reply is refused with
+/// Status 6 and can never drain).
 fn contacts_sync_budget(max_response_bytes: usize, reserved_bytes: usize) -> usize {
-    let envelope = CONTACTS_SYNC_ENVELOPE_MARGIN.min(max_response_bytes / 4);
-    max_response_bytes
-        .saturating_sub(envelope)
-        .saturating_sub(reserved_bytes)
+    max_response_bytes.saturating_sub(reserved_bytes)
 }
 
 /// Shared diff logic: `current` is the authoritative backend snapshot. The

@@ -97,9 +97,14 @@ wait_for_jmap_auth() {
 }
 
 mkdir -p "${STALWART_WORKDIR}/etc" "${STALWART_WORKDIR}/data"
-# The image runs as uid 2000; a 0777 scratch dir lets it write without needing
-# chown (the runner may or may not have passwordless sudo here).
-chmod 0777 "${STALWART_WORKDIR}" "${STALWART_WORKDIR}/etc" "${STALWART_WORKDIR}/data"
+# The image runs as uid 2000 and must WRITE the mounted config/data dirs, so
+# those two are world-writable (no chown is available on every runner).
+# The WORKDIR itself stays PRIVATE: `stalwart.env` lives there and the workflow
+# SOURCES it, so a world-writable parent would let any local account replace
+# the directory entry and execute commands as the workflow account — the 0600
+# on the file protects only its contents, not its name.
+chmod 0700 "${STALWART_WORKDIR}"
+chmod 0777 "${STALWART_WORKDIR}/etc" "${STALWART_WORKDIR}/data"
 cp "${SCRIPT_DIR}/config.json" "${STALWART_WORKDIR}/etc/config.json"
 chmod 0644 "${STALWART_WORKDIR}/etc/config.json"
 

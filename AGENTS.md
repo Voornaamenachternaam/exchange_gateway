@@ -86,12 +86,17 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   min(configured `max_attachment_bytes`, `DEFAULT_MAX_ATTACHMENT_BYTES`) — the
   value the MAPI `HasAttachments` indicator classifies against, so the
   advertised and served sets cannot disagree. A single CardDAV vCard RESOURCE
-  is read through `carddav::read_body_capped_to` under
-  `contacts::contact_vcard_body_cap(cfg)` (photo cap × 4/3 + 1 MiB, so a
-  legitimate max-size photo fits) rather than a listing ceiling; the EWS push
-  callback's ack is bounded at `MAX_PUSH_RESPONSE_BYTES` (64 KiB) and the OIDC
-  JWKS at `MAX_JWKS_BYTES` (1 MiB). CardDAV and CalDAV share ONE typed ceiling
-  error (`caldav::CalDavBodyTooLarge`), so a caller can downcast either reader's
+  is read through `carddav::read_body_capped_to` under the client's
+  `vcard_body_cap` = `contacts::contact_vcard_body_cap(cfg)` (photo cap × 4/3
+  + 1 MiB, so a legitimate max-size photo fits) rather than the 32 MiB listing
+  ceiling, on EVERY individual GET: the targeted read, the REPORT branch's
+  per-member GET and the fallback listing's per-resource GET (all go through
+  `CarddavClient::get_contact_optional`, which also resolves the href with
+  `Url::join` per RFC 4918 §9.1 and rejects an off-origin result before
+  attaching credentials); the EWS push callback's ack is bounded at
+  `MAX_PUSH_RESPONSE_BYTES` (64 KiB) and the OIDC JWKS at `MAX_JWKS_BYTES`
+  (1 MiB). CardDAV and CalDAV share ONE typed ceiling error
+  (`caldav::CalDavBodyTooLarge`), so a caller can downcast either reader's
   refusal.
 - **A body bound needs a boundary test AT the ceiling and one past it.** Every
   `read_body_capped*` / `read_*_bounded` guard is `>` (an exactly-at-ceiling body
@@ -119,6 +124,18 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   non-2xx or an unreadable body FAILS the listing (`.with_context`, so the typed
   `CalDavBodyTooLarge` stays downcastable) — a listing that silently omits a
   synced contact makes the EAS diff report it as deleted.
+- **A response page budget reserves the EXACT envelope, never a percentage.**
+  `eas::contacts_sync_reserved_bytes` computes the fixed bytes of the rest of
+  the reply (the `Sync` wrapper, this collection's `<Collection>` skeleton with
+  a 32-char SyncKey, the echoed mutation `<Responses>` and every collection
+  already rendered) and `contacts::contacts_sync_budget` subtracts it. A
+  percentage headroom is wrong in both directions: at the 1 KiB ceiling it
+  under-reserves (the real envelope is ~452 bytes, so a committed page is then
+  refused by the router with a 500 and the committed `contact_map` rows suppress
+  the redelivery), at a large one it over-reserves and refuses a command that
+  would have fit. Pinned by
+  `contacts::contact_test_support::contacts_page_reserves_the_real_envelope_at_the_response_floor`
+  (the refusal must come from the envelope: the contact alone fits the ceiling).
 - **The Contacts Sync page is bounded by COUNT and BYTES.**
   `contacts::contacts_sync_budget(max_response_bytes, reserved_bytes)` subtracts
   the envelope headroom (≤ 64 KiB, never more than a quarter of a small ceiling)
@@ -129,6 +146,14 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   already committed (the diff compares against the map, not the client's key) —
   hence a page that cannot hold even its first command is a typed error
   (Status 6), never an endless `<MoreAvailable/>`.
+- **Readiness answers inside ONE overall budget.** `/health/ready` (and the
+  `/health` alias) runs several sequential network probes (SMTP TCP connect,
+  status-only arbiter probe, calendar-capability lookup). Per-phase deadlines
+  let their SUM exceed the shipped 5s healthcheck, so every phase is raced
+  against one `READINESS_BUDGET` deadline (4s, headroom to write the answer);
+  the capability lookup additionally keeps its own 2s cap via `min(remaining)`.
+  Pinned by `main_tests::readiness_shares_one_deadline_across_both_probes` and
+  `readiness_status_probe_is_bounded_by_the_overall_budget`.
 - **`sqlite_schema.sql` carries ONLY `PRAGMA journal_mode`.** `busy_timeout` and
   `foreign_keys` are PER-CONNECTION: a value in the schema script applies only
   to the connection that executed it and OVERRIDES the configured value there

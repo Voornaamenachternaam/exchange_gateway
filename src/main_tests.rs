@@ -206,7 +206,9 @@ async fn smtp_gate_advisory_with_jmap_and_required_without() {
     };
     let state = state_with_cfg(base.clone()).await;
     assert!(
-        smtp_readiness_gate(&state).await.is_ok(),
+        smtp_readiness_gate(&state, std::time::Duration::from_millis(750))
+            .await
+            .is_ok(),
         "a failed SMTP probe must not fail readiness while JMAP submission exists"
     );
 
@@ -216,7 +218,9 @@ async fn smtp_gate_advisory_with_jmap_and_required_without() {
     };
     let state = state_with_cfg(smtp_only).await;
     assert!(
-        smtp_readiness_gate(&state).await.is_err(),
+        smtp_readiness_gate(&state, std::time::Duration::from_millis(750))
+            .await
+            .is_err(),
         "SMTP-only submission must fail readiness when the endpoint is unreachable"
     );
 
@@ -226,7 +230,11 @@ async fn smtp_gate_advisory_with_jmap_and_required_without() {
         ..Default::default()
     };
     let state = state_with_cfg(no_smtp).await;
-    assert!(smtp_readiness_gate(&state).await.is_ok());
+    assert!(
+        smtp_readiness_gate(&state, std::time::Duration::from_millis(750))
+            .await
+            .is_ok()
+    );
 }
 
 /// AUDIT.md §5: a MAPI request without Basic credentials must get a 401
@@ -779,6 +787,124 @@ async fn readiness_does_not_name_calendar_when_caldav_is_configured() {
     let resp = health_check(State(state)).await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(degraded_header(&resp), None);
+}
+
+/// A delayed `/session` stub: the first request sleeps `first_delay` and
+/// answers a valid session, every later one sleeps `later_delay` and answers
+/// the same document. Lets a test make the status probe slow and the
+/// capability probe slower, WITHOUT a live backend.
+async fn delayed_session_stub(
+    first_delay: std::time::Duration,
+    later_delay: std::time::Duration,
+) -> String {
+    use axum::routing::get;
+    use serde_json::{Value, json};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone)]
+    struct Ctl {
+        base: String,
+        calls: Arc<AtomicUsize>,
+        first: std::time::Duration,
+        later: std::time::Duration,
+    }
+
+    async fn session(axum::Extension(ctl): axum::Extension<Ctl>) -> axum::Json<Value> {
+        let n = ctl.calls.fetch_add(1, Ordering::SeqCst);
+        let delay = if n == 0 { ctl.first } else { ctl.later };
+        tokio::time::sleep(delay).await;
+        axum::Json(json!({
+            "apiUrl": ctl.base,
+            "downloadUrl": format!("{}/download/{{accountId}}/{{blobId}}", ctl.base),
+            "uploadUrl": format!("{}/upload/{{accountId}}", ctl.base),
+            "eventSourceUrl": format!("{}/eventsource", ctl.base),
+            "state": "s",
+            "username": "admin",
+            "accounts": {"a": {"name": "admin", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {}}},
+            "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+            "capabilities": {
+                "urn:ietf:params:jmap:core": {"maxObjectsInGet": 500},
+                "urn:ietf:params:jmap:calendars": {}
+            }
+        }))
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stub");
+    let port = listener.local_addr().expect("stub addr").port();
+    let base = format!("http://127.0.0.1:{port}");
+    let app = axum::Router::new()
+        .route("/session", get(session))
+        .layer(axum::Extension(Ctl {
+            base: base.clone(),
+            calls: Arc::new(AtomicUsize::new(0)),
+            first: first_delay,
+            later: later_delay,
+        }));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve stub");
+    });
+    base
+}
+
+/// Readiness must answer within ONE overall budget, not one budget per phase.
+///
+/// Mutation caught: bounding the status probe only by its own 5s HTTP timeout
+/// lets a 3.5s status probe succeed and then spend up to another 2s in the
+/// capability lookup — 5.5s total, past the shipped 5s healthcheck, so a
+/// healthy container is marked unhealthy.
+#[tokio::test]
+async fn readiness_shares_one_deadline_across_both_probes() {
+    let jmap = delayed_session_stub(
+        std::time::Duration::from_millis(3500),
+        std::time::Duration::from_secs(10),
+    )
+    .await;
+    let state = readiness_state(&jmap, "", Some(("admin", "pw"))).await;
+    let started = std::time::Instant::now();
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        health_check(State(state)),
+    )
+    .await
+    .expect("readiness must not hang past its deadline");
+    let elapsed = started.elapsed();
+    assert_eq!(
+        resp.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a capability probe that cannot answer inside the remaining budget is unhealthy"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "the whole answer ({elapsed:?}) must stay inside the 5s healthcheck budget"
+    );
+}
+
+/// A status probe that alone exceeds the overall budget is unhealthy and the
+/// capability probe is never attempted (its own 2s cap would otherwise stack on
+/// top of a slow arbiter probe).
+#[tokio::test]
+async fn readiness_status_probe_is_bounded_by_the_overall_budget() {
+    let jmap = delayed_session_stub(
+        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(10),
+    )
+    .await;
+    let state = readiness_state(&jmap, "", Some(("admin", "pw"))).await;
+    let started = std::time::Instant::now();
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        health_check(State(state)),
+    )
+    .await
+    .expect("readiness must not hang past its deadline");
+    let elapsed = started.elapsed();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "the status probe alone ({elapsed:?}) must not outlast the healthcheck budget"
+    );
 }
 
 /// B4: the calendar handlers only take the JMAP path when the preference is

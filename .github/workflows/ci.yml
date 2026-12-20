@@ -43,6 +43,16 @@ jobs:
       - name: Run supported-client policy check
         run: bash tests/client_support_policy.sh
 
+      - name: Run the live-test harness unit tests
+        # `tests/stalwart/provision.py` is the only harness code that reads an
+        # untrusted management-response body; its ceiling boundary is pinned
+        # here with the standard library alone (no live backend, no argon2-cffi).
+        # PYTHONDONTWRITEBYTECODE keeps the run from rewriting the checked-in
+        # `tests/stalwart/__pycache__` artifact.
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m unittest discover -s tests/stalwart -p 'provision_tests.py' -v
+
       - name: Fetch root project dependencies
         run: cargo fetch --locked
 

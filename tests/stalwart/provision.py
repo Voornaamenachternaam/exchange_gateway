@@ -24,8 +24,6 @@ import sys
 import urllib.error
 import urllib.request
 
-from argon2 import PasswordHasher
-
 # The management API is the only untrusted-response surface in this script: a
 # hostile or broken server must not be able to make it buffer an unbounded
 # body. The bound is applied BEFORE decode, and the error preview is a small
@@ -84,6 +82,10 @@ def main() -> int:
     parser.add_argument("--user", default="user")
     parser.add_argument("--user-pass", required=True)
     args = parser.parse_args()
+
+    # Imported here (not at module import) so the bounded-reader helpers above
+    # can be unit-tested with the standard library alone.
+    from argon2 import PasswordHasher
 
     hasher = PasswordHasher(time_cost=2, memory_cost=19456, parallelism=1)
     secret = hasher.hash(args.user_pass)

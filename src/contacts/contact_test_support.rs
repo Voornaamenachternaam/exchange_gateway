@@ -1299,9 +1299,12 @@ async fn contacts_delivery_page_is_bounded_by_the_response_budget() {
             ),
         })
         .collect();
-    let budget = super::contacts_sync_budget(8192, 0);
+    // The SAME reservation the EAS Sync handler passes: the Sync wrapper, the
+    // Contacts `<Collection>` skeleton and the echoed mutation responses.
+    let reserved = crate::eas::contacts_sync_reserved_bytes("8", 32, 0, 0);
+    let budget = super::contacts_sync_budget(8192, reserved);
 
-    let mut page = super::diff_contacts(&state, "u", "dev1", &cards, None, 0)
+    let mut page = super::diff_contacts(&state, "u", "dev1", &cards, None, reserved)
         .await
         .expect("first page");
     assert!(
@@ -1311,6 +1314,11 @@ async fn contacts_delivery_page_is_bounded_by_the_response_budget() {
     assert!(
         page.commands_xml.len() <= budget,
         "the fragment ({} bytes) must fit the {budget}-byte page budget",
+        page.commands_xml.len()
+    );
+    assert!(
+        page.commands_xml.len() + reserved <= 8192,
+        "the fragment ({}) plus the {reserved}-byte envelope must fit the 8192-byte ceiling",
         page.commands_xml.len()
     );
     let mut delivered = page.commands_xml.matches("<Add>").count();
@@ -1330,7 +1338,7 @@ async fn contacts_delivery_page_is_bounded_by_the_response_budget() {
         if !page.more_available {
             break;
         }
-        page = super::diff_contacts(&state, "u", "dev1", &cards, None, 0)
+        page = super::diff_contacts(&state, "u", "dev1", &cards, None, reserved)
             .await
             .expect("next page");
         delivered += page.commands_xml.matches("<Add>").count();
@@ -1372,9 +1380,85 @@ async fn a_single_contact_over_the_response_budget_is_a_typed_error() {
             "x".repeat(8192)
         ),
     }];
-    let err = super::diff_contacts(&state, "u", "dev1", &cards, None, 0)
+    let reserved = crate::eas::contacts_sync_reserved_bytes("8", 32, 0, 0);
+    let err = super::diff_contacts(&state, "u", "dev1", &cards, None, reserved)
         .await
         .expect_err("an undeliverable contact must fail the sync, not loop");
+    assert!(err.to_string().contains("budget"), "{err}");
+    assert!(
+        state
+            .storage
+            .get_all_contacts_for_owner("u")
+            .await
+            .expect("rows")
+            .is_empty(),
+        "a refused page must commit nothing"
+    );
+}
+
+/// The page budget must reserve the REAL envelope, not a percentage guess.
+///
+/// At the 1 KiB floor the old rule reserved 256 bytes while the actual Sync
+/// wrapper + `<Collection>` skeleton is ~452, so an Add that fit the guessed
+/// 768-byte fragment budget produced a ~1.2 KiB response: the router refused it
+/// with a 500 AFTER `diff_contacts` committed the contact row and the SyncKey,
+/// and the committed row then suppressed the redelivery on the client's retry
+/// (a permanently missing contact). Mutation caught: any reservation smaller
+/// than the true envelope.
+#[tokio::test]
+async fn contacts_page_reserves_the_real_envelope_at_the_response_floor() {
+    let mut cfg = contacts_cfg("http://127.0.0.1:1", true);
+    cfg.max_response_bytes = 1024;
+    let state = state_with_config(cfg).await;
+
+    let reserved = crate::eas::contacts_sync_reserved_bytes("8", 32, 0, 0);
+    let budget = super::contacts_sync_budget(1024, reserved);
+    let make = |note_len: usize| super::CarddavContact {
+        href: "/dav/card/u/a.vcf".to_string(),
+        etag: Some("\"1\"".to_string()),
+        vcard: format!(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:A\r\nNOTE:{}\r\nEND:VCARD\r\n",
+            "n".repeat(note_len)
+        ),
+    };
+    let server_id = super::contact_server_id("/dav/card/u/a.vcf");
+
+    // The control: a small contact whose rendered Add fits the REAL budget is
+    // delivered, and the fragment plus the envelope stays inside the ceiling.
+    let control = make(0);
+    let rendered = super::render_eas_add(&server_id, &control).len();
+    assert!(
+        rendered <= budget,
+        "the control Add ({rendered} bytes) must fit the {budget}-byte budget"
+    );
+    let page = super::diff_contacts(&state, "u", "dev1", &[control], None, reserved)
+        .await
+        .expect("a deliverable contact must be delivered");
+    assert!(!page.more_available);
+    assert!(
+        page.commands_xml.len() + reserved <= 1024,
+        "the fragment ({}) plus the {reserved}-byte envelope must fit the 1024-byte ceiling",
+        page.commands_xml.len()
+    );
+    state
+        .storage
+        .delete_contact("u", &server_id)
+        .await
+        .expect("reset the diff state");
+
+    // One byte of NOTE past the REAL budget — but still far inside the ceiling
+    // on its own, so the OLD guessed budget would have accepted and committed
+    // it, and the router would then have refused the response.
+    let too_big = make(budget - rendered + 1);
+    let too_big_len = super::render_eas_add(&server_id, &too_big).len();
+    assert!(too_big_len > budget);
+    assert!(
+        too_big_len < 1024,
+        "the contact alone ({too_big_len} bytes) fits the ceiling: the refusal must come from the envelope reservation"
+    );
+    let err = super::diff_contacts(&state, "u", "dev1", &[too_big], None, reserved)
+        .await
+        .expect_err("a command that cannot fit the real envelope is a typed error");
     assert!(err.to_string().contains("budget"), "{err}");
     assert!(
         state

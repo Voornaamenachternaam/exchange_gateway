@@ -197,9 +197,12 @@ fn default_carddav_client(cfg: &Config) -> Option<std::sync::Arc<crate::carddav:
             .ok()
             .map(std::sync::Arc::new)
     } else if !cfg.caldav_base.is_empty() {
-        crate::carddav::CarddavClient::from_caldav_base(&cfg.caldav_base)
-            .ok()
-            .map(std::sync::Arc::new)
+        crate::carddav::CarddavClient::from_caldav_base(
+            &cfg.caldav_base,
+            crate::contacts::contact_vcard_body_cap(cfg),
+        )
+        .ok()
+        .map(std::sync::Arc::new)
     } else {
         None
     }
@@ -16660,7 +16663,10 @@ async fn carddav_contact_rows(
             }
         },
         None if !cfg.caldav_base.is_empty() => {
-            match crate::carddav::CarddavClient::from_caldav_base(&cfg.caldav_base) {
+            match crate::carddav::CarddavClient::from_caldav_base(
+                &cfg.caldav_base,
+                crate::contacts::contact_vcard_body_cap(cfg),
+            ) {
                 Ok(c) => {
                     derived = c;
                     Some(&derived)

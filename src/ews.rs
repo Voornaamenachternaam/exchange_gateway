@@ -3225,7 +3225,6 @@ async fn fetch_contact_vcard(
         return row.vcard.clone();
     };
     match fetch_carddav_vcard(
-        &state.cfg,
         carddav,
         &auth.username,
         auth.password.expose_secret(),
@@ -3238,35 +3237,27 @@ async fn fetch_contact_vcard(
     }
 }
 
-/// Fetch ONE CardDAV vCard resource, bounded by
-/// [`crate::contacts::contact_vcard_body_cap`].
+/// Fetch ONE CardDAV vCard resource, bounded by the client's
+/// [`crate::carddav::CarddavClient::vcard_body_cap`]
+/// (`contacts::contact_vcard_body_cap`).
 ///
 /// A vCard embeds its photo as base64, so a single resource can legitimately be
 /// tens of MiB — but it is still backend-authored bytes, so it is read under a
 /// ceiling derived from the photo cap instead of buffering whatever the server
 /// sends. `None` means "the live read is unavailable" (non-success status,
 /// transport failure, or a body past the ceiling); every caller then falls back
-/// to the stored copy.
+/// to the stored copy. The href is resolved with `Url::join` and held to the
+/// configured origin, so a root-relative href is not doubled under the home.
 async fn fetch_carddav_vcard(
-    cfg: &crate::config::Config,
     carddav: &crate::carddav::CarddavClient,
     username: &str,
     password: &str,
     href: &str,
 ) -> Option<String> {
-    let resp = carddav
-        .client
-        .get(format!("{}{}", carddav.addressbook_home(username), href))
-        .basic_auth(username, Some(password))
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
+    match carddav.get_contact_optional(username, password, href).await {
+        Ok(Some((vcard, _))) => Some(vcard),
+        _ => None,
     }
-    crate::carddav::read_body_capped_to(resp, crate::contacts::contact_vcard_body_cap(cfg))
-        .await
-        .ok()
 }
 
 /// Handle EWS FindItem for Contacts. JMAP Contacts (RFC 9610) is the primary
@@ -3879,7 +3870,6 @@ async fn handle_update_contact_item(
         // embeds the photo as base64, so a single resource can be tens of MiB
         // but must never be unbounded.
         match fetch_carddav_vcard(
-            &state.cfg,
             carddav,
             &auth.username,
             auth.password.expose_secret(),
@@ -14360,6 +14350,21 @@ async fn collect_jmap_category_labels(
         })
         .await
         .context("category list: Email/query failed")?;
+
+    // The backend is NOT trusted to honour `limit` (RFC 8621 §5.5 makes it a
+    // maximum, not a promise): more ids than requested would make this loop
+    // fetch every one of them, so the documented bound — one `Email/query`
+    // page plus two `Email/get` batches — would silently become whatever the
+    // backend returned. An oversized page is refused for the same reason a
+    // SHORT one is: publishing the union of a truncated sample would silently
+    // drop categories and the client would delete them.
+    if ids.len() > CATEGORY_SCAN_MAX_EMAILS {
+        anyhow::bail!(
+            "category list: Email/query returned {} ids for a {}-id page",
+            ids.len(),
+            CATEGORY_SCAN_MAX_EMAILS
+        );
+    }
 
     let mut labels = std::collections::BTreeSet::new();
     for batch in ids.chunks(CATEGORY_SCAN_GET_BATCH) {

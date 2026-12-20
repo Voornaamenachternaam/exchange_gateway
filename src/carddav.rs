@@ -1,6 +1,6 @@
 // src/carddav.rs
 use crate::config::Config;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use reqwest::{Client, StatusCode};
 use std::time::Duration;
 use tracing::warn;
@@ -14,6 +14,14 @@ use tracing::warn;
 pub struct CarddavClient {
     pub base: String,
     pub client: Client,
+    /// Ceiling on ONE vCard RESOURCE body.
+    ///
+    /// A vCard carries its photo base64-inflated (4/3) and folded (RFC 6350
+    /// §3.2), so a single resource is legitimately larger than one line of a
+    /// LISTING; it is bounded by [`crate::contacts::contact_vcard_body_cap`]
+    /// (derived from the contact-photo cap) rather than by the listing
+    /// ceiling, which would refuse a legitimate maximum-size photo.
+    pub vcard_body_cap: usize,
 }
 
 /// Represents a contact entry from CardDAV.
@@ -82,7 +90,11 @@ impl CarddavClient {
     pub fn new(cfg: &Config) -> Result<Self> {
         let client = Client::builder().timeout(Duration::from_secs(30)).build()?;
         let base = Self::sanitize_base_url(&cfg.carddav_base);
-        Ok(Self { base, client })
+        Ok(Self {
+            base,
+            client,
+            vcard_body_cap: crate::contacts::contact_vcard_body_cap(cfg),
+        })
     }
 
     /// Derive CardDAV base from CalDAV base if not explicitly configured.
@@ -90,10 +102,14 @@ impl CarddavClient {
     /// so a CalDAV base of `http://host:port/dav` (or `.../dav/`) maps to
     /// `http://host:port/dav/card`. Any other shape keeps its path and gains
     /// a `/card` segment.
-    pub fn from_caldav_base(caldav_base: &str) -> Result<Self> {
+    pub fn from_caldav_base(caldav_base: &str, vcard_body_cap: usize) -> Result<Self> {
         let base = Self::derive_base_from_caldav(caldav_base);
         let client = Client::builder().timeout(Duration::from_secs(30)).build()?;
-        Ok(Self { base, client })
+        Ok(Self {
+            base,
+            client,
+            vcard_body_cap,
+        })
     }
 
     /// Pure derivation of the CardDAV base from a CalDAV base, used by both
@@ -224,10 +240,15 @@ impl CarddavClient {
             .ok_or_else(|| anyhow!("CardDAV GET failed: 404 Not Found"))
     }
 
-    /// [`Self::get_contact`], but a 404 is `Ok(None)`: the member the server
-    /// listed has vanished (a deletion race), which a caller may skip. Any
-    /// other failure is still an error — a listing that silently dropped an
-    /// unreadable member would read as "this contact has no photo".
+    /// [`Self::get_contact`], but a 404/410 is `Ok(None)`: the member the
+    /// server listed has vanished (a deletion race, RFC 9110 §15.5.5), which a
+    /// caller may skip. Any other failure is still an error — a listing that
+    /// silently dropped an unreadable member would read as "this contact has
+    /// no photo".
+    ///
+    /// The body is bounded by [`Self::vcard_body_cap`], NOT by the listing
+    /// ceiling: one vCard's photo is base64-inflated, so a legitimate
+    /// maximum-size photo is larger than a listing line.
     pub async fn get_contact_optional(
         &self,
         username: &str,
@@ -261,7 +282,9 @@ impl CarddavClient {
             .basic_auth(username, Some(password))
             .send()
             .await?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        if resp.status() == reqwest::StatusCode::NOT_FOUND
+            || resp.status() == reqwest::StatusCode::GONE
+        {
             return Ok(None);
         }
         if !resp.status().is_success() {
@@ -272,7 +295,10 @@ impl CarddavClient {
             .get("ETag")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
-        Ok(Some((read_body_capped(resp).await?, etag)))
+        Ok(Some((
+            read_body_capped_to(resp, self.vcard_body_cap).await?,
+            etag,
+        )))
     }
 
     /// Create or update a contact.
@@ -719,30 +745,22 @@ impl CarddavClient {
         // report it as deleted, so a bound or transport failure must never be
         // read as "this contact does not exist".
         for (href, etag) in items {
-            let contact_url = format!("{}{}", home, href);
-            let resp = self
-                .client
-                .get(&contact_url)
-                .basic_auth(username, Some(password))
-                .send()
-                .await
-                .with_context(|| format!("CardDAV GET {href} failed"))?;
-            let status = resp.status();
-            if status == StatusCode::NOT_FOUND || status == StatusCode::GONE {
+            // Route through `get_contact_optional`: it resolves the href with
+            // `Url::join` (RFC 4918 §9.1 lets a REPORT answer a bare leaf name
+            // OR an absolute path, and plain concatenation would double a
+            // root-relative path into `<home>/dav/card/u/x.vcf` → 404 → a live
+            // contact reported as deleted), enforces the configured origin
+            // before attaching the user's credentials, and applies the
+            // single-resource vCard ceiling.
+            let vcard = match self.get_contact_optional(username, password, &href).await {
                 // RFC 9110 §15.5.5: the resource vanished between PROPFIND and
                 // GET, so it is genuinely not part of this listing.
-                continue;
-            }
-            if !status.is_success() {
-                // Any other refusal (expired credentials, 5xx) would otherwise
-                // truncate the listing into a partial success.
-                return Err(anyhow!("CardDAV GET {href} returned {}", status));
-            }
-            // `.with_context` keeps the typed `CalDavBodyTooLarge` in the error
-            // chain, so a caller can still downcast the refusal.
-            let vcard = read_body_capped(resp)
-                .await
-                .with_context(|| format!("CardDAV GET {href} body unreadable"))?;
+                Ok(None) => continue,
+                Ok(Some((vcard, _))) => vcard,
+                // `.with_context` keeps the typed `CalDavBodyTooLarge` in the
+                // error chain, so a caller can still downcast the refusal.
+                Err(e) => return Err(e.context(format!("CardDAV GET {href} failed"))),
+            };
             if vcard.trim().is_empty() {
                 continue;
             }

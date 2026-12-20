@@ -6933,6 +6933,7 @@ async fn spawn_category_stub(
     ids: Vec<String>,
     keywords_by_id: std::collections::HashMap<String, Vec<&'static str>>,
     fail_query: bool,
+    ignore_limit: bool,
 ) -> String {
     use axum::routing::{get, post};
     use serde_json::{Value, json};
@@ -6943,6 +6944,7 @@ async fn spawn_category_stub(
         ids: Vec<String>,
         keywords: std::collections::HashMap<String, Vec<&'static str>>,
         fail_query: bool,
+        ignore_limit: bool,
     }
 
     async fn session(axum::Extension(ctl): axum::Extension<Ctl>) -> axum::Json<Value> {
@@ -6989,10 +6991,13 @@ async fn spawn_category_stub(
                     let args = call.get(1).cloned().unwrap_or(Value::Null);
                     let position =
                         args.get("position").and_then(Value::as_u64).unwrap_or(0) as usize;
-                    let limit = args
-                        .get("limit")
-                        .and_then(Value::as_u64)
-                        .map_or(ctl.ids.len(), |l| l as usize);
+                    let limit = if ctl.ignore_limit {
+                        ctl.ids.len()
+                    } else {
+                        args.get("limit")
+                            .and_then(Value::as_u64)
+                            .map_or(ctl.ids.len(), |l| l as usize)
+                    };
                     let page: Vec<Value> = ctl
                         .ids
                         .iter()
@@ -7050,6 +7055,7 @@ async fn spawn_category_stub(
             ids,
             keywords: keywords_by_id,
             fail_query,
+            ignore_limit,
         }));
     tokio::spawn(async move {
         axum::serve(listener, app).await.expect("serve stub");
@@ -7135,6 +7141,30 @@ async fn category_list_fails_closed_when_email_get_drops_a_row() {
     );
 }
 
+/// A backend that IGNORES `Email/query.limit` must not be able to grow the
+/// scan: `ids.len() > CATEGORY_SCAN_MAX_EMAILS` is a typed error BEFORE any
+/// `Email/get`, so the documented "one query + two get batches" bound holds
+/// even against a hostile/misbehaving backend. Mutation caught: dropping the
+/// guard fetches every returned id (and publishes a sample the code never
+/// promised).
+#[tokio::test]
+async fn category_list_refuses_a_backend_that_ignores_the_scan_limit() {
+    let ids: Vec<String> = (0..1001).map(|i| format!("m{i}")).collect();
+    let mut keywords = std::collections::HashMap::new();
+    keywords.insert("m0".to_string(), vec!["Label"]);
+    let base = spawn_category_stub(ids, keywords, false, true).await;
+    let state = category_test_state(&base).await;
+    let auth = meeting_auth();
+
+    let err = super::collect_jmap_category_labels(&state, &auth)
+        .await
+        .expect_err("an oversized Email/query page must fail closed");
+    assert!(
+        err.to_string().contains("returned 1001 ids"),
+        "the error must name the oversized page: {err}"
+    );
+}
+
 /// B3: the scan window is exactly `CATEGORY_SCAN_MAX_EMAILS`. The stub now
 /// honours `Email/query.limit`, so this pins the boundary: the 1,000th message
 /// is scanned and the 1,001st is not. Mutation caught: shrinking the limit, or
@@ -7145,7 +7175,7 @@ async fn category_list_stops_at_the_scan_limit() {
     let mut keywords = std::collections::HashMap::new();
     keywords.insert("m999".to_string(), vec!["AtLimit"]);
     keywords.insert("m1000".to_string(), vec!["BeyondLimit"]);
-    let base = spawn_category_stub(ids, keywords, false).await;
+    let base = spawn_category_stub(ids, keywords, false, false).await;
     let state = category_test_state(&base).await;
     let auth = meeting_auth();
 
@@ -7267,7 +7297,7 @@ async fn category_list_covers_the_bounded_scan_window() {
     let mut keywords = std::collections::HashMap::new();
     keywords.insert("m0".to_string(), vec!["$seen", "Red"]);
     keywords.insert("m550".to_string(), vec!["Blue"]);
-    let base = spawn_category_stub(ids, keywords, false).await;
+    let base = spawn_category_stub(ids, keywords, false, false).await;
     let state = category_test_state(&base).await;
     let auth = meeting_auth();
 
@@ -7291,7 +7321,7 @@ async fn category_list_covers_the_bounded_scan_window() {
 /// `NoError` tells the client its categories are gone.
 #[tokio::test]
 async fn category_list_backend_error_is_never_an_empty_list() {
-    let base = spawn_category_stub(Vec::new(), std::collections::HashMap::new(), true).await;
+    let base = spawn_category_stub(Vec::new(), std::collections::HashMap::new(), true, false).await;
     let state = category_test_state(&base).await;
     let auth = meeting_auth();
 
@@ -7320,7 +7350,7 @@ async fn category_list_with_no_labels_is_an_empty_dictionary() {
     let ids: Vec<String> = (0..3).map(|i| format!("m{i}")).collect();
     let mut keywords = std::collections::HashMap::new();
     keywords.insert("m0".to_string(), vec!["$seen"]);
-    let base = spawn_category_stub(ids, keywords, false).await;
+    let base = spawn_category_stub(ids, keywords, false, false).await;
     let state = category_test_state(&base).await;
     let auth = meeting_auth();
 
@@ -8113,9 +8143,9 @@ async fn carddav_vcard_read_is_capped_at_the_contact_derived_ceiling() {
         let client = crate::carddav::CarddavClient {
             base: format!("http://127.0.0.1:{port}/dav/card"),
             client: reqwest::Client::new(),
+            vcard_body_cap: cap,
         };
-        let got =
-            super::fetch_carddav_vcard(&cfg, &client, "u@example.com", "p", "/c1.vcard").await;
+        let got = super::fetch_carddav_vcard(&client, "u@example.com", "p", "/c1.vcard").await;
         if served {
             assert_eq!(
                 got.as_deref().map(str::len),
@@ -8182,8 +8212,10 @@ async fn push_callback_ack_is_aborted_before_eof() {
 }
 
 /// The push callback's acknowledgement is CLIENT-authored: a body past the
-/// 64 KiB ceiling is a delivery failure, never an unbounded buffer; a small
-/// body is still parsed for `SubscriptionStatus=Unsubscribe`.
+/// 64 KiB ceiling is bounded and logged, never an unbounded buffer, but the
+/// 2xx still counts as DELIVERED (the callback accepted the notification and
+/// the batch watermark advanced, so replaying it would be wrong); a small body
+/// is still parsed for `SubscriptionStatus=Unsubscribe`.
 #[tokio::test]
 async fn push_callback_response_body_is_bounded() {
     use crate::notifications::{PushDeliveryStatus, PushNotifier};
