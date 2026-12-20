@@ -17,6 +17,7 @@
 
 use crate::carddav::Contact as CarddavContact;
 use crate::jscard::{jscard_to_vcard, vcard_to_jscard};
+use crate::storage::ContactRow;
 use crate::util::resolve_xml_reference;
 use crate::vcard::{self, Adr, Email, Name, Parameter, Property, Tel, Vcard};
 use anyhow::{Context as _, anyhow};
@@ -1337,6 +1338,53 @@ fn contacts_sync_budget(max_response_bytes: usize, reserved_bytes: usize) -> usi
     max_response_bytes.saturating_sub(reserved_bytes)
 }
 
+/// The delivery set computed from the authoritative snapshot and the rows the
+/// gateway has already delivered.
+struct ContactDiffPlan {
+    adds: Vec<(String, CarddavContact)>,
+    changes: Vec<(String, CarddavContact)>,
+    deletes: Vec<String>,
+}
+
+/// Diff `current` (the backend snapshot) against `delivered` (the gateway's
+/// `contact_map` rows, one per DELIVERED contact).
+///
+/// An href the map has never seen is an Add (its ServerId is derived from the
+/// href, so a re-list yields the same id), a seen href with a different ETag is
+/// a Change, and a mapped row whose href is absent from the snapshot is a
+/// Delete.
+fn plan_contact_diff(current: &[CarddavContact], delivered: &[ContactRow]) -> ContactDiffPlan {
+    let by_href: std::collections::HashMap<&str, &ContactRow> = delivered
+        .iter()
+        .map(|row| (row.carddav_href.as_str(), row))
+        .collect();
+    let current_hrefs: std::collections::HashSet<&str> =
+        current.iter().map(|c| c.href.as_str()).collect();
+
+    let mut plan = ContactDiffPlan {
+        adds: Vec::new(),
+        changes: Vec::new(),
+        deletes: Vec::new(),
+    };
+    for contact in current {
+        match by_href.get(contact.href.as_str()) {
+            Some(row) if row.etag.as_deref() != contact.etag.as_deref() => {
+                plan.changes.push((row.server_id.clone(), contact.clone()));
+            }
+            Some(_) => {}
+            None => plan
+                .adds
+                .push((contact_server_id(&contact.href), contact.clone())),
+        }
+    }
+    plan.deletes = delivered
+        .iter()
+        .filter(|row| !current_hrefs.contains(row.carddav_href.as_str()))
+        .map(|row| row.server_id.clone())
+        .collect();
+    plan
+}
+
 /// Shared diff logic: `current` is the authoritative backend snapshot. The
 /// gateway diff journal (SQLite, unchanged since the last sync) determines
 /// Added/Changed/Deleted relative to the previous snapshot.
@@ -1356,41 +1404,12 @@ async fn diff_contacts(
         .await?
         .unwrap_or_default();
 
-    let current_hrefs: std::collections::HashSet<_> = current.iter().map(|c| &c.href).collect();
-
-    let db_contacts_by_server_id: std::collections::HashMap<_, _> = state
-        .storage
-        .get_all_contacts_for_owner(username)
-        .await?
-        .into_iter()
-        .map(|row| (row.server_id.clone(), row))
-        .collect();
-
-    let db_contacts_by_href: std::collections::HashMap<_, _> = db_contacts_by_server_id
-        .values()
-        .map(|row| (row.carddav_href.clone(), row))
-        .collect();
-
-    let mut adds: Vec<(String, CarddavContact)> = Vec::new();
-    let mut changes: Vec<(String, CarddavContact)> = Vec::new();
-    let mut deletes: Vec<String> = Vec::new();
-
-    for c in current {
-        if let Some(db_row) = db_contacts_by_href.get(&c.href) {
-            if db_row.etag.as_deref() != c.etag.as_deref() {
-                changes.push((db_row.server_id.clone(), c.clone()));
-            }
-        } else {
-            let new_server_id = contact_server_id(&c.href);
-            adds.push((new_server_id, c.clone()));
-        }
-    }
-
-    for (server_id, db_row) in db_contacts_by_server_id {
-        if !current_hrefs.contains(&db_row.carddav_href) {
-            deletes.push(server_id.clone());
-        }
-    }
+    let delivered_rows = state.storage.get_all_contacts_for_owner(username).await?;
+    let ContactDiffPlan {
+        adds,
+        changes,
+        deletes,
+    } = plan_contact_diff(current, &delivered_rows);
 
     // ---- Window the delivery set (MS-ASCMD §2.2.3.199 / §2.2.3.116) -----
     // The gateway's diff state (contact_map) is only mutated for DELIVERED

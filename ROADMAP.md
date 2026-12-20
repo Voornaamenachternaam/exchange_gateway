@@ -198,7 +198,12 @@ the guard's prune; the OIDC chunked-JWKS test asserts the typed `JwksFetch`
 refusal; `tests/performance_gate.sh` alternates endpoints by the GLOBAL request
 ordinal (every worker used to run `i == 0`, so Autodiscover saw only its
 baseline probe); and `.github/workflows/mutation.yml` fails the job when the
-scoping `git diff` fails instead of silently skipping with a green run. Pinned
+scoping `git diff` fails instead of silently skipping with a green run; and the
+two SonarCloud findings on the new code are fixed — `contacts::plan_contact_diff`
+is the extracted PURE three-way diff (`diff_contacts` dropped below the 30
+cognitive-complexity budget) and the Stalwart provisioning test builds its
+stream OUTSIDE the `assertRaises` block so exactly one callable can raise.
+Pinned
 by `carddav::tests::fallback_listing_fails_closed_on_a_truncated_propfind`,
 `fallback_listing_skips_a_resource_level_gone_member`,
 `fallback_listing_matches_a_report_href_to_its_propfind_spelling`,
@@ -211,7 +216,8 @@ by `carddav::tests::fallback_listing_fails_closed_on_a_truncated_propfind`,
 `item_ack_returns_the_full_item_when_it_fits`,
 `item_ack_reports_a_permanent_size_error_when_even_the_minimal_item_overflows`,
 `models::tests::concurrent_first_acquisitions_of_an_absent_key_share_one_mutex`,
-`oidc::tests::chunked_jwks_body_is_bounded_at_the_ceiling`.
+`oidc::tests::chunked_jwks_body_is_bounded_at_the_ceiling`,
+`contacts::tests::plan_contact_diff_classifies_add_change_and_delete`.
 
 ### PR #2119 post-`4fce91b` review hardening (2026-12-13)
 Audited all 37 inline CodeRabbit findings after `4fce91b` (review

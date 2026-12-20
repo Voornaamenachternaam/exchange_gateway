@@ -1007,3 +1007,47 @@ fn receipt_bound_covers_the_minted_id_of_a_successful_add() {
         "the bound must stay tight (one byte of status + wrappers): {bound}"
     );
 }
+
+/// The three-way classification of `plan_contact_diff`: an unseen href is an
+/// Add, a seen href with a different ETag is a Change, an unchanged href is
+/// nothing, and a mapped row whose href vanished is a Delete. Mutation caught:
+/// comparing ServerIds instead of hrefs, or treating an ETag mismatch as an Add
+/// (which would hand the client a second ServerId for one contact).
+#[test]
+fn plan_contact_diff_classifies_add_change_and_delete() {
+    let row = |href: &str, server_id: &str, etag: &str| crate::storage::ContactRow {
+        id: 0,
+        owner: "u".to_string(),
+        carddav_href: href.to_string(),
+        server_id: server_id.to_string(),
+        etag: Some(etag.to_string()),
+        vcard: None,
+        updated_at: None,
+    };
+    let contact = |href: &str, etag: &str| CarddavContact {
+        href: href.to_string(),
+        etag: Some(etag.to_string()),
+        vcard: "BEGIN:VCARD\r\nFN:A\r\nEND:VCARD\r\n".to_string(),
+    };
+    let current = vec![
+        contact("same.vcf", "\"e1\""),
+        contact("edited.vcf", "\"e2-new\""),
+        contact("new.vcf", "\"e3\""),
+    ];
+    let delivered = vec![
+        row("same.vcf", "contact-same", "\"e1\""),
+        row("edited.vcf", "contact-edited", "\"e2-old\""),
+        row("gone.vcf", "contact-gone", "\"e0\""),
+    ];
+
+    let plan = super::plan_contact_diff(&current, &delivered);
+    assert_eq!(plan.adds.len(), 1, "only the unseen href is an Add");
+    assert_eq!(plan.adds[0].0, super::contact_server_id("new.vcf"));
+    assert_eq!(plan.changes.len(), 1, "only the changed ETag is a Change");
+    assert_eq!(plan.changes[0].0, "contact-edited");
+    assert_eq!(
+        plan.deletes,
+        vec!["contact-gone".to_string()],
+        "only the vanished href is a Delete"
+    );
+}

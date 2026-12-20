@@ -48,8 +48,12 @@ class ReadBoundedTests(unittest.TestCase):
 
     def test_small_custom_limit_boundary(self) -> None:
         self.assertEqual(len(provision.read_bounded(_RecordingStream(b"abcd"), 4)), 4)
+        # Build the stream OUTSIDE the assertRaises block so the block holds
+        # exactly ONE invocation that can raise: a second callable inside it
+        # makes it ambiguous which one the assertion caught.
+        over = _RecordingStream(b"abcde")
         with self.assertRaises(SystemExit):
-            provision.read_bounded(_RecordingStream(b"abcde"), 4)
+            provision.read_bounded(over, 4)
 
 
 if __name__ == "__main__":
