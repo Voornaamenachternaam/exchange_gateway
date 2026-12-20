@@ -2494,10 +2494,11 @@ Gate: 2,319 lib + 73 bin + 103 integration/doc = 2,495 green, clippy
 touched file, release build warning-free.
 
 ## Session notes — PR #2130 review triage after `18ae78e` (2026-12-20)
-Every unresolved, non-outdated review comment on the PR head was audited against
-the source (16 threads: 6 posted 2026-12-20, 10 earlier against the same head).
-14 concurred and are fixed, 2 were already correct (refuted with evidence).
-No comment replies (resolve via code/push).
+Every unresolved, non-outdated review comment on the PR head (every inline
+thread plus the outside-diff-range findings) was audited against the source and
+deduplicated by root cause: each root cause below was concurred with and fixed
+except the two marked REFUTED (already correct, with evidence). No comment
+replies (resolve via code/push).
 - **CardDAV listing reads** (`src/carddav.rs`): `CarddavClient` gained
   `listing_body_cap` (default `MAX_CARDDAV_BODY_BYTES`, injectable so a test can
   drive the oversized path without a 32 MiB body); `read_body_capped` was
