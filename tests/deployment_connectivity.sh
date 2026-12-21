@@ -39,6 +39,31 @@ grep -q 'localhost:8134/health/ready' Dockerfile || fail "Dockerfile healthcheck
 log "static: cloudflared ingress targets localhost:8134"
 grep -q 'localhost:8134' CLOUDFLARED_SETUP.md || fail "CLOUDFLARED_SETUP.md must target localhost:8134"
 
+log "static: public ingress denies the unauthenticated /metrics surface"
+[[ -f cloudflared/config.yml ]] || fail "missing cloudflared/config.yml"
+python3 - <<'PY' || fail "every public cloudflared hostname must deny ^/metrics$ before its forward rule"
+import re
+import sys
+
+hosts = []
+denied = set()
+for line in open("cloudflared/config.yml"):
+    host = re.match(r"\s*-\s*hostname:\s*(\S+)", line)
+    if host:
+        hosts.append(host.group(1))
+        continue
+    if re.match(r"\s*path:\s*\^/metrics\$", line) and hosts:
+        denied.add(hosts[-1])
+missing = [h for h in hosts if h not in denied]
+if missing:
+    print(
+        "::error::cloudflared hostname(s) forward /metrics publicly: "
+        + ", ".join(sorted(set(missing))),
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY
+
 log "validate compose file"
 "${DOCKER[@]}" compose -f "${COMPOSE_FILE}" config -q || fail "docker compose config rejected ${COMPOSE_FILE}"
 

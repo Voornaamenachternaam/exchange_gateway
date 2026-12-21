@@ -81,15 +81,19 @@ jobs:
             --fail-under "${MIN_NEW_CODE_COVERAGE}" | tee diff-coverage.txt
           python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import json
+          import os
           try:
               report = json.load(open("diff-coverage.json"))
           except Exception:
               print("### New-code coverage\n\n_report unavailable_")
               raise SystemExit(0)
           total = report.get("total_percent_covered", 0)
+          # diff-cover 12.0.0's JSON report has no `fail_under` key; the
+          # configured value lives in the workflow environment.
+          threshold = os.environ.get("MIN_NEW_CODE_COVERAGE") or "n/a"
           print("### New-code coverage")
           print(f"\nChanged-line coverage: **{total:.1f}%**")
-          print(f"\nEnforcement threshold (MIN_NEW_CODE_COVERAGE): `{report.get('fail_under', 'n/a')}`")
+          print(f"\nEnforcement threshold (MIN_NEW_CODE_COVERAGE): `{threshold}`")
           print("\n<details><summary>Per-file</summary>\n")
           for name, info in report.get("src_stats", {}).items():
               pct = info.get("percent_covered", 0)

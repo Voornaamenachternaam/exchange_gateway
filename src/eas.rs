@@ -9922,6 +9922,31 @@ struct LocalContentSyncCtx<'a> {
     already_rendered: usize,
 }
 
+/// Render a Tasks/Notes collection failure.
+///
+/// `mutation_responses` carries the receipts of every mutation already applied
+/// to the store: `Responses` is present whenever the server processed client
+/// operations ([MS-ASCMD] §2.2.3.154), independent of the collection Status. A
+/// refusal that applied nothing passes `""`; every post-mutation failure passes
+/// the rendered receipts so a successful `Add`'s minted ServerId and a
+/// `Change`/`Delete` acknowledgement are never lost.
+fn local_content_failure(
+    class: &str,
+    incoming_key: &str,
+    collection_id: &str,
+    status: &str,
+    mutation_responses: &str,
+) -> String {
+    format!(
+        "<Collection><Class>{}</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>{}</Status>{}</Collection>",
+        class,
+        xml_escape(incoming_key),
+        xml_escape(collection_id),
+        status,
+        mutation_responses
+    )
+}
+
 /// Handle a Sync collection for the gateway-local Tasks or Notes store.
 ///
 /// Unlike Calendar/Email/Contacts (which diff an upstream JMAP/CardDAV state),
@@ -10048,6 +10073,25 @@ async fn handle_local_content_sync(ctx: &LocalContentSyncCtx<'_>) -> String {
         }
     }
 
+    // Bytes the fixed `<Collection>` envelope (without `<Commands>`) leaves for
+    // the mutation receipts. A batch whose receipts alone cannot fit is refused
+    // BEFORE any mutation is applied: the rows and SyncKey would otherwise
+    // commit, the router would veto the over-ceiling acknowledgement with a bare
+    // 500, and a retry would rebuild the same oversized receipt list forever.
+    // The minted SyncKey is a 32-character simple UUID; the incoming key is
+    // reserved at its escaped width (a legacy or hostile key may be longer).
+    let receipt_budget = {
+        let fixed = SYNC_RESPONSE_PREFIX
+            .len()
+            .saturating_add(SYNC_RESPONSE_SUFFIX.len())
+            .saturating_add(already_rendered)
+            .saturating_add(SYNC_COLLECTION_SKELETON.len())
+            .saturating_add(class.len())
+            .saturating_add(GATEWAY_SYNC_KEY_LEN.max(xml_escape(incoming_key).len()))
+            .saturating_add(xml_escape(collection_id).len());
+        state.cfg.max_response_bytes().saturating_sub(fixed)
+    };
+
     // Parse and apply client mutations (Add/Change/Delete). A malformed command
     // body is a protocol error (Status 4) rather than silently truncating the set.
     let mut mutation_responses = String::new();
@@ -10063,15 +10107,22 @@ async fn handle_local_content_sync(ctx: &LocalContentSyncCtx<'_>) -> String {
                         "Malformed {} Sync body",
                         class
                     );
-                    return format!(
-                        "<Collection><Class>{}</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>4</Status></Collection>",
-                        class,
-                        xml_escape(incoming_key),
-                        xml_escape(collection_id)
-                    );
+                    return local_content_failure(class, incoming_key, collection_id, "4", "");
                 }
             };
             if !mutations.is_empty() {
+                let receipt_bound = crate::tasks::task_mutation_receipt_bound(&mutations);
+                if receipt_bound > receipt_budget {
+                    tracing::error!(
+                        collection_id = %collection_id,
+                        class = class,
+                        receipts = receipt_bound,
+                        budget = receipt_budget,
+                        "The {} mutation receipts cannot fit the response ceiling; refusing the batch before any write",
+                        class
+                    );
+                    return local_content_failure(class, incoming_key, collection_id, "6", "");
+                }
                 match crate::tasks::apply_task_mutations(
                     state,
                     username,
@@ -10092,11 +10143,12 @@ async fn handle_local_content_sync(ctx: &LocalContentSyncCtx<'_>) -> String {
                             "Failed to apply {} mutations",
                             class
                         );
-                        return format!(
-                            "<Collection><Class>{}</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>6</Status></Collection>",
+                        return local_content_failure(
                             class,
-                            xml_escape(incoming_key),
-                            xml_escape(collection_id)
+                            incoming_key,
+                            collection_id,
+                            "6",
+                            &mutation_responses,
                         );
                     }
                 }
@@ -10113,15 +10165,22 @@ async fn handle_local_content_sync(ctx: &LocalContentSyncCtx<'_>) -> String {
                         "Malformed {} Sync body",
                         class
                     );
-                    return format!(
-                        "<Collection><Class>{}</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>4</Status></Collection>",
-                        class,
-                        xml_escape(incoming_key),
-                        xml_escape(collection_id)
-                    );
+                    return local_content_failure(class, incoming_key, collection_id, "4", "");
                 }
             };
             if !mutations.is_empty() {
+                let receipt_bound = crate::tasks::note_mutation_receipt_bound(&mutations);
+                if receipt_bound > receipt_budget {
+                    tracing::error!(
+                        collection_id = %collection_id,
+                        class = class,
+                        receipts = receipt_bound,
+                        budget = receipt_budget,
+                        "The {} mutation receipts cannot fit the response ceiling; refusing the batch before any write",
+                        class
+                    );
+                    return local_content_failure(class, incoming_key, collection_id, "6", "");
+                }
                 match crate::tasks::apply_note_mutations(
                     state,
                     username,
@@ -10142,11 +10201,12 @@ async fn handle_local_content_sync(ctx: &LocalContentSyncCtx<'_>) -> String {
                             "Failed to apply {} mutations",
                             class
                         );
-                        return format!(
-                            "<Collection><Class>{}</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>6</Status></Collection>",
+                        return local_content_failure(
                             class,
-                            xml_escape(incoming_key),
-                            xml_escape(collection_id)
+                            incoming_key,
+                            collection_id,
+                            "6",
+                            &mutation_responses,
                         );
                     }
                 }
@@ -10240,12 +10300,12 @@ async fn handle_local_content_sync(ctx: &LocalContentSyncCtx<'_>) -> String {
     // answered Status 3 and force a full resync of a collection that was
     // previously syncing. Sized from the EXACT envelope, never a percentage.
     let commands_budget = {
-        let skeleton = "<Collection><Class></Class><SyncKey></SyncKey><CollectionId></CollectionId><Status>1</Status><Commands></Commands></Collection>";
         let fixed = SYNC_RESPONSE_PREFIX
             .len()
             .saturating_add(SYNC_RESPONSE_SUFFIX.len())
             .saturating_add(already_rendered)
-            .saturating_add(skeleton.len())
+            .saturating_add(SYNC_COLLECTION_SKELETON.len())
+            .saturating_add(SYNC_COMMANDS_TAG.len())
             .saturating_add(class.len())
             .saturating_add(new_sync_key.len())
             .saturating_add(xml_escape(collection_id).len())
@@ -10307,11 +10367,12 @@ async fn handle_local_content_sync(ctx: &LocalContentSyncCtx<'_>) -> String {
                     Ok(rows) => rows,
                     Err(e) => {
                         tracing::error!(class = class, error = %e, "Tasks list failed");
-                        return format!(
-                            "<Collection><Class>{}</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>6</Status></Collection>",
+                        return local_content_failure(
                             class,
-                            xml_escape(incoming_key),
-                            xml_escape(collection_id)
+                            incoming_key,
+                            collection_id,
+                            "6",
+                            &mutation_responses,
                         );
                     }
                 };
@@ -10344,11 +10405,12 @@ async fn handle_local_content_sync(ctx: &LocalContentSyncCtx<'_>) -> String {
                         "The first {} Sync command cannot fit the response ceiling; nothing committed",
                         class
                     );
-                    return format!(
-                        "<Collection><Class>{}</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>6</Status></Collection>",
+                    return local_content_failure(
                         class,
-                        xml_escape(incoming_key),
-                        xml_escape(collection_id)
+                        incoming_key,
+                        collection_id,
+                        "6",
+                        &mutation_responses,
                     );
                 }
                 more = clipped || rows.len() > window;
@@ -10363,11 +10425,12 @@ async fn handle_local_content_sync(ctx: &LocalContentSyncCtx<'_>) -> String {
                     Ok(rows) => rows,
                     Err(e) => {
                         tracing::error!(class = class, error = %e, "Notes list failed");
-                        return format!(
-                            "<Collection><Class>{}</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>6</Status></Collection>",
+                        return local_content_failure(
                             class,
-                            xml_escape(incoming_key),
-                            xml_escape(collection_id)
+                            incoming_key,
+                            collection_id,
+                            "6",
+                            &mutation_responses,
                         );
                     }
                 };
@@ -10398,11 +10461,12 @@ async fn handle_local_content_sync(ctx: &LocalContentSyncCtx<'_>) -> String {
                         "The first {} Sync command cannot fit the response ceiling; nothing committed",
                         class
                     );
-                    return format!(
-                        "<Collection><Class>{}</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>6</Status></Collection>",
+                    return local_content_failure(
                         class,
-                        xml_escape(incoming_key),
-                        xml_escape(collection_id)
+                        incoming_key,
+                        collection_id,
+                        "6",
+                        &mutation_responses,
                     );
                 }
                 more = clipped || rows.len() > window;
@@ -10457,11 +10521,12 @@ async fn handle_local_content_sync(ctx: &LocalContentSyncCtx<'_>) -> String {
                     "{} journal query failed",
                     class
                 );
-                return format!(
-                    "<Collection><Class>{}</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>6</Status></Collection>",
+                return local_content_failure(
                     class,
-                    xml_escape(incoming_key),
-                    xml_escape(collection_id)
+                    incoming_key,
+                    collection_id,
+                    "6",
+                    &mutation_responses,
                 );
             }
         };
@@ -10537,11 +10602,12 @@ async fn handle_local_content_sync(ctx: &LocalContentSyncCtx<'_>) -> String {
                         "The first {} delta command cannot fit the response ceiling; nothing committed",
                         class
                     );
-                    return format!(
-                        "<Collection><Class>{}</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>6</Status></Collection>",
+                    return local_content_failure(
                         class,
-                        xml_escape(incoming_key),
-                        xml_escape(collection_id)
+                        incoming_key,
+                        collection_id,
+                        "6",
+                        &mutation_responses,
                     );
                 }
                 more_available = true;
@@ -10645,6 +10711,17 @@ fn push_page_item(
 
 const SYNC_RESPONSE_PREFIX: &str = r#"<?xml version="1.0" encoding="utf-8"?><Sync xmlns="AirSync:" xmlns:Email="Email:" xmlns:Email2="Email2:" xmlns:Calendar="Calendar:" xmlns:Contacts="Contacts:" xmlns:Tasks="Tasks:" xmlns:Notes="Notes:" xmlns:AirSyncBase="AirSyncBase:"><Collections>"#;
 const SYNC_RESPONSE_SUFFIX: &str = "</Collections></Sync>";
+
+/// Fixed `<Collection>` envelope around a Tasks/Notes reply, WITHOUT the
+/// optional `<Commands>` wrapper or `<MoreAvailable/>` tag. A Status-6 refusal
+/// and the receipts-only `GetChanges=0` reply both carry exactly this shape.
+const SYNC_COLLECTION_SKELETON: &str = "<Collection><Class></Class><SyncKey></SyncKey><CollectionId></CollectionId><Status>1</Status></Collection>";
+/// The `<Commands>` wrapper a delivered page adds (an empty page still emits it).
+const SYNC_COMMANDS_TAG: &str = "<Commands></Commands>";
+
+/// Length of every SyncKey the gateway mints: a simple (hyphen-free) UUID,
+/// `Uuid::new_v4().simple().to_string()`.
+const GATEWAY_SYNC_KEY_LEN: usize = 32;
 
 /// Length of the Contacts SyncKey the gateway generates: a simple (hyphen-free)
 /// UUID, `Uuid::new_v4().simple().to_string()`.

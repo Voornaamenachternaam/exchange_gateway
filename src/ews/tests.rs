@@ -4041,16 +4041,23 @@ async fn sync_email_folder_items_replays_cached_response_for_same_cursor() {
     );
 }
 
-/// A replay cached under an EARLIER (larger) ceiling must not be served after
-/// the operator lowers `GATEWAY_MAX_RESPONSE_BYTES`: the router would refuse
-/// the body with a bare 500, and the client's retry carries the same cursor,
-/// so it would select the same oversized replay forever. The replay is dropped
-/// and the delta recomputed from the client's cursor (honouring the current
-/// ceiling), which commits the same state.
+/// A replay cached under an EARLIER (larger) ceiling cannot be served after the
+/// operator lowers `GATEWAY_MAX_RESPONSE_BYTES`: the router would refuse the
+/// body with a bare 500, and the client's retry carries the same cursor, so it
+/// would select the same oversized replay forever.
 ///
-/// Mutation caught: returning the stored replay without measuring it.
+/// The replay is the ONLY exact copy of that page: its flag-only `<t:Update>`s
+/// came from a rotating keyword scan whose baseline already advanced, so a
+/// recompute from the same cursor cannot reproduce them (the membership-only
+/// `Email/queryChanges` feed is quiet). Dropping the replay and recomputing
+/// would therefore silently lose those updates, and would also destroy the page
+/// a restored ceiling could still serve. The handler forces a full resync
+/// (`ErrorInvalidSyncStateData`) and leaves the replay in place.
+///
+/// Mutation caught: dropping the replay and answering a successful recomputed
+/// page that omits undelivered flag changes.
 #[tokio::test]
-async fn sync_email_folder_items_drops_an_oversized_replay_and_recomputes() {
+async fn sync_email_folder_items_forces_a_resync_for_an_oversized_replay() {
     let base = spawn_flag_delta_stub(1).await;
     let (mut state, owner, folder_id) = flag_delta_state(base, 1).await;
     std::sync::Arc::get_mut(&mut state)
@@ -4073,23 +4080,19 @@ async fn sync_email_folder_items_drops_an_oversized_replay_and_recomputes() {
     let resp = response_body(handle_sync_folder_items(&state, &meeting_auth(), body).await).await;
     assert!(
         resp.len() <= 2048,
-        "the reply must fit the ceiling instead of being vetoed by the router: {} bytes",
+        "the refusal must fit the ceiling: {} bytes",
         resp.len()
     );
     assert!(
         !resp.contains("stale-marker"),
-        "the oversized replay must be dropped, not served: {resp}"
+        "the oversized replay must not be served: {resp}"
     );
     assert!(
-        resp.contains("<m:ResponseCode>NoError</m:ResponseCode>"),
-        "the recomputed delta must succeed: {resp}"
+        resp.contains("<m:ResponseCode>ErrorInvalidSyncStateData</m:ResponseCode>"),
+        "an undeliverable replay must force a full resync, not a success that omits it: {resp}"
     );
-    assert_eq!(
-        resp.matches("<t:Update>").count(),
-        1,
-        "the recompute must deliver the real flag change: {resp}"
-    );
-    // The stale replay is gone (the recompute may cache its own, smaller one).
+    // The only exact copy of the page is retained: a restored ceiling can still
+    // serve it verbatim.
     let stored = state
         .storage
         .get_ews_delta_replay(owner, &folder_id, "S0")
@@ -4098,8 +4101,19 @@ async fn sync_email_folder_items_drops_an_oversized_replay_and_recomputes() {
     assert!(
         stored
             .as_ref()
-            .is_none_or(|(_, changes, _)| !changes.contains("stale-marker")),
-        "the stale replay must not survive the recompute"
+            .is_some_and(|(_, changes, _)| changes.contains("stale-marker")),
+        "the oversized replay must be retained for a restored ceiling"
+    );
+    std::sync::Arc::get_mut(&mut state)
+        .expect("sole owner")
+        .cfg
+        .max_response_bytes = 64 * 1024;
+    let restored =
+        response_body(handle_sync_folder_items(&state, &meeting_auth(), body).await).await;
+    assert!(
+        restored.contains("stale-marker")
+            && restored.contains("<m:ResponseCode>NoError</m:ResponseCode>"),
+        "restoring the previous ceiling must serve the retained page exactly: {restored}"
     );
 }
 
@@ -9024,9 +9038,10 @@ async fn sync_calendar_folder_items_refuses_an_oversized_page_without_committing
 /// past the floor.
 #[tokio::test]
 async fn size_error_responses_fit_the_response_floor() {
-    let floor = crate::config::Config::default()
-        .max_response_bytes()
-        .max(1024);
+    // The router's floor is 1024 bytes; `Config::default().max_response_bytes()`
+    // is 256 MiB, so deriving the floor from the default would let a 2 KiB
+    // error pass a test that claims to pin the floor.
+    let floor = 1024usize;
     for action in [EwsAction::SyncFolderItems, EwsAction::CreateItem] {
         for code in ["ErrorMessageSizeExceeded", "ErrorServerBusy"] {
             let resp = super::operation_error_response(
@@ -9135,6 +9150,86 @@ async fn sync_contacts_folder_items_shrinks_an_oversized_page_instead_of_failing
     assert!(
         !(first_body && next.contains("Contact 0")),
         "an already-delivered contact must not be re-sent"
+    );
+}
+
+/// The permanent `ErrorMessageSizeExceeded` must be measured against the cursor
+/// a page actually SENDS, not the union of the live set and every contact
+/// awaiting deletion. A page that delivers pending deletions drops those entries
+/// from its `next_state`, so a cursor that is only too large BEFORE the
+/// deletions are applied must not refuse the page — otherwise the client can
+/// never drain the deletion that would shrink its cursor.
+///
+/// Mutation caught: prechecking the cursor with `previous` (the pre-fix
+/// `full_cursor`), which answers `ErrorMessageSizeExceeded` for a deliverable
+/// delete page.
+#[tokio::test]
+async fn sync_contacts_folder_items_delivers_a_pending_deletion_at_the_ceiling() {
+    use crate::config::Config;
+    use crate::models::AppState;
+    use crate::storage::Storage;
+    use std::sync::Arc as StdArc;
+
+    const CEILING: usize = 4096;
+    const DEPARTED: usize = 30;
+    let (base, _store) = crate::contacts::contact_test_support::spawn_stub_contacts_server(vec![
+        crate::contacts::contact_test_support::seed_card(),
+    ])
+    .await;
+    let storage = Storage::new("sqlite::memory:").await.expect("storage");
+    storage.init_schema().await.expect("schema");
+    let cfg = Config {
+        jmap_base: base,
+        email_enabled: true,
+        mail_domain: "example.com".to_string(),
+        hmac_secret: SecretString::from("a".repeat(32)),
+        prefer_jmap_contacts: true,
+        max_response_bytes: CEILING,
+        ..Default::default()
+    };
+    let state = StdArc::new(AppState::new(cfg, StdArc::new(storage)));
+    let auth = AuthContext {
+        username: "user@example.com".to_string(),
+        password: SecretString::from("pw"),
+    };
+
+    // Prime to learn the live contact's exact (server_id, change_key) pair.
+    let prime =
+        response_body(handle_sync_folder_items(&state, &auth, &sync_contacts_request(None)).await)
+            .await;
+    let live = super::decode_contact_sync_state(&extract_contact_sync_state(&prime))
+        .expect("prime cursor decodes");
+    assert_eq!(live.len(), 1, "the prime cursor carries the live contact");
+
+    // A previous snapshot with the live contact plus 30 departed contacts: the
+    // union cursor exceeds the ceiling, but a page that deletes them keeps only
+    // the live pair and fits.
+    let mut previous = live;
+    for i in 0..DEPARTED {
+        previous.push((format!("contact-{i:048}"), "c".repeat(64)));
+    }
+    let token = super::encode_contact_sync_state(&previous);
+    let resp = response_body(
+        handle_sync_folder_items(&state, &auth, &sync_contacts_request(Some(&token))).await,
+    )
+    .await;
+    assert!(
+        resp.len() <= CEILING,
+        "the delete page ({} bytes) must fit the {CEILING}-byte ceiling: {resp}",
+        resp.len()
+    );
+    assert!(
+        !resp.contains("ErrorMessageSizeExceeded"),
+        "a page that drains the deletions must not be refused as an oversized cursor: {resp}"
+    );
+    assert!(
+        resp.contains("<m:ResponseCode>NoError</m:ResponseCode>"),
+        "the delete page must succeed: {resp}"
+    );
+    assert_eq!(
+        resp.matches("<t:Delete>").count(),
+        DEPARTED,
+        "every pending deletion must be delivered: {resp}"
     );
 }
 

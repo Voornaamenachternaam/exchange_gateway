@@ -5886,42 +5886,30 @@ async fn handle_sync_email_folder_items(
                 return rendered;
             }
             // A stored replay was written under an EARLIER ceiling (or before
-            // this bound existed), and the router refuses it — so the client's
-            // retry with the same cursor would select the same replay forever.
-            // Reducing `MaxChangesReturned` cannot shrink a page that is
-            // already rendered, so DROP the replay and recompute from the
-            // client's cursor below: the recomputed page honours the current
-            // ceiling (and `MaxChangesReturned`) and commits the same state.
-            // ACCEPTED trade-off: the dropped page's flag baseline was already
-            // advanced, so a flag-only `<t:Update>` it carried is not
-            // reproduced — an unresponsive loop is worse than a flag refresh
-            // the client recovers on its next full resync.
+            // this bound existed), and the router refuses it. The replay is the
+            // ONLY exact copy of that page: its flag-only `<t:Update>`s came
+            // from a rotating keyword scan whose baseline has already advanced,
+            // so a recompute from the same cursor cannot reproduce them (the
+            // membership-only `Email/queryChanges` feed is quiet), and clearing
+            // it would also destroy the page an operator who restores the old
+            // ceiling could still be served. Force a full resync instead: the
+            // client re-primes with a null SyncState and receives a complete
+            // snapshot (every message and its current flags), and the fresh
+            // prime clears this replay. The replay is deliberately LEFT in
+            // place so a restored ceiling can still serve it verbatim before
+            // the re-prime arrives.
             tracing::warn!(
                 folder_id = %folder_id,
                 size = response_len,
                 limit = state.cfg.max_response_bytes(),
-                "Stored EWS email delta replay exceeds the response ceiling; dropping it and recomputing a page that fits"
+                "Stored EWS email delta replay exceeds the response ceiling; forcing a full resync instead of dropping undelivered changes"
             );
-            if let Err(e) = state
-                .storage
-                .clear_ews_delta_replay(owner, &folder_id)
-                .await
-            {
-                // A replay that cannot be dropped would shadow the recompute on
-                // the next request, so fail retryably instead of letting the
-                // router answer a bare 500.
-                tracing::error!(
-                    folder_id = %folder_id,
-                    error = %e,
-                    "Failed to drop the oversized EWS email delta replay"
-                );
-                return operation_error_response(
-                    &EwsAction::SyncFolderItems,
-                    "ErrorServerBusy",
-                    SIZE_LIMIT_MESSAGE,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                );
-            }
+            return operation_error_response(
+                &EwsAction::SyncFolderItems,
+                "ErrorInvalidSyncStateData",
+                "Sync state is no longer deliverable; re-sync from a null SyncState",
+                StatusCode::OK,
+            );
         }
         Ok(None) => {}
         Err(e) => {
@@ -6669,27 +6657,27 @@ async fn handle_sync_contacts_folder_items(
     let current_ids: HashSet<&str> = current.iter().map(|c| c.server_id.as_str()).collect();
 
     // The cursor carries every contact the client knows, so it grows with the
-    // address book: a cursor that cannot fit the ceiling on its OWN can never
-    // be delivered, no matter how small the page — that is the permanent
-    // `ErrorMessageSizeExceeded`. A page that is merely too big is shrunk
-    // below, because `MaxChangesReturned` is only an upper bound.
-    let full_cursor: Vec<(String, String)> = current
+    // address book. The permanent `ErrorMessageSizeExceeded` is reserved for a
+    // cursor that cannot fit even after EVERY pending change has been
+    // delivered: that fully-drained cursor is exactly the live `current` set
+    // (every departure removed, every edit at its new change key), so if it
+    // exceeds the ceiling no page can ever complete the sync. Measuring the
+    // union with `previous` instead charged the cursor for contacts a page
+    // DELETES — entries the page's own `next_state` drops — and could refuse a
+    // deliverable page (the client could never drain the deletion that would
+    // shrink the cursor). A page that is merely too big is shrunk below,
+    // because `MaxChangesReturned` is only an upper bound.
+    let drained_cursor: Vec<(String, String)> = current
         .iter()
         .map(|e| (e.server_id.clone(), e.change_key.clone()))
-        .chain(
-            previous
-                .iter()
-                .filter(|(id, _)| !current_ids.contains(id.as_str()))
-                .map(|(id, ck)| (id.clone(), ck.clone())),
-        )
         .collect();
     let cursor_only =
-        render_contacts_sync_response(&encode_contact_sync_state(&full_cursor), false, "");
+        render_contacts_sync_response(&encode_contact_sync_state(&drained_cursor), false, "");
     if response_body_len(&cursor_only).unwrap_or(0) > state.cfg.max_response_bytes() {
         tracing::warn!(
             folder_id = %folder_id,
             limit = state.cfg.max_response_bytes(),
-            "EWS contacts sync cursor alone exceeds the response ceiling; no page can be delivered"
+            "EWS contacts sync cursor alone exceeds the response ceiling; no page can complete the sync"
         );
         return operation_error_response(
             &EwsAction::SyncFolderItems,

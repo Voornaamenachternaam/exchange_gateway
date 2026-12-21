@@ -11712,6 +11712,9 @@ struct HierarchyStubCtl {
     base: String,
     fail: bool,
     share_with: Option<serde_json::Value>,
+    /// Simulate a server that CLAMPS an unpaged `Mailbox/query` to a prefix
+    /// while honouring `position`/`limit` for a paged walk.
+    prefix_on_unpaged: bool,
     /// Number of JMAP API POSTs the stub received. A test that expects a
     /// backend FAILURE asserts this is non-zero, so an earlier failure (e.g. a
     /// session lookup) cannot masquerade as the branch under test.
@@ -11747,6 +11750,7 @@ async fn hierarchy_stub_api(
     }
     let req: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
     let mut responses = Vec::new();
+    let mut last_query_ids: Vec<String> = Vec::new();
     for call in req
         .get("methodCalls")
         .and_then(|v| v.as_array())
@@ -11756,10 +11760,43 @@ async fn hierarchy_stub_api(
         let name = call.get(0).and_then(|v| v.as_str()).unwrap_or("");
         let cid = call.get(2).and_then(|v| v.as_str()).unwrap_or("c0");
         let result = match name {
-            "Mailbox/query" => serde_json::json!({"accountId":"a","ids":["mbx"],"total":1}),
-            "Mailbox/get" => serde_json::json!({"accountId":"a","state":"m1","list":[
-                {"id":"mbx","name":"Inbox","shareWith": ctl.share_with.clone()}
-            ]}),
+            "Mailbox/query" => {
+                let args = call.get(1).cloned().unwrap_or(serde_json::Value::Null);
+                if ctl.prefix_on_unpaged {
+                    let all = ["mbx", "mbx2", "mbx3"];
+                    let limit = args.get("limit").and_then(|v| v.as_u64());
+                    let position = args.get("position").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let ids: Vec<&str> = match limit {
+                        Some(limit) => {
+                            let start = usize::try_from(position).unwrap_or(0).min(all.len());
+                            let end = start
+                                .saturating_add(usize::try_from(limit).unwrap_or(0))
+                                .min(all.len());
+                            all[start..end].to_vec()
+                        }
+                        // Unpaged: a server-clamped prefix, not the full set.
+                        None => all[..1].to_vec(),
+                    };
+                    last_query_ids = ids.iter().map(|id| (*id).to_string()).collect();
+                    serde_json::json!({"accountId":"a","ids":ids,"total":all.len()})
+                } else {
+                    last_query_ids = vec!["mbx".to_string()];
+                    serde_json::json!({"accountId":"a","ids":["mbx"],"total":1})
+                }
+            }
+            "Mailbox/get" => {
+                let list: Vec<serde_json::Value> = last_query_ids
+                    .iter()
+                    .map(|id| {
+                        serde_json::json!({
+                            "id": id,
+                            "name": if id == "mbx" { "Inbox" } else { id },
+                            "shareWith": ctl.share_with.clone()
+                        })
+                    })
+                    .collect();
+                serde_json::json!({"accountId":"a","state":"m1","list":list})
+            }
             "Email/query" => serde_json::json!({"accountId":"a","ids":[],"total":0}),
             _ => serde_json::json!({"accountId":"a"}),
         };
@@ -11785,6 +11822,17 @@ async fn spawn_hierarchy_stub_counted(
     fail: bool,
     share_with: Option<serde_json::Value>,
 ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    spawn_hierarchy_stub_full(fail, share_with, false).await
+}
+
+/// Like [`spawn_hierarchy_stub_counted`], but `prefix_on_unpaged` makes an
+/// unpaged `Mailbox/query` return only its first id while a paged walk returns
+/// the whole set.
+async fn spawn_hierarchy_stub_full(
+    fail: bool,
+    share_with: Option<serde_json::Value>,
+    prefix_on_unpaged: bool,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     use axum::routing::{get, post};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -11798,6 +11846,7 @@ async fn spawn_hierarchy_stub_counted(
         base: base.clone(),
         fail,
         share_with,
+        prefix_on_unpaged,
         calls: calls.clone(),
     };
     let app = axum::Router::new()
@@ -11923,6 +11972,43 @@ async fn permission_table_without_sharing_is_a_valid_empty_table() {
         u32::from_le_bytes([out[6], out[7], out[8], out[9]]),
         0,
         "a mailbox with no sharing entries has an empty (valid) table"
+    );
+}
+
+/// A folder handle can name a mailbox that is NOT in the prefix an unpaged
+/// `Mailbox/query` returns (the server may clamp `limit`, RFC 8620 §5.5), e.g.
+/// the mailbox `RopCreateFolder` just created. The permission table must walk
+/// the COMPLETE hierarchy (`query_all_mailboxes`) before treating a miss as a
+/// vanished mailbox; otherwise a valid, unshared folder answers `DiskError`
+/// forever and the client cannot read its (empty) sharing list.
+///
+/// Mutation caught: using the unpaged `query_mailboxes` in the permission table
+/// (the pre-fix code), which returns only the first id here.
+#[tokio::test]
+async fn permission_table_finds_a_mailbox_outside_the_unpaged_query_prefix() {
+    let (base, _calls) = spawn_hierarchy_stub_full(false, None, true).await;
+    let state = mapi_state_with_jmap(&base);
+    let jmap = crate::jmap::JmapClient::new(&base).expect("client");
+    let sid = state
+        .sessions
+        .create(crate::mapi::session::SessionPrincipal {
+            email: "u@example.com".into(),
+            basic_auth: true,
+        });
+    // "mbx3" is absent from the unpaged prefix but present in the full walk.
+    install_mail_folder_handle(&state, &sid, 3, "mbx3");
+
+    let body = vec![0x3E, 0, 3, 9, 0];
+    let out = dispatch_with_jmap(&state, &sid, &body, &jmap).await;
+    assert_eq!(
+        response_code(&out),
+        RopErrorCode::Success,
+        "a valid mailbox outside the unpaged prefix must open an empty table, not DiskError"
+    );
+    assert_eq!(
+        u32::from_le_bytes([out[6], out[7], out[8], out[9]]),
+        0,
+        "the unshared mailbox has an empty (valid) table"
     );
 }
 

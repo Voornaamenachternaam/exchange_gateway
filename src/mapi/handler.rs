@@ -11509,7 +11509,11 @@ async fn rop_arm_rop_get_permissions_table(
                 // empty permission table: an empty table tells the client the
                 // folder has no sharing members, which is indistinguishable
                 // from an outage and invites it to overwrite the real list.
-                let listing = match jc.query_mailboxes(username, pw).await {
+                // The walk is PAGINATED (`query_all_mailboxes`): the unpaged
+                // `query_mailboxes` may return only a server-clamped prefix, so
+                // a valid folder handle naming a mailbox outside that prefix
+                // would be reported as a vanished mailbox.
+                let listing = match jc.query_all_mailboxes(username, pw).await {
                     Ok(listing) => listing,
                     Err(e) => {
                         tracing::warn!(error = %e, "Mailbox/query for permission table failed");

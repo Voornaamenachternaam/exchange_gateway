@@ -5,24 +5,24 @@ use super::{
     JmapClient, KEYWORD_SCAN_MAX_PAGES, KEYWORD_SCAN_PAGE, KeywordScanCtx, LocalContentKind,
     LocalContentSyncCtx, MAX_PING_DEVICE_ID_LEN, MAX_PING_DEVICES_PER_OWNER, Method, PING_CACHE,
     PING_CACHE_TTL, PING_IN_FLIGHT, PendingEmailOp, PingCacheEntry, PingFolder, PingFolderKind,
-    PingInvocation, Query, Response, SecretString, State, StatusCode, StdDuration, SyncCollection,
-    SyncCtx, TRUSTED_ISSUERS, Wbxml, active_user_emails, calendar_attachment_outcome,
-    classify_query_change_ops, collapse_email_ops, count_sync_commands,
-    descendant_mailboxes_deepest_first, eas_provision_doc_xml, eas_supports_server_error_retry,
-    effective_ping_heartbeat, effective_sync_window, extract_all_tag_blocks,
-    extract_body_for_multipart, extract_first_tag_text, extract_inner_collection, handle,
-    handle_email_delta_sync, handle_email_initial_sync, handle_email_sync, handle_folder_create,
-    handle_folder_sync, handle_get_hierarchy, handle_get_item_estimate, handle_item_operations,
-    handle_local_content_sync, handle_meeting_response, handle_move_items, handle_ping,
-    handle_search, handle_settings, handle_sync_collections, header,
-    item_operations_sticky_options, multipart_item_operations_response, multipart_requested,
-    oof_audience_from_oof_messages, options_response, parse_basic_auth, parse_global_window_size,
-    parse_item_operations_byte_range, parse_item_operations_empty_folders,
-    parse_item_operations_fetches, parse_item_operations_moves, parse_request,
-    parse_search_request, parse_sync_collections, ping_cache_lookup, ping_cache_store,
-    ping_device_key_part, policy_key_accepted, push_base64, render_attachment_properties,
-    route_email_sync, scan_email_keyword_changes, scoped_collection_id, search_response_envelope,
-    timeout, unauth_response, xml_escape,
+    PingInvocation, Query, Response, SYNC_RESPONSE_PREFIX, SYNC_RESPONSE_SUFFIX, SecretString,
+    State, StatusCode, StdDuration, SyncCollection, SyncCtx, TRUSTED_ISSUERS, Wbxml,
+    active_user_emails, calendar_attachment_outcome, classify_query_change_ops, collapse_email_ops,
+    count_sync_commands, descendant_mailboxes_deepest_first, eas_provision_doc_xml,
+    eas_supports_server_error_retry, effective_ping_heartbeat, effective_sync_window,
+    extract_all_tag_blocks, extract_body_for_multipart, extract_first_tag_text,
+    extract_inner_collection, handle, handle_email_delta_sync, handle_email_initial_sync,
+    handle_email_sync, handle_folder_create, handle_folder_sync, handle_get_hierarchy,
+    handle_get_item_estimate, handle_item_operations, handle_local_content_sync,
+    handle_meeting_response, handle_move_items, handle_ping, handle_search, handle_settings,
+    handle_sync_collections, header, item_operations_sticky_options,
+    multipart_item_operations_response, multipart_requested, oof_audience_from_oof_messages,
+    options_response, parse_basic_auth, parse_global_window_size, parse_item_operations_byte_range,
+    parse_item_operations_empty_folders, parse_item_operations_fetches,
+    parse_item_operations_moves, parse_request, parse_search_request, parse_sync_collections,
+    ping_cache_lookup, ping_cache_store, ping_device_key_part, policy_key_accepted, push_base64,
+    render_attachment_properties, route_email_sync, scan_email_keyword_changes,
+    scoped_collection_id, search_response_envelope, timeout, unauth_response, xml_escape,
 };
 use axum::http::header::WWW_AUTHENTICATE;
 
@@ -6392,6 +6392,273 @@ async fn local_content_sync_page_is_byte_bounded_before_it_commits() {
     assert!(
         next.matches("<Add>").count() > 0,
         "the continuation must deliver the remainder: {next}"
+    );
+}
+
+/// A Tasks/Notes mutation batch whose RECEIPTS alone cannot fit the response
+/// ceiling is refused with Status 6 BEFORE any write commits. The rows and the
+/// rotated SyncKey would otherwise commit, the router would veto the
+/// over-ceiling acknowledgement with a bare 500, and a retry would rebuild the
+/// same oversized receipt list forever. The same pre-write check covers the
+/// `GetChanges=0` acknowledgement path.
+///
+/// Mutation caught: applying the mutations first and only then discovering the
+/// receipts do not fit (the pre-fix behavior, which committed rows and the key).
+#[tokio::test]
+async fn local_content_sync_refuses_an_oversized_receipt_batch_before_any_write() {
+    use std::fmt::Write as _;
+
+    const CEILING: usize = 1024;
+    const MUTATIONS: usize = 20;
+    for (kind, class, collection_id, get_changes) in [
+        (
+            LocalContentKind::Tasks,
+            "Tasks",
+            crate::tasks::TASKS_COLLECTION_ID,
+            true,
+        ),
+        (
+            LocalContentKind::Tasks,
+            "Tasks",
+            crate::tasks::TASKS_COLLECTION_ID,
+            false,
+        ),
+        (
+            LocalContentKind::Notes,
+            "Notes",
+            crate::tasks::NOTES_COLLECTION_ID,
+            true,
+        ),
+        (
+            LocalContentKind::Notes,
+            "Notes",
+            crate::tasks::NOTES_COLLECTION_ID,
+            false,
+        ),
+    ] {
+        let mut state = test_sync_state().await;
+        Arc::get_mut(&mut state)
+            .expect("sole owner")
+            .cfg
+            .max_response_bytes = CEILING;
+        let user = "receipt-budget-user@example.com";
+        let device = "test-device";
+        let state_coll = scoped_collection_id(collection_id, device);
+        let mut coll = SyncCollection {
+            sync_key: Some("0".to_string()),
+            collection_id: Some(collection_id.to_string()),
+            class: Some(class.to_string()),
+            window_size: None,
+            get_changes,
+            filter_type: None,
+            conversation_mode: false,
+            deletes_as_moves: true,
+            options: None,
+            xml: String::new(),
+        };
+        let mut mutations = String::new();
+        for i in 0..MUTATIONS {
+            let _ = write!(
+                mutations,
+                "<Add><ClientId>c{i}</ClientId><ApplicationData><Subject>S{i}</Subject></ApplicationData></Add>"
+            );
+        }
+        coll.xml = mutations;
+        let fragment = handle_local_content_sync(&LocalContentSyncCtx {
+            state: &state,
+            username: user,
+            password: "",
+            collection_id,
+            state_collection_id: &state_coll,
+            incoming_key: "0",
+            coll: &coll,
+            kind,
+            global_budget: None,
+            already_rendered: 0,
+        })
+        .await;
+        let total = SYNC_RESPONSE_PREFIX.len() + fragment.len() + SYNC_RESPONSE_SUFFIX.len();
+        assert!(
+            fragment.contains("<Status>6</Status>"),
+            "{class} (get_changes={get_changes}): an unfittable receipt batch must be refused: {fragment}"
+        );
+        assert!(
+            !fragment.contains("<Responses>"),
+            "{class}: no receipt may be echoed for a refused batch: {fragment}"
+        );
+        assert!(
+            total <= CEILING,
+            "{class}: the refusal ({total} bytes) must fit the {CEILING}-byte ceiling"
+        );
+        assert_eq!(
+            state
+                .storage
+                .get_sync_key(user, &state_coll)
+                .await
+                .expect("read sync key"),
+            None,
+            "{class}: a refused batch must not rotate the SyncKey"
+        );
+        let empty = match kind {
+            LocalContentKind::Tasks => state
+                .storage
+                .list_tasks_after(user, None, 100)
+                .await
+                .expect("list tasks")
+                .is_empty(),
+            LocalContentKind::Notes => state
+                .storage
+                .list_notes_after(user, None, 100)
+                .await
+                .expect("list notes")
+                .is_empty(),
+        };
+        assert!(empty, "{class}: the batch must be refused BEFORE any write");
+    }
+}
+
+/// A Tasks mutation whose receipt fits but whose first server command does not
+/// must still acknowledge the committed mutation. The `Add` already minted a
+/// ServerId; dropping the receipt leaves the client unable to correlate its
+/// item (and a retry would recreate the same oversized page). The page commits
+/// nothing, so the incoming key is echoed unchanged.
+///
+/// Mutation caught: the initial-page "first command cannot fit" return
+/// discarding `mutation_responses` (the pre-fix behavior).
+#[tokio::test]
+async fn local_content_sync_acknowledges_mutations_when_the_page_cannot_fit() {
+    const CEILING: usize = 1024;
+    let mut state = test_sync_state().await;
+    Arc::get_mut(&mut state)
+        .expect("sole owner")
+        .cfg
+        .max_response_bytes = CEILING;
+    let user = "receipt-page-user@example.com";
+    let device = "test-device";
+    let state_coll = scoped_collection_id(crate::tasks::TASKS_COLLECTION_ID, device);
+    let mut coll = tasks_collection("0", Some(100));
+    coll.xml = format!(
+        "<Add><ClientId>c0</ClientId><ApplicationData><Subject>Small ack</Subject><Body>{}</Body></ApplicationData></Add>",
+        "b".repeat(4000)
+    );
+    let fragment = handle_local_content_sync(&LocalContentSyncCtx {
+        state: &state,
+        username: user,
+        password: "",
+        collection_id: crate::tasks::TASKS_COLLECTION_ID,
+        state_collection_id: &state_coll,
+        incoming_key: "0",
+        coll: &coll,
+        kind: LocalContentKind::Tasks,
+        global_budget: None,
+        already_rendered: 0,
+    })
+    .await;
+    let total = SYNC_RESPONSE_PREFIX.len() + fragment.len() + SYNC_RESPONSE_SUFFIX.len();
+    assert!(
+        fragment.contains("<Status>6</Status>"),
+        "an undeliverable first command must be reported: {fragment}"
+    );
+    assert!(
+        fragment.contains("<Responses><Add><ClientId>c0</ClientId><ServerId>task-"),
+        "the committed Add's receipt must ride on the failure: {fragment}"
+    );
+    assert!(
+        fragment.contains("<SyncKey>0</SyncKey>"),
+        "the page committed nothing, so the incoming key must be echoed: {fragment}"
+    );
+    assert!(
+        !fragment.contains("<Commands>"),
+        "a failed page must not deliver a server command: {fragment}"
+    );
+    assert!(
+        total <= CEILING,
+        "the failure plus receipts ({total} bytes) must fit the {CEILING}-byte ceiling"
+    );
+    let tasks = state
+        .storage
+        .list_tasks_after(user, None, 100)
+        .await
+        .expect("list tasks");
+    assert_eq!(tasks.len(), 1, "the mutation really committed");
+}
+
+/// The DELTA branch's "first command cannot fit" return must also carry the
+/// receipts of the mutations applied in the same request.
+///
+/// Mutation caught: the delta return discarding `mutation_responses`.
+#[tokio::test]
+async fn local_content_sync_delta_acknowledges_mutations_when_the_page_cannot_fit() {
+    const CEILING: usize = 1024;
+    let mut state = test_sync_state().await;
+    Arc::get_mut(&mut state)
+        .expect("sole owner")
+        .cfg
+        .max_response_bytes = CEILING;
+    let user = "receipt-delta-user@example.com";
+    let device = "test-device";
+    let state_coll = scoped_collection_id(crate::tasks::TASKS_COLLECTION_ID, device);
+
+    // Prime an empty store to obtain a live delta cursor.
+    let coll = tasks_collection("0", Some(100));
+    let prime = handle_local_content_sync(&LocalContentSyncCtx {
+        state: &state,
+        username: user,
+        password: "",
+        collection_id: crate::tasks::TASKS_COLLECTION_ID,
+        state_collection_id: &state_coll,
+        incoming_key: "0",
+        coll: &coll,
+        kind: LocalContentKind::Tasks,
+        global_budget: None,
+        already_rendered: 0,
+    })
+    .await;
+    assert!(
+        prime.contains("<Status>1</Status>"),
+        "the empty prime must succeed: {prime}"
+    );
+    let key = first_sync_key(&prime);
+
+    // A delta carrying an Add whose stored body cannot fit the page.
+    let mut coll = tasks_collection(&key, Some(100));
+    coll.xml = format!(
+        "<Add><ClientId>d0</ClientId><ApplicationData><Subject>Small delta ack</Subject><Body>{}</Body></ApplicationData></Add>",
+        "b".repeat(4000)
+    );
+    let fragment = handle_local_content_sync(&LocalContentSyncCtx {
+        state: &state,
+        username: user,
+        password: "",
+        collection_id: crate::tasks::TASKS_COLLECTION_ID,
+        state_collection_id: &state_coll,
+        incoming_key: &key,
+        coll: &coll,
+        kind: LocalContentKind::Tasks,
+        global_budget: None,
+        already_rendered: 0,
+    })
+    .await;
+    let total = SYNC_RESPONSE_PREFIX.len() + fragment.len() + SYNC_RESPONSE_SUFFIX.len();
+    assert!(
+        fragment.contains("<Status>6</Status>"),
+        "an undeliverable first delta command must be reported: {fragment}"
+    );
+    assert!(
+        fragment.contains("<Responses><Add><ClientId>d0</ClientId><ServerId>task-"),
+        "the committed delta Add's receipt must ride on the failure: {fragment}"
+    );
+    assert!(
+        fragment.contains(&format!("<SyncKey>{key}</SyncKey>")),
+        "the page committed nothing, so the incoming key must be echoed: {fragment}"
+    );
+    assert!(
+        !fragment.contains("<Commands>"),
+        "a failed page must not deliver a server command: {fragment}"
+    );
+    assert!(
+        total <= CEILING,
+        "the failure plus receipts ({total} bytes) must fit the {CEILING}-byte ceiling"
     );
 }
 

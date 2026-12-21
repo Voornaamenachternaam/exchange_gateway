@@ -269,10 +269,11 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   `ErrorMessageSizeExceeded` is reserved for a CURSOR that cannot fit without
   changes (`sync_contacts_folder_items_shrinks_an_oversized_page_instead_of_failing`).
   The EMAIL delta's durable REPLAY is measured too: a replay stored under an
-  earlier (larger) ceiling is DROPPED and the delta recomputed from the client's
-  cursor, because the client's retry carries the same cursor and would select
-  the same oversized replay forever
-  (`sync_email_folder_items_drops_an_oversized_replay_and_recomputes`).
+  earlier (larger) ceiling cannot be re-served, and recomputing from the same
+  cursor would silently omit its flag-only `<t:Update>`s (the scan baseline
+  already advanced), so the handler forces a FULL RESYNC
+  (`ErrorInvalidSyncStateData`) and RETAINS the replay for a restored ceiling
+  (`sync_email_folder_items_forces_a_resync_for_an_oversized_replay`).
 - **A size-limit refusal must FIT the response floor on its own.**
   `validation::guard_response_size` replaces an over-ceiling body with a bare
   HTTP 500, and these refusals exist precisely on paths whose write already
@@ -386,6 +387,54 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   callers (threading headers, push mailboxIds, attachment rosters, submit
   envelope) pass `false`. New callers must pick deliberately, not copy the
   nearest flag.
+- **An oversized stored EWS delta replay forces a full resync; it is never
+  dropped and recomputed.** The replay is the only exact copy of that page — its
+  flag-only `<t:Update>`s came from a rotating keyword scan whose baseline has
+  already advanced, so the membership-only `Email/queryChanges` feed cannot
+  reproduce them. `handle_sync_email_folder_items` answers
+  `ErrorInvalidSyncStateData` (HTTP 200) so the client re-primes with a null
+  SyncState (the fresh prime clears the replay), and LEAVES the replay in place
+  so a restored `GATEWAY_MAX_RESPONSE_BYTES` can still serve it verbatim.
+  Pinned by `sync_email_folder_items_forces_a_resync_for_an_oversized_replay`.
+- **The EWS contacts cursor precheck measures the DRAINED cursor.** The
+  permanent `ErrorMessageSizeExceeded` is reserved for a cursor that cannot fit
+  after every pending change is delivered — exactly the live `current` set
+  (`build_contacts_sync_page`'s `next_state` when nothing is truncated).
+  Measuring `current ∪ previous` charged the cursor for contacts the page
+  DELETES and refused a deliverable page the client could never drain. Pinned by
+  `sync_contacts_folder_items_delivers_a_pending_deletion_at_the_ceiling`.
+- **A Tasks/Notes mutation batch is bounded by its RECEIPTS before any write.**
+  `handle_local_content_sync` computes `task_/note_mutation_receipt_bound` (an
+  Add charges the larger of the minted `{task,note}-<32 hex>` id and the
+  client-supplied `<ServerId>`, each at its exact `xml_escape` width via
+  `email::xml_escaped_len`, which counts a CR as `&#13;`) against the envelope's
+  remaining bytes BEFORE applying a mutation; a batch whose receipts
+  alone cannot fit is Status 6 with nothing written. Every post-mutation failure
+  echoes the receipts through `local_content_failure` — a committed Add's minted
+  ServerId and a Change/Delete acknowledgement are never dropped by a page that
+  could not fit. Pinned by
+  `local_content_sync_refuses_an_oversized_receipt_batch_before_any_write`,
+  `local_content_sync_acknowledges_mutations_when_the_page_cannot_fit`,
+  `local_content_sync_delta_acknowledges_mutations_when_the_page_cannot_fit`.
+- **`email::xml_escaped_len` must mirror `quick_xml::escape::escape` EXACTLY.**
+  It charges `&`→5, `<`/`>`→4, `"`/`'`→6 and a CR→`&#13;` (5); every other byte is
+  1. Omitting CR under-counted a CR-only value by 5× and let the ExportItems
+  pre-render guard admit an allocation past its bound. Pinned by
+  `email::tests::xml_escaped_len_matches_xml_escape_output` (the input set
+  includes `"a\rb"` and `"\r\r\r"`); re-check it if quick-xml's escape set
+  changes.
+- **The MAPI permission table walks the COMPLETE hierarchy.**
+  `RopGetPermissionsTable` resolves its folder's mailbox through
+  `JmapClient::query_all_mailboxes`, not the unpaged `query_mailboxes`: a server
+  may clamp `limit` (RFC 8620 §5.5), so the unpaged prefix can omit a valid
+  folder (e.g. one `RopCreateFolder` just made) and a miss would answer
+  `DiskError` for a live, unshared mailbox. Pinned by
+  `permission_table_finds_a_mailbox_outside_the_unpaged_query_prefix`.
+- **`/metrics` is unauthenticated and must be denied at the PUBLIC ingress.**
+  Loopback-only publishing does not hide it: the Cloudflare tunnel forwards the
+  request path unchanged. `cloudflared/config.yml` denies `^/metrics$` for every
+  public hostname before its forward rule (a dashboard-managed tunnel needs the
+  equivalent path/WAF rule), and `tests/deployment_connectivity.sh` asserts it.
 
 ## Sticky Sync options (§10 work, delivered)
 - Per-collection `<Options>` ([MS-ASCMD] §2.2.3.125.6) resolve sticky and
