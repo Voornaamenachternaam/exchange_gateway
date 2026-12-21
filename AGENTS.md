@@ -170,8 +170,10 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   unchanged); every other failure is Status 6 + the receipts, the incoming key
   unchanged and NO `<MoreAvailable/>` (a failed page promises nothing)
   (`contacts_sync_acknowledges_mutations_when_the_listing_fails`). The receipts
-  are charged against the ceiling first (`contacts_receipt_budget_…`), so this
-  branch is only taken when they fit.
+  are charged against the ceiling first
+  (`contacts_receipt_budget_refuses_the_batch_before_any_write`,
+  `contacts_receipt_budget_reserves_the_incoming_sync_key`), so this branch is
+  only taken when they fit.
 - **A Tasks/Notes Sync page is bounded by BYTES before its key commits.**
   `handle_local_content_sync` sizes its `<Commands>` fragment from the EXACT
   envelope (`SYNC_RESPONSE_PREFIX`/`_SUFFIX` + every already-rendered collection
