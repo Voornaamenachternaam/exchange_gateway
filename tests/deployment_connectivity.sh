@@ -84,8 +84,16 @@ for name, svc in (cfg.get("services") or {}).items():
         published += 1
         host_ip = (port.get("host_ip") or "").strip()
         if host_ip not in ("127.0.0.1", "::1"):
-            bad.append(f"{name}: host_ip={host_ip or "<all interfaces>"} "
-                       f"published={port.get("published")} target={port.get("target")}")
+            # Kept quote-free so the program parses on Python < 3.12 (PEP 701
+            # allows the same quote inside an f-string expression only from
+            # 3.12); the runner image is not guaranteed to be that new.
+            host_label = host_ip or "<all interfaces>"
+            published_port = port.get("published")
+            target_port = port.get("target")
+            bad.append(
+                f"{name}: host_ip={host_label} "
+                f"published={published_port} target={target_port}"
+            )
 if bad:
     print("::error::container port 8134 is published on a non-loopback interface: "
           + "; ".join(bad), file=sys.stderr)

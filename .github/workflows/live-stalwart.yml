@@ -72,6 +72,70 @@ jobs:
           . "${{ steps.bootstrap.outputs.env_file }}"
           cargo test --locked --no-fail-fast --test jmap_calendar_deploy -- --nocapture
 
+      # A2 "restart + fault recovery". The phase tests are gated on
+      # STALWART_RESTART_PHASE, so the main suite above skips them and each step
+      # below runs exactly one phase of the two-phase checks.
+      - name: Restart durability - record a mailbox before the restart
+        run: |
+          set -euo pipefail
+          . "${{ steps.bootstrap.outputs.env_file }}"
+          STALWART_RESTART_PHASE=prepare \
+            cargo test --locked --no-fail-fast --test stalwart_live_contract -- _phase_ --nocapture
+
+      - name: Restart the pinned Stalwart container
+        run: |
+          set -euo pipefail
+          docker restart stalwart-live
+          for _ in $(seq 1 60); do
+            if curl -fsS -o /dev/null --max-time 2 http://127.0.0.1:8080/healthz/live; then
+              echo "Stalwart is back"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::Stalwart did not come back after the restart"
+          docker logs stalwart-live 2>&1 | tail -100 || true
+          exit 1
+
+      - name: Restart durability - the recorded mailbox survived
+        run: |
+          set -euo pipefail
+          . "${{ steps.bootstrap.outputs.env_file }}"
+          STALWART_RESTART_PHASE=recover \
+            cargo test --locked --no-fail-fast --test stalwart_live_contract -- _phase_ --nocapture
+
+      - name: Stop Stalwart (fault-recovery outage phase)
+        run: docker stop stalwart-live
+
+      - name: Fault recovery - an outage is a typed backend error, never a silent empty result
+        run: |
+          set -euo pipefail
+          . "${{ steps.bootstrap.outputs.env_file }}"
+          STALWART_RESTART_PHASE=outage \
+            cargo test --locked --no-fail-fast --test stalwart_live_contract -- _phase_ --nocapture
+
+      - name: Start Stalwart again (fault-recovery recovery phase)
+        run: |
+          set -euo pipefail
+          docker start stalwart-live
+          for _ in $(seq 1 60); do
+            if curl -fsS -o /dev/null --max-time 2 http://127.0.0.1:8080/healthz/live; then
+              echo "Stalwart recovered"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::Stalwart did not recover after the outage"
+          docker logs stalwart-live 2>&1 | tail -100 || true
+          exit 1
+
+      - name: Fault recovery - credentials verify and the account resolves again
+        run: |
+          set -euo pipefail
+          . "${{ steps.bootstrap.outputs.env_file }}"
+          STALWART_RESTART_PHASE=recovery \
+            cargo test --locked --no-fail-fast --test stalwart_live_contract -- _phase_ --nocapture
+
       - name: Dump Stalwart logs on failure
         if: failure()
         run: docker logs stalwart-live 2>&1 | tail -200 || true

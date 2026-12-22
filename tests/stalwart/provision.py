@@ -8,6 +8,9 @@ live tests need:
   * a Domain (`--domain`, default `example.com`),
   * a User account (`--user`, default `user`) in that domain with a password
     credential, so `user@example.com` can authenticate over JMAP,
+  * optionally a SECOND User account (`--second-user` + `--second-user-pass`)
+    in the same domain, so the live suite can prove cross-account permission
+    isolation (one account must never read or destroy the other's data),
   * the `SystemSettings` default domain/hostname.
 
 The password credential secret is an Argon2id PHC string, which is what
@@ -92,6 +95,32 @@ def first_created_id(payload, method):
     raise SystemExit(f"{method} returned no created id: {json.dumps(payload)}")
 
 
+def create_account(base, admin, admin_pass, domain_id, user, secret):
+    """Create one User account with a password credential; return its id."""
+    account = jmap_call(
+        base,
+        admin,
+        admin_pass,
+        [
+            [
+                "x:Account/set",
+                {
+                    "create": {
+                        "usr": {
+                            "@type": "User",
+                            "name": user,
+                            "domainId": domain_id,
+                            "credentials": {"0": {"@type": "Password", "secret": secret}},
+                        }
+                    }
+                },
+                "c2",
+            ]
+        ],
+    )
+    return first_created_id(account, "x:Account/set")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", default="http://127.0.0.1:8080/jmap")
@@ -101,7 +130,14 @@ def main() -> int:
     parser.add_argument("--hostname", default="mail.example.com")
     parser.add_argument("--user", default="user")
     parser.add_argument("--user-pass", required=True)
+    # Optional second account: the live suite proves cross-account permission
+    # isolation with it (one account must never read or destroy the other's
+    # data). Both flags are needed together.
+    parser.add_argument("--second-user", default="")
+    parser.add_argument("--second-user-pass", default="")
     args = parser.parse_args()
+    if bool(args.second_user) != bool(args.second_user_pass):
+        parser.error("--second-user and --second-user-pass must be given together")
 
     # Imported here (not at module import) so the bounded-reader helpers above
     # can be unit-tested with the standard library alone.
@@ -124,28 +160,21 @@ def main() -> int:
     )
     domain_id = first_created_id(domain, "x:Domain/set")
 
-    account = jmap_call(
-        args.base,
-        args.admin,
-        args.admin_pass,
-        [
-            [
-                "x:Account/set",
-                {
-                    "create": {
-                        "usr": {
-                            "@type": "User",
-                            "name": args.user,
-                            "domainId": domain_id,
-                            "credentials": {"0": {"@type": "Password", "secret": secret}},
-                        }
-                    }
-                },
-                "c2",
-            ]
-        ],
+    account_id = create_account(
+        args.base, args.admin, args.admin_pass, domain_id, args.user, secret
     )
-    account_id = first_created_id(account, "x:Account/set")
+
+    second_id = None
+    if args.second_user:
+        second_secret = hasher.hash(args.second_user_pass)
+        second_id = create_account(
+            args.base,
+            args.admin,
+            args.admin_pass,
+            domain_id,
+            args.second_user,
+            second_secret,
+        )
 
     settings = jmap_call(
         args.base,
@@ -169,6 +198,11 @@ def main() -> int:
     require_updated(settings, "x:SystemSettings/set", "singleton")
 
     print(f"provisioned {args.user}@{args.domain} (domain={domain_id}, account={account_id})")
+    if second_id is not None:
+        print(
+            f"provisioned {args.second_user}@{args.domain} "
+            f"(domain={domain_id}, account={second_id})"
+        )
     return 0
 
 

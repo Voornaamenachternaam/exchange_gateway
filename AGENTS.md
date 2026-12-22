@@ -376,6 +376,29 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   `extract_all_tag_text`) match literal unqualified tag names — safe because
   decode output keeps unqualified names only where they're the document
   default namespace.
+- **An EWS operation element is routinely SELF-CLOSED.** `.NET`'s `XmlWriter`
+  emits `<m:GetServerTimeZones ReturnFullTimeZoneData="false"/>` for an
+  operation with no children, which quick-xml reports as `Event::Empty`, not
+  `Event::Start`. `ews::detect_action` matches BOTH (a Start-only scan answered
+  400 `ErrorInvalidRequest` for every childless operation before any handler
+  ran — found by the A5 load harness). Pinned by
+  `ews::tests::detect_action_accepts_a_self_closing_operation_element` and by
+  `ews::junk_tests::every_ews_action_is_covered`, which probes every action in
+  both the expanded and the self-closed form. When adding an extractor that
+  distinguishes "absent" from "present but empty", remember
+  `extract_tag_texts` cannot see a self-closing element (`has_empty_element`
+  exists for that).
+- **A2 live qualification covers cross-account isolation, restart durability and
+  outage/recovery.** `tests/stalwart/provision.py` provisions a SECOND account;
+  `second_account_cannot_reach_the_first_accounts_data` pins permission
+  isolation, and the `STALWART_RESTART_PHASE`-gated
+  `restart_phase_*`/`outage_phase_*`/`recovery_phase_*` tests run between the
+  workflow's `docker restart`/`stop`/`start` steps (a mailbox must survive a
+  restart with the same id; an outage must answer `CredentialCheck::BackendError`,
+  never `Invalid`). `tests/performance_gate.sh` drives an authenticated EWS
+  `GetServerTimeZones` request (stub JMAP session served by the gate itself,
+  `X-Forwarded-Proto: https` — the gateway refuses EWS over plain HTTP) and
+  fails on any endpoint whose status differs from its pre-load baseline.
 - Context structs to dodge clippy arg limits: `SyncCtx`, `EmailSyncCtx` (state,
   jmap, account_id, username, password, collection_id, state_collection_id,
   window, options, conversation_mode — Copy, destructured with `*ctx`).

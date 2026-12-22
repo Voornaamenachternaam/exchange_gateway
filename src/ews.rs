@@ -527,7 +527,13 @@ pub(crate) fn detect_action(xml: &str) -> Option<EwsAction> {
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
+            // A request whose operation element carries no children is
+            // routinely written SELF-CLOSED (`<m:GetServerTimeZones .../>` is
+            // exactly what .NET's XmlWriter emits for an empty element), which
+            // quick-xml reports as `Event::Empty`, not `Event::Start`. Missing
+            // it rejected such a request with `ErrorInvalidRequest` before any
+            // handler ran.
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
                 let name = e.name().local_name();
                 return Some(match name.as_ref() {
                     "GetFolder" => EwsAction::GetFolder,

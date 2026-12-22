@@ -30,7 +30,14 @@ fn live() -> Option<(JmapClient, String, SecretString)> {
 }
 
 fn skip(test: &str) {
-    eprintln!("SKIP {test}: STALWART_JMAP_URL/STALWART_JMAP_USER/STALWART_JMAP_PASS not set");
+    skip_reason(
+        test,
+        "STALWART_JMAP_URL/STALWART_JMAP_USER/STALWART_JMAP_PASS not set",
+    );
+}
+
+fn skip_reason(test: &str, reason: &str) {
+    eprintln!("SKIP {test}: {reason}");
 }
 
 /// §7.1: the session advertises the capabilities and limits the gateway
@@ -964,4 +971,362 @@ async fn email_query_pages_past_five_hundred_objects() {
         .destroy_mailbox(&account, &folder, true, &user, &pass)
         .await
         .expect("destroy the >500 test mailbox");
+}
+
+// ---------------------------------------------------------------------------
+// A2 rows: cross-account permission isolation + restart/fault recovery.
+//
+// `tests/stalwart/bootstrap.sh` provisions a SECOND account in the same domain
+// (`STALWART_JMAP_USER2`/`_PASS2`) and exports the `STALWART_RESTART_MARKER`
+// path the two-phase restart test shares. When those variables are absent (a
+// hand-run against a single-account instance) every test below SKIPs.
+// ---------------------------------------------------------------------------
+
+/// The second provisioned account, when the harness provides one.
+fn live_second() -> Option<(JmapClient, String, SecretString)> {
+    let url = std::env::var("STALWART_JMAP_URL").ok()?;
+    let user = std::env::var("STALWART_JMAP_USER2").ok()?;
+    let pass = std::env::var("STALWART_JMAP_PASS2").ok()?;
+    if url.trim().is_empty() || user.trim().is_empty() || pass.is_empty() {
+        return None;
+    }
+    let client = JmapClient::new(&url).expect("valid JMAP base URL");
+    Some((client, user, SecretString::from(pass)))
+}
+
+/// Run one JMAP method as `user` and return its `(name, data)` responses.
+async fn call_method(
+    client: &JmapClient,
+    user: &str,
+    pass: &SecretString,
+    account_id: &str,
+    method: &str,
+    mut arguments: serde_json::Value,
+) -> anyhow::Result<Vec<(String, serde_json::Value)>> {
+    let session = client.get_session(user, pass).await?;
+    if let Some(obj) = arguments.as_object_mut() {
+        obj.insert("accountId".to_string(), json!(account_id));
+    }
+    let response = client
+        .api_call(
+            &session.api_url,
+            &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+            vec![(method, arguments, "m0")],
+            user,
+            pass,
+        )
+        .await?;
+    Ok(response
+        .method_responses
+        .into_iter()
+        .map(|(name, data, _)| (name, data))
+        .collect())
+}
+
+/// `Mailbox/get` for one id: `Ok(Some(name))` when the account owns it,
+/// `Ok(None)` when the server answered authoritatively without the row, and
+/// `Err` when the call itself failed (a method error, a foreign account, ...).
+async fn mailbox_name(
+    client: &JmapClient,
+    user: &str,
+    pass: &SecretString,
+    account_id: &str,
+    mailbox_id: &str,
+) -> anyhow::Result<Option<String>> {
+    let responses = call_method(
+        client,
+        user,
+        pass,
+        account_id,
+        "Mailbox/get",
+        json!({ "ids": [mailbox_id] }),
+    )
+    .await?;
+    for (name, data) in &responses {
+        if name == "error" {
+            anyhow::bail!("Mailbox/get method error: {data}");
+        }
+        if name != "Mailbox/get" {
+            continue;
+        }
+        return Ok(data
+            .get("list")
+            .and_then(|l| l.as_array())
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|row| row.get("id").and_then(|v| v.as_str()) == Some(mailbox_id))
+            })
+            .and_then(|row| row.get("name").and_then(|v| v.as_str()))
+            .map(str::to_string));
+    }
+    anyhow::bail!("Mailbox/get returned no method response: {responses:?}")
+}
+
+/// Cross-account permission isolation (A2): a second account in the SAME domain
+/// must never read or destroy the first account's mail data, even when it knows
+/// the first account's JMAP account id and mailbox id. A gateway that keyed its
+/// state by a client-supplied id instead of the authenticated principal would
+/// pass every single-account test and fail this one.
+#[tokio::test]
+async fn second_account_cannot_reach_the_first_accounts_data() {
+    let Some((client1, user1, pass1)) = live() else {
+        return skip("second_account_cannot_reach_the_first_accounts_data");
+    };
+    let Some((client2, user2, pass2)) = live_second() else {
+        return skip("second_account_cannot_reach_the_first_accounts_data (no second account)");
+    };
+
+    let account1 = client1
+        .get_account_id(&user1, &pass1)
+        .await
+        .expect("account 1");
+    let account2 = client2
+        .get_account_id(&user2, &pass2)
+        .await
+        .expect("account 2");
+    assert_ne!(
+        account1, account2,
+        "the two provisioned accounts must be distinct JMAP accounts"
+    );
+
+    let unique = format!("gw-isolation-{}", uuid::Uuid::new_v4().simple());
+    let mailbox = client1
+        .create_mailbox(&account1, &unique, None, &user1, &pass1)
+        .await
+        .expect("create the isolation-test mailbox as account 1");
+
+    // (1) A foreign `Mailbox/get` must not disclose the mailbox. Stalwart
+    // answers a method-level `error` for an account the principal cannot use
+    // (RFC 8620 §5.1); an implementation that ignored the account id would
+    // return the row, which is the leak this asserts against.
+    let foreign = call_method(
+        &client2,
+        &user2,
+        &pass2,
+        &account1,
+        "Mailbox/get",
+        json!({ "ids": [mailbox] }),
+    )
+    .await;
+    match foreign {
+        Err(_) => {}
+        Ok(responses) => {
+            for (name, data) in &responses {
+                assert!(
+                    name == "error"
+                        || data
+                            .get("list")
+                            .and_then(|l| l.as_array())
+                            .is_none_or(|rows| rows.iter().all(|row| {
+                                row.get("id").and_then(|v| v.as_str()) != Some(mailbox.as_str())
+                            })),
+                    "a second account must not read the first account's mailbox: {name} {data}"
+                );
+            }
+        }
+    }
+
+    // (2) A foreign `Email/query` must not disclose the first account's mail.
+    let foreign_query = call_method(
+        &client2,
+        &user2,
+        &pass2,
+        &account1,
+        "Email/query",
+        json!({}),
+    )
+    .await;
+    if let Ok(responses) = foreign_query {
+        for (name, data) in &responses {
+            let disclosed = data
+                .get("ids")
+                .and_then(|i| i.as_array())
+                .is_some_and(|ids| !ids.is_empty());
+            assert!(
+                name == "error" || !disclosed,
+                "a second account must not query the first account's mail: {name} {data}"
+            );
+        }
+    }
+
+    // (3) A foreign destroy must be refused AND leave the mailbox intact.
+    let destroy = client2
+        .destroy_mailbox(&account1, &mailbox, true, &user2, &pass2)
+        .await;
+    assert!(
+        destroy.is_err()
+            || matches!(
+                destroy.as_ref().copied(),
+                Ok(exchange_gateway::jmap::MailboxDestroyOutcome::Refused)
+            ),
+        "a second account must not destroy the first account's mailbox, got {destroy:?}"
+    );
+    let survived = mailbox_name(&client1, &user1, &pass1, &account1, &mailbox)
+        .await
+        .expect("account 1 can still read its own mailbox");
+    assert_eq!(
+        survived.as_deref(),
+        Some(unique.as_str()),
+        "the mailbox must survive the foreign destroy attempt"
+    );
+
+    // (4) Cleanup as the owner.
+    let cleaned = client1
+        .destroy_mailbox(&account1, &mailbox, true, &user1, &pass1)
+        .await
+        .expect("owner destroys its mailbox");
+    assert!(
+        matches!(
+            cleaned,
+            exchange_gateway::jmap::MailboxDestroyOutcome::Destroyed
+                | exchange_gateway::jmap::MailboxDestroyOutcome::AlreadyGone
+        ),
+        "cleanup must remove the mailbox: {cleaned:?}"
+    );
+}
+
+/// The two-phase restart test's phase selector. The workflow runs phase
+/// `prepare`, restarts the container, then runs phase `recover`; every other
+/// run (the main suite) skips both.
+fn restart_phase(expected: &str) -> bool {
+    std::env::var("STALWART_RESTART_PHASE").as_deref() == Ok(expected)
+}
+
+fn restart_marker() -> Option<String> {
+    std::env::var("STALWART_RESTART_MARKER")
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+}
+
+/// Restart durability, phase 1 (A2 "restart + fault recovery"): create a
+/// uniquely named mailbox and record `(accountId, mailboxId, name)` in the
+/// marker file the workflow keeps across the container restart.
+#[tokio::test]
+async fn restart_phase_prepare_persistent_mailbox() {
+    if !restart_phase("prepare") {
+        return skip_reason(
+            "restart_phase_prepare_persistent_mailbox",
+            "STALWART_RESTART_PHASE does not select this phase",
+        );
+    }
+    let Some((client, user, pass)) = live() else {
+        return skip("restart_phase_prepare_persistent_mailbox");
+    };
+    let Some(marker) = restart_marker() else {
+        eprintln!("SKIP restart_phase_prepare_persistent_mailbox: no STALWART_RESTART_MARKER");
+        return;
+    };
+    let account = client.get_account_id(&user, &pass).await.expect("account");
+    let name = format!("gw-restart-{}", uuid::Uuid::new_v4().simple());
+    let mailbox = client
+        .create_mailbox(&account, &name, None, &user, &pass)
+        .await
+        .expect("create the restart-test mailbox");
+    let record = json!({ "account": account, "mailbox": mailbox, "name": name });
+    std::fs::write(
+        &marker,
+        serde_json::to_vec(&record).expect("serialize marker"),
+    )
+    .expect("write the restart marker");
+    eprintln!("restart marker written for {name}");
+}
+
+/// Restart durability, phase 2 (runs after the workflow restarted the
+/// container): the mailbox created before the restart must still exist with the
+/// SAME id and name, then it is destroyed.
+#[tokio::test]
+async fn restart_phase_recover_persistent_mailbox() {
+    if !restart_phase("recover") {
+        return skip_reason(
+            "restart_phase_recover_persistent_mailbox",
+            "STALWART_RESTART_PHASE does not select this phase",
+        );
+    }
+    let Some((client, user, pass)) = live() else {
+        return skip("restart_phase_recover_persistent_mailbox");
+    };
+    let Some(marker) = restart_marker() else {
+        eprintln!("SKIP restart_phase_recover_persistent_mailbox: no STALWART_RESTART_MARKER");
+        return;
+    };
+    let raw = std::fs::read(&marker).expect("read the restart marker written by phase 1");
+    let record: serde_json::Value = serde_json::from_slice(&raw).expect("parse restart marker");
+    let account = record["account"].as_str().expect("account in marker");
+    let mailbox = record["mailbox"].as_str().expect("mailbox in marker");
+    let name = record["name"].as_str().expect("name in marker");
+
+    let recovered = mailbox_name(&client, &user, &pass, account, mailbox)
+        .await
+        .expect("Mailbox/get after the restart");
+    assert_eq!(
+        recovered.as_deref(),
+        Some(name),
+        "the mailbox created before the restart must survive it with the same id"
+    );
+
+    client
+        .destroy_mailbox(account, mailbox, true, &user, &pass)
+        .await
+        .expect("destroy the recovered mailbox");
+    let _ = std::fs::remove_file(&marker);
+}
+
+/// Fault recovery, outage phase (the workflow STOPS the container for this
+/// test): a backend that is down must be a typed `BackendError`, never a cached
+/// positive or a silent empty result. This is the live counterpart of the
+/// auth-cache outage tests.
+#[tokio::test]
+async fn outage_phase_reports_a_typed_backend_error() {
+    if !restart_phase("outage") {
+        return skip_reason(
+            "outage_phase_reports_a_typed_backend_error",
+            "STALWART_RESTART_PHASE does not select this phase",
+        );
+    }
+    let Some((client, user, pass)) = live() else {
+        return skip("outage_phase_reports_a_typed_backend_error");
+    };
+    match client.check_credentials(&user, &pass).await {
+        exchange_gateway::auth::CredentialCheck::BackendError(detail) => {
+            eprintln!("outage correctly reported as a backend error: {detail}");
+        }
+        exchange_gateway::auth::CredentialCheck::Valid => {
+            panic!("a stopped backend must never verify credentials");
+        }
+        exchange_gateway::auth::CredentialCheck::Invalid => {
+            panic!(
+                "a backend OUTAGE must not be reported as rejected credentials (a client would re-prompt)"
+            );
+        }
+    }
+    assert!(
+        client.get_account_id(&user, &pass).await.is_err(),
+        "an account lookup during an outage must be an error, never an empty success"
+    );
+}
+
+/// Fault recovery, recovery phase (the workflow STARTED the container again):
+/// the same credentials verify and the account resolves, proving the gateway
+/// (and the harness) recovers without any cached negative verdict.
+#[tokio::test]
+async fn recovery_phase_verifies_and_resolves_again() {
+    if !restart_phase("recovery") {
+        return skip_reason(
+            "recovery_phase_verifies_and_resolves_again",
+            "STALWART_RESTART_PHASE does not select this phase",
+        );
+    }
+    let Some((client, user, pass)) = live() else {
+        return skip("recovery_phase_verifies_and_resolves_again");
+    };
+    assert_eq!(
+        client.check_credentials(&user, &pass).await,
+        exchange_gateway::auth::CredentialCheck::Valid,
+        "the backend must verify credentials again after recovery"
+    );
+    let account = client
+        .get_account_id(&user, &pass)
+        .await
+        .expect("account lookup after recovery");
+    assert!(!account.is_empty());
 }

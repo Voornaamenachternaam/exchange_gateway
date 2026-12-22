@@ -628,6 +628,33 @@ fn test_extract_conflict_resolution_soap_envelope() {
 
 // --- EWS notifications (MS-OXWSNTIF) wire-format tests ---
 
+/// A self-closing operation element (`<m:GetServerTimeZones .../>`, the shape
+/// .NET's XmlWriter emits for an empty element) must be detected like its
+/// expanded form. A Start-only scan rejected it with `ErrorInvalidRequest`
+/// before the handler ever ran — a live Classic Outlook defect the A5 load
+/// harness surfaced.
+#[test]
+fn detect_action_accepts_a_self_closing_operation_element() {
+    assert_eq!(
+        detect_action(r#"<m:GetServerTimeZones ReturnFullTimeZoneData="false"/>"#),
+        Some(EwsAction::GetServerTimeZones)
+    );
+    assert_eq!(
+        detect_action(
+            r#"<GetFolderInfo xmlns="http://schemas.microsoft.com/exchange/services/2006/messages"/>"#
+        ),
+        Some(EwsAction::GetFolderInfo)
+    );
+    // A self-closing element that is NOT an operation still falls through to
+    // the real operation that follows it.
+    assert_eq!(
+        detect_action(
+            r#"<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Header><t:RequestServerVersion xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types" Version="Exchange2013"/></soap:Header><soap:Body><m:GetServerTimeZones xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"/></soap:Body></soap:Envelope>"#
+        ),
+        Some(EwsAction::GetServerTimeZones)
+    );
+}
+
 #[test]
 fn test_detect_action_recognizes_notification_operations() {
     // Each of the four notification operations must be detected from a SOAP
