@@ -742,3 +742,55 @@ async fn pre_registered_metric_does_not_block_startup_or_readiness() {
     assert!(body.contains("active_subscriptions"), "{body}");
     assert!(body.contains("subscriptions_created_total"), "{body}");
 }
+
+/// Every mailbox surface must authenticate at the HANDLER, before any backend
+/// call. An anonymous request gets 401 (not a backend probe, not a 200) on
+/// EWS, EAS, both MAPI endpoints, the OAB directory, ECP and the REST photo
+/// endpoint. Autodiscover and the health probes are deliberately public and
+/// are excluded.
+#[tokio::test]
+async fn protected_surfaces_reject_anonymous_requests_before_the_backend() {
+    let gateway = WireGateway::spawn_mapi().await;
+    let oab_path = format!(
+        "/OAB/{}/oab.xml",
+        exchange_gateway::autodiscover::OAB_SERVER_GUID
+    );
+    let probes = [
+        ("/EWS/Exchange.asmx", reqwest::Method::POST, None),
+        ("/Microsoft-Server-ActiveSync", reqwest::Method::POST, None),
+        ("/mapi/emsmdb", reqwest::Method::POST, None),
+        ("/mapi/nspi", reqwest::Method::POST, None),
+        (&oab_path, reqwest::Method::GET, None),
+        ("/ecp/", reqwest::Method::GET, None),
+        (
+            "/EWS/Exchange.asmx/s/GetUserPhoto?email=u%40example.com",
+            reqwest::Method::GET,
+            Some(("x-forwarded-proto", "https")),
+        ),
+    ];
+    for (path, method, header) in probes {
+        let mut request = gateway
+            .client
+            .request(method, format!("{}{path}", gateway.base));
+        if let Some((name, value)) = header {
+            request = request.header(name, value);
+        }
+        let response = request.body("").send().await.expect("request");
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "{path} must answer 401 for an anonymous request, got {}",
+            response.status()
+        );
+    }
+
+    let requests = gateway
+        .backend
+        .received_requests()
+        .await
+        .expect("wiremock request journal");
+    assert!(
+        requests.is_empty(),
+        "anonymous requests must be rejected before the auth backend is probed: {requests:?}"
+    );
+}

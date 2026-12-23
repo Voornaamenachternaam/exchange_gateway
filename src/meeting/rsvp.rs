@@ -238,8 +238,15 @@ async fn resolve_email_invitation(
         return Err(ResolveFailure::NotFound);
     };
     let raw_mime = jmap
-        .download_blob(&account_id, blob_id, username, password)
+        .download_blob_capped(
+            &account_id,
+            blob_id,
+            username,
+            password,
+            state.cfg.max_mime_data_bytes(),
+        )
         .await
+        .map(|(bytes, _)| bytes)
         .map_err(|e| {
             tracing::warn!(target: "meeting", error = %e, "RSVP: meeting request blob download failed");
             ResolveFailure::ServerError

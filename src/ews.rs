@@ -37,7 +37,7 @@ use crate::util::{
     xml_escape,
 };
 use crate::version;
-use anyhow::anyhow;
+use anyhow::{Context, anyhow};
 use axum::{
     extract::{Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
@@ -527,7 +527,13 @@ pub(crate) fn detect_action(xml: &str) -> Option<EwsAction> {
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
+            // A request whose operation element carries no children is
+            // routinely written SELF-CLOSED (`<m:GetServerTimeZones .../>` is
+            // exactly what .NET's XmlWriter emits for an empty element), which
+            // quick-xml reports as `Event::Empty`, not `Event::Start`. Missing
+            // it rejected such a request with `ErrorInvalidRequest` before any
+            // handler ran.
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
                 let name = e.name().local_name();
                 return Some(match name.as_ref() {
                     "GetFolder" => EwsAction::GetFolder,
@@ -2031,6 +2037,91 @@ pub(crate) fn soap_ok(inner: String) -> Response {
     ews_response(StatusCode::OK, xml)
 }
 
+/// `MessageText` for every size-limit error a handler answers.
+///
+/// The complete SOAP envelope of an `ErrorMessageSizeExceeded` reply already
+/// costs ~962 bytes (`SyncFolderItemsResponseMessage`, the version header and
+/// the schema-required `DescriptiveLinkKey`), while `max_response_bytes()`
+/// floors at 1024 — so a longer text would make `validation::guard_response_size`
+/// replace the honest error with a bare HTTP 500 (and a 500 on a path whose
+/// write already committed is what these errors exist to avoid). The
+/// `ResponseCode` carries the meaning; the text only needs to be diagnosable.
+const SIZE_LIMIT_MESSAGE: &str = "Response exceeds size limit";
+
+/// Bytes of a rendered response body when the length is known exactly.
+///
+/// This is the SAME measure `validation::guard_response_size` applies: an
+/// in-memory body carries its length in the size hint (hyper adds the header
+/// only while writing), so comparing this against `max_response_bytes` tells a
+/// handler whether the router would refuse the reply.
+fn response_body_len(response: &Response) -> Option<usize> {
+    axum::body::HttpBody::size_hint(response.body())
+        .exact()
+        .and_then(|n| usize::try_from(n).ok())
+}
+
+/// Success acknowledgement for a `CreateItem`/`UpdateItem` whose write has
+/// ALREADY committed.
+///
+/// The full acknowledgement echoes the created/updated item, and that render
+/// can exceed `max_response_bytes` on its own (a large `Body`, a contact photo,
+/// a long description). By the time it is rendered the write is durable, and a
+/// CalDAV `CreateItem` mints a fresh href on every attempt — so letting the
+/// router answer 500 would lose the only acknowledgement of a durable write and
+/// the retry would create a SECOND item. Every child of `ItemType` is
+/// `minOccurs="0"` ([MS-OXWSCORE] §2.2.4.24, and every `CalendarItemType` /
+/// `MessageType` / `ContactItemType` extension likewise), so an over-ceiling
+/// full acknowledgement is replaced by the minimal schema-valid item carrying
+/// only `ItemId`+`ChangeKey` — the fields a client needs to address the item.
+/// When even that cannot fit (an id longer than the whole ceiling), the write's
+/// acknowledgement is impossible and a PERMANENT `ErrorMessageSizeExceeded` is
+/// the honest answer.
+fn item_mutation_ack(
+    action: &EwsAction,
+    item_tag: &str,
+    item_id: &str,
+    change_key: &str,
+    full_items_xml: &str,
+    ceiling: usize,
+) -> Response {
+    let resp_msg = action.response_message_name();
+    let operation = &resp_msg[..resp_msg.len().saturating_sub("ResponseMessage".len())];
+    let build = |items: &str| {
+        soap_ok(format!(
+            r#"<m:{operation}Response xmlns:m="{msg_ns}" xmlns:t="{type_ns}"><m:ResponseMessages><m:{resp_msg} ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Items>{items}</m:Items></m:{resp_msg}></m:ResponseMessages></m:{operation}Response>"#,
+            msg_ns = EWS_MSG_NS,
+            type_ns = EWS_TYPE_NS,
+        ))
+    };
+    let full = build(full_items_xml);
+    if response_body_len(&full).is_none_or(|len| len <= ceiling) {
+        return full;
+    }
+    let minimal_items = format!(
+        r#"<t:{item_tag}><t:ItemId Id="{}" ChangeKey="{}"/></t:{item_tag}>"#,
+        xml_escape(item_id),
+        xml_escape(change_key)
+    );
+    let minimal = build(&minimal_items);
+    match response_body_len(&minimal) {
+        Some(len) if len <= ceiling => {
+            tracing::warn!(
+                operation = %operation,
+                size = response_body_len(&full).unwrap_or(0),
+                limit = ceiling,
+                "The item acknowledgement exceeds the response ceiling; sending the minimal ItemId-only form so the committed write is still acknowledged"
+            );
+            minimal
+        }
+        _ => operation_error_response(
+            action,
+            "ErrorMessageSizeExceeded",
+            SIZE_LIMIT_MESSAGE,
+            StatusCode::OK,
+        ),
+    }
+}
+
 /// SOAP 1.1 fault for a non-success EWS response.
 ///
 /// The `<faultcode>` is derived from the HTTP status: `s:Server` for a 5xx
@@ -3127,6 +3218,7 @@ async fn fetch_all_contacts(
                 jmap,
                 &auth.username,
                 auth.password.expose_secret(),
+                crate::contacts::contact_photo_cap(&state.cfg),
             )
             .await
             {
@@ -3210,7 +3302,7 @@ async fn fetch_contact_vcard(
                 auth.password.expose_secret(),
                 &row.carddav_href,
                 want_photo,
-                state.cfg.max_attachment_bytes(),
+                crate::contacts::contact_photo_cap(&state.cfg),
             )
             .await
             {
@@ -3223,19 +3315,39 @@ async fn fetch_contact_vcard(
     let Some(carddav) = state.carddav_client.as_ref() else {
         return row.vcard.clone();
     };
-    match carddav
-        .client
-        .get(format!(
-            "{}{}",
-            carddav.addressbook_home(&auth.username),
-            row.carddav_href
-        ))
-        .basic_auth(&auth.username, Some(auth.password.expose_secret()))
-        .send()
-        .await
+    match fetch_carddav_vcard(
+        carddav,
+        &auth.username,
+        auth.password.expose_secret(),
+        &row.carddav_href,
+    )
+    .await
     {
-        Ok(resp) if resp.status().is_success() => resp.text().await.ok(),
-        _ => row.vcard.clone(),
+        Some(vcard) => Some(vcard),
+        None => row.vcard.clone(),
+    }
+}
+
+/// Fetch ONE CardDAV vCard resource, bounded by the client's
+/// [`crate::carddav::CarddavClient::vcard_body_cap`]
+/// (`contacts::contact_vcard_body_cap`).
+///
+/// A vCard embeds its photo as base64, so a single resource can legitimately be
+/// tens of MiB — but it is still backend-authored bytes, so it is read under a
+/// ceiling derived from the photo cap instead of buffering whatever the server
+/// sends. `None` means "the live read is unavailable" (non-success status,
+/// transport failure, or a body past the ceiling); every caller then falls back
+/// to the stored copy. The href is resolved with `Url::join` and held to the
+/// configured origin, so a root-relative href is not doubled under the home.
+async fn fetch_carddav_vcard(
+    carddav: &crate::carddav::CarddavClient,
+    username: &str,
+    password: &str,
+    href: &str,
+) -> Option<String> {
+    match carddav.get_contact_optional(username, password, href).await {
+        Ok(Some((vcard, _))) => Some(vcard),
+        _ => None,
     }
 }
 
@@ -3768,6 +3880,9 @@ async fn create_contact_carddav(
 
 /// Handle EWS UpdateItem for Contacts. JMAP Contacts (RFC 9610) is the
 /// primary backend; CardDAV is the fallback.
+// The branch count mirrors the contact property shapes the request may carry;
+// splitting the handler is tracked separately from this change.
+// skipcq: RS-R1000
 async fn handle_update_contact_item(
     state: &Arc<AppState>,
     auth: &AuthContext,
@@ -3842,21 +3957,19 @@ async fn handle_update_contact_item(
             None => db_contact.vcard.clone().unwrap_or_default(),
         }
     } else if let Some(carddav) = state.carddav_client.as_ref() {
-        // Try fetching from CardDAV
-        let url = format!(
-            "{}{}",
-            carddav.addressbook_home(&auth.username),
-            db_contact.carddav_href
-        );
-        let resp = match carddav
-            .client
-            .get(&url)
-            .basic_auth(&auth.username, Some(auth.password.expose_secret()))
-            .send()
-            .await
+        // The live vCard is bounded by the contact-photo-derived ceiling: it
+        // embeds the photo as base64, so a single resource can be tens of MiB
+        // but must never be unbounded.
+        match fetch_carddav_vcard(
+            carddav,
+            &auth.username,
+            auth.password.expose_secret(),
+            &db_contact.carddav_href,
+        )
+        .await
         {
-            Ok(r) => r,
-            Err(_) => {
+            Some(vcard) => vcard,
+            None => {
                 return operation_error_response(
                     &EwsAction::UpdateItem,
                     "ErrorInternalServerError",
@@ -3864,16 +3977,6 @@ async fn handle_update_contact_item(
                     StatusCode::INTERNAL_SERVER_ERROR,
                 );
             }
-        };
-        if resp.status().is_success() {
-            resp.text().await.ok().unwrap_or_default()
-        } else {
-            return operation_error_response(
-                &EwsAction::UpdateItem,
-                "ErrorInternalServerError",
-                "Failed to fetch existing contact",
-                StatusCode::INTERNAL_SERVER_ERROR,
-            );
         }
     } else {
         db_contact.vcard.clone().unwrap_or_default()
@@ -5755,13 +5858,11 @@ async fn handle_sync_email_folder_items(
     // membership feed reports nothing). The guard is acquired AFTER the prime
     // branch above (a prime writes no replay) and released on every early return
     // (RAII), so a request that returns without writing never holds it.
-    let delta_lock = state
-        .ews_delta_locks
-        .entry(format!("{owner}:{folder_id}"))
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone();
-    let _delta_guard = delta_lock.lock().await;
-
+    // `lock_ews_delta` prunes the map entry when the last holder/waiter
+    // releases it, so folder churn cannot grow `ews_delta_locks` without bound
+    // (ROADMAP item 14) while concurrent requests on the same live folder still
+    // share one mutex.
+    let _delta_guard = state.lock_ews_delta(owner, &folder_id).await;
     // Replay a cached response for this EXACT incoming cursor. The delta's
     // in-place flag `<t:Update>`s come from a rotating keyword scan whose
     // baseline is advanced when the response is built; if the HTTP response was
@@ -5785,7 +5886,36 @@ async fn handle_sync_email_folder_items(
                 includes_last,
                 changes_xml
             );
-            return soap_ok(response);
+            let rendered = soap_ok(response);
+            let response_len = response_body_len(&rendered).unwrap_or(0);
+            if response_len <= state.cfg.max_response_bytes() {
+                return rendered;
+            }
+            // A stored replay was written under an EARLIER ceiling (or before
+            // this bound existed), and the router refuses it. The replay is the
+            // ONLY exact copy of that page: its flag-only `<t:Update>`s came
+            // from a rotating keyword scan whose baseline has already advanced,
+            // so a recompute from the same cursor cannot reproduce them (the
+            // membership-only `Email/queryChanges` feed is quiet), and clearing
+            // it would also destroy the page an operator who restores the old
+            // ceiling could still be served. Force a full resync instead: the
+            // client re-primes with a null SyncState and receives a complete
+            // snapshot (every message and its current flags), and the fresh
+            // prime clears this replay. The replay is deliberately LEFT in
+            // place so a restored ceiling can still serve it verbatim before
+            // the re-prime arrives.
+            tracing::warn!(
+                folder_id = %folder_id,
+                size = response_len,
+                limit = state.cfg.max_response_bytes(),
+                "Stored EWS email delta replay exceeds the response ceiling; forcing a full resync instead of dropping undelivered changes"
+            );
+            return operation_error_response(
+                &EwsAction::SyncFolderItems,
+                "ErrorInvalidSyncStateData",
+                "Sync state is no longer deliverable; re-sync from a null SyncState",
+                StatusCode::OK,
+            );
         }
         Ok(None) => {}
         Err(e) => {
@@ -6302,26 +6432,6 @@ async fn handle_sync_email_folder_items(
         .cloned()
         .collect();
     departed_ids.extend(left_ids);
-    if let Err(e) = state
-        .storage
-        .set_ews_sync_state_with_seeds(
-            owner,
-            &folder_id,
-            &changes.new_state,
-            &pending_seeds,
-            &seeded_ids.iter().cloned().collect::<Vec<_>>(),
-            &departed_ids,
-        )
-        .await
-    {
-        tracing::error!(folder_id = %folder_id, error = %e, "Failed to set EWS email sync state; failing closed");
-        return operation_error_response(
-            &EwsAction::SyncFolderItems,
-            "ErrorServerBusy",
-            "Failed to persist the email sync state",
-            StatusCode::SERVICE_UNAVAILABLE,
-        );
-    }
 
     // A page that reported no change is the end of the change set; a page that
     // came back at the `maxChanges` cap (`has_more_changes`) was clipped, so
@@ -6348,6 +6458,67 @@ async fn handle_sync_email_folder_items(
         &changes.new_state,
         &uuid::Uuid::new_v4().simple().to_string(),
     );
+
+    // Build the response BEFORE committing anything, so a page the router's
+    // response ceiling would refuse is never committed, cached, or baselined.
+    // Committing the state first (the old order) left the replay cache serving
+    // the oversized page for every retry — a client that reduced
+    // `MaxChangesReturned` could not make progress — and a later prime would
+    // resume from a state whose changes were never delivered. With the size
+    // checked up front, a refused page leaves the cursor and the flag baseline
+    // untouched, so a retry (with a smaller `MaxChangesReturned`) recomputes a
+    // page that fits.
+    let response = format!(
+        r#"<m:SyncFolderItemsResponse xmlns:m="{}" xmlns:t="{}"><m:ResponseMessages><m:SyncFolderItemsResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:SyncState>{}</m:SyncState><m:IncludesLastItemInRange>{}</m:IncludesLastItemInRange><m:Changes>{}</m:Changes></m:SyncFolderItemsResponseMessage></m:ResponseMessages></m:SyncFolderItemsResponse>"#,
+        EWS_MSG_NS,
+        EWS_TYPE_NS,
+        xml_escape(&outgoing_sync_state),
+        includes_last,
+        changes_xml
+    );
+    let resp = soap_ok(response);
+    let response_len = axum::body::HttpBody::size_hint(resp.body())
+        .exact()
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0);
+    if response_len > state.cfg.max_response_bytes() {
+        tracing::warn!(
+            folder_id = %folder_id,
+            size = response_len,
+            limit = state.cfg.max_response_bytes(),
+            "EWS email sync page exceeds the response ceiling; refusing it without committing state so a smaller page can make progress"
+        );
+        return operation_error_response(
+            &EwsAction::SyncFolderItems,
+            "ErrorServerBusy",
+            SIZE_LIMIT_MESSAGE,
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
+    }
+
+    // The page FITS, so its durable side effects may now commit. Ordering below
+    // is unchanged: state + seeds atomically, then the replay record, then the
+    // flag baseline (only when the replay write succeeded).
+    if let Err(e) = state
+        .storage
+        .set_ews_sync_state_with_seeds(
+            owner,
+            &folder_id,
+            &changes.new_state,
+            &pending_seeds,
+            &seeded_ids.iter().cloned().collect::<Vec<_>>(),
+            &departed_ids,
+        )
+        .await
+    {
+        tracing::error!(folder_id = %folder_id, error = %e, "Failed to set EWS email sync state; failing closed");
+        return operation_error_response(
+            &EwsAction::SyncFolderItems,
+            "ErrorServerBusy",
+            "Failed to persist the email sync state",
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
+    }
 
     // Cache the EXACT response for the incoming cursor BEFORE advancing the flag
     // baseline, so a retry that echoes `old_state_token` (e.g. the HTTP response
@@ -6418,15 +6589,7 @@ async fn handle_sync_email_folder_items(
         }
     }
 
-    let response = format!(
-        r#"<m:SyncFolderItemsResponse xmlns:m="{}" xmlns:t="{}"><m:ResponseMessages><m:SyncFolderItemsResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:SyncState>{}</m:SyncState><m:IncludesLastItemInRange>{}</m:IncludesLastItemInRange><m:Changes>{}</m:Changes></m:SyncFolderItemsResponseMessage></m:ResponseMessages></m:SyncFolderItemsResponse>"#,
-        EWS_MSG_NS,
-        EWS_TYPE_NS,
-        xml_escape(&outgoing_sync_state),
-        includes_last,
-        changes_xml
-    );
-    soap_ok(response)
+    resp
 }
 
 /// One contact in an EWS contacts sync snapshot.
@@ -6499,6 +6662,121 @@ async fn handle_sync_contacts_folder_items(
         .collect();
     let current_ids: HashSet<&str> = current.iter().map(|c| c.server_id.as_str()).collect();
 
+    // The cursor carries every contact the client knows, so it grows with the
+    // address book. The permanent `ErrorMessageSizeExceeded` is reserved for a
+    // cursor that cannot fit even after EVERY pending change has been
+    // delivered: that fully-drained cursor is exactly the live `current` set
+    // (every departure removed, every edit at its new change key), so if it
+    // exceeds the ceiling no page can ever complete the sync. Measuring the
+    // union with `previous` instead charged the cursor for contacts a page
+    // DELETES — entries the page's own `next_state` drops — and could refuse a
+    // deliverable page (the client could never drain the deletion that would
+    // shrink the cursor). A page that is merely too big is shrunk below,
+    // because `MaxChangesReturned` is only an upper bound.
+    let drained_cursor: Vec<(String, String)> = current
+        .iter()
+        .map(|e| (e.server_id.clone(), e.change_key.clone()))
+        .collect();
+    let cursor_only =
+        render_contacts_sync_response(&encode_contact_sync_state(&drained_cursor), false, "");
+    if response_body_len(&cursor_only).unwrap_or(0) > state.cfg.max_response_bytes() {
+        tracing::warn!(
+            folder_id = %folder_id,
+            limit = state.cfg.max_response_bytes(),
+            "EWS contacts sync cursor alone exceeds the response ceiling; no page can complete the sync"
+        );
+        return operation_error_response(
+            &EwsAction::SyncFolderItems,
+            "ErrorMessageSizeExceeded",
+            SIZE_LIMIT_MESSAGE,
+            StatusCode::OK,
+        );
+    }
+
+    let mut page_limit = max_changes;
+    let (page, rendered) = loop {
+        let page = match build_contacts_sync_page(
+            state,
+            owner,
+            &current,
+            &current_ids,
+            &previous,
+            page_limit,
+            shape,
+            photo_requested,
+            has_picture_requested,
+        )
+        .await
+        {
+            Ok(page) => page,
+            Err(resp) => return resp,
+        };
+        let rendered = render_contacts_sync_response(
+            &encode_contact_sync_state(&page.next_state),
+            !page.truncated,
+            &page.changes_xml,
+        );
+        let response_len = response_body_len(&rendered).unwrap_or(0);
+        if response_len <= state.cfg.max_response_bytes() {
+            break (page, rendered);
+        }
+        if page_limit == 1 {
+            // The cursor fits (checked above) and the page is a single change,
+            // so the change itself cannot be delivered at this ceiling. That is
+            // a size limit the CLIENT can work around only by raising nothing
+            // it owns — report it as retryable so the operator can raise
+            // `GATEWAY_MAX_RESPONSE_BYTES`, and keep the cursor uncommitted.
+            tracing::warn!(
+                folder_id = %folder_id,
+                size = response_len,
+                limit = state.cfg.max_response_bytes(),
+                "A single EWS contact change exceeds the response ceiling; refusing the page without persisting the cursor"
+            );
+            return operation_error_response(
+                &EwsAction::SyncFolderItems,
+                "ErrorServerBusy",
+                SIZE_LIMIT_MESSAGE,
+                StatusCode::SERVICE_UNAVAILABLE,
+            );
+        }
+        // Halve the page: the contacts are enumerated in a stable order, so a
+        // smaller page delivers the SAME prefix and the remainder re-delivers
+        // on the next call (`IncludesLastItemInRange=false`).
+        page_limit = (page_limit / 2).max(1);
+    };
+
+    if let Err(e) = state
+        .storage
+        .set_ews_sync_state(
+            owner,
+            &folder_id,
+            &encode_contact_sync_state(&page.next_state),
+        )
+        .await
+    {
+        tracing::warn!(folder_id = %folder_id, error = %e, "Failed to persist contacts sync state");
+    }
+    rendered
+}
+
+/// Build one EWS Contacts `SyncFolderItems` page: the `<t:Create>`/
+/// `<t:Update>`/`<t:Delete>` fragment plus the cursor state that describes
+/// exactly what the client now knows.
+///
+/// A contact whose mapping cannot be stored is a retryable error with the
+/// cursor untouched (the client could not open an acknowledged contact).
+#[allow(clippy::too_many_arguments)]
+async fn build_contacts_sync_page(
+    state: &Arc<AppState>,
+    owner: &str,
+    current: &[ContactSyncEntry],
+    current_ids: &HashSet<&str>,
+    previous: &HashMap<String, String>,
+    max_changes: usize,
+    shape: ItemShape,
+    photo_requested: bool,
+    has_picture_requested: bool,
+) -> Result<ContactsSyncPage, Response> {
     let mut changes_xml = String::new();
     let mut emitted = 0usize;
     let mut truncated = false;
@@ -6530,12 +6808,12 @@ async fn handle_sync_contacts_folder_items(
                 error = %e,
                 "SyncFolderItems: failed to upsert contact mapping; failing closed"
             );
-            return operation_error_response(
+            return Err(operation_error_response(
                 &EwsAction::SyncFolderItems,
                 "ErrorServerBusy",
                 "Failed to persist the contact mapping",
                 StatusCode::SERVICE_UNAVAILABLE,
-            );
+            ));
         }
 
         let prior_change_key = previous.get(&entry.server_id);
@@ -6593,21 +6871,33 @@ async fn handle_sync_contacts_folder_items(
         emitted += 1;
     }
 
-    let includes_last = if truncated { "false" } else { "true" };
-    let new_sync_state = encode_contact_sync_state(&next_state);
-    if let Err(e) = state
-        .storage
-        .set_ews_sync_state(owner, &folder_id, &new_sync_state)
-        .await
-    {
-        tracing::warn!(folder_id = %folder_id, error = %e, "Failed to persist contacts sync state");
-    }
+    Ok(ContactsSyncPage {
+        changes_xml,
+        next_state,
+        truncated,
+    })
+}
 
+/// One EWS Contacts `SyncFolderItems` page, before it is rendered.
+struct ContactsSyncPage {
+    changes_xml: String,
+    next_state: Vec<(String, String)>,
+    truncated: bool,
+}
+
+/// Render an EWS Contacts `SyncFolderItems` reply for `sync_state` and
+/// `changes_xml`.
+fn render_contacts_sync_response(
+    sync_state: &str,
+    includes_last: bool,
+    changes_xml: &str,
+) -> Response {
+    let includes_last = if includes_last { "true" } else { "false" };
     let response = format!(
         r#"<m:SyncFolderItemsResponse xmlns:m="{}" xmlns:t="{}"><m:ResponseMessages><m:SyncFolderItemsResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:SyncState>{}</m:SyncState><m:IncludesLastItemInRange>{}</m:IncludesLastItemInRange><m:Changes>{}</m:Changes></m:SyncFolderItemsResponseMessage></m:ResponseMessages></m:SyncFolderItemsResponse>"#,
         EWS_MSG_NS,
         EWS_TYPE_NS,
-        xml_escape(&new_sync_state),
+        xml_escape(sync_state),
         includes_last,
         changes_xml
     );
@@ -7365,6 +7655,38 @@ async fn handle_sync_folder_items(
         crate::storage::EwsPrimeCursor::Clear
     };
     let new_sync_state = encode_sync_state_cursor(next_seen_seq, next_upper_bound);
+    // Build the response BEFORE committing anything: the router refuses a body
+    // past `max_response_bytes`, and a refused reply whose delivery ledger and
+    // prime cursor were already committed can never be re-delivered. For a
+    // delta that means events recorded as delivered but never received (a
+    // retry from the old cursor reports `<t:Update>` for them); for a prime
+    // continuation it means the stored keyset cursor advanced past a page the
+    // client never got. Measuring first (exactly as the email delta does) leaves
+    // both untouched, so the retry recomputes a page that fits.
+    let response = format!(
+        r#"<m:SyncFolderItemsResponse xmlns:m="{}" xmlns:t="{}"><m:ResponseMessages><m:SyncFolderItemsResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:SyncState>{}</m:SyncState><m:IncludesLastItemInRange>{}</m:IncludesLastItemInRange><m:Changes>{}</m:Changes></m:SyncFolderItemsResponseMessage></m:ResponseMessages></m:SyncFolderItemsResponse>"#,
+        EWS_MSG_NS,
+        EWS_TYPE_NS,
+        xml_escape(&new_sync_state),
+        includes_last,
+        changes_xml
+    );
+    let rendered = soap_ok(response);
+    let response_len = response_body_len(&rendered).unwrap_or(0);
+    if response_len > state.cfg.max_response_bytes() {
+        tracing::warn!(
+            folder_id = %folder_id,
+            size = response_len,
+            limit = state.cfg.max_response_bytes(),
+            "EWS calendar sync page exceeds the response ceiling; refusing it without committing state so a smaller page can make progress"
+        );
+        return operation_error_response(
+            &EwsAction::SyncFolderItems,
+            "ErrorServerBusy",
+            SIZE_LIMIT_MESSAGE,
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
+    }
     // Fail CLOSED: the delivery ledger and the cited cursor must commit
     // together. A ledger advanced past an unpersisted cursor would make the
     // client's retry report `<t:Update>` for items it never received.
@@ -7390,15 +7712,7 @@ async fn handle_sync_folder_items(
             StatusCode::SERVICE_UNAVAILABLE,
         );
     }
-    let response = format!(
-        r#"<m:SyncFolderItemsResponse xmlns:m="{}" xmlns:t="{}"><m:ResponseMessages><m:SyncFolderItemsResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:SyncState>{}</m:SyncState><m:IncludesLastItemInRange>{}</m:IncludesLastItemInRange><m:Changes>{}</m:Changes></m:SyncFolderItemsResponseMessage></m:ResponseMessages></m:SyncFolderItemsResponse>"#,
-        EWS_MSG_NS,
-        EWS_TYPE_NS,
-        xml_escape(&new_sync_state),
-        includes_last,
-        changes_xml
-    );
-    soap_ok(response)
+    rendered
 }
 
 /// Render one user-created mail folder as a `SyncFolderHierarchy` change.
@@ -7961,6 +8275,39 @@ fn publish_event(state: &AppState, event: NotificationEvent) {
     state.subscription_manager.publish(event);
 }
 
+/// Ceiling on a push callback's acknowledgement body.
+///
+/// The callback is a CLIENT-chosen endpoint (SSRF-guarded, but not ours) and its
+/// `SendNotificationResponse` is a few hundred bytes. 64 KiB admits any
+/// realistic envelope while keeping a hostile callback from streaming an
+/// unbounded body into the gateway.
+const MAX_PUSH_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Read a push callback's acknowledgement under [`MAX_PUSH_RESPONSE_BYTES`].
+async fn read_push_response_bounded(mut resp: reqwest::Response) -> anyhow::Result<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len as usize > MAX_PUSH_RESPONSE_BYTES
+    {
+        return Err(anyhow!(
+            "push callback body of {len} bytes exceeds the {MAX_PUSH_RESPONSE_BYTES}-byte ceiling"
+        ));
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| anyhow!("push callback body read failed: {}", e))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_PUSH_RESPONSE_BYTES {
+            return Err(anyhow!(
+                "push callback body exceeds the {MAX_PUSH_RESPONSE_BYTES}-byte ceiling"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 /// HTTP transport that turns push-notification batches into outbound SOAP
 /// `SendNotification` requests POSTed to a client's callback URL. Owns an HTTP
 /// client (connection pool + sane timeouts) and performs the SOAP serialization
@@ -8000,14 +8347,30 @@ impl PushNotifier for EwsPushNotifier {
 
         match resp {
             Ok(resp) if resp.status().is_success() => {
-                let bytes = resp.bytes().await.map_err(|e| {
-                    tracing::warn!(
-                        target: "ews",
-                        push_url = %redact_url(&url),
-                        error = %e,
-                        "Failed to read push notification response body"
-                    );
-                })?;
+                // The callback's acknowledgement is a tiny SOAP envelope, but it
+                // is CLIENT-authored: bound it rather than buffering whatever
+                // the callback sends.
+                //
+                // A 2xx means the callback ACCEPTED the notification; the body
+                // only carries the optional `SubscriptionStatus=Unsubscribe`.
+                // An unreadable body (over the ceiling, or truncated) is
+                // therefore DELIVERED, never a delivery failure: counting it as
+                // one would drop a healthy subscription after
+                // `PUSH_MAX_CONSECUTIVE_FAILURES` even though the client
+                // processed every notification, and the batch watermark has
+                // already advanced (there is no replay).
+                let bytes = match read_push_response_bounded(resp).await {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "ews",
+                            push_url = %redact_url(&url),
+                            error = %e,
+                            "Push notification acknowledgement unreadable; treating the 2xx as delivered"
+                        );
+                        return Ok(PushDeliveryStatus::Delivered);
+                    }
+                };
                 // Honour an explicit client `SubscriptionStatus=Unsubscribe`.
                 let text = String::from_utf8_lossy(&bytes);
                 if extract_first_tag_text(&text, b"SubscriptionStatus").as_deref()
@@ -8729,11 +9092,14 @@ async fn handle_create_item(state: &Arc<AppState>, auth: &AuthContext, body: &st
                             change_key: change_key.clone(),
                         },
                     );
-                    let response = format!(
-                        r#"<m:CreateItemResponse xmlns:m="{}" xmlns:t="{}"><m:ResponseMessages><m:CreateItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Items>{}</m:Items></m:CreateItemResponseMessage></m:ResponseMessages></m:CreateItemResponse>"#,
-                        EWS_MSG_NS, EWS_TYPE_NS, items_xml
+                    return item_mutation_ack(
+                        &EwsAction::CreateItem,
+                        "Message",
+                        &server_id,
+                        &change_key,
+                        &items_xml,
+                        state.cfg.max_response_bytes(),
                     );
-                    return soap_ok(response);
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "sending failed for CreateItem email");
@@ -8792,11 +9158,14 @@ async fn handle_create_item(state: &Arc<AppState>, auth: &AuthContext, body: &st
             Ok((server_id, change_key)) => {
                 let items_xml =
                     crate::email::render_ews_message_item_xml(&server_id, &change_key, &msg);
-                let response = format!(
-                    r#"<m:CreateItemResponse xmlns:m="{}" xmlns:t="{}"><m:ResponseMessages><m:CreateItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Items>{}</m:Items></m:CreateItemResponseMessage></m:ResponseMessages></m:CreateItemResponse>"#,
-                    EWS_MSG_NS, EWS_TYPE_NS, items_xml
+                return item_mutation_ack(
+                    &EwsAction::CreateItem,
+                    "Message",
+                    &server_id,
+                    &change_key,
+                    &items_xml,
+                    state.cfg.max_response_bytes(),
                 );
-                return soap_ok(response);
             }
             Err(e) => {
                 tracing::error!(error = %e, "CreateItem SaveOnly: draft save failed");
@@ -8978,13 +9347,15 @@ async fn handle_create_item(state: &Arc<AppState>, auth: &AuthContext, body: &st
             change_key: change_key.clone(),
         },
     );
-    let response = format!(
-        r#"<m:CreateItemResponse xmlns:m="{}" xmlns:t="{}"><m:ResponseMessages><m:CreateItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Items>{}</m:Items></m:CreateItemResponseMessage></m:ResponseMessages></m:CreateItemResponse>"#,
-        EWS_MSG_NS,
-        EWS_TYPE_NS,
-        render_ews_calendar_item_xml(&server_id, &change_key, &item)
-    );
-    soap_ok(response)
+    let items_xml = render_ews_calendar_item_xml(&server_id, &change_key, &item);
+    item_mutation_ack(
+        &EwsAction::CreateItem,
+        "CalendarItem",
+        &server_id,
+        &change_key,
+        &items_xml,
+        state.cfg.max_response_bytes(),
+    )
 }
 
 /// Handle EWS UpdateItem for email messages via JMAP Email/set.
@@ -9091,44 +9462,86 @@ async fn handle_update_email_item(
     soap_ok(response)
 }
 
+/// Outcome of loading the CURRENT stored event for a partial EWS `UpdateItem`.
+///
+/// A backend failure must NOT degrade to a blank template: writing one would
+/// erase every field the partial update did not name. `Gone` is the
+/// authoritative "the resource no longer exists" answer; `Unavailable` is any
+/// retryable read/parse failure.
+enum StoredCalendarLoad {
+    Loaded(Box<crate::calendar::CalendarItem>),
+    Gone,
+    Unavailable,
+}
+
 /// Load the CURRENT stored event as a `CalendarItem`, so a partial EWS
 /// `UpdateItem` — which carries only the fields the client changed — can be
 /// applied ON TOP of the existing event. Without this the renderer writes a
 /// mostly-default item and erases every field the update did not name (times,
 /// description, recurrence, attendees, …).
-///
-/// Returns `None` when the event cannot be loaded (an unreadable backend, or an
-/// unparseable payload); the caller then falls back to the legacy blank
-/// template, preserving the previous behavior for an unreadable event rather
-/// than failing the update outright.
 async fn load_stored_calendar_item(
     state: &Arc<AppState>,
     owner: &str,
     password: &SecretString,
     stored_item: &EwsItemRow,
-) -> Option<crate::calendar::CalendarItem> {
+) -> StoredCalendarLoad {
     let href = &stored_item.resource_href;
     if href.starts_with("jmap://calendar/") {
-        let jmap = state.jmap_client.as_ref()?;
-        let account_id = jmap.get_account_id(owner, password).await.ok()?;
-        let event_id = href
-            .trim_start_matches("jmap://calendar/")
-            .split('/')
-            .nth(1)?;
-        let (ics, _id, _etag) = jmap
-            .get_calendar_event(&account_id, event_id, owner, password)
-            .await
-            .ok()?;
-        return parse_ics_event(&ics);
+        // The event lives in the account its href names, which need not be the
+        // primary mail account: reading the primary account would answer
+        // `Gone`/`Unavailable` for a live event.
+        return match fetch_jmap_calendar_item(state, owner, password.expose_secret(), href).await {
+            Ok((item, _etag)) => StoredCalendarLoad::Loaded(Box::new(item)),
+            Err(e)
+                if e.downcast_ref::<crate::jmap::CalendarEventMissing>()
+                    .is_some() =>
+            {
+                StoredCalendarLoad::Gone
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "UpdateItem: stored event read failed");
+                StoredCalendarLoad::Unavailable
+            }
+        };
     }
-    let caldav = state.caldav().ok()?;
-    let (ics, _etag) = caldav
+    let caldav = match state.caldav() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "UpdateItem: CalDAV client unavailable");
+            return StoredCalendarLoad::Unavailable;
+        }
+    };
+    let (ics, _etag) = match caldav
         .get_event(href, owner, password.expose_secret())
         .await
-        .ok()?;
-    parse_ics_event(&ics)
+    {
+        Ok(v) => v,
+        Err(e)
+            if e.downcast_ref::<crate::caldav::CalDavResourceMissing>()
+                .is_some() =>
+        {
+            return StoredCalendarLoad::Gone;
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "UpdateItem: stored CalDAV event read failed");
+            return StoredCalendarLoad::Unavailable;
+        }
+    };
+    match parse_ics_event(&ics) {
+        Some(item) => StoredCalendarLoad::Loaded(Box::new(item)),
+        None => {
+            tracing::warn!(
+                item_id = %stored_item.server_id,
+                "UpdateItem: stored CalDAV event payload is unparseable"
+            );
+            StoredCalendarLoad::Unavailable
+        }
+    }
 }
 
+// The branch count mirrors the item shapes EWS routes through UpdateItem;
+// splitting this long-standing dispatcher is tracked separately.
+// skipcq: RS-R1000
 async fn handle_update_item(state: &Arc<AppState>, auth: &AuthContext, body: &str) -> Response {
     let owner = owner_from_username(&auth.username);
     let item_id = extract_first_attr(body, b"ItemId", b"Id").unwrap_or_default();
@@ -9243,22 +9656,28 @@ async fn handle_update_item(state: &Arc<AppState>, auth: &AuthContext, body: &st
     // request names only the fields the client changed, so the base MUST be the
     // event as it currently exists on the backend — otherwise the renderer would
     // write a mostly-default item and erase every unnamed field (times,
-    // description, recurrence, attendees, …). When the current event cannot be
-    // loaded we fall back to the legacy blank template (preserving the stored
-    // UID) rather than failing the update outright.
+    // description, recurrence, attendees, …). An unreadable event therefore
+    // fails the update closed: a retryable server error (nothing written), or
+    // `ErrorItemNotFound` when the backend authoritatively reports it gone.
     let mut new_item =
         match load_stored_calendar_item(state, owner, &password_secret, &stored_item).await {
-            Some(item) => item,
-            None => crate::calendar::CalendarItem {
-                uid: stored_item
-                    .uid
-                    .clone()
-                    .unwrap_or_else(|| stored_item.server_id.clone()),
-                start: chrono::Utc::now(),
-                end: chrono::Utc::now() + chrono::Duration::hours(1),
-                dtstamp: Some(chrono::Utc::now()),
-                ..Default::default()
-            },
+            StoredCalendarLoad::Loaded(item) => *item,
+            StoredCalendarLoad::Gone => {
+                return operation_error_response(
+                    &EwsAction::UpdateItem,
+                    "ErrorItemNotFound",
+                    "Requested item does not exist",
+                    StatusCode::OK,
+                );
+            }
+            StoredCalendarLoad::Unavailable => {
+                return operation_error_response(
+                    &EwsAction::UpdateItem,
+                    "ErrorServerBusy",
+                    "The mail backend is unavailable; retry later",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                );
+            }
         };
     // The stored UID is authoritative for the resource identity; keep it even
     // when the loaded event somehow lacks one.
@@ -9500,17 +9919,16 @@ async fn handle_update_item(state: &Arc<AppState>, auth: &AuthContext, body: &st
             change_key: changekey_for_item(&response_row),
         },
     );
-    let response = format!(
-        r#"<m:UpdateItemResponse xmlns:m="{}" xmlns:t="{}"><m:ResponseMessages><m:UpdateItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Items>{}</m:Items></m:UpdateItemResponseMessage></m:ResponseMessages></m:UpdateItemResponse>"#,
-        EWS_MSG_NS,
-        EWS_TYPE_NS,
-        render_ews_calendar_item_xml(
-            &stored_item.server_id,
-            &changekey_for_item(&response_row),
-            &new_item
-        )
-    );
-    soap_ok(response)
+    let change_key = changekey_for_item(&response_row);
+    let items_xml = render_ews_calendar_item_xml(&stored_item.server_id, &change_key, &new_item);
+    item_mutation_ack(
+        &EwsAction::UpdateItem,
+        "CalendarItem",
+        &stored_item.server_id,
+        &change_key,
+        &items_xml,
+        state.cfg.max_response_bytes(),
+    )
 }
 
 /// Delete an email item via JMAP Email/set.
@@ -10004,10 +10422,27 @@ async fn send_draft_item(
         return Some(("ErrorItemNotFound", "The draft has no stored message"));
     };
     let raw = match jmap
-        .download_blob(account_id, &blob_id, username, password)
+        .download_blob_capped(
+            account_id,
+            &blob_id,
+            username,
+            password,
+            state.cfg.max_mime_data_bytes(),
+        )
         .await
     {
-        Ok(v) => v,
+        Ok((v, _)) => v,
+        // A stored draft past the message-size ceiling can never be sent: the
+        // same download fails identically on every retry, so a retryable
+        // `ErrorServerBusy` would loop the client forever. Report the permanent
+        // size failure the send contract uses (`email::ews_send_error`).
+        Err(e) if e.downcast_ref::<crate::jmap::BlobTooLarge>().is_some() => {
+            tracing::warn!(error = %e, item_id = %jmap_id, "SendItem: draft exceeds the message-size ceiling");
+            return Some((
+                "ErrorMessageSizeExceeded",
+                "The message exceeds the maximum permitted size",
+            ));
+        }
         Err(e) => {
             tracing::warn!(error = %e, item_id = %jmap_id, "SendItem: draft download failed");
             return Some((
@@ -14074,12 +14509,23 @@ async fn handle_get_user_configuration(
                     .unwrap_or_default();
                 (dict, xml, bin, Some(row.change_key))
             }
-            Ok(None) => (
-                build_user_configuration_dictionary(state, auth, &config_name).await,
-                String::new(),
-                String::new(),
-                None,
-            ),
+            Ok(None) => {
+                match build_user_configuration_dictionary(state, auth, &config_name).await {
+                    Ok(dict) => (dict, String::default(), String::default(), None),
+                    Err(e) => {
+                        // A backend failure is NOT "no categories": answering an
+                        // empty dictionary would tell the client the account has no
+                        // labels and the Options UI would silently drop them.
+                        tracing::error!(error = %e, "user configuration derivation failed");
+                        return operation_error_response(
+                            &EwsAction::GetUserConfiguration,
+                            "ErrorInternalServerError",
+                            "Could not read the requested user configuration",
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                        );
+                    }
+                }
+            }
             Err(e) => {
                 // A storage failure indistinguishable from "no row" would
                 // return synthesized data under NoError and hide the real
@@ -14152,7 +14598,7 @@ async fn build_user_configuration_dictionary(
     state: &Arc<AppState>,
     auth: &AuthContext,
     config_name: &str,
-) -> String {
+) -> anyhow::Result<String> {
     match config_name.to_ascii_lowercase().as_str() {
         "workhours" | "work hours" => {
             // A fixed zero-bias (UTC) time zone matching the documented 08:00–17:00 UTC
@@ -14160,64 +14606,141 @@ async fn build_user_configuration_dictionary(
             // drift by ±60m for part of the year.
             let working_hours_xml = r#"<t:WorkingHours xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><t:TimeZone><t:Bias>0</t:Bias><t:StandardTime><t:Bias>0</t:Bias><t:Time>00:00:00</t:Time><t:DayOrder>1</t:DayOrder><t:Month>1</t:Month><t:DayOfWeek>Sunday</t:DayOfWeek></t:StandardTime><t:DaylightTime><t:Bias>0</t:Bias><t:Time>00:00:00</t:Time><t:DayOrder>1</t:DayOrder><t:Month>1</t:Month><t:DayOfWeek>Sunday</t:DayOfWeek></t:DaylightTime></t:TimeZone><t:WorkingPeriodArray><t:WorkingPeriod><t:DayOfWeek>Monday Tuesday Wednesday Thursday Friday</t:DayOfWeek><t:StartTimeInMinutes>480</t:StartTimeInMinutes><t:EndTimeInMinutes>1020</t:EndTimeInMinutes></t:WorkingPeriod></t:WorkingPeriodArray></t:WorkingHours>"#;
             let encoded = STANDARD.encode(working_hours_xml.as_bytes());
-            format!(
+            Ok(format!(
                 r#"<t:DictionaryEntry><t:DictionaryKey><t:Type>String</t:Type><t:Value>WorkHours</t:Value></t:DictionaryKey><t:DictionaryValue><t:Type>ByteArray</t:Type><t:Value>{}</t:Value></t:DictionaryValue></t:DictionaryEntry>"#,
                 encoded
-            )
+            ))
         }
         "categorylist" | "category list" | "categories" => {
-            let labels = collect_jmap_category_labels(state, auth).await;
+            let labels = collect_jmap_category_labels(state, auth).await?;
             if labels.is_empty() {
-                return String::new();
+                return Ok(String::default());
             }
             let value = labels.join(",");
-            format!(
+            Ok(format!(
                 r#"<t:DictionaryEntry><t:DictionaryKey><t:Type>String</t:Type><t:Value>CategoryList</t:Value></t:DictionaryKey><t:DictionaryValue><t:Type>StringArray</t:Type><t:Value>{}</t:Value></t:DictionaryValue></t:DictionaryEntry>"#,
                 xml_escape(&value)
-            )
+            ))
         }
-        _ => String::new(),
+        _ => Ok(String::default()),
     }
 }
 
+/// How many of the newest messages the master category list is derived from.
+///
+/// JMAP has no "distinct keyword" aggregate, so the list is the union of the
+/// `keywords` of a bounded sample. 1,000 is one `Email/query` page plus two
+/// `Email/get` batches (`Email/get` is capped at 500 explicit ids per call,
+/// RFC 8621 §5.1), which keeps a settings read to three backend calls. A
+/// category that appears ONLY on mail older than the sample is not reported —
+/// bounded by design, documented here and pinned by
+/// `category_list_covers_the_bounded_scan_window`.
+const CATEGORY_SCAN_MAX_EMAILS: usize = 1000;
+/// `Email/get` explicit-id ceiling (RFC 8621 §5.1 `maxObjectsInGet` default).
+const CATEGORY_SCAN_GET_BATCH: usize = 500;
+/// Ceiling on the total RETAINED label bytes across the scan.
+///
+/// A bounded email count does not bound the labels: every keyword is
+/// attacker-authored (a sender writes it) and arbitrarily long, and one email
+/// can carry many, so the union is bounded here as it is built. Exceeding it
+/// fails closed (a truncated list would silently drop categories, which the
+/// client then deletes) — a mailbox with more than this much keyword data is
+/// pathological and a retry is the cheaper error.
+const CATEGORY_SCAN_MAX_LABEL_BYTES: usize = 1024 * 1024;
+
 /// Collect the union of the account's JMAP email `keywords` (excluding the
 /// `$`-prefixed system keywords) to serve as the master category list.
-async fn collect_jmap_category_labels(state: &Arc<AppState>, auth: &AuthContext) -> Vec<String> {
+///
+/// FAIL-CLOSED: a backend failure is a typed error, never an empty list. An
+/// empty list means "this account has no labels" and is answered as an empty
+/// dictionary; a failure answered the same way would tell the client its
+/// categories were deleted. A deployment without the email surface has no
+/// labels at all, so that case is a genuine empty list.
+async fn collect_jmap_category_labels(
+    state: &Arc<AppState>,
+    auth: &AuthContext,
+) -> anyhow::Result<Vec<String>> {
     let Some(jmap) = state.jmap_client.as_ref() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let account_id = match jmap.get_account_id(&auth.username, &auth.password).await {
-        Ok(id) => id,
-        Err(_) => return Vec::new(),
-    };
-    // Sample a bounded page of recent emails to derive the label set. The master
-    // category list is, in practice, the distinct set of user labels; a bounded
-    // sample is sufficient and bounds the query cost.
-    let result = match jmap
-        .query_emails(crate::jmap::QueryEmailsParams {
+    let account_id = jmap
+        .get_account_id(&auth.username, &auth.password)
+        .await
+        .context("category list: JMAP account lookup failed")?;
+    let ids = jmap
+        .query_email_ids(crate::jmap::QueryEmailsParams {
             account_id: &account_id,
             filter: Some(serde_json::json!({})),
             sort: None,
             position: 0,
-            limit: 200,
+            limit: CATEGORY_SCAN_MAX_EMAILS as u64,
             anchor: None,
             anchor_offset: 0,
             username: &auth.username,
             password: &auth.password,
         })
         .await
-    {
-        Ok(r) => r,
-        Err(_) => return Vec::new(),
-    };
+        .context("category list: Email/query failed")?;
+
+    // The backend is NOT trusted to honour `limit` (RFC 8621 §5.5 makes it a
+    // maximum, not a promise): more ids than requested would make this loop
+    // fetch every one of them, so the documented bound — one `Email/query`
+    // page plus two `Email/get` batches — would silently become whatever the
+    // backend returned. An oversized page is refused for the same reason a
+    // SHORT one is: publishing the union of a truncated sample would silently
+    // drop categories and the client would delete them.
+    if ids.len() > CATEGORY_SCAN_MAX_EMAILS {
+        anyhow::bail!(
+            "category list: Email/query returned {} ids for a {}-id page",
+            ids.len(),
+            CATEGORY_SCAN_MAX_EMAILS
+        );
+    }
 
     let mut labels = std::collections::BTreeSet::new();
-    for email in &result.emails {
-        for label in email.category_labels() {
-            labels.insert(label);
+    // Running total so the byte bound is O(1) per inserted label, not a
+    // re-sum over the whole set (which would be O(n²) on a hostile mailbox).
+    let mut retained_bytes = 0usize;
+    for batch in ids.chunks(CATEGORY_SCAN_GET_BATCH) {
+        let emails = jmap
+            .get_emails(
+                &account_id,
+                batch,
+                Some(serde_json::json!(["keywords"])),
+                &auth.username,
+                &auth.password,
+                false,
+            )
+            .await
+            .context("category list: Email/get failed")?;
+        // FAIL-CLOSED on a shortfall: JMAP answers only the ids that still
+        // exist, so a batch that comes back short means either a concurrent
+        // delete or a backend that dropped rows. Publishing the union of a
+        // PARTIAL sample would silently truncate the master list, which can
+        // make the client drop categories; a rare retry is the cheaper error.
+        if emails.len() != batch.len() {
+            anyhow::bail!(
+                "category list: Email/get returned {} of {} requested messages",
+                emails.len(),
+                batch.len()
+            );
+        }
+        for email in &emails {
+            for label in email.category_labels() {
+                let len = label.len();
+                if labels.insert(label) {
+                    retained_bytes = retained_bytes.saturating_add(len);
+                    if retained_bytes > CATEGORY_SCAN_MAX_LABEL_BYTES {
+                        anyhow::bail!(
+                            "category list: retained label bytes exceed the {} byte ceiling",
+                            CATEGORY_SCAN_MAX_LABEL_BYTES
+                        );
+                    }
+                }
+            }
         }
     }
-    labels.into_iter().collect()
+    Ok(labels.into_iter().collect())
 }
 
 /// Create a calendar item via CalDAV.

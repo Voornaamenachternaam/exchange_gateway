@@ -1374,7 +1374,15 @@ fn ews_message_xml_upper_bound_counts_item_identifiers() {
 fn xml_escaped_len_matches_xml_escape_output() {
     // Pin `xml_escaped_len` to the ACTUAL `xml_escape` expansion so the ExportItems
     // pre-render bound stays exact if quick-xml's escape set ever changes.
-    for s in ["a&b<c>d\"e'f", "plain text", "ünïcode", "", "&&&&"] {
+    for s in [
+        "a&b<c>d\"e'f",
+        "plain text",
+        "ünïcode",
+        "",
+        "&&&&",
+        "a\rb",
+        "\r\r\r",
+    ] {
         assert_eq!(
             crate::email::xml_escaped_len(s),
             super::xml_escape(s).len(),

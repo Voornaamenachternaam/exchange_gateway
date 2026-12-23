@@ -2653,5 +2653,96 @@ pub fn render_mutation_responses(results: &[MutationResult]) -> String {
     xml
 }
 
+/// Bytes one receipt element spends outside its escaped id fields. `Status` is
+/// a one-character code ("1"/"6"/"8").
+const MUTATION_RESPONSES_OPEN: &str = "<Responses>";
+const MUTATION_RESPONSES_CLOSE: &str = "</Responses>";
+const ADD_RECEIPT_FIXED: &str =
+    "<Add><ClientId></ClientId><ServerId></ServerId><Status></Status></Add>";
+const CHANGE_RECEIPT_FIXED: &str = "<Change><ServerId></ServerId><Status></Status></Change>";
+const DELETE_RECEIPT_FIXED: &str = "<Delete><ServerId></ServerId><Status></Status></Delete>";
+const RECEIPT_STATUS_LEN: usize = 1;
+const MINTED_ID_SUFFIX_LEN: usize = 32;
+
+fn receipt_entry_bound(
+    kind: MutationKind,
+    client_id: Option<&str>,
+    server_id: &str,
+    minted_prefix: &str,
+) -> usize {
+    match kind {
+        MutationKind::Add => {
+            // An Add echoes the minted `{prefix}{32 hex}` id on success and the
+            // CLIENT-SUPPLIED id on failure; charge the larger escaped form.
+            let minted_len = minted_prefix.len().saturating_add(MINTED_ID_SUFFIX_LEN);
+            let server_len = crate::email::xml_escaped_len(server_id).max(minted_len);
+            ADD_RECEIPT_FIXED
+                .len()
+                .saturating_add(crate::email::xml_escaped_len(client_id.unwrap_or_default()))
+                .saturating_add(server_len)
+                .saturating_add(RECEIPT_STATUS_LEN)
+        }
+        MutationKind::Change => CHANGE_RECEIPT_FIXED
+            .len()
+            .saturating_add(crate::email::xml_escaped_len(server_id))
+            .saturating_add(RECEIPT_STATUS_LEN),
+        MutationKind::Delete => DELETE_RECEIPT_FIXED
+            .len()
+            .saturating_add(crate::email::xml_escaped_len(server_id))
+            .saturating_add(RECEIPT_STATUS_LEN),
+    }
+}
+
+fn mutation_receipt_bound<'a>(
+    entries: impl Iterator<Item = (MutationKind, Option<&'a str>, &'a str)>,
+    minted_prefix: &str,
+) -> usize {
+    let mut total = 0usize;
+    let mut any = false;
+    for (kind, client_id, server_id) in entries {
+        any = true;
+        total = total.saturating_add(receipt_entry_bound(
+            kind,
+            client_id,
+            server_id,
+            minted_prefix,
+        ));
+    }
+    if !any {
+        return 0;
+    }
+    total
+        .saturating_add(MUTATION_RESPONSES_OPEN.len())
+        .saturating_add(MUTATION_RESPONSES_CLOSE.len())
+}
+
+/// Upper bound on the bytes [`render_mutation_responses`] emits for `mutations`.
+///
+/// The EAS Sync handler charges this BEFORE applying any mutation, so a batch
+/// whose receipts alone cannot fit the response ceiling is refused with nothing
+/// written. An `Add` charges the larger of the minted `task-<32 hex>` id and the
+/// client-supplied `<ServerId>` (the parser accepts any string, and a FAILED Add
+/// echoes it). Each id is charged at its exact `xml_escape` width
+/// (`email::xml_escaped_len`); the Add's max(minted, client id) makes the TOTAL
+/// an upper bound, so a refusal is conservative but never undersized.
+pub fn task_mutation_receipt_bound(mutations: &[TaskMutation]) -> usize {
+    mutation_receipt_bound(
+        mutations
+            .iter()
+            .map(|m| (m.kind, m.client_id.as_deref(), m.server_id.as_str())),
+        "task-",
+    )
+}
+
+/// [`task_mutation_receipt_bound`] for Notes (`note-<32 hex>` ids).
+pub fn note_mutation_receipt_bound(mutations: &[NoteMutation]) -> usize {
+    mutation_receipt_bound(
+        mutations
+            .iter()
+            .map(|m| (m.kind, m.client_id.as_deref(), m.server_id.as_str())),
+        "note-",
+    )
+}
+
 #[cfg(test)]
 mod tests;

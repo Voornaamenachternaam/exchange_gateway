@@ -1,11 +1,12 @@
 use super::{
-    MutationKind, NoteMirror, NoteMutation, NoteRow, TaskMirror, TaskMutation, TaskRow,
-    VJOURNAL_MAPPED, VTODO_MAPPED, apply_note_mutations, apply_task_mutations, build_vjournal,
-    build_vtodo, class_to_sensitivity, eas_datetime_to_ical_utc, escape_ical_text,
+    MutationKind, MutationResult, NoteMirror, NoteMutation, NoteRow, TaskMirror, TaskMutation,
+    TaskRow, VJOURNAL_MAPPED, VTODO_MAPPED, apply_note_mutations, apply_task_mutations,
+    build_vjournal, build_vtodo, class_to_sensitivity, eas_datetime_to_ical_utc, escape_ical_text,
     fold_ical_document, ical_floating_to_eas, ical_utc_to_eas, importance_to_priority,
-    inventory_differs, note_mirror_from_vjournal, parse_note_mutations, parse_task_mutations,
-    patch_component_ics, priority_to_importance, render_eas_note, render_eas_task,
-    resource_filename, sensitivity_to_class, task_mirror_from_vtodo, unfolded_lines,
+    inventory_differs, note_mirror_from_vjournal, note_mutation_receipt_bound,
+    parse_note_mutations, parse_task_mutations, patch_component_ics, priority_to_importance,
+    render_eas_note, render_eas_task, render_mutation_responses, resource_filename,
+    sensitivity_to_class, task_mirror_from_vtodo, task_mutation_receipt_bound, unfolded_lines,
 };
 use std::sync::Arc;
 
@@ -993,4 +994,125 @@ async fn reconcile_tasks_fails_closed_when_a_resource_get_fails() {
         .expect("rows");
     assert_eq!(rows.len(), 1, "a failed GET must not delete the row");
     assert_eq!(rows[0].server_id, "task-x");
+}
+
+/// The receipt bound must equal the bytes the WORST-CASE renderer emits: an
+/// `Add`'s minted id and its echoed ClientId, plus a one-character Status. A
+/// bound smaller than a real receipt lets the handler commit a mutation whose
+/// acknowledgement the router then refuses.
+#[test]
+fn receipt_bound_matches_the_worst_case_rendered_receipts() {
+    let mutations = vec![
+        TaskMutation {
+            kind: MutationKind::Add,
+            client_id: Some("c&0".to_string()),
+            server_id: String::new(),
+            fields: Default::default(),
+        },
+        TaskMutation {
+            kind: MutationKind::Change,
+            client_id: None,
+            server_id: "task-abc".to_string(),
+            fields: Default::default(),
+        },
+        TaskMutation {
+            kind: MutationKind::Delete,
+            client_id: None,
+            server_id: "task-def".to_string(),
+            fields: Default::default(),
+        },
+    ];
+    let results = vec![
+        MutationResult {
+            server_id: format!("task-{}", "0".repeat(32)),
+            status: "1",
+            kind: MutationKind::Add,
+            client_id: Some("c&0".to_string()),
+        },
+        MutationResult {
+            server_id: "task-abc".to_string(),
+            status: "1",
+            kind: MutationKind::Change,
+            client_id: None,
+        },
+        MutationResult {
+            server_id: "task-def".to_string(),
+            status: "1",
+            kind: MutationKind::Delete,
+            client_id: None,
+        },
+    ];
+    assert_eq!(
+        task_mutation_receipt_bound(&mutations),
+        render_mutation_responses(&results).len()
+    );
+}
+
+/// An `Add` that FAILS echoes the client-supplied `<ServerId>` (the parser
+/// accepts any string), so the bound must charge the LARGER of it and the
+/// minted id.
+#[test]
+fn receipt_bound_charges_the_larger_add_server_id() {
+    let client_server_id = "s".repeat(200);
+    let mutations = vec![TaskMutation {
+        kind: MutationKind::Add,
+        client_id: None,
+        server_id: client_server_id.clone(),
+        fields: Default::default(),
+    }];
+    let results = vec![MutationResult {
+        server_id: client_server_id,
+        status: "1",
+        kind: MutationKind::Add,
+        client_id: None,
+    }];
+    assert_eq!(
+        task_mutation_receipt_bound(&mutations),
+        render_mutation_responses(&results).len()
+    );
+}
+
+/// The renderer text-escapes (`&`/`<`/`>` and CR → `&#13;`) and leaves quotes
+/// alone, so the bound must charge a CR as FIVE bytes — a FULL-escape length
+/// (`email::xml_escaped_len`) counts it as one and would undercount.
+#[test]
+fn receipt_bound_is_exact_for_a_text_escaped_id() {
+    let weird = "a\"b'c<d&e\rf".to_string();
+    let mutations = vec![TaskMutation {
+        kind: MutationKind::Change,
+        client_id: None,
+        server_id: weird.clone(),
+        fields: Default::default(),
+    }];
+    let results = vec![MutationResult {
+        server_id: weird,
+        status: "1",
+        kind: MutationKind::Change,
+        client_id: None,
+    }];
+    assert_eq!(
+        task_mutation_receipt_bound(&mutations),
+        render_mutation_responses(&results).len()
+    );
+}
+
+/// Notes mint `note-<32 hex>` ids, so their bound must use that prefix.
+#[test]
+fn note_receipt_bound_uses_the_note_id_prefix() {
+    let mutations = vec![NoteMutation {
+        kind: MutationKind::Add,
+        client_id: Some("n0".to_string()),
+        server_id: String::new(),
+        fields: Default::default(),
+    }];
+    let results = vec![MutationResult {
+        server_id: format!("note-{}", "0".repeat(32)),
+        status: "1",
+        kind: MutationKind::Add,
+        client_id: Some("n0".to_string()),
+    }];
+    assert_eq!(
+        note_mutation_receipt_bound(&mutations),
+        render_mutation_responses(&results).len()
+    );
 }

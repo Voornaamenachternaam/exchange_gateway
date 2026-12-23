@@ -197,9 +197,12 @@ fn default_carddav_client(cfg: &Config) -> Option<std::sync::Arc<crate::carddav:
             .ok()
             .map(std::sync::Arc::new)
     } else if !cfg.caldav_base.is_empty() {
-        crate::carddav::CarddavClient::from_caldav_base(&cfg.caldav_base)
-            .ok()
-            .map(std::sync::Arc::new)
+        crate::carddav::CarddavClient::from_caldav_base(
+            &cfg.caldav_base,
+            crate::contacts::contact_vcard_body_cap(cfg),
+        )
+        .ok()
+        .map(std::sync::Arc::new)
     } else {
         None
     }
@@ -1947,7 +1950,7 @@ async fn rop_arm_rop_open_message(
         // NULLs. An unresolvable id (message deleted server-side) binds an
         // empty-backend handle so the property reads fail closed rather
         // than fabricating an object.
-        let (backend_id, mailbox_id, kind) = resolve_open_message_backend(
+        let (backend_id, mailbox_id, kind) = match resolve_open_message_backend(
             sessions,
             session_id,
             req.input_handle_index,
@@ -1956,7 +1959,21 @@ async fn rop_arm_rop_open_message(
             username,
             password,
         )
-        .await;
+        .await
+        {
+            Ok(resolved) => resolved,
+            Err(code) => {
+                // A backend failure while resolving the id is retryable: a
+                // false `NotFound` would make the client drop a live message.
+                RopErrorResponse {
+                    rop_id,
+                    output_handle_index: req.output_handle_index,
+                    return_value: code,
+                }
+                .encode(out);
+                return Ok(());
+            }
+        };
         // A message that no longer resolves receives the 6-byte failure
         // envelope (`RopId · OutputHandleIndex · ReturnValue`) rather than
         // the success buffer carrying `HasNamedProperties`, and the output
@@ -7073,15 +7090,30 @@ async fn rop_arm_rop_read_stream(
             .unwrap_or((String::new(), String::new(), 0, false, false));
         // A read-only attachment stream whose blob has not been downloaded
         // yet (backend id carries the packed `<emailId>\x1F<blobId>` and
-        // `data` is still None) triggers a single `download_blob` now; the
-        // bytes attach to the handle under the write lock below. Once `data`
-        // is populated, subsequent paginated reads skip the network round
-        // trip entirely (qodo #3 / coderabbit performance).
-        let downloaded = if stream_meta.3 && stream_meta.0.contains('\x1F') && !stream_meta.4 {
+        // `data` is still None) triggers a single capped `download_blob_capped`
+        // now; the bytes attach to the handle under the write lock below. Once
+        // `data` is populated, subsequent paginated reads skip the network
+        // round trip entirely (qodo #3 / coderabbit performance).
+        let need_download = stream_meta.3 && stream_meta.0.contains('\x1F') && !stream_meta.4;
+        let downloaded = if need_download {
             materialise_attachment_blob(jmap, password, username, &stream_meta.0, cfg).await
         } else {
             None
         };
+        // Fail closed: a REQUIRED blob download that failed must not be served
+        // as a successful zero-byte read (the client would treat the attachment
+        // as empty and could save or forward a truncated copy). Answer a
+        // retryable NetworkError and leave the handle untouched so a retry
+        // re-attempts the download.
+        if need_download && downloaded.is_none() {
+            RopReadStreamSuccess {
+                input_handle_index: req.input_handle_index,
+                return_value: RopErrorCode::NetworkError,
+                data: Vec::new(),
+            }
+            .encode(out);
+            return Ok(());
+        }
         // Under the write lock: attach the downloaded bytes (if any) on
         // first read, then take a slice of `data` from `cursor` bounded by
         // `max_bytes` (capped at the 2-byte DataSize wire limit) and advance
@@ -7097,16 +7129,18 @@ async fn rop_arm_rop_read_stream(
                     if let Some(bytes) = downloaded.as_ref() {
                         *data = Some(stream_bytes(bytes.clone()));
                     } else {
-                        // Body stream opened with empty data, or attachment
-                        // download failed: attach an empty buffer so a
-                        // subsequent ReadStream returns zero bytes rather
-                        // than spinning the cursor guard again.
+                        // A body stream opened with empty data: attach an
+                        // empty buffer so a subsequent ReadStream returns zero
+                        // bytes rather than re-entering the cursor guard. (An
+                        // attachment download failure never reaches here - it
+                        // returns NetworkError above.)
                         *data = Some(stream_bytes(Vec::new()));
                     }
                 }
                 let cell = data.get_or_insert_with(|| stream_bytes(Vec::new()));
                 let buf = cell.read();
-                let start = usize::try_from(*cursor).unwrap_or(buf.len()).min(buf.len());
+                let cursor_pos = usize::try_from(*cursor).unwrap_or_else(|_| buf.len());
+                let start = cursor_pos.min(buf.len());
                 // The response carries a 2-byte DataSize, so a single read
                 // can deliver at most u16::MAX bytes. Clamp the request's
                 // max here so the cursor advances by exactly the emitted
@@ -7122,7 +7156,7 @@ async fn rop_arm_rop_read_stream(
                 *cursor = u64::try_from(end).unwrap_or(u64::MAX);
                 (RopErrorCode::Success, chunk)
             })
-            .unwrap_or((RopErrorCode::NotFound, Vec::new()));
+            .unwrap_or_else(|| (RopErrorCode::NotFound, Vec::new()));
         RopReadStreamSuccess {
             input_handle_index: req.input_handle_index,
             return_value,
@@ -11471,19 +11505,49 @@ async fn rop_arm_rop_get_permissions_table(
         let members: Vec<PermissionRowSource> = match (jmap, password, &parent_backend) {
             (_, _, b) if b.is_empty() => Vec::new(),
             (Some(jc), Some(pw), backend) => {
-                let shared = match jc.query_mailboxes(username, pw).await {
-                    Ok(ml) => ml
-                        .mailboxes
-                        .into_iter()
-                        .find(|m| m.id.as_deref() == Some(backend))
-                        .and_then(|m| m.share_with)
-                        .unwrap_or_default(),
+                // A failed hierarchy read must surface as an error, never as an
+                // empty permission table: an empty table tells the client the
+                // folder has no sharing members, which is indistinguishable
+                // from an outage and invites it to overwrite the real list.
+                // The walk is PAGINATED (`query_all_mailboxes`): the unpaged
+                // `query_mailboxes` may return only a server-clamped prefix, so
+                // a valid folder handle naming a mailbox outside that prefix
+                // would be reported as a vanished mailbox.
+                let listing = match jc.query_all_mailboxes(username, pw).await {
+                    Ok(listing) => listing,
                     Err(e) => {
                         tracing::warn!(error = %e, "Mailbox/query for permission table failed");
-                        Default::default()
+                        RopErrorResponse {
+                            rop_id,
+                            output_handle_index: req.output_handle_index,
+                            return_value: RopErrorCode::DiskError,
+                        }
+                        .encode(out);
+                        return Ok(());
                     }
                 };
-                shared
+                let Some(mailbox) = listing
+                    .mailboxes
+                    .into_iter()
+                    .find(|m| m.id.as_deref() == Some(backend))
+                else {
+                    // The handle names a mailbox the hierarchy no longer
+                    // contains: fail closed rather than report "no members".
+                    tracing::warn!(
+                        mailbox_id = %backend,
+                        "permission table: mailbox missing from the hierarchy listing"
+                    );
+                    RopErrorResponse {
+                        rop_id,
+                        output_handle_index: req.output_handle_index,
+                        return_value: RopErrorCode::DiskError,
+                    }
+                    .encode(out);
+                    return Ok(());
+                };
+                mailbox
+                    .share_with
+                    .unwrap_or_default()
                     .into_iter()
                     .map(|(principal, rights)| PermissionRowSource {
                         member_id: store::folder_id_from_backend(&principal) as i64,
@@ -11492,7 +11556,17 @@ async fn rop_arm_rop_get_permissions_table(
                     })
                     .collect()
             }
-            _ => Vec::new(),
+            _ => {
+                // No backend/credentials: the gateway cannot know the sharing
+                // list, so it must not fabricate an empty one.
+                RopErrorResponse {
+                    rop_id,
+                    output_handle_index: req.output_handle_index,
+                    return_value: RopErrorCode::DiskError,
+                }
+                .encode(out);
+                return Ok(());
+            }
         };
         let total = members.len() as u64;
         let rows: Vec<crate::mapi::session::TableRow> = members
@@ -12149,7 +12223,7 @@ async fn rop_arm_rop_set_collapse_state(
                 }
                 _ => (RopErrorCode::NotFound, Vec::new()),
             })
-            .unwrap_or((RopErrorCode::NotFound, Vec::new()));
+            .unwrap_or_else(|| (RopErrorCode::NotFound, Vec::new()));
         if return_value == RopErrorCode::Success {
             out.push(rop_id.to_u8());
             out.push(req.input_handle_index);
@@ -14022,6 +14096,16 @@ async fn rop_arm_rop_get_local_replica_ids(
     Ok(())
 }
 
+/// `usize::try_from(u64)` with saturation.
+///
+/// The conversion cannot fail on a 64-bit target, but the type system still
+/// demands a fallback; keeping it in one helper leaves the conversion sites
+/// free of `unwrap_or_else`, which clippy rejects for a constant fallback
+/// (`unnecessary_lazy_evaluations`).
+fn saturating_usize(value: u64) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
 // CopyToStream (0x3A): RopHeader (LogonId + SourceHandleIndex) then
 // DestHandleIndex (1) + ByteCount (8). Copies `byte_count` bytes from
 // the source stream buffer (advancing its cursor) into the destination
@@ -14088,12 +14172,9 @@ async fn rop_arm_rop_copy_to_stream(
                 // budget as `RopWriteStream`/`RopSetStreamSize` BEFORE any
                 // buffer grows, and before the source cursor moves, so a
                 // refused copy leaves both streams untouched.
-                let read_n = usize::try_from(byte_count)
-                    .unwrap_or(usize::MAX)
-                    .min(src_len.saturating_sub(usize::try_from(src_cursor).unwrap_or(usize::MAX)));
-                let start = usize::try_from(dest_cursor)
-                    .unwrap_or(usize::MAX)
-                    .min(dest_len);
+                let requested = saturating_usize(byte_count);
+                let read_n = requested.min(src_len.saturating_sub(saturating_usize(src_cursor)));
+                let start = saturating_usize(dest_cursor).min(dest_len);
                 let end = start.saturating_add(read_n);
                 let staged_other = s.staged_compose_bytes().saturating_sub(dest_len);
                 if end > cfg.max_attachment_bytes()
@@ -14108,7 +14189,9 @@ async fn rop_arm_rop_copy_to_stream(
                     };
                     let cell = data.get_or_insert_with(|| stream_bytes(Vec::new()));
                     let buf = cell.read();
-                    let start = usize::try_from(*cursor).unwrap_or(buf.len()).min(buf.len());
+                    let start = usize::try_from(*cursor)
+                        .unwrap_or_else(|_| buf.len())
+                        .min(buf.len());
                     let end = start.saturating_add(read_n).min(buf.len());
                     let chunk = buf[start..end].to_vec();
                     drop(buf);
@@ -14126,7 +14209,8 @@ async fn rop_arm_rop_copy_to_stream(
                 };
                 let cell = data.get_or_insert_with(|| stream_bytes(Vec::new()));
                 let mut buf = cell.write();
-                let start = usize::try_from(*cursor).unwrap_or(buf.len()).min(buf.len());
+                let cursor_pos = usize::try_from(*cursor).unwrap_or_else(|_| buf.len());
+                let start = cursor_pos.min(buf.len());
                 if start > buf.len() {
                     buf.resize(start, 0);
                 }
@@ -14929,6 +15013,9 @@ fn publish_item_modified(
 ///     therefore bind `backend_id` to the hex form of the message id so the
 ///     subsequent property reads resolve against the re-fetched CalDAV/CardDAV
 ///     window without a per-open JMAP round-trip.
+// The branch count mirrors the folder-kind and backend combinations a message
+// open can resolve through; splitting it is tracked separately.
+// skipcq: RS-R1000
 async fn resolve_open_message_backend(
     sessions: &SessionManager,
     session_id: &uuid::Uuid,
@@ -14937,7 +15024,7 @@ async fn resolve_open_message_backend(
     jc: Option<&crate::jmap::JmapClient>,
     username: &str,
     password: Option<&secrecy::SecretString>,
-) -> (String, String, FolderKind) {
+) -> std::result::Result<(String, String, FolderKind), RopErrorCode> {
     use crate::mapi::session::Handle;
     let (kind, parent_backend_id) = sessions
         .with_handle(session_id, input_handle_index, |h| match h {
@@ -14957,21 +15044,16 @@ async fn resolve_open_message_backend(
         .unwrap_or((FolderKind::Mail, String::new()));
 
     match kind {
-        FolderKind::Calendar => {
-            // backend_id is the hex form of the row id the calendar read path
-            // re-derives (`u64::from_str_radix`); mailbox id is the synthetic
-            // Calendar collection id.
-            (
-                format!("{message_id:x}"),
-                store::CALENDAR_BACKEND_ID.to_string(),
-                FolderKind::Calendar,
-            )
-        }
-        FolderKind::Contacts => (
+        FolderKind::Calendar => Ok((
+            format!("{message_id:x}"),
+            store::CALENDAR_BACKEND_ID.to_string(),
+            FolderKind::Calendar,
+        )),
+        FolderKind::Contacts => Ok((
             format!("{message_id:x}"),
             store::CONTACTS_BACKEND_ID.to_string(),
             FolderKind::Contacts,
-        ),
+        )),
         _ => {
             // Mail (or Root): reverse `message_id_from_jmap` by enumerating
             // the parent mailbox. First try the still-cached row source.
@@ -15004,19 +15086,22 @@ async fn resolve_open_message_backend(
                 // The retained source is a CACHE from the last QueryRows. The
                 // message may have been deleted or moved since, so re-check
                 // that it is still a member of this mailbox before binding a
-                // handle to it (a stale id would open a dead object). The
-                // pre-retention code always re-scanned the folder, so this is
-                // strictly cheaper. A backend failure leaves the old
-                // not-found fallback (an empty id) rather than opening blind.
+                // handle to it (a stale id would open a dead object). A
+                // backend FAILURE is retryable (`DiskError`); reporting it as
+                // "not found" would make the client drop a live message.
                 let Some(jc) = jc else {
-                    return (String::new(), parent_backend_id, FolderKind::Mail);
+                    return Ok((String::default(), parent_backend_id, FolderKind::Mail));
                 };
                 let Some(pw) = password else {
-                    return (String::new(), parent_backend_id, FolderKind::Mail);
+                    return Ok((String::default(), parent_backend_id, FolderKind::Mail));
                 };
                 let account_id = match jc.get_account_id(username, pw).await {
                     Ok(a) if !a.is_empty() => a,
-                    _ => return (String::new(), parent_backend_id, FolderKind::Mail),
+                    Ok(_) => return Ok((String::default(), parent_backend_id, FolderKind::Mail)),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "open-message: account lookup failed");
+                        return Err(RopErrorCode::DiskError);
+                    }
                 };
                 // Try every mailbox the message was a member of when the row
                 // was built: it may have left the first one while remaining in
@@ -15027,7 +15112,7 @@ async fn resolve_open_message_backend(
                         .await
                     {
                         Ok(crate::jmap::EmailMailboxMembership::Member) => {
-                            return (jid, mailbox.clone(), FolderKind::Mail);
+                            return Ok((jid, mailbox.clone(), FolderKind::Mail));
                         }
                         Ok(_) => continue,
                         Err(e) => {
@@ -15035,34 +15120,38 @@ async fn resolve_open_message_backend(
                                 target: "mapi",
                                 email_id = %jid,
                                 error = %e,
-                                "revalidating a cached open-message id failed; reporting not found"
+                                "revalidating a cached open-message id failed"
                             );
-                            return (String::new(), mailbox.clone(), FolderKind::Mail);
+                            return Err(RopErrorCode::DiskError);
                         }
                     }
                 }
-                return (
+                return Ok((
                     String::new(),
                     candidates.first().cloned().unwrap_or_default(),
                     FolderKind::Mail,
-                );
+                ));
             }
             // Fall back: page the folder and match the hashed id. This is
             // only reached when the row source was already consumed by a prior
             // `RopQueryRows`, so it is rare and bounded by the configured
             // contents ceiling.
             let Some(jc) = jc else {
-                return (String::new(), parent_backend_id, FolderKind::Mail);
+                return Ok((String::default(), parent_backend_id, FolderKind::Mail));
             };
             let Some(pw) = password else {
-                return (String::new(), parent_backend_id, FolderKind::Mail);
+                return Ok((String::default(), parent_backend_id, FolderKind::Mail));
             };
             if parent_backend_id.is_empty() {
-                return (String::new(), parent_backend_id, FolderKind::Mail);
+                return Ok((String::default(), parent_backend_id, FolderKind::Mail));
             }
             let account_id = match jc.get_account_id(username, pw).await {
                 Ok(a) if !a.is_empty() => a,
-                _ => return (String::new(), parent_backend_id, FolderKind::Mail),
+                Ok(_) => return Ok((String::default(), parent_backend_id, FolderKind::Mail)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "open-message: account lookup failed");
+                    return Err(RopErrorCode::DiskError);
+                }
             };
             let jid = find_jmap_email_id(
                 jc,
@@ -15072,8 +15161,8 @@ async fn resolve_open_message_backend(
                 username,
                 pw,
             )
-            .await;
-            (jid, parent_backend_id, FolderKind::Mail)
+            .await?;
+            Ok((jid, parent_backend_id, FolderKind::Mail))
         }
     }
 }
@@ -15441,9 +15530,10 @@ async fn materialize_handle_properties(
 }
 
 /// Page a JMAP mailbox's email ids to locate the backend id whose
-/// `message_id_from_jmap` hash equals `target`. Returns the empty string when
-/// the id is not found (message deleted between the contents table and the
-/// open).
+/// `message_id_from_jmap` hash equals `target`. Returns `Ok("")` when the id
+/// is not found (message deleted between the contents table and the open) and
+/// `Err(DiskError)` when the backend read fails, so a transient outage is a
+/// retryable error rather than a false "the message is gone".
 async fn find_jmap_email_id(
     jc: &crate::jmap::JmapClient,
     account_id: &str,
@@ -15451,7 +15541,7 @@ async fn find_jmap_email_id(
     target: u64,
     username: &str,
     password: &secrecy::SecretString,
-) -> String {
+) -> std::result::Result<String, RopErrorCode> {
     // A generous, fixed page size (the same default the contents-table drain
     // uses) balances round-trips against a pathological mailbox.
     const PAGE: u64 = 256;
@@ -15473,24 +15563,24 @@ async fn find_jmap_email_id(
             Ok(ids) => ids,
             Err(e) => {
                 tracing::warn!(error = %e, mailbox_id = %mailbox_id, "JMAP Email/query (open-message resolve) failed");
-                return String::new();
+                return Err(RopErrorCode::DiskError);
             }
         };
         if ids.is_empty() {
-            return String::new();
+            return Ok(String::default());
         }
         let received = ids.len() as u64;
         for jid in ids {
             if store::message_id_from_jmap(&jid) == target {
-                return jid;
+                return Ok(jid);
             }
         }
         if received < PAGE {
-            return String::new();
+            return Ok(String::default());
         }
         position += PAGE;
     }
-    String::new()
+    Ok(String::default())
 }
 
 /// Decode `RopOpenFolder` body (`FolderId(8) + OpenModeFlags(1)`) after the
@@ -15532,19 +15622,19 @@ async fn resolve_drafts_mailbox(
 
 /// Download the bytes of a streamed attachment blob. `packed_backend` carries
 /// `<emailId>\x1F<blobId>` (the encoding stashed at `RopOpenStream` time); the
-/// helper splits it, looks up the account id, and calls `download_blob`.
-/// Returns `None` on any failure so the caller falls back to an empty stream
-/// rather than surfacing a transport-level error mid-chain. The previous unused
-/// `_mailbox_id` parameter is dropped (coderabbit). The download is bounded at
-/// OpenStream by `max_attachment_bytes` (against the JMAP-declared attachment
-/// size) before this helper runs, so the buffer never exceeds the configured
-/// ceiling for a real attachment.
+/// helper splits it, looks up the account id, and calls
+/// `download_blob_capped`. Returns `None` on any failure; the caller turns a
+/// required download's `None` into a retryable `NetworkError` rather than a
+/// zero-byte success. `RopOpenStream` also rejects a declared attachment size
+/// above `max_attachment_bytes`; the download itself is capped at the same
+/// ceiling so a backend that under-declares the size cannot make the gateway
+/// buffer more than the configured limit.
 async fn materialise_attachment_blob(
     jc: Option<&crate::jmap::JmapClient>,
     password: Option<&secrecy::SecretString>,
     username: &str,
     packed_backend: &str,
-    _cfg: &crate::config::Config,
+    cfg: &crate::config::Config,
 ) -> Option<Vec<u8>> {
     let jc = jc?;
     let pw = password?;
@@ -15553,12 +15643,22 @@ async fn materialise_attachment_blob(
         return None;
     }
     let account_id = jc.get_account_id(username, pw).await.ok()?;
-    jc.download_blob(&account_id, blob_id, username, pw)
-        .await
-        .map_err(|e| {
-            tracing::warn!(error = %e, blob_id = %blob_id, "JMAP blob download (ReadStream) failed");
-        })
-        .ok()
+    // Bound the transfer by the per-attachment ceiling DURING the read: the
+    // client-wide response ceiling is far larger, so an unbounded download
+    // would buffer an oversized attachment before any caller-side check.
+    jc.download_blob_capped(
+        &account_id,
+        blob_id,
+        username,
+        pw,
+        cfg.max_attachment_bytes(),
+    )
+    .await
+    .map(|(bytes, _)| bytes)
+    .map_err(|e| {
+        tracing::warn!(error = %e, blob_id = %blob_id, "JMAP blob download (ReadStream) failed");
+    })
+    .ok()
 }
 
 /// Collect the envelope recipient addresses (to/cc/bcc) for a JMAP email, used
@@ -16478,13 +16578,24 @@ async fn try_fetch_contact_rows(
         // answer a successful EMPTY contact list during an outage.
         match jmap.contacts_capability(username, password).await {
             Ok(true) => {
-                match crate::contacts::list_contacts_jmap(jmap, username, password.expose_secret())
-                    .await
+                match crate::contacts::list_contacts_jmap(
+                    jmap,
+                    username,
+                    password.expose_secret(),
+                    crate::contacts::contact_photo_cap(cfg),
+                )
+                .await
                 {
                     Ok(contacts) => {
                         return Ok(contacts
                             .into_iter()
-                            .map(|c| contact_table_row(&c.href, &c.vcard))
+                            .map(|c| {
+                                contact_table_row(
+                                    &c.href,
+                                    &c.vcard,
+                                    crate::contacts::contact_photo_cap(cfg),
+                                )
+                            })
                             .collect());
                     }
                     Err(e) => {
@@ -16515,9 +16626,10 @@ async fn try_fetch_contact_rows(
 /// The retained source drops the inline photo payload (see
 /// [`crate::mapi::converters::ContactSource`]), so a folder view of a large
 /// address book holds the contact data but not every avatar's base64.
-fn contact_table_row(href: &str, vcard: &str) -> crate::mapi::session::TableRow {
-    let source: std::sync::Arc<dyn std::any::Any + Send + Sync> =
-        std::sync::Arc::new(crate::mapi::converters::ContactSource::new(vcard, href));
+fn contact_table_row(href: &str, vcard: &str, photo_cap: usize) -> crate::mapi::session::TableRow {
+    let source: std::sync::Arc<dyn std::any::Any + Send + Sync> = std::sync::Arc::new(
+        crate::mapi::converters::ContactSource::new(vcard, href, photo_cap),
+    );
     crate::mapi::session::TableRow {
         row_id: store::message_id_from_jmap(href),
         cells: Vec::new(),
@@ -16555,7 +16667,10 @@ async fn carddav_contact_rows(
             }
         },
         None if !cfg.caldav_base.is_empty() => {
-            match crate::carddav::CarddavClient::from_caldav_base(&cfg.caldav_base) {
+            match crate::carddav::CarddavClient::from_caldav_base(
+                &cfg.caldav_base,
+                crate::contacts::contact_vcard_body_cap(cfg),
+            ) {
                 Ok(c) => {
                     derived = c;
                     Some(&derived)
@@ -16599,7 +16714,7 @@ async fn carddav_contact_rows(
     };
     Ok(contacts
         .into_iter()
-        .map(|c| contact_table_row(&c.href, &c.vcard))
+        .map(|c| contact_table_row(&c.href, &c.vcard, crate::contacts::contact_photo_cap(cfg)))
         .collect())
 }
 
@@ -16657,6 +16772,7 @@ async fn contact_source_by_backend_id(
 /// does), so the photo classification downstream sees identical input either
 /// way.
 async fn contact_vcard_from_href(
+    cfg: &Config,
     jmap: Option<&crate::jmap::JmapClient>,
     carddav: Option<&crate::carddav::CarddavClient>,
     username: &str,
@@ -16673,7 +16789,7 @@ async fn contact_vcard_from_href(
             password.expose_secret(),
             href,
             true,
-            crate::config::DEFAULT_MAX_ATTACHMENT_BYTES,
+            crate::contacts::contact_photo_cap(cfg),
         )
         .await;
     }
@@ -16716,14 +16832,12 @@ async fn targeted_contact_photo(
     password: &secrecy::SecretString,
     row_id: u64,
 ) -> anyhow::Result<TargetedPhoto> {
-    // The contact-photo ceiling is the SAME fixed constant the `has_photo`
-    // indicator (`converters::parse_vcard_line`) classifies against, so a photo
-    // the Contacts table advertises as a `HasAttachments` is exactly one this
-    // lookup can serve — for any `max_attachment_bytes` configuration. Contact
-    // photos are small, so they use this fixed ceiling independent of the mail
-    // `max_attachment_bytes` cap; keeping the two paths on one constant is what
-    // guarantees the indicator never disagrees with what is served.
-    let cap = crate::config::DEFAULT_MAX_ATTACHMENT_BYTES;
+    // The contact-photo ceiling is the SAME value the LISTING uses, so a photo
+    // the Contacts table advertises as `HasAttachments` is exactly one this
+    // lookup can serve. It is capped at the fixed
+    // `DEFAULT_MAX_ATTACHMENT_BYTES` (the `has_photo` classification constant)
+    // and honours a lower configured `max_attachment_bytes`.
+    let cap = crate::contacts::contact_photo_cap(cfg);
     let mut jmap_error: Option<anyhow::Error> = None;
     // A JMAP identity MISS is not authoritative for a row id the Contacts table
     // published from CardDAV (the table can have been materialised while JMAP
@@ -16958,7 +17072,8 @@ async fn contact_photo_by_backend_id(
     if !src.has_photo {
         return Ok(None);
     }
-    let Some(vcard) = contact_vcard_from_href(jmap, carddav, username, password, &src.href).await?
+    let Some(vcard) =
+        contact_vcard_from_href(cfg, jmap, carddav, username, password, &src.href).await?
     else {
         return Ok(None);
     };
@@ -16970,13 +17085,13 @@ async fn contact_photo_by_backend_id(
     };
     // Reject an oversized photo BEFORE decoding the base64: a hostile or
     // misconfigured contact must not make the gateway materialise an unbounded
-    // buffer per request. This is the SAME fixed contact-photo ceiling the
+    // buffer per request. This is the SAME contact-photo ceiling the
     // `has_photo` indicator and `targeted_contact_photo` use, so the served set
     // and the advertised set always match. The estimate is taken from the
     // base64 PAYLOAD only — a `data:` URI prefix and the `=` padding both
     // inflate the raw string and would reject a photo whose decoded size is
     // within the cap.
-    let cap = crate::config::DEFAULT_MAX_ATTACHMENT_BYTES;
+    let cap = crate::contacts::contact_photo_cap(cfg);
     // Classify EXACTLY as the targeted path does: an oversized / remote photo
     // is an intentional skip (Ok(None)), while inline data that claims to be a
     // photo but does not decode is a backend DATA error surfaced as a retryable

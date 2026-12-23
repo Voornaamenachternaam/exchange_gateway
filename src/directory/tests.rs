@@ -235,3 +235,23 @@ fn search_chunks_account_get_over_max_objects_in_get() {
         "batches must respect the session-advertised cap, not the 500 constant"
     );
 }
+
+/// Dropping the directory inside an async context must not panic.
+///
+/// `Runtime::drop` waits on its blocking pool, which panics when it runs inside
+/// an async context — and `AppState` (which owns the directory) is dropped from
+/// `main`'s async context at shutdown and from every async test. Mutation
+/// caught: removing the `Drop` impl (the runtime field is then dropped inline
+/// and the test panics with "Cannot drop a runtime in a context where blocking
+/// is not allowed").
+#[tokio::test]
+async fn directory_drops_inside_an_async_context_without_panicking() {
+    let dir =
+        JmapDirectory::create("http://127.0.0.1:1", Some("admin"), Some("pw")).expect("directory");
+    drop(dir);
+    // A second create/drop proves the first drop left nothing wedged.
+    let dir =
+        JmapDirectory::create("http://127.0.0.1:1", Some("admin"), Some("pw")).expect("directory");
+    assert!(dir.is_available(), "the directory is configured");
+    drop(dir);
+}

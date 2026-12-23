@@ -118,10 +118,12 @@ pub struct AppState {
     /// concurrent `SyncFolderItems` requests carrying the SAME incoming cursor
     /// would otherwise both miss the replay cache, both run the keyword scan,
     /// and the second would overwrite the first's cached response — dropping a
-    /// flag-only `<t:Update>` if the first response was lost. The key is
-    /// `(owner, folder)`, so the map is bounded by users × folders (the same
-    /// order as the other per-user state); entries are left in place so the lock
-    /// identity is stable across requests.
+    /// flag-only `<t:Update>` if the first response was lost.
+    ///
+    /// Acquire it through [`AppState::lock_ews_delta`], whose guard prunes the
+    /// entry once no holder or waiter references its mutex, so the map is
+    /// bounded by the number of deltas actually in flight rather than by every
+    /// `(user, folder)` pair the gateway ever served.
     pub ews_delta_locks: Arc<dashmap::DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Lazily-loaded trusted CA certificates for EAS `ValidateCert`
     /// ([MS-ASCMD] §2.2.1.22). Loaded on the first `ValidateCert` request so
@@ -612,6 +614,93 @@ impl AppState {
     /// therefore always available.
     pub fn can_read_contacts(&self) -> bool {
         self.jmap_client.is_some() || self.carddav_client.is_some()
+    }
+
+    /// Serialize the EWS email delta for one `(owner, folder)` from its
+    /// replay-cache lookup through its replay-cache write.
+    ///
+    /// Two concurrent `SyncFolderItems` requests carrying the SAME incoming
+    /// cursor would otherwise both miss the replay cache, both run the keyword
+    /// scan, and the second would overwrite the first's cached response —
+    /// dropping a flag-only `<t:Update>` if the first response was lost.
+    ///
+    /// The returned guard is created BEFORE the lock is awaited and removes the
+    /// map entry when it is released with no other holder or waiter, so a
+    /// high-cardinality folder churn cannot grow the map without bound while
+    /// concurrent callers on the SAME live folder still share one mutex. A
+    /// cancelled waiter drops its clone and therefore cannot pin an entry
+    /// (ROADMAP item 14).
+    pub async fn lock_ews_delta(&self, owner: &str, folder_id: &str) -> EwsDeltaLockGuard {
+        let key = format!("{owner}:{folder_id}");
+        let mutex = self.ews_delta_mutex(&key);
+        let mut guard = EwsDeltaLockGuard {
+            key,
+            locks: self.ews_delta_locks.clone(),
+            mutex: Some(mutex.clone()),
+            guard: None,
+        };
+        guard.guard = Some(mutex.lock_owned().await);
+        guard
+    }
+
+    /// The ONE mutex for `key`, created atomically if absent.
+    ///
+    /// `DashMap::entry` is a single shard-locked get-or-insert, so two callers
+    /// that both find the key absent cannot each install their own mutex (a
+    /// lookup-then-insert would let them, and the two deltas would then run
+    /// concurrently on one folder). Split out of [`Self::lock_ews_delta`] so the
+    /// atomicity can be asserted WITHOUT the async lock: a guard is pruned as
+    /// soon as its last reference drops, so a test that acquired and released
+    /// guards in turn could legitimately observe a fresh mutex for a later
+    /// acquisition.
+    fn ews_delta_mutex(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        match self.ews_delta_locks.entry(key.to_string()) {
+            dashmap::mapref::entry::Entry::Occupied(entry) => entry.get().clone(),
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                let mutex = Arc::new(tokio::sync::Mutex::new(()));
+                entry.insert(mutex.clone());
+                mutex
+            }
+        }
+    }
+}
+
+/// RAII guard for [`AppState::lock_ews_delta`].
+///
+/// Holds one reference to the per-`(owner, folder)` mutex for its whole
+/// lifetime — including while still WAITING — so the prune on release can never
+/// remove an entry another waiter still needs, and cancellation of a waiter
+/// drops that reference instead of leaking the entry.
+pub struct EwsDeltaLockGuard {
+    key: String,
+    locks: Arc<dashmap::DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    mutex: Option<Arc<tokio::sync::Mutex<()>>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl EwsDeltaLockGuard {
+    /// Identity of the mutex this guard holds.
+    ///
+    /// A raw address rather than an `Arc` clone on purpose: the prune below is
+    /// reference-counted, so handing out a clone would let a caller pin the map
+    /// entry for as long as it keeps the clone — and nothing would ever prune
+    /// it again, because the prune only runs when a guard is dropped.
+    pub fn mutex_ptr(&self) -> Option<usize> {
+        self.mutex.as_ref().map(|m| Arc::as_ptr(m) as usize)
+    }
+}
+
+impl Drop for EwsDeltaLockGuard {
+    fn drop(&mut self) {
+        // Drop the mutex guard and this guard's reference FIRST: the strong
+        // count checked below must reflect only OTHER holders and waiters.
+        self.guard.take();
+        self.mutex.take();
+        if let dashmap::mapref::entry::Entry::Occupied(entry) = self.locks.entry(self.key.clone())
+            && Arc::strong_count(entry.get()) == 1
+        {
+            entry.remove();
+        }
     }
 }
 

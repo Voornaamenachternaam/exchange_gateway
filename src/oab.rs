@@ -188,8 +188,40 @@ fn to_secret(p: String) -> SecretString {
 }
 
 /// The name of the served OAB data file. v3 details files historically carry
-/// a short, stable base name so clients can cache and diff by name.
+/// a short, stable base name so clients can cache and diff by name. The
+/// manifest now advertises a VERSIONED name ([`versioned_data_file_name`]) so
+/// the data file it names is immutable; this legacy name is still served for
+/// clients that cached an older manifest and request it directly.
 const OAB_DATA_FILE_NAME: &str = "oab.oab";
+
+/// The immutable data-file name a manifest advertises for `snapshot`: the
+/// content version AND the payload digest.
+///
+/// The version counter is process-local (seeded from the wall clock), so a
+/// restarted gateway can re-issue a version that an earlier process already
+/// used. Binding the name to the payload's SHA-256 makes the identity
+/// restart-safe: a stale URL then fails the digest check and answers
+/// `SnapshotExpired` (retry the manifest) instead of serving different bytes
+/// under a reused version.
+fn versioned_data_file_name(snapshot: &OabSnapshot) -> String {
+    format!(
+        "oab-{}-{}.oab",
+        snapshot.content_version,
+        snapshot.etag.trim_matches('"')
+    )
+}
+
+/// Parse a versioned OAB data-file name (`oab-<version>-<sha256>.oab`) back to
+/// the content version and payload digest it pins.
+fn data_file_version(name: &str) -> Option<(u64, &str)> {
+    let rest = name.strip_prefix("oab-")?.strip_suffix(".oab")?;
+    let (version, digest) = rest.split_once('-')?;
+    // SHA-256 as lowercase hex, exactly as `payload_etag` renders it.
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((version.parse().ok()?, digest))
+}
 
 /// A complete, immutable OAB snapshot. Both the manifest and the data file are
 /// rendered from the SAME snapshot bytes, so the advertised `<Size>`/`<Hash>`
@@ -236,6 +268,11 @@ pub enum OabError {
     /// [`MAX_OAB_BYTES`]. Refused before the allocation so a hostile/oversized
     /// directory cannot exhaust memory or corrupt the cached GAL.
     SnapshotTooLarge,
+    /// A manifest named a content version the cache no longer retains (it was
+    /// evicted by newer snapshots). The client must re-fetch the manifest;
+    /// serving the CURRENT bytes under the old version's Hash would corrupt the
+    /// client's cache.
+    SnapshotExpired,
 }
 
 impl OabError {
@@ -244,6 +281,7 @@ impl OabError {
             OabError::DirectoryUnavailable => "directory unavailable",
             OabError::DirectoryTooLarge => "directory too large for one OAB",
             OabError::SnapshotTooLarge => "OAB payload exceeds the size ceiling",
+            OabError::SnapshotExpired => "OAB snapshot expired from the cache",
         }
     }
 }
@@ -257,13 +295,35 @@ impl OabError {
 /// cannot replace a good GAL with an empty one. The lock is held only for the
 /// byte comparison/swap — never across an await.
 pub struct OabCache {
-    snapshot: Mutex<Option<OabSnapshot>>,
+    state: Mutex<OabCacheState>,
+}
+
+/// Snapshots are retained by CONTENT VERSION so the data file named by a
+/// manifest stays downloadable even after another poll adopts a newer GAL. The
+/// history is bounded by bytes (one maximum-size OAB) as well as by count, so
+/// the cache cannot pin an unbounded amount of address-book data.
+const OAB_SNAPSHOT_HISTORY_ENTRIES: usize = 8;
+const OAB_SNAPSHOT_HISTORY_BYTES: usize = MAX_OAB_BYTES;
+
+struct OabCacheState {
+    current: Option<OabSnapshot>,
+    history: Vec<OabSnapshot>,
+    /// The newest refresh START ticket whose result was adopted. A read that
+    /// started earlier must never overwrite one that started later, even when
+    /// it finishes later.
+    last_adopted_seq: u64,
+    next_seq: u64,
 }
 
 impl OabCache {
     pub fn new() -> Self {
         Self {
-            snapshot: Mutex::new(None),
+            state: Mutex::new(OabCacheState {
+                current: None,
+                history: Vec::new(),
+                last_adopted_seq: 0,
+                next_seq: 0,
+            }),
         }
     }
 
@@ -273,42 +333,103 @@ impl OabCache {
     /// would be the outage-to-empty corruption the cache exists to prevent).
     fn empty_snapshot(&self) -> OabSnapshot {
         let payload = Bytes::from(empty_oab());
-        OabSnapshot {
+        let snapshot = OabSnapshot {
             etag: payload_etag(&payload),
             content_version: 1,
             payload,
+        };
+        // Cache the stable empty book so a manifest that advertises
+        // `oab-1.oab` can still serve that versioned data file. A directory
+        // snapshot, if one was ever adopted, wins (the caller checks
+        // `last_known_good` first).
+        let mut guard = self.state.lock();
+        if guard.current.is_none() {
+            guard.current = Some(snapshot.clone());
         }
+        guard.current.clone().unwrap_or(snapshot)
+    }
+
+    /// Take a monotonic START ticket before an external directory read. The
+    /// ticket orders adoptions by request START, not by completion.
+    fn begin_refresh(&self) -> u64 {
+        let mut guard = self.state.lock();
+        guard.next_seq = guard.next_seq.saturating_add(1);
+        guard.next_seq
     }
 
     /// Adopt a freshly built payload if it differs from the cached one. An
     /// identical payload keeps the existing snapshot (and therefore its
     /// version and ETag), so an unchanged GAL never triggers a re-download.
-    fn adopt(&self, payload: Vec<u8>) -> OabSnapshot {
-        let mut guard = self.snapshot.lock();
-        if let Some(existing) = guard.as_ref()
-            && existing.payload.as_ref() == payload.as_slice()
+    ///
+    /// A refresh that STARTED before the last adopted one loses: it serves the
+    /// newer snapshot instead of overwriting it with older directory data.
+    fn adopt(&self, seq: u64, payload: Vec<u8>) -> OabSnapshot {
+        let mut guard = self.state.lock();
+        if let Some(existing) = guard.current.as_ref()
+            && seq < guard.last_adopted_seq
         {
             return existing.clone();
+        }
+        if let Some(existing) = guard.current.as_ref()
+            && existing.payload.as_ref() == payload.as_slice()
+        {
+            let snapshot = existing.clone();
+            guard.last_adopted_seq = guard.last_adopted_seq.max(seq);
+            return snapshot;
         }
         let snapshot = OabSnapshot {
             etag: payload_etag(&payload),
             content_version: next_content_version(),
             payload: Bytes::from(payload),
         };
-        *guard = Some(snapshot.clone());
+        if let Some(previous) = guard.current.replace(snapshot.clone()) {
+            guard.history.push(previous);
+        }
+        guard.last_adopted_seq = guard.last_adopted_seq.max(seq);
+        while guard.history.len() > OAB_SNAPSHOT_HISTORY_ENTRIES
+            || guard.history.iter().map(|s| s.payload.len()).sum::<usize>()
+                > OAB_SNAPSHOT_HISTORY_BYTES
+        {
+            guard.history.remove(0);
+        }
         snapshot
     }
 
     /// The last complete snapshot, if any. Used to keep serving a good GAL
     /// through a directory outage.
     fn last_known_good(&self) -> Option<OabSnapshot> {
-        self.snapshot.lock().clone()
+        self.state.lock().current.clone()
     }
 
-    /// Test/observability hook: the current cached content version, if a
-    /// directory-backed snapshot has been adopted.
+    /// The snapshot a manifest advertised under `version` with payload digest
+    /// `digest`, if it is still retained (current or recent history).
+    ///
+    /// The digest is part of the identity: a version reused by a restarted
+    /// process never resolves to a DIFFERENT payload.
+    fn snapshot_for_version(&self, version: u64, digest: &str) -> Option<OabSnapshot> {
+        let wanted_etag = format!("\"{digest}\"");
+        let matches = |snapshot: &OabSnapshot| {
+            snapshot.content_version == version && snapshot.etag == wanted_etag
+        };
+        let guard = self.state.lock();
+        if let Some(current) = guard.current.as_ref()
+            && matches(current)
+        {
+            return Some(current.clone());
+        }
+        guard.history.iter().find(|s| matches(s)).cloned()
+    }
+
+    /// Test/observability hook: the current cached content version, once ANY
+    /// snapshot has been cached — a directory-backed one, or the stable empty
+    /// book a no-directory deployment serves (cached so its versioned data file
+    /// resolves).
     pub fn cached_version(&self) -> Option<u64> {
-        self.snapshot.lock().as_ref().map(|s| s.content_version)
+        self.state
+            .lock()
+            .current
+            .as_ref()
+            .map(|s| s.content_version)
     }
 }
 
@@ -356,12 +477,33 @@ pub async fn handle_oab(
 
     if name == "oab.xml" {
         serve_manifest(&state, &headers).await
+    } else if let Some((version, digest)) = data_file_version(&name) {
+        serve_data_file_version(&state, version, digest, &headers).await
     } else if name == OAB_DATA_FILE_NAME {
+        // A client with a cached pre-versioning manifest asks for the legacy
+        // name: serve the CURRENT snapshot (it validates the Hash after
+        // download and retries the manifest on a mismatch).
         serve_data_file(&state, &headers).await
     } else {
         // Unknown file within the served OAB directory.
         StatusCode::NOT_FOUND.into_response()
     }
+}
+
+/// Validator for the MANIFEST document (quoted-hex per RFC 7232 §2.3).
+///
+/// Derived from the payload digest AND the content version, because the
+/// manifest body embeds the versioned data-file name: a restart that rebuilds
+/// identical bytes under a new version changes the manifest while the payload
+/// digest stays the same, and a payload-only validator would answer 304 with a
+/// data URL the cache no longer serves.
+fn manifest_etag(snapshot: &OabSnapshot) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(snapshot.etag.as_bytes());
+    h.update(b":");
+    h.update(snapshot.content_version.to_string().as_bytes());
+    format!("\"{}\"", const_hex::encode(h.finalize()))
 }
 
 /// Compute the SHA-256 ETag for an OAB payload. Quoted-hex per RFC 7232 §2.3.
@@ -401,6 +543,9 @@ async fn resolve_from_directory(
             .last_known_good()
             .unwrap_or_else(|| cache.empty_snapshot()));
     };
+    // Take the ordering ticket BEFORE the external read: a refresh that
+    // started earlier must never overwrite a newer one that finishes first.
+    let seq = cache.begin_refresh();
     if !dir.is_available() {
         // Configured but self-reported unavailable: never fabricate an empty
         // GAL; keep the last known-good one or fail retryably.
@@ -476,7 +621,7 @@ async fn resolve_from_directory(
             .then_with(|| a.display_name.cmp(&b.display_name))
     });
     match build_oab_from_records(&recs) {
-        Ok(payload) => Ok(cache.adopt(payload)),
+        Ok(payload) => Ok(cache.adopt(seq, payload)),
         Err(e) => {
             warn!(
                 target: "oab",
@@ -514,7 +659,13 @@ async fn serve_manifest(state: &AppState, headers: &HeaderMap) -> Response {
         Ok(snapshot) => snapshot,
         Err(e) => return oab_unavailable_response(e),
     };
-    let etag = snapshot.etag.as_str();
+    // The manifest validator covers the CONTENT VERSION as well as the bytes:
+    // its body names an immutable `oab-<version>-<digest>.oab`, so a rebuilt
+    // but byte-identical GAL (a restart mints a new version) must NOT answer
+    // 304 with the obsolete, now-expired data URL. `<Hash>` stays the payload
+    // digest the client validates its download against.
+    let etag = manifest_etag(&snapshot);
+    let etag = etag.as_str();
     let last_modified = http_date(last_modified_now());
 
     if let Some(req_etag) = headers
@@ -533,11 +684,12 @@ async fn serve_manifest(state: &AppState, headers: &HeaderMap) -> Response {
     }
 
     let host = &state.cfg.gateway_host;
+    let file_name = versioned_data_file_name(&snapshot);
     let data_url = format!(
         "https://{}/OAB/{}/{}",
         host,
         crate::autodiscover::OAB_SERVER_GUID,
-        OAB_DATA_FILE_NAME
+        file_name
     );
     let data_url_escaped = xml_escape(&data_url);
 
@@ -558,10 +710,10 @@ async fn serve_manifest(state: &AppState, headers: &HeaderMap) -> Response {
 </OAB>"#,
         content_version = snapshot.content_version,
         server_guid = crate::autodiscover::OAB_SERVER_GUID,
-        file_name = OAB_DATA_FILE_NAME,
+        file_name = file_name,
         size = snapshot.size(),
         data_url = data_url_escaped,
-        hash = etag.trim_matches('"'),
+        hash = snapshot.etag.trim_matches('"'),
     );
 
     (
@@ -600,6 +752,23 @@ async fn serve_data_file(state: &AppState, headers: &HeaderMap) -> Response {
     let snapshot = match resolve_snapshot(state).await {
         Ok(snapshot) => snapshot,
         Err(e) => return oab_unavailable_response(e),
+    };
+    data_file_response(snapshot.payload, &snapshot.etag, headers)
+}
+
+/// Serve the data file a manifest pinned to `version` AND payload `digest`.
+/// The bytes and ETag come from that EXACT retained snapshot, so the
+/// `Size`/`Hash` the client read in the manifest always match the body it
+/// downloads even when a concurrent poll has since adopted a newer GAL, and a
+/// version reused after a restart can never serve a different payload.
+async fn serve_data_file_version(
+    state: &AppState,
+    version: u64,
+    digest: &str,
+    headers: &HeaderMap,
+) -> Response {
+    let Some(snapshot) = state.oab_cache.snapshot_for_version(version, digest) else {
+        return oab_unavailable_response(OabError::SnapshotExpired);
     };
     data_file_response(snapshot.payload, &snapshot.etag, headers)
 }
@@ -964,3 +1133,6 @@ fn synth_dn(email: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod junk_tests;

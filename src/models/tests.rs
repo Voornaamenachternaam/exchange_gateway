@@ -315,3 +315,222 @@ fn smime_partial_load_is_reloaded_after_the_deadline() {
     // A complete load (no partial marker) is never stale.
     assert!(!super::smime_partial_stale(None, now, retry));
 }
+
+// --- ROADMAP item 14: EWS delta lock identity, cancellation and reclamation ---
+
+/// Competing FIRST acquisitions of an ABSENT key must resolve to ONE mutex.
+/// The test above seeds the entry with `holder` before the contenders start, so
+/// a non-atomic lookup-then-insert would pass it; here the key is absent when
+/// every task is released together, so two callers that each create their own
+/// mutex would surface as more than one distinct pointer. `DashMap::entry`
+/// (used by `ews_delta_mutex`) is a single atomic get-or-insert.
+///
+/// The tasks call the get-or-insert DIRECTLY rather than `lock_ews_delta`: a
+/// guard prunes its entry as soon as its last reference drops, so a task that
+/// acquired and released its guard before a later task registered would
+/// legitimately create a fresh mutex — comparing pointer identities across
+/// such an interleaving would fail on CORRECT code. Without the async lock the
+/// registrations overlap for the whole test (every task holds its `Arc`), which
+/// is exactly the epoch whose identity this asserts.
+/// Mutation caught: replacing the atomic entry with a lookup-then-insert.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_first_acquisitions_of_an_absent_key_share_one_mutex() {
+    use std::collections::HashSet;
+
+    const TASKS: usize = 8;
+    let state = state_for(Config::default()).await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(TASKS));
+
+    let mut tasks = Vec::new();
+    for _ in 0..TASKS {
+        let state = state.clone();
+        let barrier = barrier.clone();
+        tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            let mutex = state.ews_delta_mutex("fresh@example.com:inbox");
+            let ptr = Arc::as_ptr(&mutex) as usize;
+            tokio::task::yield_now().await;
+            // Keep the reference alive until the task ends so the map entry
+            // cannot be pruned mid-comparison.
+            (ptr, mutex)
+        }));
+    }
+
+    let mut pointers = HashSet::new();
+    let mut held = Vec::new();
+    for task in tasks {
+        let (ptr, mutex) = task.await.expect("task");
+        pointers.insert(ptr);
+        held.push(mutex);
+    }
+    assert_eq!(
+        pointers.len(),
+        1,
+        "every first acquirer of an absent key must share ONE mutex"
+    );
+    assert_eq!(
+        state.ews_delta_locks.len(),
+        1,
+        "one key has exactly one map entry"
+    );
+}
+
+/// High-cardinality `(owner, folder)` churn must not grow `ews_delta_locks`:
+/// the guard prunes its entry once nothing references the mutex.
+/// Mutation caught: leaving entries in place (the pre-item-14 behaviour) makes
+/// the map hold all 500 keys.
+#[tokio::test]
+async fn ews_delta_locks_are_reclaimed_after_release() {
+    let state = state_for(Config::default()).await;
+    for i in 0..500 {
+        let guard = state
+            .lock_ews_delta(&format!("user{i}@example.com"), &format!("mb-{i}"))
+            .await;
+        assert!(guard.mutex_ptr().is_some());
+    }
+    assert_eq!(
+        state.ews_delta_locks.len(),
+        0,
+        "a released delta lock must not pin its map entry"
+    );
+}
+
+/// Concurrent requests on the SAME live folder share ONE mutex and are
+/// serialized. Mutation caught: a non-atomic get-or-insert (two mutexes for one
+/// key) lets the overlap counter exceed 1.
+#[tokio::test]
+async fn concurrent_delta_locks_share_one_mutex_and_serialize() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let state = state_for(Config::default()).await;
+    let inside = Arc::new(AtomicUsize::new(0));
+    let max_inside = Arc::new(AtomicUsize::new(0));
+
+    let holder = state.lock_ews_delta("owner@example.com", "inbox").await;
+    let held = holder.mutex_ptr().expect("holder mutex");
+
+    let mut tasks = Vec::new();
+    for _ in 0..4 {
+        let state = state.clone();
+        let inside = inside.clone();
+        let max_inside = max_inside.clone();
+        tasks.push(tokio::spawn(async move {
+            let guard = state.lock_ews_delta("owner@example.com", "inbox").await;
+            let mutex = guard.mutex_ptr().expect("mutex");
+            let now_inside = inside.fetch_add(1, Ordering::SeqCst) + 1;
+            max_inside.fetch_max(now_inside, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            inside.fetch_sub(1, Ordering::SeqCst);
+            mutex
+        }));
+    }
+
+    // Let every task reach the lock wait; the map must still hold ONE entry
+    // whose mutex is the holder's.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        state.ews_delta_locks.len(),
+        1,
+        "one live folder must map to one lock entry"
+    );
+    let mapped = state
+        .ews_delta_locks
+        .get("owner@example.com:inbox")
+        .map(|e| Arc::as_ptr(e.value()) as usize)
+        .expect("the live lock entry must still exist");
+    assert_eq!(
+        mapped, held,
+        "waiters must wait on the holder's mutex, not a second one"
+    );
+
+    drop(holder);
+    for task in tasks {
+        let ptr = task.await.expect("task");
+        assert_eq!(
+            ptr, held,
+            "every waiter must acquire the same mutex identity"
+        );
+    }
+    assert_eq!(
+        max_inside.load(Ordering::SeqCst),
+        1,
+        "the delta lock must serialize its holders"
+    );
+    assert_eq!(
+        state.ews_delta_locks.len(),
+        0,
+        "the last released delta lock must prune its map entry"
+    );
+}
+
+/// A CANCELLED waiter must neither pin the entry nor cause a second mutex to be
+/// minted for the same key while a holder is live; after the holder releases,
+/// the entry is pruned and the next acquisition starts a fresh lock.
+#[tokio::test]
+async fn cancelled_delta_lock_waiter_never_pins_or_duplicates_the_mutex() {
+    let state = state_for(Config::default()).await;
+    let holder = state.lock_ews_delta("owner@example.com", "sentitems").await;
+    let held_ptr = holder.mutex_ptr().expect("holder mutex");
+
+    let state2 = state.clone();
+    let waiter = tokio::spawn(async move {
+        let _guard = state2
+            .lock_ews_delta("owner@example.com", "sentitems")
+            .await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    waiter.abort();
+    let _ = waiter.await;
+    assert_eq!(
+        state.ews_delta_locks.len(),
+        1,
+        "a cancelled waiter must leave the holder's entry in place"
+    );
+    // The entry is still the holder's mutex and is still LOCKED: a new caller
+    // must block rather than mint a second lock.
+    let mapped = state
+        .ews_delta_locks
+        .get("owner@example.com:sentitems")
+        .map(|e| Arc::as_ptr(e.value()) as usize)
+        .expect("entry must survive the cancelled waiter");
+    assert_eq!(mapped, held_ptr);
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            state.lock_ews_delta("owner@example.com", "sentitems")
+        )
+        .await
+        .is_err(),
+        "the holder's lock must still be held after the waiter is cancelled"
+    );
+
+    drop(holder);
+    assert_eq!(
+        state.ews_delta_locks.len(),
+        0,
+        "releasing the last reference must prune the entry"
+    );
+
+    // A later acquisition is a fresh lock, not a stale one, and completes.
+    let again = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        state.lock_ews_delta("owner@example.com", "sentitems"),
+    )
+    .await
+    .expect("a fresh acquisition must not block");
+    // Address reuse after a free is expected, so identity is asserted through
+    // the map: the pruned entry is gone and the fresh acquisition registers its
+    // own, which is reclaimed in turn.
+    assert!(again.mutex_ptr().is_some());
+    assert_eq!(
+        state.ews_delta_locks.len(),
+        1,
+        "the fresh acquisition must register its own entry"
+    );
+    drop(again);
+    assert_eq!(
+        state.ews_delta_locks.len(),
+        0,
+        "the fresh entry must be reclaimed like any other"
+    );
+}

@@ -16,6 +16,11 @@ COPY Cargo.toml Cargo.lock ./
 # Copy minimal lib.rs for dependency caching
 COPY src/lib.rs ./src/lib.rs
 
+# `Cargo.toml` declares `[[bench]] name = "hot_paths"`; `cargo fetch` parses the
+# manifest and requires every declared target's source file to exist, so the
+# bench directory must be present in this caching layer.
+COPY benches ./benches
+
 # Install dependencies - this layer will be reused as long as Cargo.toml/Cargo.lock don't change
 RUN cargo fetch --locked
 
