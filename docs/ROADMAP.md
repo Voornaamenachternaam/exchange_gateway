@@ -44,6 +44,10 @@ Apply the requested implementation order to every gap:
 4. **C — custom code:** reserve bespoke protocol or infrastructure code for
    what the preceding options cannot provide.
 
+Performance rules (allocation-free hot paths, SIMD/SWAR policy, measurement) are
+in `AGENTS.md` → "Performance"; the E/N/R/C letters above remain the canonical,
+roadmap-facing form.
+
 JMAP as implemented by Stalwart v1.1.0 remains the preferred backend protocol
 wherever it can represent the required behavior. CalDAV remains appropriate
 for Tasks/Notes and for explicitly verified fallback cases; CardDAV is a

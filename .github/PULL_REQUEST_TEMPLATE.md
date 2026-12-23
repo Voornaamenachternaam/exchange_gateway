@@ -15,7 +15,8 @@ is NOT reviewable and must be returned or closed.
    evidence that justify them.
 5. Every requirement bullet maps to a code symbol AND a named test. A
    requirement with no test is `TEST MISSING` and must be justified in §11.
-6. Every changed data transform / hot path has a numeric row in §6.
+6. Every changed data transform / hot path has a numeric row in §6, and every
+   claimed speedup or allocation reduction has a baseline-vs-after row in §6C.
 7. Every accepted risk is in §11 with justification, tracking and a reviewer
    sign-off. "None" requires a justification.
 8. Do NOT open the PR until every MERGE BLOCKER box in §0 is ticked.
@@ -31,6 +32,7 @@ is NOT reviewable and must be returned or closed.
 - [ ] §6 has one numeric row per changed transform / hot path.
 - [ ] §6A has one row per shared cache/registry/background task (or a justified NOT APPLICABLE).
 - [ ] §6B has one row per client flow spanning more than one request (or a justified NOT APPLICABLE).
+- [ ] §6C has a baseline-vs-after row for every claimed speedup / allocation reduction (or a justified NOT APPLICABLE).
 - [ ] §7 and §10 contain PASTED output, not assertions.
 - [ ] §11 lists every accepted risk (or "none" + justification) with a reviewer sign-off.
 - [ ] §12 is explicit and non-empty.
@@ -52,9 +54,13 @@ is NOT reviewable and must be returned or closed.
 | Explicitly OUT of scope | |
 
 ## 2. Diff inventory — one row per changed file
-| File | +/- | Purpose | Public API? | DB schema? | Config/env? | Wire/protocol? |
-|---|---|---|---|---|---|---|
-| | | | | | | |
+| File | +/- | Purpose | Public API? | DB schema? | Config/env? | Wire/protocol? | New dep / E→N→R→C |
+|---|---|---|---|---|---|---|---|
+| | | | | | | | |
+<!-- The last cell is `none` or `<crate> <version> — why E/N/R/C chose it`
+     (ROADMAP.md §2). A file that adds bespoke byte-scanning, parsing or
+     encoding must justify here why the existing crate (memchr / quick-xml /
+     roxmltree / serde_json / …) could not do it. -->
 
 ## 3. Summary
 <!-- Plain language: what changed, why, and the user-visible effect. -->
@@ -101,6 +107,20 @@ is NOT reviewable and must be returned or closed.
 | | | | | |
 <!-- The second request MUST serve the same immutable snapshot/version or be
      idempotent. Re-reading mutable state for the second half is a finding. -->
+
+## 6C. Performance claims — baseline vs after (one row per claimed speedup / allocation reduction)
+| Path (file::fn) | Bench case (`benches/hot_paths.rs`) | Baseline | After | Δ | Throughput | Allocations / op | Machine + profile | Retained table |
+|---|---|---|---|---|---|---|---|---|
+| | | | | | | | | |
+<!-- `NOT APPLICABLE: <reason>` is accepted for a PR that claims no speedup and
+     touches no hot path. A claim with no retained numbers is REJECTED: a
+     "looks faster" or an unretained bench run is not evidence (Performance.md,
+     "Scope and evidence standard"). Paste the exact command used. -->
+- [ ] Command pasted (same machine, same profile, `black_box`-guarded):
+- [ ] The benchmark case exercises the CHANGED path (a case that would pass with the change reverted is a finding).
+- [ ] No per-iteration allocation was added on the changed hot path; the reused buffer / bound is named:
+- [ ] No `unsafe`/`core::arch`/`#[target_feature]` and no `-C target-cpu=native` was introduced (see §7).
+- [ ] `docs/Performance.md` updated for a structural change; otherwise `NOT APPLICABLE: no structural change`.
 
 ## 7. Never-crash & hostile-input attestation (PASTE evidence)
 - [ ] No `unwrap()/expect()/panic!/unreachable!/todo!/unimplemented!/unsafe` in non-test code.
@@ -150,6 +170,10 @@ is NOT reviewable and must be returned or closed.
 # rustfmt --edition 2024 --check <touched files>
 <output>
 
+# cargo bench --locked --bench hot_paths -- --save-baseline before   (on base)
+# cargo bench --locked --bench hot_paths -- --baseline before        (on head)
+<output: the changed case's time/throughput lines from both runs>
+
 # CI on the head commit (paste run URL + status)
 <output>
 
@@ -179,6 +203,7 @@ is NOT reviewable and must be returned or closed.
 - [ ] `ROADMAP.md` row updated.
 - [ ] `AGENTS.md` updated if a new invariant/convention was introduced.
 - [ ] Grepped the repo for old limits/names touched by this diff and updated every comment/doc.
+- [ ] `Performance.md` updated if a structural performance change landed; `AGENTS.md` "Performance" consulted for the rules applied.
 
 ## 15. Reviewer verification
 - [ ] Reviewer confirms §4 and §6 match the diff.
@@ -186,6 +211,7 @@ is NOT reviewable and must be returned or closed.
 - [ ] Reviewer confirms §7 tests can fail (the named mutation would break them).
 - [ ] Reviewer confirms §9 derived fields and MUST clauses.
 - [ ] Reviewer confirms §11 risks and sign-offs.
+- [ ] Reviewer confirms §6C numbers are real (command reproducible, same profile) and the case drives the changed path; and that §2 records the E→N→R→C dependency decision.
 
 ## 16. Merge readiness & review triage
 | Root cause | Source comment(s) | Decision (fixed / refuted with evidence / duplicate) | Evidence / commit |
