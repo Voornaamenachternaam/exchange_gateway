@@ -10,9 +10,6 @@ target/
 
 # Docs / specs not needed to compile
 exchange_protocols/
-*.md
-AUDIT.md
-AUDIT2.md
 
 # Local/dev artifacts
 .env
