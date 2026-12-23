@@ -1852,3 +1852,6 @@ pub async fn handle_address_book(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod junk_tests;
