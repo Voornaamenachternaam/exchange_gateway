@@ -1,0 +1,64 @@
+# Exchange Gateway Delivered Work
+
+This file is the historical record for [`ROADMAP.md`](ROADMAP.md): which points
+were delivered, and when. The roadmap itself lists only outstanding work.
+
+Item numbers match the roadmap's gap register, so the numbers here stay stable
+across the two files.
+
+## Points and delivery status
+
+| # | Priority | Point | Status |
+| ---: | --- | --- | --- |
+| **1** | P0 — use-case blocker | Windows client architecture locked to Classic Outlook 2408 (64-bit); New Outlook explicitly unsupported | **Delivered** — real-client acceptance still required (ROADMAP §7) |
+| **2** | P0 — send correctness | Every send front door acknowledges only a positive JMAP `EmailSubmission/set` `created.s0`; unknown outcomes are `SubmissionUnconfirmed` and never resubmit | **Delivered** |
+| **3** | P0 — mail composition | MAPI/HTTP draft composition staged on the message handle and committed with one `Email/import`, verified by read-back; Bcc carried outside the MIME and merged into the submission envelope | **Delivered** |
+| **4** | P0 — silent mutation loss | FastTransfer (FXICS) upload is fail-closed: `Success` only when every mutation is confirmed by the backend; per-item replay state machine | **Delivered** |
+| **5** | P0 — calendar data loss | EAS calendar attachments are part of one fail-closed mutation; attachments durable before the completion record; idempotent replay | **Delivered** |
+| **6** | P0 — mailbox content loss | MAPI folder/content tables fail closed instead of returning partial or empty snapshots | **Delivered** |
+| **7** | P0 — protocol correctness | `PR_RTF_COMPRESSED` is a genuine MS-OXRTFCP stream; dirty RTF save accepted | **Delivered** |
+| **8** | P0 — resource exhaustion | OAB responses no longer `Box::leak` header strings | **Delivered** |
+| **9** | P0 — background-task leak | Abandoned MAPI sessions release EventSource monitors, credentials, and registry entries | **Delivered** |
+| **10** | P0 — GAL corruption risk | A directory outage is an error, never a valid empty OAB; entry cap raised | **Delivered** |
+| **11** | P1 — MAPI feature completeness | Core ROP families implemented (synchronization collectors/transfer state, recipients, search criteria persistence, long-term ids, receive folder, collateral) | **Delivered** (2026-12-11) |
+| **12** | P1 — EAS surface completeness | `ValidateCert` performs real X.509 chain validation; `Find` completed | **Delivered** |
+| **13** | P1 — EWS fidelity and false success | `IncludeMimeContent` honored; `UploadItems`/`ExportItems` implemented; `InstallApp`/`UninstallApp` no longer false-success | **Delivered** |
+| **14** | P1 — synchronization scalability | Reclaim per-user state (`ews_delta_locks`, JMAP `session_cache`/`identity_cache`) | **Open** — ROADMAP §3 |
+| **15** | P1 — deployment connectivity | Align the Compose binding with the cloudflared target | **Open** — ROADMAP §3 |
+| **16** | P1 — production backend qualification | Digest-pinned live Stalwart v1.1.0 suite | **Partial** — suite exists and has passed locally; phase steps not yet run on the scheduled job, skips without credentials (ROADMAP §3) |
+| **17** | P1 — deployment defaults | Least-privilege admin identity and required capability verification in the shipped defaults | **Open** — ROADMAP §3 |
+| **18** | P1 — request/backend resource bounds | Every backend response body bounded before decode/retain; per-surface response budgets before commit | **Delivered** — residuals in ROADMAP §4 |
+| **19** | P1 — settings correctness | Bounded, fail-closed master category list; client-configured `WorkHours` persisted and served verbatim | **Partial** — the default `WorkHours` is still fixed (ROADMAP §3) |
+| **20** | P2 — documentation and compatibility claims | Client/protocol documentation, comments, and CI policy aligned to Classic Outlook | **Delivered** |
+| **21** | P2 — security/operations surface | `/metrics` served only on its exact route, exact-match rate-limit exemption, ingress deny rule | **Partial** — the endpoint is still unauthenticated on that route (ROADMAP §3) |
+| **22** | P2 — build/performance gate | CI for tests/clippy/release/coverage/mutation/performance/connectivity; unused `headers` dependency removed | **Partial** — EAS Ping/Sync load not covered (ROADMAP §3) |
+
+## Never-crash remediation
+
+| Priority | Point | Status |
+| --- | --- | --- |
+| P0 | `metrics.rs` metric construction/registration no longer panics (typed `MetricsError`, skip-and-log collisions) | **Delivered** |
+| P1 | All 36 production panic sites converted to typed errors, `let ... else` guards, or documented safe fallbacks; no `#[allow]` suppression | **Delivered** (2026-12-07) |
+| P1 | Last-resort panic guard: `CatchPanicLayer` outermost plus `install_panic_hook` logging message + location | **Delivered** (2026-12-07) |
+| P2 | All inline `#[cfg(test)] mod tests` moved to their own files (132 files) | **Delivered** (2026-12-07) |
+| P2 | Per-command fuzz/junk coverage: every MAPI ROP decoder, EAS/EWS/JMAP front doors, Autodiscover/ECP/OAB/NSPI | **Delivered** (2026-12-07) |
+| — | Never-crash requirement audit: exact panic lint reports 0 diagnostics; 0 inline test modules | **Met** (2026-12-07/08) |
+
+## Review rounds
+
+| Round | Outcome |
+| --- | --- |
+| PR #2119 post-`4fce91b` hardening (2026-12-13) | **Delivered** — 37 findings audited; production fixes across MAPI ROPs, CalDAV parsing, receive-folder CAS, Sieve comments; 12 findings deferred to the risk register (ROADMAP §4) |
+| PR #2130 review hardening (2026-12-20) | **Delivered** — CardDAV status classification, contacts receipt bounds, pre-commit response sizing, `item_mutation_ack`, CI correctness, live-provisioning honesty; residuals tracked in ROADMAP §4 |
+
+## Verification snapshot (last recorded)
+
+| Check | Result |
+| --- | --- |
+| Rust toolchain | `rustc`/`cargo` 1.100.1 |
+| `cargo test --locked --no-fail-fast` | 1,810 passed, 0 failed, 0 ignored |
+| `cargo clippy --locked --all-targets -- -D warnings` | No Rust-code lint failures |
+| `cargo build --release --locked` | Successful |
+| `docker compose config --no-interpolate` | Valid Compose model |
+| Live Stalwart tests | Skipped without `STALWART_*` credentials |
+| Real-client acceptance | None executed; `tests/CLASSIC_OUTLOOK_ACCEPTANCE.md` starts NOT RUN |

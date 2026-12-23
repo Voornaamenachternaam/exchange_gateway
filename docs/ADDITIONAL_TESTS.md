@@ -2,14 +2,14 @@
 
 | # | Test type | What it adds | Grounding | Priority |
 |---:|---|---|---|---|
-| A1 | **Real-client acceptance harness** (scripted Classic Outlook 2408 + Outlook Android 5.2645.1 runs) | Executes the mandatory `tests/CLASSIC_OUTLOOK_ACCEPTANCE.md` matrix; today it is "NOT RUN". | ROADMAP §5 item 1, §8 | **P0** |
+| A1 | **Real-client acceptance harness** (scripted Classic Outlook 2408 + Outlook Android 5.2645.1 runs) | Executes the mandatory `tests/CLASSIC_OUTLOOK_ACCEPTANCE.md` matrix; today it is "NOT RUN". | ROADMAP §7 (acceptance gate) | **P0** |
 | A2 | **Live Stalwart v1.1.0 qualification suite** (pin image by digest) | Live CRUD, recurrence exceptions, attachments, identities, submission, ETag/state, &gt;500 objects, permissions, restart + fault recovery. Current live tests skip without creds. | ROADMAP item 16 | **P0** |
 | A3 | **Code-coverage gate** (`cargo-llvm-cov`) in CI, new-code % reported | The Definition-of-Done requires coverage evidence but no tool is wired. | AGENTS.md DoD #8 | **P1** |
 | A4 | **Mutation testing** (`cargo-mutants`) on guard/cancel/teardown files | Proves tests can fail; AGENTS.md explicitly suggests it. | AGENTS.md "Tests must be able to fail" | **P1** |
 | A5 | **Performance / RSS / load gate** | Comparative benchmarks with retained tables; latency/throughput/RSS budgets; concurrent Ping/Sync/MAPI load. No current gate exists. | ROADMAP item 22 | **P1** |
 | A6 | **Deployment connectivity test** (Docker/compose through the exact cloudflared host + port) | Asserts the loopback/LAN binding matches routes; no wildcard host exposure. | ROADMAP item 15 | **P1** |
-| A7 | **Extend per-command fuzz/junk sweep** to MAPI (`RopSubmitMessage`/`RopTransportSend`), Autodiscover, ECP, OAB, NSPI | Fuzzing covers WBXML/iCal/ROP-decode/TNEF only; junk sweeps exist for EAS/EWS/JMAP only. | ROADMAP §"Remaining gaps" P2, "never crash" | **P2** |
-| A8 | **`cargo test --locked` reproducibility + `--no-fail-fast` in CI** | Guarantees the gate runs the same dependency set the roadmap reports. | ROADMAP §2 | **P2** |
+| A7 | **Extend per-command fuzz/junk sweep** to MAPI (`RopSubmitMessage`/`RopTransportSend`), Autodiscover, ECP, OAB, NSPI | Fuzzing covers WBXML/iCal/ROP-decode/TNEF only; junk sweeps exist for EAS/EWS/JMAP only. | ROADMAP `Never crash` (fuzz/junk per command) | **P2** |
+| A8 | **`cargo test --locked` reproducibility + `--no-fail-fast` in CI** | Guarantees the gate runs the same dependency set the roadmap reports. | ARCHIVE.md verification snapshot | **P2** |
 
 ## Table A — items A1–A8 (per-row status)
 
