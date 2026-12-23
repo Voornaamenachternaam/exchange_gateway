@@ -8994,6 +8994,28 @@ async fn handle_sync_collections(ctx: &SyncCtx<'_>, collections: &[SyncCollectio
             continue;
         }
 
+        // Response-byte admission: a collection whose FIXED envelope no longer
+        // fits the configured ceiling is not processed at all. Its state stays
+        // untouched (so the client's next Sync re-offers it), and the reply
+        // that IS built cannot be vetoed by the router because of a collection
+        // appended after an earlier one had already committed its page. This
+        // mirrors the WindowSize rule above ([MS-ASCMD] §2.2.3.199: unprocessed
+        // collections' changes are picked up in the next synchronization).
+        let already_rendered_bytes: usize = collection_responses.iter().map(String::len).sum();
+        if !sync_reply_has_room_for_collection(
+            already_rendered_bytes,
+            state.cfg.max_response_bytes(),
+        ) {
+            tracing::warn!(
+                request_id = %request_id,
+                collection_id = %coll.collection_id.as_deref().unwrap_or("1"),
+                rendered = already_rendered_bytes,
+                ceiling = state.cfg.max_response_bytes(),
+                "Sync reply budget exhausted; skipping this collection (its changes are re-offered next Sync)"
+            );
+            continue;
+        }
+
         let collection_id = coll.collection_id.as_deref().unwrap_or("1");
         let state_collection_id = scoped_collection_id(collection_id, device_id);
         let incoming_key = coll.sync_key.as_deref().unwrap_or("0");
@@ -9535,6 +9557,21 @@ async fn handle_sync_collections(ctx: &SyncCtx<'_>, collections: &[SyncCollectio
             // change delivery below.
             let mut error_xml: Option<String> = None;
 
+            // Bytes the collections already rendered before this one occupy.
+            // Used both to size the client-mutation receipts and to reserve the
+            // server-page envelope below.
+            let already_rendered: usize = collection_responses.iter().map(String::len).sum();
+
+            // The key a Contacts reply can echo: a delivered page carries the
+            // 32-byte key it just minted, but the receipts-only fallback (the
+            // page could not hold its first change) echoes the client's
+            // INCOMING key, which the parser accepts far longer than 32 bytes.
+            // Reserving only the generated length would let that reply exceed
+            // the ceiling AFTER its writes committed, so every budget below
+            // reserves the larger of the two. A normal generated-key response
+            // is unchanged (the incoming key is "0" on a prime).
+            let sync_key_reservation = CONTACTS_SYNC_KEY_LEN.max(xml_escape(incoming_key).len());
+
             // Apply client mutations if present
             if has_mutations {
                 // Permission checks similar to calendar
@@ -9575,12 +9612,32 @@ async fn handle_sync_collections(ctx: &SyncCtx<'_>, collections: &[SyncCollectio
                         xml_escape(collection_id)
                     ));
                 } else {
+                    // The receipts for these mutations are echoed into THIS
+                    // reply, so they must fit the ceiling BEFORE any write
+                    // commits. Reserve the fixed envelope (without receipts)
+                    // AND the optional `<MoreAvailable/>` the page-budget
+                    // fallback below may need; a batch that cannot fit is
+                    // refused (Status 6, nothing written) so the client retries
+                    // instead of the gateway committing writes whose receipts
+                    // the router would refuse.
+                    let envelope_no_receipts = contacts_sync_reserved_bytes(
+                        collection_id,
+                        sync_key_reservation,
+                        0,
+                        already_rendered,
+                    );
+                    let receipt_budget = state
+                        .cfg
+                        .max_response_bytes()
+                        .saturating_sub(envelope_no_receipts)
+                        .saturating_sub(crate::contacts::CONTACTS_MORE_AVAILABLE_TAG.len());
                     // Apply the client mutations
                     match crate::contacts::apply_contacts_mutations(
                         state,
                         username,
                         password.expose_secret(),
                         coll_xml_ref,
+                        receipt_budget,
                     )
                     .await
                     {
@@ -9589,7 +9646,18 @@ async fn handle_sync_collections(ctx: &SyncCtx<'_>, collections: &[SyncCollectio
                                 crate::contacts::render_contacts_mutation_responses(&results);
                         }
                         Err(e) => {
-                            tracing::error!(request_id = %request_id, error = %e, "Failed to apply contacts mutations");
+                            if e.downcast_ref::<crate::contacts::ContactsReceiptBudgetExceeded>()
+                                .is_some()
+                            {
+                                tracing::warn!(
+                                    request_id = %request_id,
+                                    collection_id = %collection_id,
+                                    error = %e,
+                                    "Contacts mutation receipts cannot fit the response ceiling; refusing the batch before any write"
+                                );
+                            } else {
+                                tracing::error!(request_id = %request_id, error = %e, "Failed to apply contacts mutations");
+                            }
                             error_xml = Some(format!(
                                 "<Collection><Class>Contacts</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>6</Status></Collection>",
                                 xml_escape(incoming_key),
@@ -9605,6 +9673,21 @@ async fn handle_sync_collections(ctx: &SyncCtx<'_>, collections: &[SyncCollectio
                 None => {
                     // Perform server-side sync to fetch changes (after applying
                     // client mutations), windowed per MS-ASCMD §2.2.3.199.
+                    // The page is sized against the EXACT fixed bytes of the
+                    // rest of the reply — the Sync wrapper, this collection's
+                    // `<Collection>` skeleton, the echoed mutation responses
+                    // and every collection already rendered — because a page
+                    // the response ceiling refuses is a page the client can
+                    // never receive, and its committed `contact_map` rows then
+                    // suppress the redelivery. A guess (a percentage of the
+                    // ceiling) either under-reserves at a small ceiling or
+                    // refuses a deliverable command at a large one.
+                    let reserved_bytes = contacts_sync_reserved_bytes(
+                        collection_id,
+                        sync_key_reservation,
+                        contact_mutation_responses.len(),
+                        already_rendered,
+                    );
                     match crate::contacts::sync_contacts(
                         state,
                         username,
@@ -9612,6 +9695,7 @@ async fn handle_sync_collections(ctx: &SyncCtx<'_>, collections: &[SyncCollectio
                         Some(incoming_key),
                         device_id,
                         Some(effective_collection_window),
+                        reserved_bytes,
                     )
                     .await
                     {
@@ -9644,17 +9728,77 @@ async fn handle_sync_collections(ctx: &SyncCtx<'_>, collections: &[SyncCollectio
                             )
                         }
                         Err(e) => {
-                            tracing::error!(error = %e, "Contacts sync failed");
-                            format!(
-                                "<Collection><Class>Contacts</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>6</Status></Collection>",
-                                xml_escape(incoming_key),
-                                xml_escape(collection_id)
-                            )
+                            // The client's own mutations were already applied
+                            // and their receipts rendered above, so a bare
+                            // Status 6 would discard the only acknowledgement
+                            // those writes will ever get (a later read-only
+                            // Sync delivers the server page but never the
+                            // receipts) — and a retried `Add` mints a SECOND
+                            // contact. `Responses` is present whenever the
+                            // server processed client operations ([MS-ASCMD]
+                            // §2.2.3.154), independent of the collection
+                            // Status, so the receipts ride along on BOTH
+                            // answers, provided they fit the ceiling.
+                            let page_budget_exceeded = e
+                                .downcast_ref::<crate::contacts::ContactsPageBudgetExceeded>()
+                                .is_some();
+                            // Only the page-budget case can promise progress
+                            // by asking for another Sync (the page re-windows
+                            // smaller); a backend/listing failure must keep
+                            // reporting the failure (Status 6, key unchanged)
+                            // so the client retries later instead of spinning.
+                            let needed = if page_budget_exceeded {
+                                reserved_bytes.saturating_add(
+                                    crate::contacts::CONTACTS_MORE_AVAILABLE_TAG.len(),
+                                )
+                            } else {
+                                reserved_bytes
+                            };
+                            if !contact_mutation_responses.is_empty()
+                                && needed <= state.cfg.max_response_bytes()
+                            {
+                                if page_budget_exceeded {
+                                    tracing::warn!(
+                                        request_id = %request_id,
+                                        collection_id = %collection_id,
+                                        error = %e,
+                                        "Contacts Sync page cannot hold its first change; acknowledging the client's mutations and deferring the page"
+                                    );
+                                    format!(
+                                        "<Collection><Class>Contacts</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>1</Status>{}{}<Commands></Commands></Collection>",
+                                        xml_escape(incoming_key),
+                                        xml_escape(collection_id),
+                                        crate::contacts::CONTACTS_MORE_AVAILABLE_TAG,
+                                        contact_mutation_responses
+                                    )
+                                } else {
+                                    tracing::error!(
+                                        request_id = %request_id,
+                                        collection_id = %collection_id,
+                                        error = %e,
+                                        "Contacts sync page failed after the client's mutations were applied; acknowledging them with the error"
+                                    );
+                                    format!(
+                                        "<Collection><Class>Contacts</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>6</Status>{}</Collection>",
+                                        xml_escape(incoming_key),
+                                        xml_escape(collection_id),
+                                        contact_mutation_responses
+                                    )
+                                }
+                            } else {
+                                tracing::error!(error = %e, "Contacts sync failed");
+                                format!(
+                                    "<Collection><Class>Contacts</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>6</Status></Collection>",
+                                    xml_escape(incoming_key),
+                                    xml_escape(collection_id)
+                                )
+                            }
                         }
                     }
                 }
             }
         } else if is_tasks {
+            let already_rendered: usize = collection_responses.iter().map(String::len).sum();
             handle_local_content_sync(&LocalContentSyncCtx {
                 state,
                 username,
@@ -9665,9 +9809,11 @@ async fn handle_sync_collections(ctx: &SyncCtx<'_>, collections: &[SyncCollectio
                 coll,
                 kind: LocalContentKind::Tasks,
                 global_budget: remaining_global,
+                already_rendered,
             })
             .await
         } else if is_notes {
+            let already_rendered: usize = collection_responses.iter().map(String::len).sum();
             handle_local_content_sync(&LocalContentSyncCtx {
                 state,
                 username,
@@ -9678,6 +9824,7 @@ async fn handle_sync_collections(ctx: &SyncCtx<'_>, collections: &[SyncCollectio
                 coll,
                 kind: LocalContentKind::Notes,
                 global_budget: remaining_global,
+                already_rendered,
             })
             .await
         } else {
@@ -9707,9 +9854,7 @@ async fn handle_sync_collections(ctx: &SyncCtx<'_>, collections: &[SyncCollectio
 
     // Build multi-collection response
     let collections_xml = collection_responses.join("");
-    let resp_xml = format!(
-        r#"<?xml version="1.0" encoding="utf-8"?><Sync xmlns="AirSync:" xmlns:Email="Email:" xmlns:Email2="Email2:" xmlns:Calendar="Calendar:" xmlns:Contacts="Contacts:" xmlns:Tasks="Tasks:" xmlns:Notes="Notes:" xmlns:AirSyncBase="AirSyncBase:"><Collections>{collections_xml}</Collections></Sync>"#
-    );
+    let resp_xml = format!("{SYNC_RESPONSE_PREFIX}{collections_xml}{SYNC_RESPONSE_SUFFIX}");
     xml_or_wbxml_response(wbxml, as_wbxml, &resp_xml, request_id)
 }
 
@@ -9768,6 +9913,38 @@ struct LocalContentSyncCtx<'a> {
     coll: &'a SyncCollection,
     kind: LocalContentKind,
     global_budget: Option<usize>,
+    /// Bytes of the reply's fixed envelope plus every collection fragment
+    /// already rendered before this one. The Tasks/Notes page is bounded by
+    /// BYTES against the configured ceiling MINUS this, so a page that cannot
+    /// be delivered is never committed (the router refuses an over-ceiling body
+    /// AFTER the SyncKey/watermark were written, which would answer the
+    /// client's retry with Status 3 and force a full resync).
+    already_rendered: usize,
+}
+
+/// Render a Tasks/Notes collection failure.
+///
+/// `mutation_responses` carries the receipts of every mutation already applied
+/// to the store: `Responses` is present whenever the server processed client
+/// operations ([MS-ASCMD] §2.2.3.154), independent of the collection Status. A
+/// refusal that applied nothing passes `""`; every post-mutation failure passes
+/// the rendered receipts so a successful `Add`'s minted ServerId and a
+/// `Change`/`Delete` acknowledgement are never lost.
+fn local_content_failure(
+    class: &str,
+    incoming_key: &str,
+    collection_id: &str,
+    status: &str,
+    mutation_responses: &str,
+) -> String {
+    format!(
+        "<Collection><Class>{}</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>{}</Status>{}</Collection>",
+        class,
+        xml_escape(incoming_key),
+        xml_escape(collection_id),
+        status,
+        mutation_responses
+    )
 }
 
 /// Handle a Sync collection for the gateway-local Tasks or Notes store.
@@ -9792,6 +9969,7 @@ async fn handle_local_content_sync(ctx: &LocalContentSyncCtx<'_>) -> String {
         coll,
         kind,
         global_budget,
+        already_rendered,
     } = *ctx;
     let class = kind.class_name();
 
@@ -9895,6 +10073,25 @@ async fn handle_local_content_sync(ctx: &LocalContentSyncCtx<'_>) -> String {
         }
     }
 
+    // Bytes the fixed `<Collection>` envelope (without `<Commands>`) leaves for
+    // the mutation receipts. A batch whose receipts alone cannot fit is refused
+    // BEFORE any mutation is applied: the rows and SyncKey would otherwise
+    // commit, the router would veto the over-ceiling acknowledgement with a bare
+    // 500, and a retry would rebuild the same oversized receipt list forever.
+    // The minted SyncKey is a 32-character simple UUID; the incoming key is
+    // reserved at its escaped width (a legacy or hostile key may be longer).
+    let receipt_budget = {
+        let fixed = SYNC_RESPONSE_PREFIX
+            .len()
+            .saturating_add(SYNC_RESPONSE_SUFFIX.len())
+            .saturating_add(already_rendered)
+            .saturating_add(SYNC_COLLECTION_SKELETON.len())
+            .saturating_add(class.len())
+            .saturating_add(GATEWAY_SYNC_KEY_LEN.max(xml_escape(incoming_key).len()))
+            .saturating_add(xml_escape(collection_id).len());
+        state.cfg.max_response_bytes().saturating_sub(fixed)
+    };
+
     // Parse and apply client mutations (Add/Change/Delete). A malformed command
     // body is a protocol error (Status 4) rather than silently truncating the set.
     let mut mutation_responses = String::new();
@@ -9910,15 +10107,22 @@ async fn handle_local_content_sync(ctx: &LocalContentSyncCtx<'_>) -> String {
                         "Malformed {} Sync body",
                         class
                     );
-                    return format!(
-                        "<Collection><Class>{}</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>4</Status></Collection>",
-                        class,
-                        xml_escape(incoming_key),
-                        xml_escape(collection_id)
-                    );
+                    return local_content_failure(class, incoming_key, collection_id, "4", "");
                 }
             };
             if !mutations.is_empty() {
+                let receipt_bound = crate::tasks::task_mutation_receipt_bound(&mutations);
+                if receipt_bound > receipt_budget {
+                    tracing::error!(
+                        collection_id = %collection_id,
+                        class = class,
+                        receipts = receipt_bound,
+                        budget = receipt_budget,
+                        "The {} mutation receipts cannot fit the response ceiling; refusing the batch before any write",
+                        class
+                    );
+                    return local_content_failure(class, incoming_key, collection_id, "6", "");
+                }
                 match crate::tasks::apply_task_mutations(
                     state,
                     username,
@@ -9939,11 +10143,12 @@ async fn handle_local_content_sync(ctx: &LocalContentSyncCtx<'_>) -> String {
                             "Failed to apply {} mutations",
                             class
                         );
-                        return format!(
-                            "<Collection><Class>{}</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>6</Status></Collection>",
+                        return local_content_failure(
                             class,
-                            xml_escape(incoming_key),
-                            xml_escape(collection_id)
+                            incoming_key,
+                            collection_id,
+                            "6",
+                            &mutation_responses,
                         );
                     }
                 }
@@ -9960,15 +10165,22 @@ async fn handle_local_content_sync(ctx: &LocalContentSyncCtx<'_>) -> String {
                         "Malformed {} Sync body",
                         class
                     );
-                    return format!(
-                        "<Collection><Class>{}</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>4</Status></Collection>",
-                        class,
-                        xml_escape(incoming_key),
-                        xml_escape(collection_id)
-                    );
+                    return local_content_failure(class, incoming_key, collection_id, "4", "");
                 }
             };
             if !mutations.is_empty() {
+                let receipt_bound = crate::tasks::note_mutation_receipt_bound(&mutations);
+                if receipt_bound > receipt_budget {
+                    tracing::error!(
+                        collection_id = %collection_id,
+                        class = class,
+                        receipts = receipt_bound,
+                        budget = receipt_budget,
+                        "The {} mutation receipts cannot fit the response ceiling; refusing the batch before any write",
+                        class
+                    );
+                    return local_content_failure(class, incoming_key, collection_id, "6", "");
+                }
                 match crate::tasks::apply_note_mutations(
                     state,
                     username,
@@ -9989,11 +10201,12 @@ async fn handle_local_content_sync(ctx: &LocalContentSyncCtx<'_>) -> String {
                             "Failed to apply {} mutations",
                             class
                         );
-                        return format!(
-                            "<Collection><Class>{}</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>6</Status></Collection>",
+                        return local_content_failure(
                             class,
-                            xml_escape(incoming_key),
-                            xml_escape(collection_id)
+                            incoming_key,
+                            collection_id,
+                            "6",
+                            &mutation_responses,
                         );
                     }
                 }
@@ -10080,6 +10293,27 @@ async fn handle_local_content_sync(ctx: &LocalContentSyncCtx<'_>) -> String {
     // impose a global limit on the number of changes that are returned").
     let window = effective_sync_window(coll.window_size, global_budget).max(1);
 
+    // Byte budget for this collection's `<Commands>` fragment. Everything else
+    // in the reply is fixed (or already rendered), so a page whose commands
+    // exceed this budget is a page the router refuses AFTER the SyncKey and
+    // journal watermark were written — the client's retry would then be
+    // answered Status 3 and force a full resync of a collection that was
+    // previously syncing. Sized from the EXACT envelope, never a percentage.
+    let commands_budget = {
+        let fixed = SYNC_RESPONSE_PREFIX
+            .len()
+            .saturating_add(SYNC_RESPONSE_SUFFIX.len())
+            .saturating_add(already_rendered)
+            .saturating_add(SYNC_COLLECTION_SKELETON.len())
+            .saturating_add(SYNC_COMMANDS_TAG.len())
+            .saturating_add(class.len())
+            .saturating_add(new_sync_key.len())
+            .saturating_add(xml_escape(collection_id).len())
+            .saturating_add(mutation_responses.len());
+        state.cfg.max_response_bytes().saturating_sub(fixed)
+    };
+    let mut commands_used = 0usize;
+
     let mut commands_xml = String::new();
     let mut more_available = false;
     // Consumed journal position: the highest journal id whose change this
@@ -10133,20 +10367,54 @@ async fn handle_local_content_sync(ctx: &LocalContentSyncCtx<'_>) -> String {
                     Ok(rows) => rows,
                     Err(e) => {
                         tracing::error!(class = class, error = %e, "Tasks list failed");
-                        return format!(
-                            "<Collection><Class>{}</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>6</Status></Collection>",
+                        return local_content_failure(
                             class,
-                            xml_escape(incoming_key),
-                            xml_escape(collection_id)
+                            incoming_key,
+                            collection_id,
+                            "6",
+                            &mutation_responses,
                         );
                     }
                 };
-                more = rows.len() > window;
-                let deliver = &rows[..rows.len().min(window)];
-                last_delivered = deliver.last().map(|r| r.server_id.clone());
-                for row in deliver {
-                    commands_xml.push_str(&crate::tasks::render_eas_task_add(&row.server_id, row));
+                let total = rows.len().min(window);
+                let mut delivered_here = 0usize;
+                let mut clipped = false;
+                let mut last = None;
+                for (idx, row) in rows.iter().take(window).enumerate() {
+                    let rendered = crate::tasks::render_eas_task_add(&row.server_id, row);
+                    // Charge <MoreAvailable/> unless this is the last item of
+                    // the whole live set (a fully-delivered page omits it).
+                    let last_of_all = idx + 1 == total && rows.len() <= window;
+                    if !push_page_item(
+                        &mut commands_xml,
+                        &mut commands_used,
+                        &rendered,
+                        !last_of_all,
+                        commands_budget,
+                    ) {
+                        clipped = true;
+                        break;
+                    }
+                    delivered_here += 1;
+                    last = Some(row.server_id.clone());
                 }
+                if delivered_here == 0 && !rows.is_empty() {
+                    tracing::error!(
+                        class = class,
+                        budget = commands_budget,
+                        "The first {} Sync command cannot fit the response ceiling; nothing committed",
+                        class
+                    );
+                    return local_content_failure(
+                        class,
+                        incoming_key,
+                        collection_id,
+                        "6",
+                        &mutation_responses,
+                    );
+                }
+                more = clipped || rows.len() > window;
+                last_delivered = last;
             }
             LocalContentKind::Notes => {
                 let rows = match state
@@ -10157,20 +10425,52 @@ async fn handle_local_content_sync(ctx: &LocalContentSyncCtx<'_>) -> String {
                     Ok(rows) => rows,
                     Err(e) => {
                         tracing::error!(class = class, error = %e, "Notes list failed");
-                        return format!(
-                            "<Collection><Class>{}</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>6</Status></Collection>",
+                        return local_content_failure(
                             class,
-                            xml_escape(incoming_key),
-                            xml_escape(collection_id)
+                            incoming_key,
+                            collection_id,
+                            "6",
+                            &mutation_responses,
                         );
                     }
                 };
-                more = rows.len() > window;
-                let deliver = &rows[..rows.len().min(window)];
-                last_delivered = deliver.last().map(|r| r.server_id.clone());
-                for row in deliver {
-                    commands_xml.push_str(&crate::tasks::render_eas_note_add(&row.server_id, row));
+                let total = rows.len().min(window);
+                let mut delivered_here = 0usize;
+                let mut clipped = false;
+                let mut last = None;
+                for (idx, row) in rows.iter().take(window).enumerate() {
+                    let rendered = crate::tasks::render_eas_note_add(&row.server_id, row);
+                    let last_of_all = idx + 1 == total && rows.len() <= window;
+                    if !push_page_item(
+                        &mut commands_xml,
+                        &mut commands_used,
+                        &rendered,
+                        !last_of_all,
+                        commands_budget,
+                    ) {
+                        clipped = true;
+                        break;
+                    }
+                    delivered_here += 1;
+                    last = Some(row.server_id.clone());
                 }
+                if delivered_here == 0 && !rows.is_empty() {
+                    tracing::error!(
+                        class = class,
+                        budget = commands_budget,
+                        "The first {} Sync command cannot fit the response ceiling; nothing committed",
+                        class
+                    );
+                    return local_content_failure(
+                        class,
+                        incoming_key,
+                        collection_id,
+                        "6",
+                        &mutation_responses,
+                    );
+                }
+                more = clipped || rows.len() > window;
+                last_delivered = last;
             }
         }
         if more {
@@ -10221,11 +10521,12 @@ async fn handle_local_content_sync(ctx: &LocalContentSyncCtx<'_>) -> String {
                     "{} journal query failed",
                     class
                 );
-                return format!(
-                    "<Collection><Class>{}</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>6</Status></Collection>",
+                return local_content_failure(
                     class,
-                    xml_escape(incoming_key),
-                    xml_escape(collection_id)
+                    incoming_key,
+                    collection_id,
+                    "6",
+                    &mutation_responses,
                 );
             }
         };
@@ -10244,18 +10545,16 @@ async fn handle_local_content_sync(ctx: &LocalContentSyncCtx<'_>) -> String {
 
         consumed_seq = since;
         let mut items_included = 0usize;
-        for (server_id, journal_id, op) in &ordered {
+        for (idx, (server_id, journal_id, op)) in ordered.iter().enumerate() {
             if items_included >= window {
                 more_available = true;
                 break;
             }
-            if op == "delete" {
-                let _ = write!(
-                    commands_xml,
+            let rendered = if op == "delete" {
+                format!(
                     "<Delete><ServerId>{}</ServerId></Delete>",
                     xml_escape(server_id)
-                );
-                items_included += 1;
+                )
             } else {
                 let add = match kind {
                     LocalContentKind::Tasks => {
@@ -10275,14 +10574,47 @@ async fn handle_local_content_sync(ctx: &LocalContentSyncCtx<'_>) -> String {
                         }
                     }
                 };
-                if let Some(add) = add {
-                    commands_xml.push_str(&add);
-                    // The window counts delivered items (MS-ASCMD §2.2.3.199);
-                    // a journal entry whose row vanished before delivery emits
-                    // nothing and consumes no window slot.
-                    items_included += 1;
+                match add {
+                    Some(add) => add,
+                    // A journal entry whose row vanished before delivery emits
+                    // nothing and consumes no window slot, but it IS consumed
+                    // from the journal.
+                    None => {
+                        consumed_seq = (*journal_id).max(consumed_seq);
+                        continue;
+                    }
                 }
+            };
+            let last_of_all = idx + 1 == ordered.len();
+            if !push_page_item(
+                &mut commands_xml,
+                &mut commands_used,
+                &rendered,
+                !last_of_all,
+                commands_budget,
+            ) {
+                // Keep the journal position at the last DELIVERED row so the
+                // clipped remainder re-delivers on the next Sync.
+                if items_included == 0 {
+                    tracing::error!(
+                        class = class,
+                        budget = commands_budget,
+                        "The first {} delta command cannot fit the response ceiling; nothing committed",
+                        class
+                    );
+                    return local_content_failure(
+                        class,
+                        incoming_key,
+                        collection_id,
+                        "6",
+                        &mutation_responses,
+                    );
+                }
+                more_available = true;
+                break;
             }
+            // The window counts delivered items (MS-ASCMD §2.2.3.199).
+            items_included += 1;
             consumed_seq = (*journal_id).max(consumed_seq);
         }
     }
@@ -10338,6 +10670,124 @@ async fn handle_local_content_sync(ctx: &LocalContentSyncCtx<'_>) -> String {
         mutation_responses,
         commands
     )
+}
+
+/// Fixed XML around every Sync collection fragment.
+///
+/// Split out so the Contacts page budget can reserve the EXACT envelope the
+/// final response will carry (a percentage guess either under-reserves at a
+/// small ceiling — committing a page the router then refuses — or
+/// over-reserves at a large one and refuses a command that would have fit).
+/// The optional `<MoreAvailable/>` tag ([MS-ASCMD] §2.2.3.116). Charged to a
+/// page only while a change remains undelivered.
+const MORE_AVAILABLE_TAG: &str = "<MoreAvailable/>";
+
+/// Append one rendered Sync command to the page when it fits `budget`.
+///
+/// `reserve_more` charges the `<MoreAvailable/>` tag this page will carry when
+/// something remains after this item. Returns `false` when the item does not
+/// fit (the caller clips the page there and keeps the journal position, so the
+/// next Sync re-delivers the remainder) — a page that overran the ceiling would
+/// be refused by the router AFTER its SyncKey/watermark committed.
+fn push_page_item(
+    commands_xml: &mut String,
+    used: &mut usize,
+    rendered: &str,
+    reserve_more: bool,
+    budget: usize,
+) -> bool {
+    let charge = rendered.len().saturating_add(if reserve_more {
+        MORE_AVAILABLE_TAG.len()
+    } else {
+        0
+    });
+    if used.saturating_add(charge) > budget {
+        return false;
+    }
+    commands_xml.push_str(rendered);
+    *used += rendered.len();
+    true
+}
+
+const SYNC_RESPONSE_PREFIX: &str = r#"<?xml version="1.0" encoding="utf-8"?><Sync xmlns="AirSync:" xmlns:Email="Email:" xmlns:Email2="Email2:" xmlns:Calendar="Calendar:" xmlns:Contacts="Contacts:" xmlns:Tasks="Tasks:" xmlns:Notes="Notes:" xmlns:AirSyncBase="AirSyncBase:"><Collections>"#;
+const SYNC_RESPONSE_SUFFIX: &str = "</Collections></Sync>";
+
+/// Fixed `<Collection>` envelope around a Tasks/Notes reply, WITHOUT the
+/// optional `<Commands>` wrapper or `<MoreAvailable/>` tag. A Status-6 refusal
+/// and the receipts-only `GetChanges=0` reply both carry exactly this shape.
+const SYNC_COLLECTION_SKELETON: &str = "<Collection><Class></Class><SyncKey></SyncKey><CollectionId></CollectionId><Status>1</Status></Collection>";
+/// The `<Commands>` wrapper a delivered page adds (an empty page still emits it).
+const SYNC_COMMANDS_TAG: &str = "<Commands></Commands>";
+
+/// Length of every SyncKey the gateway mints: a simple (hyphen-free) UUID,
+/// `Uuid::new_v4().simple().to_string()`.
+const GATEWAY_SYNC_KEY_LEN: usize = 32;
+
+/// Length of the Contacts SyncKey the gateway generates: a simple (hyphen-free)
+/// UUID, `Uuid::new_v4().simple().to_string()`.
+const CONTACTS_SYNC_KEY_LEN: usize = 32;
+
+/// Exact bytes a Contacts Sync reply spends OUTSIDE its `<Commands>` fragment:
+/// the `Sync` wrapper, this collection's `<Collection>` skeleton, the echoed
+/// mutation `<Responses>`, and every collection already rendered before it.
+///
+/// The generated SyncKey is a 32-character simple UUID; `sync_key_len` lets a
+/// caller reserve that (an upper bound is used, never less). The OPTIONAL
+/// `<MoreAvailable/>` tag is deliberately NOT included: a page that delivers
+/// every pending change does not emit it, and `contacts::diff_contacts` charges
+/// it only while a change remains undelivered (a page that would otherwise be
+/// refused for those 16 bytes is deliverable). Callers that build a response
+/// which DOES carry the tag (the receipts-only reply below) must add
+/// `contacts::CONTACTS_MORE_AVAILABLE_TAG.len()` themselves.
+///
+/// Callers pass the result as `reserved_bytes` to `contacts::sync_contacts`, so
+/// the fragment budget plus this reservation can never exceed
+/// `max_response_bytes`.
+pub(crate) fn contacts_sync_reserved_bytes(
+    collection_id: &str,
+    sync_key_len: usize,
+    mutation_responses: usize,
+    already_rendered: usize,
+) -> usize {
+    let skeleton = format!(
+        "<Collection><Class>Contacts</Class><SyncKey>{}</SyncKey><CollectionId>{}</CollectionId><Status>1</Status><Commands></Commands></Collection>",
+        "0".repeat(sync_key_len),
+        crate::util::xml_escape(collection_id),
+    );
+    SYNC_RESPONSE_PREFIX
+        .len()
+        .saturating_add(SYNC_RESPONSE_SUFFIX.len())
+        .saturating_add(skeleton.len())
+        .saturating_add(mutation_responses)
+        .saturating_add(already_rendered)
+}
+
+/// Upper bound on the FIXED bytes one `<Collection>` fragment adds to a Sync
+/// reply: `<Collection><Class>…</Class><SyncKey>32</SyncKey><CollectionId>…`
+/// `</CollectionId><Status>1</Status><MoreAvailable/><Commands></Commands>`
+/// `</Collection>` with a 64-byte (the validated maximum) CollectionId and a
+/// 10-byte class name, rounded up.
+///
+/// Used to decide whether a collection may be STARTED at all: a collection
+/// whose minimum envelope no longer fits the configured response ceiling is not
+/// processed (its state stays untouched and the client's next Sync picks it
+/// up), exactly as MS-ASCMD §2.2.3.199 already prescribes once the global
+/// `WindowSize` is filled. Without this check a Contacts page sized against the
+/// ceiling could be followed by another collection that pushes the complete
+/// reply past the ceiling, and the router would refuse a reply whose
+/// `contact_map` rows and SyncKey were already committed.
+const SYNC_COLLECTION_MIN_ENVELOPE_BYTES: usize = 256;
+
+/// Whether one more `<Collection>` fragment can be started without the fixed
+/// envelope alone exceeding the ceiling. `rendered_bytes` is the sum of the
+/// fragments already produced for this reply.
+fn sync_reply_has_room_for_collection(rendered_bytes: usize, ceiling: usize) -> bool {
+    SYNC_RESPONSE_PREFIX
+        .len()
+        .saturating_add(SYNC_RESPONSE_SUFFIX.len())
+        .saturating_add(rendered_bytes)
+        .saturating_add(SYNC_COLLECTION_MIN_ENVELOPE_BYTES)
+        <= ceiling
 }
 
 /// Effective EAS Sync `WindowSize` for a collection (MS-ASCMD §2.2.3.199).

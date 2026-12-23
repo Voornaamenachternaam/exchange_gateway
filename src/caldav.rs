@@ -142,6 +142,22 @@ impl std::fmt::Display for CalDavBodyTooLarge {
 }
 impl std::error::Error for CalDavBodyTooLarge {}
 
+/// A CalDAV GET that authoritatively reported the resource as gone (404/410).
+/// Distinct from a transport/backend failure so a caller can answer "the item
+/// is gone" instead of a retryable error.
+#[derive(Debug)]
+pub struct CalDavResourceMissing {
+    pub href: String,
+}
+
+impl std::fmt::Display for CalDavResourceMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CalDAV resource not found: {}", self.href)
+    }
+}
+
+impl std::error::Error for CalDavResourceMissing {}
+
 /// Read a response body with a hard byte ceiling, failing closed before the
 /// buffer can grow past `limit`.
 async fn read_body_bounded(mut resp: reqwest::Response, limit: usize) -> anyhow::Result<String> {
@@ -1108,7 +1124,13 @@ impl CaldavClient {
             .send()
             .await?;
         if !resp.status().is_success() {
-            return Err(anyhow::anyhow!("failed to fetch event: {}", resp.status()));
+            let status = resp.status();
+            if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
+                return Err(anyhow::Error::new(CalDavResourceMissing {
+                    href: resource_href.to_string(),
+                }));
+            }
+            return Err(anyhow::anyhow!("failed to fetch event: {}", status));
         }
         let etag = resp
             .headers()

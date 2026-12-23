@@ -1,6 +1,6 @@
 use super::{
     OAB_VERSION_3, OabRecordOwned, build_oab_from_records, email_local_part, empty_oab,
-    etag_matches, http_date, parse_single_range, synth_dn,
+    etag_matches, http_date, parse_single_range, synth_dn, versioned_data_file_name,
 };
 use axum::http::{StatusCode, header};
 
@@ -509,8 +509,30 @@ async fn no_directory_configured_serves_a_stable_empty_book() {
     assert_eq!(first.payload.as_ref(), second.payload.as_ref());
     assert_eq!(
         cache.cached_version(),
-        None,
-        "no directory snapshot is adopted when none is configured"
+        Some(1),
+        "the stable empty book is cached so its versioned data file is servable"
+    );
+}
+
+#[tokio::test]
+async fn no_directory_manifest_names_a_servable_data_file() {
+    let cache = OabCache::new();
+    let snapshot = resolve_from_directory(None, &cache)
+        .await
+        .expect("empty book");
+    assert_eq!(
+        versioned_data_file_name(&snapshot),
+        format!(
+            "oab-{}-{}.oab",
+            snapshot.content_version,
+            snapshot.etag.trim_matches('"')
+        )
+    );
+    assert!(
+        cache
+            .snapshot_for_version(snapshot.content_version, snapshot.etag.trim_matches('"'))
+            .is_some(),
+        "the data file named by a no-directory manifest must resolve in the cache"
     );
 }
 
@@ -642,4 +664,512 @@ async fn duplicate_contacts_are_serialised_without_panic() {
     .await
     .expect("duplicate rows are not an error");
     assert_eq!(record_count(&snapshot), 2);
+}
+
+/// A directory whose reads block until the test releases them, so two
+/// refreshes can be made to COMPLETE out of order deterministically.
+struct GatedDirectory {
+    next: Mutex<usize>,
+    entered: std::sync::mpsc::Sender<usize>,
+    gates: Mutex<Vec<Option<std::sync::mpsc::Receiver<()>>>>,
+}
+
+impl DirectoryLookup for GatedDirectory {
+    fn search_blocking(
+        &self,
+        _query: &str,
+        _limit: Option<usize>,
+    ) -> Result<SearchResult, DirectoryError> {
+        let idx = {
+            let mut n = self.next.lock().expect("gated next");
+            let idx = *n;
+            *n = n.saturating_add(1);
+            idx
+        };
+        let _ = self.entered.send(idx);
+        let gate = self
+            .gates
+            .lock()
+            .expect("gated gates")
+            .get_mut(idx)
+            .and_then(Option::take);
+        if let Some(rx) = gate {
+            let _ = rx.recv();
+        }
+        Ok(SearchResult {
+            contacts: vec![contact(&format!("user{idx}@example.com"))],
+            distribution_lists: Vec::new(),
+            is_truncated: false,
+            total_estimate: 1,
+        })
+    }
+
+    fn resolve_email_blocking(&self, _email: &str) -> Result<Option<Contact>, DirectoryError> {
+        Ok(None)
+    }
+
+    fn expand_dl_blocking(&self, _email: &str) -> Result<Vec<Contact>, DirectoryError> {
+        Ok(Vec::new())
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+}
+
+/// A refresh that STARTED earlier but FINISHED later must not overwrite the
+/// snapshot adopted by a newer refresh. This is a deterministic interleaving
+/// (gated directory), not a stress loop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn older_started_oab_refresh_never_overwrites_a_newer_one() {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (gate0_tx, gate0_rx) = std::sync::mpsc::channel();
+    let (gate1_tx, gate1_rx) = std::sync::mpsc::channel();
+    let dir = Arc::new(GatedDirectory {
+        next: Mutex::new(0),
+        entered: entered_tx,
+        gates: Mutex::new(vec![Some(gate0_rx), Some(gate1_rx)]),
+    });
+    let cache = Arc::new(OabCache::new());
+
+    let first_dir = dir.clone();
+    let first_cache = cache.clone();
+    let first = tokio::spawn(async move {
+        resolve_from_directory(Some(first_dir as Arc<dyn DirectoryLookup>), &first_cache).await
+    });
+    assert_eq!(
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("first read entered"),
+        0,
+        "the first-started refresh must reach the directory first"
+    );
+
+    let second_dir = dir.clone();
+    let second_cache = cache.clone();
+    let second = tokio::spawn(async move {
+        resolve_from_directory(Some(second_dir as Arc<dyn DirectoryLookup>), &second_cache).await
+    });
+    assert_eq!(
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("second read entered"),
+        1
+    );
+
+    // The NEWER refresh completes first and is adopted.
+    gate1_tx.send(()).expect("release newer");
+    let newer = second
+        .await
+        .expect("join newer")
+        .expect("newer snapshot adopted");
+    assert_eq!(record_count(&newer), 1);
+
+    // The OLDER refresh now completes; it must serve the newer snapshot.
+    gate0_tx.send(()).expect("release older");
+    let older = first
+        .await
+        .expect("join older")
+        .expect("older read returns a snapshot");
+    assert_eq!(
+        older.content_version, newer.content_version,
+        "an earlier-started refresh must not replace the newer snapshot"
+    );
+    assert_eq!(older.etag, newer.etag);
+    assert_eq!(cache.cached_version(), Some(newer.content_version));
+}
+
+fn manifest_field(xml: &str, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open).expect("field open") + open.len();
+    let rest = &xml[start..];
+    let end = rest.find(&close).expect("field close");
+    rest[..end].to_string()
+}
+
+/// A manifest must name an IMMUTABLE data file: after another poll adopts a
+/// newer GAL, fetching the version the first manifest advertised must still
+/// return the exact bytes (and ETag) that manifest's Size/Hash describe.
+#[tokio::test]
+async fn manifest_and_versioned_data_file_stay_one_snapshot() {
+    let first_contacts = vec![contact("a@example.com")];
+    let second_contacts = vec![contact("a@example.com"), contact("b@example.com")];
+    let fake = FakeDirectory::new(vec![
+        FakeOutcome::Contacts(first_contacts),
+        FakeOutcome::Contacts(second_contacts),
+    ]);
+
+    let storage = crate::storage::Storage::new("sqlite::memory:")
+        .await
+        .expect("storage");
+    storage.init_schema().await.expect("schema");
+    let cfg = crate::config::Config {
+        hmac_secret: secrecy::SecretString::from("a".repeat(32)),
+        ..Default::default()
+    };
+    let mut state = crate::models::AppState::new(cfg, Arc::new(storage));
+    state.directory = Some(fake.clone() as Arc<dyn DirectoryLookup>);
+    let state = Arc::new(state);
+
+    let headers = axum::http::HeaderMap::new();
+    let manifest = super::serve_manifest(&state, &headers).await;
+    assert_eq!(manifest.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(manifest.into_body(), usize::MAX)
+        .await
+        .expect("manifest body");
+    let xml = String::from_utf8(body.to_vec()).expect("manifest utf8");
+    let name = manifest_field(&xml, "Name");
+    let version: u64 = manifest_field(&xml, "ContentVersion")
+        .parse()
+        .expect("version");
+    let size: usize = manifest_field(&xml, "Size").parse().expect("size");
+    let hash = manifest_field(&xml, "Hash");
+    assert_eq!(
+        name,
+        format!("oab-{version}-{hash}.oab"),
+        "the manifest must pin the data file to its content version AND payload digest"
+    );
+
+    // Another poll adopts a NEWER GAL, evicting the first from `current`.
+    let newer = resolve_from_directory(state.directory.clone(), &state.oab_cache)
+        .await
+        .expect("second read succeeds");
+    assert_ne!(newer.content_version, version);
+    assert_eq!(
+        state.oab_cache.cached_version(),
+        Some(newer.content_version)
+    );
+
+    // The client still downloads the version its manifest named.
+    let data = super::serve_data_file_version(&state, version, &hash, &headers).await;
+    assert_eq!(data.status(), StatusCode::OK);
+    assert_eq!(
+        data.headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some(size.to_string().as_str()),
+        "Content-Length must equal the manifest's Size"
+    );
+    assert_eq!(
+        data.headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("\"{hash}\"").as_str()),
+        "ETag must equal the manifest's Hash"
+    );
+    let body = axum::body::to_bytes(data.into_body(), usize::MAX)
+        .await
+        .expect("data body");
+    assert_eq!(body.len(), size);
+}
+
+/// A client that cached an old manifest requests a version the cache no longer
+/// retains: the REAL handler must answer a retryable 503 (re-read the
+/// manifest), never another snapshot's bytes. Driving the handler (not
+/// `oab_unavailable_response`) is what proves the evicted-version path is
+/// wired.
+#[tokio::test]
+async fn versioned_data_file_for_an_evicted_snapshot_is_retryable() {
+    let storage = crate::storage::Storage::new("sqlite::memory:")
+        .await
+        .expect("storage");
+    storage.init_schema().await.expect("schema");
+    let cfg = crate::config::Config {
+        hmac_secret: secrecy::SecretString::from("a".repeat(32)),
+        ..Default::default()
+    };
+    let state = crate::models::AppState::new(cfg, Arc::new(storage));
+
+    let evicted = state.oab_cache.adopt(1, vec![1, 2, 3]);
+    let digest = evicted.etag.trim_matches('"').to_string();
+    // Push the first snapshot out of the retained history (a changed payload
+    // per adopt, so each one advances the version).
+    for i in 0..(super::OAB_SNAPSHOT_HISTORY_ENTRIES + 2) {
+        state.oab_cache.adopt(2 + i as u64, vec![i as u8; 8]);
+    }
+
+    let resp = super::serve_data_file_version(
+        &state,
+        evicted.content_version,
+        &digest,
+        &axum::http::HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "an evicted version must be a retryable 503"
+    );
+    assert_eq!(
+        resp.headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("300"),
+        "the client must be told when to retry"
+    );
+}
+
+/// A version REUSED by a restarted process must never serve different bytes:
+/// the data-file identity is the version AND the payload digest, so a stale URL
+/// whose digest no longer matches the retained snapshot answers
+/// `SnapshotExpired` (503, retry the manifest) instead of a mismatched body the
+/// client would validate and discard.
+#[tokio::test]
+async fn a_reused_version_with_a_different_digest_is_snapshot_expired() {
+    let cache = OabCache::new();
+    let snapshot = cache.adopt(1, vec![1, 2, 3]);
+    let digest = snapshot.etag.trim_matches('"').to_string();
+    assert!(
+        cache
+            .snapshot_for_version(snapshot.content_version, &digest)
+            .is_some()
+    );
+    assert!(
+        cache
+            .snapshot_for_version(snapshot.content_version, &"f".repeat(64))
+            .is_none(),
+        "a version must not resolve to a payload with a different digest"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Mutation-testing follow-up (A4): these pin the exact behaviour of the
+// `OabCache::adopt` guard conditions, the error strings and the handler
+// surface, so the corresponding mutants are caught rather than surviving.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn oab_error_strings_are_exact() {
+    assert_eq!(
+        OabError::DirectoryUnavailable.as_str(),
+        "directory unavailable"
+    );
+    assert_eq!(
+        OabError::DirectoryTooLarge.as_str(),
+        "directory too large for one OAB"
+    );
+    assert_eq!(
+        OabError::SnapshotTooLarge.as_str(),
+        "OAB payload exceeds the size ceiling"
+    );
+    assert_eq!(
+        OabError::SnapshotExpired.as_str(),
+        "OAB snapshot expired from the cache"
+    );
+}
+
+/// A refresh with the SAME start ticket as the last adopted one is still
+/// adopted when its payload changed: the stale-read guard is strictly `seq <
+/// last_adopted_seq`, not `<=`.
+#[test]
+fn adopt_with_the_same_start_ticket_accepts_a_changed_payload() {
+    let cache = OabCache::new();
+    let first = cache.adopt(1, vec![1, 2, 3]);
+    let second = cache.adopt(1, vec![4, 5, 6]);
+    assert_ne!(
+        second.content_version, first.content_version,
+        "a same-ticket refresh with a changed payload must be adopted"
+    );
+    assert_eq!(second.payload.as_ref(), [4u8, 5, 6].as_slice());
+    assert_eq!(cache.cached_version(), Some(second.content_version));
+}
+
+/// The snapshot history is trimmed to the entry cap even when the byte budget
+/// is nowhere near its ceiling (exercises the `len > ENTRIES` term and the
+/// `||` between the two terms). Enough payloads are adopted that the history
+/// would exceed the cap by more than one entry if the trim were skipped.
+#[test]
+fn history_is_trimmed_to_the_entry_cap() {
+    let cache = OabCache::new();
+    for i in 0..12u8 {
+        cache.adopt(u64::from(i) + 1, vec![i, i, i]);
+    }
+    let guard = cache.state.lock();
+    assert_eq!(
+        guard.history.len(),
+        super::OAB_SNAPSHOT_HISTORY_ENTRIES,
+        "history must be trimmed to the entry cap"
+    );
+}
+
+/// The history is trimmed at the BYTE budget: nine 8 MiB payloads leave eight
+/// retained entries totalling exactly the 64 MiB ceiling, which the `>`
+/// comparison keeps (a `>=` or `==` mutant would wrongly drop one).
+#[test]
+fn history_is_trimmed_at_the_byte_budget() {
+    const PER_PAYLOAD: usize = 8 * 1024 * 1024;
+    let cache = OabCache::new();
+    for i in 0..9u8 {
+        cache.adopt(u64::from(i) + 1, vec![i; PER_PAYLOAD]);
+    }
+    let guard = cache.state.lock();
+    assert_eq!(
+        guard.history.len(),
+        super::OAB_SNAPSHOT_HISTORY_ENTRIES,
+        "an exactly-full byte budget must not trim an entry"
+    );
+    let bytes: usize = guard.history.iter().map(|s| s.payload.len()).sum();
+    assert_eq!(
+        bytes,
+        super::OAB_SNAPSHOT_HISTORY_BYTES,
+        "the retained history must sit exactly at the byte ceiling"
+    );
+}
+
+/// The byte-budget trim must fire ONE BYTE past the ceiling while the entry
+/// count is still legal — the exactly-at-the-ceiling case above never makes the
+/// byte predicate true, so removing it would leave that test green.
+#[test]
+fn history_is_trimmed_one_byte_past_the_byte_budget() {
+    const PER: usize = 8 * 1024 * 1024;
+    let cache = OabCache::new();
+    // History holds the PREVIOUS snapshots: seven full-size payloads plus one
+    // one-byte-larger payload is 64 MiB + 1 across 8 entries (the entry cap).
+    for i in 0..7u8 {
+        cache.adopt(u64::from(i) + 1, vec![i; PER]);
+    }
+    cache.adopt(8, vec![7u8; PER + 1]);
+    let current = cache.adopt(9, vec![8u8; PER]);
+    assert_eq!(current.payload.len(), PER, "the current snapshot survives");
+
+    let guard = cache.state.lock();
+    let bytes: usize = guard.history.iter().map(|s| s.payload.len()).sum();
+    assert!(
+        bytes <= super::OAB_SNAPSHOT_HISTORY_BYTES,
+        "retained history {bytes} exceeds the {} ceiling",
+        super::OAB_SNAPSHOT_HISTORY_BYTES
+    );
+    assert!(
+        guard.history.len() < super::OAB_SNAPSHOT_HISTORY_ENTRIES,
+        "the byte predicate must have trimmed an entry"
+    );
+    assert!(
+        !guard
+            .history
+            .iter()
+            .any(|s| s.payload.first() == Some(&0u8)),
+        "the OLDEST version is the one evicted"
+    );
+}
+
+/// The handler rejects an unknown OAB virtual-directory GUID with 404 before
+/// any authentication, so a probe of `/OAB/anything/...` is not confirmed.
+#[tokio::test]
+async fn handle_oab_rejects_an_unknown_guid_with_404() {
+    let storage = crate::storage::Storage::new("sqlite::memory:")
+        .await
+        .expect("storage");
+    storage.init_schema().await.expect("schema");
+    let cfg = crate::config::Config {
+        hmac_secret: secrecy::SecretString::from("a".repeat(32)),
+        ..Default::default()
+    };
+    let state = Arc::new(crate::models::AppState::new(cfg, Arc::new(storage)));
+    let resp = super::handle_oab(
+        axum::extract::State(state),
+        "not-the-oab-guid".to_string(),
+        "oab.xml".to_string(),
+        axum::http::HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+/// The manifest validator must move when the CONTENT VERSION moves, even for
+/// byte-identical GAL bytes: the manifest body names an immutable
+/// `oab-<version>-<digest>.oab`, so a restart (same bytes, new version) that
+/// answered 304 would leave the client pinned to a data URL the cache no
+/// longer serves. `<Hash>` stays the payload digest.
+/// Mutation caught: validating the manifest with the payload ETag alone.
+#[tokio::test]
+async fn manifest_etag_moves_with_the_content_version() {
+    let make = |version: u64| {
+        let payload = bytes::Bytes::from_static(b"identical");
+        super::OabSnapshot {
+            etag: super::payload_etag(&payload),
+            payload,
+            content_version: version,
+        }
+    };
+    let snapshot_a = make(7);
+    let snapshot_b = make(8);
+    assert_eq!(
+        snapshot_a.etag, snapshot_b.etag,
+        "the payloads are byte-identical, so the payload ETags match"
+    );
+    assert_ne!(
+        super::manifest_etag(&snapshot_a),
+        super::manifest_etag(&snapshot_b),
+        "a new content version must produce a new manifest validator"
+    );
+    assert_eq!(
+        super::manifest_etag(&snapshot_a),
+        super::manifest_etag(&snapshot_a),
+        "an unchanged snapshot keeps a stable validator (so a poll gets 304)"
+    );
+}
+
+/// The REAL handler must revalidate with the version-aware validator: an old
+/// manifest ETag (same payload, earlier version) gets a 200 naming the CURRENT
+/// versioned data file, and the current ETag gets a 304. A pure-function test
+/// alone cannot catch `serve_manifest` regressing to the payload ETag.
+/// Mutation caught: `serve_manifest` validating with `snapshot.etag`.
+#[tokio::test]
+async fn serve_manifest_revalidates_with_the_version_aware_etag() {
+    let storage = crate::storage::Storage::new("sqlite::memory:")
+        .await
+        .expect("storage");
+    storage.init_schema().await.expect("schema");
+    let cfg = crate::config::Config {
+        hmac_secret: secrecy::SecretString::from("a".repeat(32)),
+        ..Default::default()
+    };
+    let state = crate::models::AppState::new(cfg, Arc::new(storage));
+
+    let snapshot_a = state.oab_cache.adopt(1, b"identical".to_vec());
+    let _snapshot_b = state.oab_cache.adopt(2, b"changed".to_vec());
+    let snapshot_c = state.oab_cache.adopt(3, b"identical".to_vec());
+    assert_eq!(
+        snapshot_a.etag, snapshot_c.etag,
+        "the payloads are byte-identical, so the payload ETags match"
+    );
+    let old_etag = super::manifest_etag(&snapshot_a);
+    let current_etag = super::manifest_etag(&snapshot_c);
+    assert_ne!(old_etag, current_etag);
+
+    // The OLD validator must NOT 304 (it would pin the client to an obsolete
+    // data URL); it must serve a manifest naming the CURRENT versioned file.
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::IF_NONE_MATCH,
+        old_etag.parse().expect("etag header"),
+    );
+    let resp = super::serve_manifest(&state, &headers).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "an old manifest validator must revalidate to the current manifest"
+    );
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("manifest body");
+    let body = String::from_utf8(body.to_vec()).expect("utf8");
+    assert!(
+        body.contains(&format!("oab-{}-", snapshot_c.content_version)),
+        "the current versioned file must be advertised: {body}"
+    );
+
+    // The CURRENT validator gets a 304.
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::IF_NONE_MATCH,
+        current_etag.parse().expect("etag header"),
+    );
+    let resp = super::serve_manifest(&state, &headers).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_MODIFIED,
+        "the current validator must answer 304"
+    );
 }

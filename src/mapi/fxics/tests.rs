@@ -244,3 +244,119 @@ fn fixed_size_state_value_is_recorded_as_indivisible() {
         );
     }
 }
+
+/// Every marker name/value in MS-OXCFXICS §2.2.4.1.4 must match the enum, and
+/// every EXPLICIT start/end pair in the table must be the code's `end_marker`.
+/// This parses the vendored spec at test time so a typo in a constant is a
+/// conformance failure, not merely a builder/inverse round-trip.
+#[test]
+fn marker_inventory_matches_ms_oxcfxics_section_2_2_4_1_4() {
+    use std::collections::HashMap;
+
+    let spec = include_str!("../../../exchange_protocols/[MS-OXCFXICS].txt");
+    let start = spec
+        .find("\n2.2.4.1.4 Markers \n")
+        .expect("§2.2.4.1.4 heading");
+    let end = spec[start..]
+        .find("\n2.2.4.1.5")
+        .map_or(spec.len(), |off| start + off);
+    let section = &spec[start..end];
+
+    let mut table: HashMap<String, u32> = HashMap::new();
+    let mut explicit_pairs: Vec<(u32, u32)> = Vec::new();
+    for line in section.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let values: Vec<(usize, u32)> = tokens
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| {
+                t.strip_prefix("0x")
+                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                    .map(|v| (i, v))
+            })
+            .collect();
+        for (i, value) in &values {
+            if let Some(name) = i.checked_sub(1).and_then(|n| tokens.get(n))
+                && name.chars().all(|c| c.is_ascii_alphanumeric())
+            {
+                table.insert((*name).to_string(), *value);
+            }
+        }
+        if values.len() == 2 {
+            explicit_pairs.push((values[0].1, values[1].1));
+        }
+    }
+
+    let expected: &[(&str, Marker)] = &[
+        ("StartTopFld", Marker::StartTopFld),
+        ("StartSubFld", Marker::StartSubFld),
+        ("EndFolder", Marker::EndFolder),
+        ("StartMessage", Marker::StartMessage),
+        ("StartFAIMsg", Marker::StartFaiMsg),
+        ("EndMessage", Marker::EndMessage),
+        ("StartEmbed", Marker::StartEmbed),
+        ("EndEmbed", Marker::EndEmbed),
+        ("StartRecip", Marker::StartRecip),
+        ("EndToRecip", Marker::EndToRecip),
+        ("NewAttach", Marker::NewAttach),
+        ("EndAttach", Marker::EndAttach),
+        ("IncrSyncChg", Marker::IncrSyncChg),
+        ("IncrSyncChgPartial", Marker::IncrSyncChgPartial),
+        ("IncrSyncDel", Marker::IncrSyncDel),
+        ("IncrSyncEnd", Marker::IncrSyncEnd),
+        ("IncrSyncRead", Marker::IncrSyncRead),
+        ("IncrSyncStateBegin", Marker::IncrSyncStateBegin),
+        ("IncrSyncStateEnd", Marker::IncrSyncStateEnd),
+        ("IncrSyncProgressMode", Marker::IncrSyncProgressMode),
+        ("IncrSyncProgressPerMsg", Marker::IncrSyncProgressPerMsg),
+        ("IncrSyncMessage", Marker::IncrSyncMessage),
+        ("IncrSyncGroupInfo", Marker::IncrSyncGroupInfo),
+        ("FXErrorInfo", Marker::FxErrorInfo),
+    ];
+    assert_eq!(
+        table.len(),
+        expected.len(),
+        "the spec table and the enum must name the same marker set: {table:?}"
+    );
+    for (name, marker) in expected {
+        assert_eq!(
+            table.get(*name),
+            Some(&marker.value()),
+            "marker {name} must match §2.2.4.1.4"
+        );
+        assert_eq!(Marker::from_u32(marker.value()), *marker);
+        // A marker value is property-tag shaped: family 0x40 in the high word.
+        assert_eq!(
+            (marker.value() >> 24) as u8,
+            0x40,
+            "marker {name} must carry the 0x40 marker family"
+        );
+    }
+    assert!(
+        expected.len() >= 24,
+        "the complete §2.2.4.1.4 inventory is covered"
+    );
+
+    // Every EXPLICIT pair in the table must be the code's declared pairing.
+    for (start_value, end_value) in explicit_pairs {
+        assert_eq!(
+            Marker::from_u32(start_value).end_marker(),
+            Some(Marker::from_u32(end_value)),
+            "explicit pair {start_value:#010x}->{end_value:#010x} must match"
+        );
+    }
+    // The table's StartSubFld row omits a repeated EndFolder (it spans the
+    // StartTopFld row); §2.2.4.1.4 pairs both with EndFolder.
+    assert_eq!(Marker::StartSubFld.end_marker(), Some(Marker::EndFolder));
+    // §2.2.3.2.4: an incremental-change message is terminated by EndMessage
+    // even though the §2.2.4.1.4 table lists its end marker as "None."
+    assert_eq!(
+        Marker::IncrSyncMessage.end_marker(),
+        Some(Marker::EndMessage)
+    );
+    // Progress markers are the documented low-word exceptions (0x000B), and
+    // IncrSyncGroupInfo is a 0x0102 group header; everything else ends 0x0003.
+    assert_eq!(Marker::IncrSyncProgressMode.value() & 0xFFFF, 0x000B);
+    assert_eq!(Marker::IncrSyncProgressPerMsg.value() & 0xFFFF, 0x000B);
+    assert_eq!(Marker::IncrSyncGroupInfo.value() & 0xFFFF, 0x0102);
+}

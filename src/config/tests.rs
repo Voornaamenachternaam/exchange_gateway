@@ -4,12 +4,35 @@ use super::{
     ENV_AUTH_BACKEND_FAILURE_THRESHOLD, ENV_AUTH_BACKEND_MAX_BACKOFF_SECS,
     ENV_AUTH_CACHE_NEGATIVE_TTL_SECS, ENV_AUTH_PROBE_MIN_INTERVAL_MS, ENV_BODY_TIMEOUT_LARGE_SECS,
     ENV_BODY_TIMEOUT_SECS, ENV_EAS_REQUIRE_POLICY_KEY, ENV_LOG_REDACT_QUERY,
-    ENV_MAPI_MAX_COMPOSE_BYTES, ENV_MAX_PING_HEARTBEAT, ENV_REQUIRE_HTTPS_HEADER,
-    ENV_TRUSTED_PROXY_HEADER, MAX_MAPI_BODY_BYTES_CEILING, SecretString, apply_env_string,
-    apply_environment_overrides, derived_max_body_bytes, get_env_with_fallback, get_secret_env,
-    is_placeholder_host, smime_ca_bundle_override,
+    ENV_MAPI_MAX_COMPOSE_BYTES, ENV_MAX_PING_HEARTBEAT, ENV_MAX_RESPONSE_BYTES,
+    ENV_REQUIRE_HTTPS_HEADER, ENV_TRUSTED_PROXY_HEADER, MAX_MAPI_BODY_BYTES_CEILING, SecretString,
+    apply_env_string, apply_environment_overrides, derived_max_body_bytes, get_env_with_fallback,
+    get_secret_env, is_placeholder_host, smime_ca_bundle_override,
 };
 use temp_env::with_var;
+
+/// ROADMAP item 18 — the response-body ceiling is wired from the environment
+/// and has a 1 KiB floor so a misconfigured `0` cannot refuse every response.
+#[test]
+fn test_max_response_bytes_env_override_and_floor() {
+    with_var(ENV_MAX_RESPONSE_BYTES, Some("8192"), || {
+        let mut cfg = Config::default();
+        apply_environment_overrides(&mut cfg).expect("env overrides");
+        assert_eq!(cfg.max_response_bytes, 8192);
+        assert_eq!(cfg.max_response_bytes(), 8192);
+    });
+    with_var(ENV_MAX_RESPONSE_BYTES, Some("0"), || {
+        let mut cfg = Config::default();
+        apply_environment_overrides(&mut cfg).expect("env overrides");
+        assert_eq!(
+            cfg.max_response_bytes(),
+            1024,
+            "a zero ceiling is floored, never a blanket refusal"
+        );
+    });
+    // The default is the documented 256 MiB.
+    assert_eq!(Config::default().max_response_bytes(), 256 * 1024 * 1024);
+}
 
 #[cfg(unix)]
 #[test]
