@@ -12,12 +12,15 @@
 #     as RSS growth).
 #
 # Endpoints under load: `/health/live`, an Autodiscover XML request (parser +
-# renderer) and an AUTHENTICATED EWS `GetServerTimeZones` request (Basic auth ->
-# JMAP credential probe -> SOAP parse -> XML render). The stub answers the
-# session probe with a minimal valid RFC 8621 §2 session, so the authenticated
-# path is exercised without a live mail server. EAS Ping/Sync and the binary
-# MAPI ROP chain still require the A2 live-Stalwart fixture (see
-# ADDITIONAL_TESTS A5).
+# renderer), an AUTHENTICATED EWS `GetServerTimeZones` request (Basic auth ->
+# JMAP credential probe -> SOAP parse -> XML render) and a full AUTHENTICATED
+# MAPI/HTTP `Connect` -> `Execute` (`RopGetHierarchyTable`) -> `Disconnect`
+# cycle (transport headers -> ROP decode -> JMAP `Mailbox/query`+`Mailbox/get`
+# -> ROP encode -> session teardown). The stub answers the session probe with a
+# minimal valid RFC 8621 §2 session and answers `Mailbox/query`/`Mailbox/get`
+# with an empty (but well-formed) result, so both authenticated paths are
+# exercised without a live mail server. EAS Ping/Sync still require the A2
+# live-Stalwart fixture (Ping long-polls; see ADDITIONAL_TESTS A5).
 #
 # This is deliberately a coarse, CI-stable gate (a few hundred milliseconds),
 # not a micro-benchmark. The Criterion benches (benches/hot_paths.rs) cover the
@@ -109,9 +112,55 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802 - http.server protocol
         # Drain the body so the keep-alive connection stays in sync.
         length = int(self.headers.get("Content-Length") or 0)
-        if length:
-            self.rfile.read(length)
-        self._send(200, json.dumps({"methodResponses": [], "sessionState": "stub-state"}))
+        raw = self.rfile.read(length) if length else b""
+        try:
+            request = json.loads(raw or b"{}")
+        except ValueError:
+            request = {}
+        responses = []
+        for call in request.get("methodCalls") or []:
+            if not isinstance(call, list) or len(call) < 3:
+                continue
+            name, args, call_id = call[0], (call[1] or {}), call[2]
+            account = args.get("accountId") if isinstance(args, dict) else None
+            if name == "Mailbox/query":
+                # An EMPTY, well-formed page: the MAPI hierarchy path must
+                # succeed on a mailbox with no user folders (the gateway adds
+                # its own synthetic rows) instead of being served ``total``
+                # without ids.
+                responses.append(
+                    [
+                        name,
+                        {
+                            "accountId": account,
+                            "queryState": "stub-query-state",
+                            "canCalculateChanges": False,
+                            "position": 0,
+                            "ids": [],
+                            "total": 0,
+                        },
+                        call_id,
+                    ]
+                )
+            elif name == "Mailbox/get":
+                responses.append(
+                    [
+                        name,
+                        {
+                            "accountId": account,
+                            "state": "stub-state",
+                            "list": [],
+                            "notFound": [],
+                        },
+                        call_id,
+                    ]
+                )
+            else:
+                responses.append([name, {"accountId": account}, call_id])
+        self._send(
+            200,
+            json.dumps({"methodResponses": responses, "sessionState": "stub-state"}),
+        )
 
 
 ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
@@ -236,11 +285,85 @@ EWS_HEADERS = {
     "Content-Type": "text/xml; charset=utf-8",
     "Content-Length": str(len(ews_body)),
     "Authorization": EWS_AUTH,
-    # The gateway refuses EWS over a non-TLS connection unless the TLS
-    # terminator says otherwise; production EWS is always https, so the gate
-    # sends what the proxy sends instead of weakening the config.
+    # Exactly what the TLS terminator (cloudflared) puts in front of the
+    # gateway, so the measured request matches production. The gateway ACCEPTS
+    # an absent header (only an explicit `http` value is refused), so this is
+    # fidelity, not a requirement of the gate.
     "X-Forwarded-Proto": "https",
 }
+
+# MAPI/HTTP ([MS-OXCMAPIHTTP] §2.2.1): the RPC family travels in
+# `X-RequestType`, and `Connect` answers a `MapiContext` cookie that the
+# `Execute` and `Disconnect` requests present. `RopLogon` installs the logon
+# handle at index 4 so `RopGetHierarchyTable` can name it as its input handle
+# ([MS-OXCROPS] §2.2.4.13.1). The hierarchy ROP is asserted on its RETURN VALUE,
+# not on HTTP 200: a ROP-level failure is still a 200 with a failure code.
+ESSDN = b"/o=PerfGate/ou=First Administrative Group/cn=Recipients/cn=perf"
+ROP_LOGON = (
+    bytes([0xFE, 0x00, 0x04, 0x01])  # RopId, LogonId, OutputHandleIndex, LogonFlags
+    + (0).to_bytes(4, "little")  # OpenFlags
+    + (0).to_bytes(4, "little")  # StoreState
+    + len(ESSDN).to_bytes(2, "little")
+    + ESSDN
+)
+ROP_GET_HIERARCHY_TABLE = bytes([0x04, 0x00, 0x04, 0x04, 0x00])
+ROP_LOGOFF = bytes([0x08, 0x00])
+MAPI_ENDPOINT = "/mapi/emsmdb (Connect/Execute/Disconnect)"
+
+
+def mapi_request(request_type, body, sequence, cookie=None):
+    headers = {
+        "Content-Type": "application/mapi-http",
+        "Content-Length": str(len(body)),
+        "Authorization": EWS_AUTH,
+        "X-RequestType": request_type,
+        "X-RequestId": f"{{00000000-0000-0000-0000-{sequence % 10**12:012d}}}:1",
+        "X-ClientApplication": "PerfGate",
+        "X-ClientInfo": request_type,
+    }
+    if cookie:
+        headers["Cookie"] = cookie
+    conn = http.client.HTTPConnection(host, port, timeout=10)
+    try:
+        conn.request("POST", "/mapi/emsmdb", body=body, headers=headers)
+        resp = conn.getresponse()
+        return resp.status, resp.headers, resp.read()
+    finally:
+        conn.close()
+
+
+def mapi_cycle(sequence):
+    """One Connect -> Execute(RopGetHierarchyTable) -> Disconnect cycle."""
+    try:
+        status, headers, _ = mapi_request("Connect", ROP_LOGON, sequence * 3 + 1)
+        if status != 200:
+            return status
+        session = None
+        for raw in headers.get_all("Set-Cookie") or []:
+            if raw.startswith("MapiContext="):
+                session = raw.split("=", 1)[1].split(";", 1)[0]
+                break
+        if not session:
+            # No session cookie: the client cannot address its logon and every
+            # later RPC would be rejected. Distinct from an HTTP status.
+            return 598
+        cookie = f"MapiContext={session}"
+        status, _, payload = mapi_request(
+            "Execute", ROP_GET_HIERARCHY_TABLE, sequence * 3 + 2, cookie=cookie
+        )
+        if status != 200:
+            return status
+        # RopBufferSize(4) then the ROP buffer: RopId · OutputHandleIndex ·
+        # ReturnValue(4) · RowCount(4).
+        rop = payload[4:]
+        if len(rop) < 10 or rop[0] != 0x04:
+            return 597
+        if int.from_bytes(rop[2:6], "little") != 0:
+            return 596
+        status, _, _ = mapi_request("Disconnect", ROP_LOGOFF, sequence * 3 + 3, cookie=cookie)
+        return status
+    except Exception:
+        return 599
 
 
 def probe(method, path, body, headers):
@@ -264,11 +387,13 @@ EXPECTED = {
         "POST", "/autodiscover/autodiscover.xml", autodiscover_body, AD_HEADERS
     ),
     "/EWS/Exchange.asmx": probe("POST", "/EWS/Exchange.asmx", ews_body, EWS_HEADERS),
+    MAPI_ENDPOINT: mapi_cycle(0),
 }
 if (
     EXPECTED["/health/live"] != 200
     or not (200 <= EXPECTED["/autodiscover/autodiscover.xml"] < 300)
     or EXPECTED["/EWS/Exchange.asmx"] != 200
+    or EXPECTED[MAPI_ENDPOINT] != 200
 ):
     print(
         f"::error::unexpected baseline status {EXPECTED}; the gate would measure "
@@ -284,38 +409,34 @@ def worker(index):
     local_errors = 0
     count = per_thread + (1 if index < remainder else 0)
     for i in range(count):
-        # Rotate the three endpoints by the GLOBAL request ordinal. A
+        # Rotate the four endpoints by the GLOBAL request ordinal. A
         # worker-local index leaves every worker on `i=0` when each one runs a
         # single request (PERF_REQUESTS == PERF_CONCURRENCY), so the whole load
         # would hit `/health/live` and the other endpoints would see only their
         # baseline probe. `index + i * concurrency` is a bijection over
         # 0..requests.
         ordinal = index + i * concurrency
-        selector = ordinal % 3
-        if selector == 0:
-            method, path, body, headers = "GET", "/health/live", None, {}
-        elif selector == 1:
-            method, path, body, headers = (
-                "POST",
-                "/autodiscover/autodiscover.xml",
-                autodiscover_body,
-                AD_HEADERS,
-            )
-        else:
-            method, path, body, headers = (
-                "POST",
-                "/EWS/Exchange.asmx",
-                ews_body,
-                EWS_HEADERS,
-            )
+        selector = ordinal % 4
         begin = time.perf_counter()
         try:
-            conn = http.client.HTTPConnection(host, port, timeout=10)
-            conn.request(method, path, body=body, headers=headers)
-            resp = conn.getresponse()
-            resp.read()
-            conn.close()
-            if resp.status != EXPECTED[path]:
+            if selector == 0:
+                status = probe("GET", "/health/live", None, {})
+                expected = EXPECTED["/health/live"]
+            elif selector == 1:
+                status = probe(
+                    "POST",
+                    "/autodiscover/autodiscover.xml",
+                    autodiscover_body,
+                    AD_HEADERS,
+                )
+                expected = EXPECTED["/autodiscover/autodiscover.xml"]
+            elif selector == 2:
+                status = probe("POST", "/EWS/Exchange.asmx", ews_body, EWS_HEADERS)
+                expected = EXPECTED["/EWS/Exchange.asmx"]
+            else:
+                status = mapi_cycle(ordinal + 1)
+                expected = EXPECTED[MAPI_ENDPOINT]
+            if status != expected:
                 local_errors += 1
         except Exception:
             local_errors += 1

@@ -395,10 +395,19 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   `restart_phase_*`/`outage_phase_*`/`recovery_phase_*` tests run between the
   workflow's `docker restart`/`stop`/`start` steps (a mailbox must survive a
   restart with the same id; an outage must answer `CredentialCheck::BackendError`,
-  never `Invalid`). `tests/performance_gate.sh` drives an authenticated EWS
-  `GetServerTimeZones` request (stub JMAP session served by the gate itself,
-  `X-Forwarded-Proto: https` — the gateway refuses EWS over plain HTTP) and
-  fails on any endpoint whose status differs from its pre-load baseline.
+  never `Invalid`). `tests/performance_gate.sh` drives FOUR endpoints under
+  load — `/health/live`, Autodiscover, an authenticated EWS
+  `GetServerTimeZones`, and a full authenticated MAPI/HTTP
+  `Connect`→`Execute`(`RopGetHierarchyTable`)`→`Disconnect` cycle — and fails
+  on any endpoint whose status differs from its pre-load baseline. Assert the
+  ROP RETURN VALUE for MAPI work: a ROP-level failure is still HTTP 200. NOTE
+  the gateway ACCEPTS an absent `X-Forwarded-Proto` (only an explicit `http`
+  is refused), so the gate sends it for production fidelity, not because the
+  request would otherwise be rejected. The live suite also mounts the gateway's
+  OWN front door against the real backend
+  (`eas_folder_sync_prime_lists_the_real_accounts_mailboxes`): every other live
+  test drives `JmapClient` directly, so only a handler-level test can catch a
+  handler misreading the server's real `Mailbox/query`/`Mailbox/get` answer.
 - Context structs to dodge clippy arg limits: `SyncCtx`, `EmailSyncCtx` (state,
   jmap, account_id, username, password, collection_id, state_collection_id,
   window, options, conversation_mode — Copy, destructured with `*ctx`).

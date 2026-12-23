@@ -1330,3 +1330,113 @@ async fn recovery_phase_verifies_and_resolves_again() {
         .expect("account lookup after recovery");
     assert!(!account.is_empty());
 }
+
+/// A2/B15: the gateway's OWN EAS front door against the REAL backend. Every
+/// other test in this file drives `JmapClient` directly, so a defect in how an
+/// EAS handler *interprets* the backend's answer (a missing `Mailbox/get`
+/// field, an unexpected id shape, a role the server does not set) would slip
+/// through every stub. Here the EAS `FolderSync` prime runs the production
+/// handler with the live Stalwart as its backend, so the assertion covers the
+/// whole chain: EAS request parse -> WBXML -> `Mailbox/query`+`Mailbox/get`
+/// against Stalwart -> folder-hierarchy render -> WBXML response.
+#[tokio::test]
+async fn eas_folder_sync_prime_lists_the_real_accounts_mailboxes() {
+    use axum::extract::{Query, State};
+    use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+    use exchange_gateway::config::Config;
+    use exchange_gateway::eas::handle;
+    use exchange_gateway::models::AppState;
+    use exchange_gateway::storage::Storage;
+    use exchange_gateway::wbxml::Wbxml;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    let Some((_probe, user, pass)) = live() else {
+        return skip("eas_folder_sync_prime_lists_the_real_accounts_mailboxes");
+    };
+    let base = std::env::var("STALWART_JMAP_URL").expect("set when live() succeeded");
+    let domain = user
+        .rsplit_once('@')
+        .map(|(_, domain)| domain.to_string())
+        .unwrap_or_else(|| "example.com".to_string());
+
+    let storage = Arc::new(
+        Storage::new("sqlite::memory:")
+            .await
+            .expect("in-memory storage"),
+    );
+    storage.init_schema().await.expect("schema");
+    let cfg = Config {
+        jmap_base: base,
+        email_enabled: true,
+        mail_domain: domain,
+        hmac_secret: SecretString::from("l".repeat(32)),
+        auth_probe_min_interval_ms: 0,
+        ..Config::default()
+    };
+    let state = Arc::new(AppState::new(cfg, storage));
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_str(&format!("Basic {}", {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(format!(
+                "{user}:{}",
+                secrecy::ExposeSecret::expose_secret(&pass)
+            ))
+        }))
+        .expect("basic auth header"),
+    );
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/vnd.ms-sync.wbxml"),
+    );
+    headers.insert("ms-asprotocolversion", HeaderValue::from_static("16.1"));
+    // The EAS front door refuses an explicit `http` scheme; production sends
+    // what the TLS terminator sets.
+    headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+
+    let body = axum::body::Bytes::from(
+        Wbxml::new()
+            .encode(
+                r#"<?xml version="1.0" encoding="utf-8"?><FolderSync xmlns="FolderHierarchy:"><SyncKey>0</SyncKey></FolderSync>"#,
+            )
+            .expect("encode FolderSync"),
+    );
+    let mut query = HashMap::new();
+    query.insert("Cmd".to_string(), "FolderSync".to_string());
+    query.insert("User".to_string(), user.clone());
+    query.insert("DeviceId".to_string(), "live-contract".to_string());
+    query.insert("DeviceType".to_string(), "Outlook".to_string());
+
+    let response = handle(State(state), Method::POST, Query(query), headers, body).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "a FolderSync prime must answer 200"
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("response body");
+    let xml = Wbxml::new()
+        .decode(&bytes)
+        .expect("decode FolderSync response");
+
+    assert!(
+        xml.contains("<Status>1</Status>"),
+        "the prime must succeed, got: {xml}"
+    );
+    assert!(
+        xml.contains("<Add>") && xml.contains("</Add>"),
+        "the prime must deliver the account's folders, got: {xml}"
+    );
+    assert!(
+        xml.contains("<DisplayName>Inbox</DisplayName>"),
+        "the real account always has an Inbox; the hierarchy render must carry it: {xml}"
+    );
+    assert!(
+        xml.contains("<Type>2</Type>"),
+        "the Inbox must be reported as the default Inbox type ([MS-ASCMD] §2.2.3.186.3): {xml}"
+    );
+}
