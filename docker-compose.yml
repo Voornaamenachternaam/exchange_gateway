@@ -298,6 +298,12 @@ services:
       # 94371840: Cloudflare rejects request bodies above 100 MB before they
       # reach the gateway. Startup validation fails closed above the cap.
       # - GATEWAY_MAPI_MAX_BODY_BYTES=94371840
+      # ROADMAP item 18: ceiling on ONE response body handed back to a client
+      # (256 MiB default, floored at 1 KiB). A response whose declared
+      # Content-Length exceeds it is answered 500 instead of being streamed, so
+      # one oversized render (a huge MIME source, OAB or EWS item set) cannot
+      # saturate the connection. Lower it if the proxy in front is stricter.
+      # - GATEWAY_MAX_RESPONSE_BYTES=268435456
       # AUDIT §6: NotificationWait long-poll is streamed as a chunked
       # PROCESSING/PENDING/DONE response so it can exceed the Cloudflare
       # 100 s edge timeout. Both knobs have spec-sane defaults; lower the

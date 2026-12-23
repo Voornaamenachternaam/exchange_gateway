@@ -365,6 +365,15 @@ fn every_ews_action_is_covered() {
             detect_action(&probe).is_some(),
             "{element} is listed but detect_action does not recognise it"
         );
+        // The SAME element written self-closed is what a .NET SOAP client
+        // emits for an operation with no children; quick-xml reports it as
+        // `Event::Empty`, so a Start-only dispatcher answers
+        // ErrorInvalidRequest before any handler runs.
+        let self_closed = format!("<{element}/>");
+        assert!(
+            detect_action(&self_closed).is_some(),
+            "{element} is listed but detect_action does not recognise its self-closed form"
+        );
     }
 }
 

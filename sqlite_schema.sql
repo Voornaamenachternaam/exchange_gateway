@@ -2,18 +2,16 @@
 -- Idempotent schema for Exchange Gateway SQLite database
 
 -- WAL mode for concurrent reads during sync operations.
--- journal_mode is persistent across connections — set once on first init.
+-- journal_mode is the ONLY file-persistent pragma here — set once on first
+-- init and inherited by every later connection.
 PRAGMA journal_mode = WAL;
 
--- busy_timeout: wait up to 5 seconds if the database is locked by another
--- writer, instead of failing immediately with SQLITE_BUSY.
-PRAGMA busy_timeout = 5000;
-
--- foreign_keys must be enabled per-connection in SQLite.
--- The gateway also sets this in Rust on each connection, but including it
--- here ensures any ad-hoc sqlite3 CLI session also respects FK constraints.
-PRAGMA foreign_keys = ON;
-
+-- busy_timeout and foreign_keys are PER-CONNECTION pragmas: a value set here
+-- would apply only to the one connection that executed this script, so the
+-- gateway sets both through `SqliteConnectOptions` for every pooled connection
+-- (see `Storage::connect`). Do not add them back here — an override would
+-- silently replace the configured timeout on whichever connection ran the
+-- schema.
 
 CREATE TABLE IF NOT EXISTS sync_state (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

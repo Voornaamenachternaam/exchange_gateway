@@ -24,7 +24,7 @@ jobs:
           fetch-depth: 0
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
           components: clippy, rustfmt
@@ -42,6 +42,16 @@ jobs:
 
       - name: Run supported-client policy check
         run: bash tests/client_support_policy.sh
+
+      - name: Run the live-test harness unit tests
+        # `tests/stalwart/provision.py` is the only harness code that reads an
+        # untrusted management-response body; its ceiling boundary is pinned
+        # here with the standard library alone (no live backend, no argon2-cffi).
+        # PYTHONDONTWRITEBYTECODE keeps the run from rewriting the checked-in
+        # `tests/stalwart/__pycache__` artifact.
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m unittest discover -s tests/stalwart -p 'provision_tests.py' -v
 
       - name: Fetch root project dependencies
         run: cargo fetch --locked
@@ -65,7 +75,10 @@ jobs:
           fi
 
       - name: Run cargo test
-        run: cargo test --locked
+        # A8: `--locked` runs the exact dependency set the lockfile pins;
+        # `--no-fail-fast` runs every target even when an earlier one fails, so
+        # one red target never hides the rest of the gate.
+        run: cargo test --locked --no-fail-fast
 
       - name: Run cargo clippy
         run: cargo clippy --locked --all-targets -- -D warnings
@@ -96,3 +109,83 @@ jobs:
 
       - name: Verify fuzz lockfile exists
         run: test -f fuzz/Cargo.lock
+
+  # A1 (modified): a hosted Linux runner cannot execute Classic Outlook for
+  # Windows or the Outlook Android app, so the mandatory UI matrix in
+  # tests/CLASSIC_OUTLOOK_ACCEPTANCE.md stays a manual, operator-run procedure.
+  # What CAN run unattended is the wire-level half: the exact protocol shapes
+  # the two supported clients send, driven through the real handlers by
+  # src/recorded_client_contract.rs, plus the supported-client policy check.
+  # This job is a proxy for the wire rows, NOT a substitute for the UI rows.
+  protocol-acceptance:
+    name: Supported-client protocol acceptance (A1 wire-level proxy)
+    runs-on: ubuntu-latest
+
+    # Read-only: this job only checks out and runs tests. The workflow-level
+    # `contents: write` is needed by `test` (it commits the fuzz lockfile), so
+    # every other job narrows it explicitly.
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+
+      - name: Cache cargo registry and build artifacts
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-acceptance-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-acceptance-
+
+      - name: Run supported-client policy check
+        run: bash tests/client_support_policy.sh
+
+      - name: Run recorded-client contract suite
+        run: cargo test --locked --no-fail-fast --bins recorded_client_contract -- --nocapture
+
+  # A8: the green gate must run the same dependency set the roadmap reports.
+  # `--locked` fails if Cargo.lock is stale; this job additionally proves a
+  # fetch does not rewrite the committed lockfiles.
+  lockfile-reproducibility:
+    name: Locked dependency set (A8)
+    runs-on: ubuntu-latest
+
+    # Read-only: it fetches and diffs the lockfiles, never writes to the repo.
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+
+      - name: Fetch the locked dependency set
+        run: cargo fetch --locked
+
+      # `fuzz/Cargo.toml` declares its own `[workspace]`, so the root fetch and
+      # metadata never resolve it: without this the final diff would pass with a
+      # stale `fuzz/Cargo.lock`.
+      - name: Fetch the locked fuzz dependency set
+        run: cargo fetch --locked --manifest-path fuzz/Cargo.toml
+
+      - name: Resolve metadata under --locked
+        run: cargo metadata --locked --format-version 1 >/dev/null
+
+      - name: Committed lockfiles are unchanged
+        run: |
+          set -euo pipefail
+          git diff --exit-code -- Cargo.lock fuzz/Cargo.lock

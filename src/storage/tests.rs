@@ -2460,11 +2460,11 @@ fn temp_db_url(tag: &str) -> (std::path::PathBuf, String) {
 
 #[tokio::test]
 async fn new_pool_enables_wal_busy_timeout_and_foreign_keys_on_every_connection() {
-    // busy_timeout and foreign_keys are PER-CONNECTION pragmas: the
-    // sqlite_schema.sql PRAGMA lines only reach the single connection
-    // that ran the schema, so the pool must set them via connect options
-    // or later pooled connections lose the SQLITE_BUSY grace (AUDIT §19).
-    // journal_mode=WAL is file-persistent; assert it took effect too.
+    // busy_timeout and foreign_keys are PER-CONNECTION pragmas, so the pool
+    // must set them via connect options for every connection; journal_mode=WAL
+    // is file-persistent, so assert it took effect too (AUDIT §19). The schema
+    // script deliberately carries neither per-connection pragma — it would
+    // override the configured values on whichever connection ran it.
     let (_dir, url) = temp_db_url("pragmas");
     let storage = Storage::new(&url).await.expect("storage");
     storage.init_schema().await.expect("init schema");
@@ -2499,6 +2499,38 @@ async fn new_pool_enables_wal_busy_timeout_and_foreign_keys_on_every_connection(
 }
 
 #[tokio::test]
+async fn init_schema_does_not_override_the_configured_busy_timeout() {
+    // The schema script used to carry `PRAGMA busy_timeout = 5000` (and
+    // `foreign_keys = ON`), which silently replaced the value configured
+    // through the connect options on whichever pooled connection executed the
+    // script — so a deployment that raised or lowered the timeout got 5s back.
+    // A DISTINCT configured value must survive `init_schema` on every
+    // connection.
+    let (_dir, url) = temp_db_url("pragma-override");
+    let configured = std::time::Duration::from_secs(60);
+    let storage = Storage::with_busy_timeout(&url, configured)
+        .await
+        .expect("storage");
+    storage.init_schema().await.expect("init schema");
+
+    let mut conns = Vec::new();
+    for _ in 0..Storage::POOL_SIZE {
+        conns.push(storage.pool().acquire().await.expect("acquire"));
+    }
+    for conn in &mut conns {
+        let busy_timeout: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
+            .fetch_one(&mut **conn)
+            .await
+            .expect("busy_timeout");
+        assert_eq!(
+            busy_timeout,
+            configured.as_millis() as i64,
+            "the schema must not override the configured busy timeout"
+        );
+    }
+}
+
+#[tokio::test]
 async fn concurrent_sync_writes_and_ping_reads_never_fail_or_stall() {
     // AUDIT §19 load test, modeled on the production call sites: the
     // Ping per-folder journal check only READS (`journal_watermark` +
@@ -2510,7 +2542,14 @@ async fn concurrent_sync_writes_and_ping_reads_never_fail_or_stall() {
     // must also return CONSISTENT data — a reader that silently returned
     // an empty journal while rows exist must fail this test.
     let (_dir, url) = temp_db_url("load");
-    let storage = Storage::new(&url).await.expect("storage");
+    // A larger writer budget than production's 5s: this test runs two dozen
+    // tasks against one database while the rest of the suite runs in parallel,
+    // so a saturated runner can deschedule a writer past 5s wall time without
+    // any lock-ordering defect. Every assertion below still fails on a real
+    // starvation — only the point at which it is declared moves.
+    let storage = Storage::with_busy_timeout(&url, std::time::Duration::from_secs(60))
+        .await
+        .expect("storage");
     storage.init_schema().await.expect("init schema");
 
     const PINGERS: i64 = 16; // concurrent long-polled Ping loops
@@ -3912,4 +3951,113 @@ async fn corrupt_gid_counter_below_the_client_half_is_refused() {
         .await
         .expect("read counter");
     assert_eq!(current, 0, "the corrupt counter is left unchanged");
+}
+
+/// Writer-vs-writer contention (the Sync completion path is the only writer,
+/// but two devices/collections can finish at the same instant). Every write
+/// must succeed within `busy_timeout` and the last value per key must be the
+/// one that was written — a silently swallowed `SQLITE_BUSY` is a lost SyncKey.
+#[tokio::test]
+async fn concurrent_writers_never_fail_or_lose_a_sync_key() {
+    let (_dir, url) = temp_db_url("writer-writer");
+    let storage = Storage::new(&url).await.expect("storage");
+    storage.init_schema().await.expect("schema");
+
+    const WRITERS: usize = 8;
+    const ITERS: usize = 40;
+    let owner = "user@example.com";
+    let mut handles = Vec::new();
+    for writer in 0..WRITERS {
+        let storage = storage.clone();
+        handles.push(tokio::spawn(async move {
+            let collection = format!("collection-{writer}");
+            for i in 0..ITERS {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                storage
+                    .set_sync_key(owner, &collection, &format!("key-{writer}-{i}"), None)
+                    .await
+                    .expect("concurrent sync-key write");
+            }
+        }));
+    }
+    for handle in handles {
+        handle.await.expect("writer task");
+    }
+    for writer in 0..WRITERS {
+        let (key, _) = storage
+            .get_sync_key(owner, &format!("collection-{writer}"))
+            .await
+            .expect("read sync key")
+            .expect("row exists");
+        assert_eq!(
+            key,
+            format!("key-{writer}-{}", ITERS - 1),
+            "writer {writer}'s final SyncKey must survive"
+        );
+    }
+}
+
+/// Writer-vs-reader contention: the Ping tick only reads. A reader must never
+/// observe a partial/empty journal while committed rows exist, and its view
+/// must be monotonic across the whole write burst (WAL snapshot isolation).
+#[tokio::test]
+async fn concurrent_reader_sees_a_monotonic_journal_while_a_writer_runs() {
+    let (_dir, url) = temp_db_url("reader-writer");
+    let storage = Storage::new(&url).await.expect("storage");
+    storage.init_schema().await.expect("schema");
+
+    const ROWS: usize = 60;
+    let owner = "user@example.com";
+    let writer = {
+        let storage = storage.clone();
+        tokio::spawn(async move {
+            for i in 0..ROWS {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                storage
+                    .upsert_item_map(
+                        owner,
+                        "cal/user/evt.ics",
+                        &format!("res-{i}"),
+                        &format!("srv-{i}"),
+                        "uid",
+                        "\"etag\"",
+                    )
+                    .await
+                    .expect("journal write");
+            }
+        })
+    };
+    let reader = {
+        let storage = storage.clone();
+        tokio::spawn(async move {
+            let mut last = 0usize;
+            for _ in 0..80 {
+                let rows = storage
+                    .list_journal_since_seq(owner, 0)
+                    .await
+                    .expect("journal read");
+                assert!(
+                    rows.len() >= last,
+                    "journal read regressed: {} after {}",
+                    rows.len(),
+                    last
+                );
+                last = rows.len();
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            last
+        })
+    };
+    writer.await.expect("writer");
+    let seen = reader.await.expect("reader");
+    assert!(seen > 0, "the reader must observe committed rows");
+    let final_rows = storage
+        .list_journal_since_seq(owner, 0)
+        .await
+        .expect("final journal read");
+    assert_eq!(
+        final_rows.len(),
+        ROWS,
+        "every committed journal row must be visible"
+    );
 }

@@ -17,7 +17,11 @@ fn ttag(id: u16, ty: PropertyType) -> PropertyTag {
 
 /// The retained form of a contact row, as the Contacts table stores it.
 fn src(vcard: &str) -> ContactSource {
-    ContactSource::new(vcard, "jmap://contacts/c1")
+    src_with_cap(vcard, crate::config::DEFAULT_MAX_ATTACHMENT_BYTES)
+}
+
+fn src_with_cap(vcard: &str, photo_cap: usize) -> ContactSource {
+    ContactSource::new(vcard, "jmap://contacts/c1", photo_cap)
 }
 
 /// Stripping the inline photo must not change anything a client diffs:
@@ -484,4 +488,30 @@ fn global_object_id_has_full_byte_array_id() {
     assert_eq!(size, sample_event().uid.len());
     assert_eq!(&b[40..40 + size], sample_event().uid.as_bytes());
     assert_eq!(b[b.len() - 1], 0);
+}
+
+/// The advertised `HasAttachments` and the served attachment table must agree:
+/// a photo the EFFECTIVE cap refuses must not set the indicator. Mutation
+/// caught: classifying the photo against `DEFAULT_MAX_ATTACHMENT_BYTES`
+/// regardless of the configured ceiling (the pre-fix behaviour), which
+/// advertised an attachment `RopGetAttachmentTable` then answered empty.
+#[test]
+fn contact_source_classifies_the_photo_against_the_effective_cap() {
+    use base64::Engine as _;
+
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(png_b64)
+        .expect("valid base64");
+    let vcard = format!(
+        "BEGIN:VCARD\nVERSION:3.0\nUID:c1\nFN:Jane\nPHOTO;ENCODING=b;TYPE=PNG:{png_b64}\nEND:VCARD\n"
+    );
+    assert!(
+        src_with_cap(&vcard, decoded.len()).has_photo,
+        "a photo exactly at the cap must be advertised"
+    );
+    assert!(
+        !src_with_cap(&vcard, decoded.len() - 1).has_photo,
+        "a photo one byte over the effective cap must NOT be advertised"
+    );
 }

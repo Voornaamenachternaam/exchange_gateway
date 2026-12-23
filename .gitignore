@@ -28,3 +28,7 @@ gha-creds-*.json
 
 # Agent memory (local only)
 .openhands/
+
+# Python bytecode (tests/stalwart)
+__pycache__/
+*.pyc

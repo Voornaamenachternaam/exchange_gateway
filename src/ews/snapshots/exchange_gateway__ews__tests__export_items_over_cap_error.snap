@@ -1,0 +1,9 @@
+---
+source: src/ews/tests.rs
+expression: text
+---
+<?xml version="1.0" encoding="utf-8"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
+  <s:Header><t:ServerVersionInfo MajorVersion="15" MinorVersion="2" MajorBuildNumber="2562" MinorBuildNumber="45" Version="Exchange2016" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types" /></s:Header>
+  <s:Body><m:ExportItemsResponse xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><m:ResponseMessages><m:ExportItemsResponseMessage ResponseClass="Error" xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><m:MessageText>ExportItems supports at most 100 items per request</m:MessageText><m:ResponseCode>ErrorInvalidRequest</m:ResponseCode><m:DescriptiveLinkKey>0</m:DescriptiveLinkKey></m:ExportItemsResponseMessage></m:ResponseMessages></m:ExportItemsResponse></s:Body>
+</s:Envelope>

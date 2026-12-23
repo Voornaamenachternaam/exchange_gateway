@@ -17,7 +17,7 @@ use axum::{
 use exchange_gateway::{
     autodiscover, config::Config, eas, ecp, ews, logging, metrics::REGISTRY, metrics::record_http,
     models::AppState, oab, rate_limit::check_rate_limit, storage::Storage, util,
-    validation::validate_request,
+    validation::guard_response_size, validation::validate_request,
 };
 use prometheus::{Encoder, TextEncoder};
 use tokio::net::TcpListener;
@@ -1454,16 +1454,32 @@ fn build_router(app_state: Arc<AppState>) -> Router {
         .with_state(app_state.clone());
 
     #[cfg(test)]
-    let router = router.route("/__panic_probe", get(panic_probe));
+    let router = router
+        .route("/__panic_probe", get(panic_probe))
+        .route("/__response_size_probe", get(response_size_probe))
+        // Short name on purpose: `metrics::normalize_path` collapses a path
+        // segment of 8+ chars to `{id}`, which would share the metric series
+        // with every other id-shaped probe.
+        .route("/oversz", get(response_size_probe))
+        .route("/__streaming_response_probe", get(streaming_response_probe));
 
     router
         .layer(middleware::from_fn_with_state(
             app_state.clone(),
-            record_http,
+            validate_request,
         ))
+        // ROADMAP item 18: refuse a response past the configured ceiling. Placed
+        // INSIDE the compression/header layers so it sees the uncompressed body
+        // and its original Content-Length.
         .layer(middleware::from_fn_with_state(
             app_state.clone(),
-            validate_request,
+            guard_response_size,
+        ))
+        // OUTSIDE the size guard, so a refused response is recorded as the 500
+        // the client actually received (inside it, the success would be counted).
+        .layer(middleware::from_fn_with_state(
+            app_state.clone(),
+            record_http,
         ))
         .layer(middleware::from_fn_with_state(
             app_state.clone(),
@@ -1524,6 +1540,33 @@ fn build_router(app_state: Arc<AppState>) -> Router {
 #[cfg(test)]
 async fn panic_probe() -> StatusCode {
     panic!("catch-panic probe: intentional handler panic")
+}
+
+/// Test-only handler answering a body of exactly `?n=` bytes. A `String` body
+/// has an exact size hint, which is what `guard_response_size` inspects when no
+/// `Content-Length` header is present at middleware level (hyper adds the
+/// header only while writing the response).
+#[cfg(test)]
+async fn response_size_probe(
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> String {
+    let n = params
+        .get("n")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(8 * 1024 * 1024);
+    "x".repeat(n)
+}
+
+/// Test-only handler answering a STREAMED body with no `Content-Length`, so the
+/// documented pass-through of undeclared-length responses is asserted.
+#[cfg(test)]
+async fn streaming_response_probe() -> axum::body::Body {
+    use futures_util::stream;
+    let chunks: Vec<Result<axum::body::Bytes, std::io::Error>> = (0..8)
+        .map(|_| Ok(axum::body::Bytes::from_static(&[b'x'; 1024])))
+        .collect();
+    axum::body::Body::from_stream(stream::iter(chunks))
 }
 
 /// Install the process-wide panic hook exactly once.
@@ -1688,13 +1731,184 @@ fn warn_degraded_directory_surfaces(state: &Arc<AppState>) {
     );
 }
 
+/// Why the readiness calendar-capability lookup could not answer.
+///
+/// Both variants are readiness FAILURES (503), but they are NOT the same fact:
+/// an expired deadline says nothing about the backend, while a backend error
+/// means the backend is down. Reporting the second as "timed out" hides a real
+/// outage and points the operator at the wrong knob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadinessProbeError {
+    /// The per-phase cap or the overall readiness budget expired.
+    Timeout,
+    /// The backend answered with a failure: a transport/5xx error, an
+    /// unreadable body, or a 2xx that is not a JMAP session object.
+    Backend,
+}
+
+impl ReadinessProbeError {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Timeout => "timed out",
+            Self::Backend => "failed",
+        }
+    }
+}
+
+/// Every surface that is DEGRADED right now (present but limited), as opposed
+/// to absent: the directory surfaces from [`degraded_directory_surfaces`] plus
+/// `calendar` when the backend can serve no calendar at all.
+///
+/// `Err` carries WHY the calendar-capability lookup could not answer; readiness
+/// reports it as an explicit failure (503) rather than a slow success the
+/// container healthcheck would time out.
+async fn degraded_surfaces(
+    state: &Arc<AppState>,
+    deadline: std::time::Instant,
+) -> Result<Vec<&'static str>, ReadinessProbeError> {
+    let mut surfaces = degraded_directory_surfaces(&state.cfg).to_vec();
+    if calendar_surface_degraded(state, deadline).await? {
+        surfaces.push("calendar");
+    }
+    Ok(surfaces)
+}
+
+/// Overall budget for ONE `/health/ready` (and `/health`) answer.
+///
+/// The shipped container healthcheck allows 5 seconds in total
+/// (`Dockerfile`: `--timeout=5s`), and readiness performs SEVERAL network
+/// probes in sequence: the SMTP TCP connect, the status-only arbiter probe
+/// (whose own HTTP timeout is 5s) and the calendar-capability lookup. Bounding
+/// each phase separately lets their SUM exceed the healthcheck budget — a slow
+/// 4s status probe followed by 1.5s of successful capability work would pass
+/// both local deadlines and still be killed by the healthcheck, marking a
+/// healthy container unhealthy. Every phase is therefore raced against ONE
+/// deadline derived from this budget, with headroom left to write the answer.
+const READINESS_BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Deadline for the readiness calendar-capability lookup.
+///
+/// A PER-PHASE cap on top of [`READINESS_BUDGET`]: the capability lookup is a
+/// SECOND network round trip whenever the admin session is not cached (the
+/// session cache TTL is 5 minutes), so it never gets more than this, and it
+/// also never gets more than the overall budget has left. Its expiry is an
+/// explicit readiness FAILURE.
+const READINESS_CAPABILITY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Time left before `deadline` (zero once it has passed).
+fn remaining_readiness_budget(deadline: std::time::Instant) -> std::time::Duration {
+    deadline.saturating_duration_since(std::time::Instant::now())
+}
+
+/// Whether the calendar surface is DEGRADED (`Ok(true)`), usable (`Ok(false)`),
+/// or could not be determined within the readiness budget (`Err`).
+///
+/// Calendar operations are JMAP-first with CalDAV as the fallback
+/// (draft-ietf-jmap-calendars §1.5.1), and the handlers pick the backend with
+/// exactly this condition (`cfg.prefer_jmap_calendar && state.jmap_client`):
+///
+/// * a configured CalDAV backend always serves calendars (it is the fallback
+///   whenever the JMAP path is not selected or cannot serve), so the surface is
+///   usable without any probe;
+/// * with no CalDAV, a deployment that does not PREFER JMAP Calendar — or that
+///   has no email client (`state.jmap_client` is `None` when
+///   `email_enabled=false`, even though the auth client exists) — has no
+///   calendar backend at all, whatever the session advertises;
+/// * otherwise the JMAP session must advertise
+///   `urn:ietf:params:jmap:calendars`.
+///
+/// The probe uses the warmed admin session (moka-cached, so readiness normally
+/// costs nothing) and cannot run without admin credentials; in that case the
+/// directory surfaces are already reported degraded and the calendar is left
+/// unreported rather than falsely declared missing. A backend failure — a
+/// transport/5xx error, an unreadable body, or a 2xx whose body is not a JMAP
+/// session object — is an outage (`Err`, 503): every JMAP call would fail, and
+/// the status-only arbiter probe above cannot see it. An authoritative
+/// rejection of the admin credential is NOT an outage (mail keeps working), so
+/// it reports `calendar` as degraded instead. A DEADLINE expiry is `Err`
+/// because a slow success would otherwise blow the healthcheck budget.
+async fn calendar_surface_degraded(
+    state: &Arc<AppState>,
+    deadline: std::time::Instant,
+) -> Result<bool, ReadinessProbeError> {
+    if !state.cfg.caldav_base.is_empty() {
+        return Ok(false);
+    }
+    if !state.cfg.prefer_jmap_calendar || state.jmap_client.is_none() {
+        return Ok(true);
+    }
+    // The runtime write gate is part of the calendar surface: the EWS
+    // create/update handlers also require `jmap_calendar_writes_enabled()`, so
+    // with no CalDAV a session that advertises calendars but whose JMAP write
+    // path was disabled by deploy-time verification has NO writable calendar
+    // backend. Reporting it healthy would hide a read-only calendar from the
+    // operator. Reads (free/busy, Find, Get) still work, so this is
+    // degradation, not an outage.
+    if !state.jmap_calendar_writes_enabled() {
+        return Ok(true);
+    }
+    let Some(jmap) = state.auth_verifier.shared_jmap_client() else {
+        return Ok(false);
+    };
+    if state.cfg.admin_username.is_empty() || state.cfg.admin_password.is_empty() {
+        return Ok(false);
+    }
+    let password = secrecy::SecretString::from(state.cfg.admin_password.clone());
+    let probe = async {
+        // Classify the admin session BEFORE reading its capabilities: a 2xx
+        // whose body is not a JMAP session object (or any other backend
+        // failure) means every JMAP call fails, so readiness must say 503. An
+        // authoritative rejection of the admin credential leaves mail working
+        // and only makes the calendar surface unverifiable, so it is reported
+        // as degraded rather than as an outage.
+        match jmap.probe_auth(&state.cfg.admin_username, &password).await {
+            exchange_gateway::auth::CredentialCheck::Valid => {}
+            exchange_gateway::auth::CredentialCheck::Invalid => return Ok(true),
+            exchange_gateway::auth::CredentialCheck::BackendError(_) => {
+                return Err(ReadinessProbeError::Backend);
+            }
+        }
+        let session = jmap
+            .warm_session(&state.cfg.admin_username, &password)
+            .await
+            .map_err(|_| ReadinessProbeError::Backend)?;
+        Ok(!session
+            .capabilities
+            .contains_key(exchange_gateway::jmap::JMAP_CAL_CAPABILITY))
+    };
+    let budget = READINESS_CAPABILITY_TIMEOUT.min(remaining_readiness_budget(deadline));
+    if budget.is_zero() {
+        return Err(ReadinessProbeError::Timeout);
+    }
+    match tokio::time::timeout(budget, probe).await {
+        Ok(result) => result,
+        Err(_) => Err(ReadinessProbeError::Timeout),
+    }
+}
+
 /// Build the readiness success response. The body stays the plain `OK` that
 /// load balancers and the container HEALTHCHECK already rely on; degraded
 /// surfaces travel as a header so an operator can see them without a restart
 /// (AUDIT.md §9).
-fn readiness_ok(state: &Arc<AppState>) -> Response {
+async fn readiness_ok(state: &Arc<AppState>, deadline: std::time::Instant) -> Response {
+    let surfaces = match degraded_surfaces(state, deadline).await {
+        Ok(surfaces) => surfaces,
+        Err(reason) => {
+            warn!(
+                target: "health",
+                status = "unhealthy",
+                check = "calendar_capability",
+                reason = reason.as_str(),
+                "Health check failed - calendar capability lookup did not complete"
+            );
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("Calendar capability lookup {}", reason.as_str()),
+            )
+                .into_response();
+        }
+    };
     let mut resp = (StatusCode::OK, "OK").into_response();
-    let surfaces = degraded_directory_surfaces(&state.cfg);
     if !surfaces.is_empty() {
         resp.headers_mut().insert(
             header::HeaderName::from_static("x-degraded-surfaces"),
@@ -1707,6 +1921,9 @@ fn readiness_ok(state: &Arc<AppState>) -> Response {
 
 async fn health_check(State(state): State<Arc<AppState>>) -> Response {
     let start = std::time::Instant::now();
+    // ONE deadline for every phase of this answer, so their sum can never
+    // outlast the shipped 5-second healthcheck (see `READINESS_BUDGET`).
+    let deadline = start + READINESS_BUDGET;
 
     debug!(
         target: "health",
@@ -1732,7 +1949,7 @@ async fn health_check(State(state): State<Arc<AppState>>) -> Response {
     // SMTP is a submission dependency (AUDIT.md §9/§2). Never fatal in a JMAP
     // deployment (submission is JMAP-first and SMTP only a fallback); REQUIRED
     // when SMTP is the only submission path.
-    if let Err(e) = smtp_readiness_gate(&state).await {
+    if let Err(e) = smtp_readiness_gate(&state, remaining_readiness_budget(deadline)).await {
         let elapsed_ms = start.elapsed().as_millis();
         warn!(
             target: "health",
@@ -1756,8 +1973,13 @@ async fn health_check(State(state): State<Arc<AppState>>) -> Response {
     let caldav_configured = !state.cfg.caldav_base.is_empty();
 
     if jmap_configured {
-        match verify_jmap_health(&state).await {
-            Ok(_) => {
+        let probe = tokio::time::timeout(
+            remaining_readiness_budget(deadline),
+            verify_jmap_health(&state),
+        )
+        .await;
+        match probe {
+            Ok(Ok(_)) => {
                 let elapsed_ms = start.elapsed().as_millis();
                 info!(
                     target: "health",
@@ -1766,9 +1988,9 @@ async fn health_check(State(state): State<Arc<AppState>>) -> Response {
                     elapsed_ms = elapsed_ms,
                     "Health check passed (JMAP)"
                 );
-                readiness_ok(&state)
+                readiness_ok(&state, deadline).await
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 let elapsed_ms = start.elapsed().as_millis();
                 let body = if caldav_configured {
                     "JMAP backend unavailable (CalDAV is not an auth fallback)"
@@ -1785,10 +2007,29 @@ async fn health_check(State(state): State<Arc<AppState>>) -> Response {
                 );
                 (StatusCode::SERVICE_UNAVAILABLE, body).into_response()
             }
+            Err(_) => {
+                warn!(
+                    target: "health",
+                    status = "unhealthy",
+                    check = "jmap",
+                    elapsed_ms = start.elapsed().as_millis(),
+                    "Health check failed - readiness deadline exceeded during the JMAP probe"
+                );
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Readiness deadline exceeded",
+                )
+                    .into_response()
+            }
         }
     } else if caldav_configured {
-        match verify_caldav_health(&state).await {
-            Ok(_) => {
+        let probe = tokio::time::timeout(
+            remaining_readiness_budget(deadline),
+            verify_caldav_health(&state),
+        )
+        .await;
+        match probe {
+            Ok(Ok(_)) => {
                 let elapsed_ms = start.elapsed().as_millis();
                 info!(
                     target: "health",
@@ -1797,9 +2038,9 @@ async fn health_check(State(state): State<Arc<AppState>>) -> Response {
                     elapsed_ms = elapsed_ms,
                     "Health check passed (CalDAV)"
                 );
-                readiness_ok(&state)
+                readiness_ok(&state, deadline).await
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 let elapsed_ms = start.elapsed().as_millis();
                 warn!(
                     target: "health",
@@ -1812,6 +2053,20 @@ async fn health_check(State(state): State<Arc<AppState>>) -> Response {
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
                     "CalDAV backend unavailable",
+                )
+                    .into_response()
+            }
+            Err(_) => {
+                warn!(
+                    target: "health",
+                    status = "unhealthy",
+                    check = "caldav",
+                    elapsed_ms = start.elapsed().as_millis(),
+                    "Health check failed - readiness deadline exceeded during the CalDAV probe"
+                );
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Readiness deadline exceeded",
                 )
                     .into_response()
             }
@@ -2080,13 +2335,13 @@ async fn verify_calendar_capability_at_startup(state: &Arc<AppState>) {
 /// Advisory (logged, `Ok`) when JMAP submission is configured; required
 /// (`Err`) when SMTP is the only submission path, because then the gateway
 /// cannot send mail without it.
-async fn smtp_readiness_gate(state: &Arc<AppState>) -> Result<()> {
+async fn smtp_readiness_gate(state: &Arc<AppState>, budget: std::time::Duration) -> Result<()> {
     if !state.cfg.email_enabled || state.cfg.smtp_host.trim().is_empty() {
         return Ok(());
     }
     let target = format!("{}:{}", state.cfg.smtp_host, state.cfg.smtp_port);
     let probe = tokio::time::timeout(
-        std::time::Duration::from_millis(750),
+        budget.min(std::time::Duration::from_millis(750)),
         tokio::net::TcpStream::connect(&target),
     )
     .await;
