@@ -5,10 +5,16 @@
 # that the Cloudflare tunnel target matches the container port:
 #   * docker-compose.yml publishes the gateway on 127.0.0.1 only,
 #   * the Dockerfile exposes/health-checks the same port (8134),
-#   * the documented cloudflared ingress targets localhost:8134,
-#   * a real container built from the Dockerfile is reachable on loopback and
-#     REFUSED on the host's non-loopback address,
+#   * every cloudflared FORWARD rule targets exactly http://localhost:8134 (the
+#     address the container is published on) for BOTH public hostnames, and no
+#     rule uses a wildcard/all-interfaces origin,
+#   * a real container built from the Dockerfile is reachable at that EXACT
+#     host address and REFUSED on the host's non-loopback address,
 #   * `docker compose config` accepts the compose file.
+#
+# The public (HTTPS) side of item 15 — both Cloudflare hostnames and the /metrics
+# deny at the edge — is the operator-run tests/deployment_external_probe.sh,
+# which needs the real DNS/tunnel.
 #
 # Set A6_SKIP_IMAGE_BUILD=1 to run only the static checks (fast, no network).
 set -euo pipefail
@@ -36,11 +42,91 @@ log "static: Dockerfile exposes and health-checks 8134"
 grep -q '^EXPOSE 8134$' Dockerfile || fail "Dockerfile must EXPOSE 8134"
 grep -q 'localhost:8134/health/ready' Dockerfile || fail "Dockerfile healthcheck must use :8134/health/ready"
 
-log "static: cloudflared ingress targets localhost:8134"
-grep -q 'localhost:8134' docs/CLOUDFLARED_SETUP.md || fail "docs/CLOUDFLARED_SETUP.md must target localhost:8134"
+log "static: every cloudflared FORWARD rule targets the exact compose address http://localhost:8134"
+[[ -f cloudflared/config.yml ]] || fail "missing cloudflared/config.yml"
+python3 - <<'PY' || fail "cloudflared forward services must be exactly http://localhost:8134 for both public hostnames"
+import re
+import sys
+from urllib.parse import urlsplit
+
+# Parse ingress entries: a `- hostname:` (or a bare `- service:`) starts an
+# entry; the indented `service:`/`path:` lines belong to the most recent one.
+entries = []
+for raw in open("cloudflared/config.yml"):
+    line = raw.split("#", 1)[0].rstrip()
+    if not line.strip():
+        continue
+    m = re.match(r"\s*-\s*hostname:\s*(\S+)", line)
+    if m:
+        entries.append({"hostname": m.group(1), "service": None})
+        continue
+    m = re.match(r"\s*-\s*service:\s*(\S+)", line)
+    if m:
+        entries.append({"hostname": None, "service": m.group(1)})
+        continue
+    m = re.match(r"\s*service:\s*(\S+)", line)
+    if m and entries:
+        entries[-1]["service"] = m.group(1)
+
+forward = [
+    e
+    for e in entries
+    if (e["service"] or "").startswith(("http://", "https://"))
+]
+if not forward:
+    print("::error::cloudflared/config.yml has no http forward rule", file=sys.stderr)
+    sys.exit(1)
+
+bad = []
+forwarded_hosts = set()
+for entry in forward:
+    parts = urlsplit(entry["service"])
+    exact = (
+        parts.scheme == "http"
+        and parts.hostname == "localhost"
+        and parts.port == 8134
+        and parts.path in ("", "/")
+        and not parts.query
+        and not parts.fragment
+    )
+    if not exact:
+        bad.append(entry["service"])
+        continue
+    if entry["hostname"]:
+        forwarded_hosts.add(entry["hostname"])
+
+if bad:
+    print(
+        "::error::cloudflared forward service(s) must be exactly "
+        "http://localhost:8134 (the compose loopback publication), saw: "
+        + ", ".join(bad),
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+# The /metrics deny entries answer http_status:404 and are not forward rules,
+# so both public hostnames must still be represented here.
+if len(forwarded_hosts) < 2:
+    print(
+        "::error::expected a forward rule for BOTH public hostnames, saw: "
+        + (", ".join(sorted(forwarded_hosts)) or "<none>"),
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+# No wildcard or all-interfaces origin may be introduced.
+for entry in entries:
+    service = entry["service"] or ""
+    if "*" in service or "0.0.0.0" in service or "[::]" in service:
+        print("::error::cloudflared service uses a wildcard origin: " + service, file=sys.stderr)
+        sys.exit(1)
+PY
+
+for doc in docs/CLOUDFLARED_SETUP.md docs/DEPLOY_RUNBOOK.md; do
+  grep -q 'http://localhost:8134' "${doc}" || fail "${doc} must document http://localhost:8134"
+done
 
 log "static: public ingress denies the unauthenticated /metrics surface"
-[[ -f cloudflared/config.yml ]] || fail "missing cloudflared/config.yml"
 python3 - <<'PY' || fail "every public cloudflared hostname must deny ^/metrics$ before its forward rule"
 import re
 import sys
@@ -109,7 +195,20 @@ if [[ "${A6_SKIP_IMAGE_BUILD}" == "1" ]]; then
   exit 0
 fi
 
-PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+# The tunnel connects to `http://localhost:<port>`. Bind that EXACT address so
+# the gate proves the published mapping is reachable where cloudflared dials it,
+# not merely on some arbitrary loopback port.
+TUNNEL_PORT="$(python3 -c '
+import re, sys
+for raw in open("cloudflared/config.yml"):
+    line = raw.split("#", 1)[0]
+    m = re.search(r"http://localhost:(\d+)", line)
+    if m:
+        print(m.group(1)); break
+else:
+    sys.exit(1)
+')" || fail "cloudflared/config.yml has no http://localhost:<port> service"
+[[ "${TUNNEL_PORT}" == "8134" ]] || fail "tunnel port ${TUNNEL_PORT} does not match the compose container port 8134"
 cleanup() { "${DOCKER[@]}" rm -f "${CONTAINER}" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
@@ -128,25 +227,27 @@ for attempt in 1 2 3; do
 done
 [[ "${build_ok}" == "1" ]] || fail "docker build failed after 3 attempts"
 
-log "running container with the compose mapping 127.0.0.1:${PORT}:8134"
+log "running container with the EXACT compose/tunnel mapping 127.0.0.1:${TUNNEL_PORT}:8134"
 "${DOCKER[@]}" rm -f "${CONTAINER}" >/dev/null 2>&1 || true
 "${DOCKER[@]}" run -d --name "${CONTAINER}" \
-  -p "127.0.0.1:${PORT}:8134" \
+  -p "127.0.0.1:${TUNNEL_PORT}:8134" \
   -e GATEWAY_BIND=0.0.0.0:8134 \
   -e GATEWAY_MAIL_DOMAIN=example.com \
   -e GATEWAY_HOST=calendar.example.com \
   -e GATEWAY_DATABASE_PATH=/var/lib/exchange-gateway/gateway.db \
   -e "GATEWAY_HMAC_SECRET=$(python3 -c 'import secrets; print(secrets.token_hex(32))')" \
   -e GATEWAY_JMAP_BASE=http://127.0.0.1:1/jmap \
-  "${IMAGE_TAG}" >/dev/null
+  "${IMAGE_TAG}" >/dev/null \
+  || fail "docker run failed to bind 127.0.0.1:${TUNNEL_PORT} (is the tunnel port already in use?)"
 
 for _ in $(seq 1 60); do
-  if curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:${PORT}/health/live"; then break; fi
+  if curl -fsS -o /dev/null --max-time 2 "http://localhost:${TUNNEL_PORT}/health/live"; then break; fi
   sleep 1
 done
-curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:${PORT}/health/live" \
-  || { "${DOCKER[@]}" logs "${CONTAINER}" >&2 || true; fail "container not live on loopback"; }
-log "container is live on loopback"
+# Positive check at the EXACT host address cloudflared dials.
+curl -fsS -o /dev/null --max-time 2 "http://localhost:${TUNNEL_PORT}/health/live" \
+  || { "${DOCKER[@]}" logs "${CONTAINER}" >&2 || true; fail "container not live at http://localhost:${TUNNEL_PORT}"; }
+log "container is live at the tunnel address http://localhost:${TUNNEL_PORT}"
 
 log "assert the container's published host IP is 127.0.0.1"
 HOST_IP="$("${DOCKER[@]}" inspect "${CONTAINER}" \
@@ -155,12 +256,12 @@ HOST_IP="$("${DOCKER[@]}" inspect "${CONTAINER}" \
 
 EXT_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 if [[ -n "${EXT_IP}" && "${EXT_IP}" != "127.0.0.1" ]]; then
-  log "assert the container is NOT reachable on ${EXT_IP}:${PORT}"
+  log "assert the container is NOT reachable on ${EXT_IP}:${TUNNEL_PORT}"
   # Negative check: prove the gateway is NOT served on the public interface.
   # Clear-text HTTP is intentional here - it is a probe of our own container.
-  probe_url="http://${EXT_IP}:${PORT}/health/live" # NOSONAR intentional clear-text probe
+  probe_url="http://${EXT_IP}:${TUNNEL_PORT}/health/live" # NOSONAR intentional clear-text probe
   if curl -fsS -o /dev/null --max-time 2 "${probe_url}"; then # NOSONAR intentional clear-text probe
-    fail "gateway is reachable on the public interface ${EXT_IP}:${PORT}"
+    fail "gateway is reachable on the public interface ${EXT_IP}:${TUNNEL_PORT}"
   fi
   log "public interface refused the connection (expected)"
 else

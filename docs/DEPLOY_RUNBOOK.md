@@ -149,6 +149,27 @@ If `health/ready` is not 200, the gateway cannot reach Stalwart's JMAP auth
 backend — check `GATEWAY_JMAP_BASE`/`GATEWAY_CALDAV_BASE` and that the two
 containers share `my-bridge-network`.
 
+### 3.1 Verify the public Cloudflare path (both hostnames)
+
+`curl` on loopback proves the container is up; it does NOT prove the tunnel
+routes both public hostnames. After the tunnel is healthy, run the operator
+probe against the real deployment (it uses the system trust store and needs the
+public DNS records):
+
+```bash
+GATEWAY_HOST=calendar.<your domain> \
+GATEWAY_MAIL_DOMAIN=<your domain> \
+GATEWAY_USER=user@<your domain> \
+  bash tests/deployment_external_probe.sh
+```
+
+It asserts: `https://$GATEWAY_HOST/health/live` is 200; the autodiscover host
+answers over TLS (and, with `GATEWAY_USER`, advertises `<ASUrl>`/`<EwsUrl>`);
+`/metrics` is denied (403/404) on BOTH hostnames; the bare root domain is not
+routed to the gateway; and an unlisted subdomain does not reach it either (no
+wildcard route). The CI gate `tests/deployment_connectivity.sh` covers the
+loopback/tunnel-target half; this script covers the public HTTPS half.
+
 ---
 
 ## 4. Add the account on Android ("Exchange")

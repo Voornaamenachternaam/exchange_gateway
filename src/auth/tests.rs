@@ -636,6 +636,78 @@ async fn concurrent_same_credential_burst_probes_backend_once() {
     );
 }
 
+fn inflight_strong_count(verifier: &AuthVerifier, key: &str) -> usize {
+    verifier
+        .inflight
+        .get(key)
+        .map(|entry| Arc::strong_count(entry.value()))
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn inflight_slot_is_reclaimed_after_a_probe() {
+    let stub = BackendStub::spawn().await;
+    let verifier = AuthVerifier::new(&cfg_warm(&stub.base, 5, 60, 0));
+
+    assert_eq!(
+        verifier.verify_outcome("u", "pw").await,
+        AuthOutcome::Verified
+    );
+    assert!(
+        verifier.inflight.is_empty(),
+        "the per-credential in-flight slot must be reclaimed after the probe"
+    );
+}
+
+#[tokio::test]
+async fn a_holder_release_does_not_prune_an_entry_a_waiter_still_needs() {
+    let stub = BackendStub::spawn().await;
+    let verifier = Arc::new(AuthVerifier::new(&cfg_warm(&stub.base, 5, 60, 0)));
+
+    let holder = verifier.lock_inflight("cred").await;
+    let baseline = inflight_strong_count(&verifier, "cred");
+    assert!(baseline >= 2, "map + holder, got {baseline}");
+
+    // A second caller resolves the SAME mutex and blocks on it, holding its
+    // own reference for the whole wait.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let waiter = {
+        let verifier = Arc::clone(&verifier);
+        tokio::spawn(async move {
+            let guard = verifier.lock_inflight("cred").await;
+            let _ = tx.send(guard);
+        })
+    };
+    for _ in 0..10_000 {
+        if inflight_strong_count(&verifier, "cred") > baseline {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        inflight_strong_count(&verifier, "cred") > baseline,
+        "the waiter must hold its own reference before the holder releases"
+    );
+
+    // Releasing the holder must NOT remove an entry the waiter still needs.
+    // The old `remove(key)`-on-release deleted it here, letting a NEWER
+    // acquirer install a second mutex and cold-probe concurrently.
+    drop(holder);
+    assert!(
+        verifier.inflight.contains_key("cred"),
+        "a holder must not prune an entry a waiter still references"
+    );
+
+    // The waiter owns the guard now; its release is the last reference.
+    let waiter_guard = rx.await.unwrap();
+    drop(waiter_guard);
+    waiter.await.unwrap();
+    assert!(
+        verifier.inflight.is_empty(),
+        "the last release reclaims the slot"
+    );
+}
+
 #[tokio::test]
 async fn per_user_rate_cap_spaces_sequential_cold_probes() {
     let stub = BackendStub::spawn().await;

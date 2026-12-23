@@ -477,6 +477,18 @@ curl -v https://calendar.example.com/EWS/Exchange.asmx
 curl -v https://calendar.example.com/autodiscover/autodiscover.xml
 ```
 
+### Both public hostnames, `/metrics` deny, and no wildcard (operator)
+```bash
+GATEWAY_HOST=calendar.<your domain> \
+GATEWAY_MAIL_DOMAIN=<your domain> \
+GATEWAY_USER=user@<your domain> \
+  bash tests/deployment_external_probe.sh
+```
+This asserts `https://$GATEWAY_HOST/health/live`, the autodiscover host over
+TLS, a 403/404 for `/metrics` on BOTH hostnames, no root-domain route, and no
+wildcard subdomain route. The loopback/tunnel-target half is the CI gate
+`tests/deployment_connectivity.sh`.
+
 ---
 
 ## Environment Variables Reference
