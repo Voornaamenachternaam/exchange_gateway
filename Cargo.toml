@@ -81,11 +81,13 @@ rustls-native-certs = "^0.8"
 rustls-pki-types = "^1"
 
 [dev-dependencies]
+# `#[tokio::test(start_paused = true)]` (src/mapi/handler/tests.rs) needs
+# `tokio/test-util`; declare the feature here instead of pulling the whole
+# `tokio-test` crate for its feature side effect.
+tokio = { version = "^1.55.0", features = ["test-util"] }
 proptest = "^1.12.0"
 criterion = { version = "^0.8.2", features = ["async_tokio"] }
-tokio-test = "^0.4.6"
 insta = "^1.49.0"
-pretty_assertions = "^1.4.1"
 temp-env = "^0.3.6"
 arbitrary = { version = "=1.5.0", features = ["derive"] }
 loom = "=0.7.3"

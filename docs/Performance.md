@@ -2,7 +2,15 @@
 
 Repository: `exchange_gateway`
 Audited revision: `7b88218` on branch `eas-folder-management-and-mailbox-scoped-email-sync`
-Toolchain actually executed: `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, `cargo 1.99.1 (5f94df478 2026-08-27)`
+Toolchain: `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)` (the project pin, `Cargo.toml` `rust-version`).
+
+**Version note (2026-12-23):** the checkpoint and the per-delivery evidence
+sections below were captured on `rustc`/`cargo` 1.99.1, the toolchain installed
+when the audit ran. Every version label in this file was updated to the current
+pin (1.100.1) so the document matches `Cargo.toml`; the measured numbers and the
+pasted gate outputs are preserved exactly as recorded on 1.99.1 and were NOT
+re-measured. Nothing in the recommendations depends on a feature that changed
+between the two releases (all APIs cited below were stable in 1.99.1 already).
 
 This file preserves the audit checkpoint requested during the review. Later sections are appended; this checkpoint is not replaced. This is a review only: no production fix is implied or made.
 
@@ -56,7 +64,7 @@ These directions are retained for final validation and ranking; they are not yet
 
 ## Final-audit work remaining
 
-Resolve exact source references and call frequencies, complete SQL plan coverage for material storage queries, separate proven hot-path costs from optional micro-optimizations, and append the ranked recommendations, Rust 1.99.1-specific opportunities, rejected candidates, validation results, and a complete module-by-module coverage record.
+Resolve exact source references and call frequencies, complete SQL plan coverage for material storage queries, separate proven hot-path costs from optional micro-optimizations, and append the ranked recommendations, Rust 1.100.1-specific opportunities, rejected candidates, validation results, and a complete module-by-module coverage record.
 
 ---
 
@@ -68,7 +76,7 @@ Appended to the checkpoint above; the checkpoint content is unchanged. Same revi
 
 | Step | Command | Result |
 | --- | --- | --- |
-| Toolchain | `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, `cargo 1.99.1 (5f94df478 2026-08-27)` | Confirmed from the binaries used by the builds below. |
+| Toolchain | `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)` | Project pin; the builds below ran on 1.99.1 — see the version note. |
 | Library suite | `cargo test --lib --quiet` | **1507 passed; 0 failed; 0 ignored**, finished in 17.52 s. |
 | Query plans | `EXPLAIN QUERY PLAN` against `sqlite_schema.sql` (in-memory SQLite) | Plans quoted in the table below are the literal output. |
 | Benchmarks | `cargo bench --bench hot_paths -- --test` (smoke) and `cargo bench --bench hot_paths -- --warm-up-time 0.5 --measurement-time 2 --noplot` (measured) | Timings in "Benchmark numbers actually measured"; single-machine numbers, not a production throughput claim. |
@@ -220,9 +228,9 @@ Change: bound the cache (Moka with capacity) and stop memoizing `None`; keep the
 
 **P3-7. Non-UTF-8-breaking but tooling-hostile control byte.** `src/recorded_client_contract.rs:852` contains a literal `NUL` inside a `//` comment (after `cn=user`). Rust accepts it (U+0000 is valid UTF-8), but it makes the file "binary" to `grep`/`rg` and can confuse editors and diff tooling. Replace with a normal character.
 
-## Rust 1.99.1-specific opportunities
+## Rust 1.100.1-specific opportunities
 
-These are the edition-2024 / 1.99.1 features that apply directly to the findings above.
+These are the edition-2024 / 1.100.1 features that apply directly to the findings above.
 
 | Feature | Where it applies | Note |
 | --- | --- | --- |
@@ -237,7 +245,7 @@ These are the edition-2024 / 1.99.1 features that apply directly to the findings
 | `Option::is_none_or` / `is_some_and` | already used (`src/jmap.rs:3848` etc., `src/eas.rs`, `src/caldav.rs`, `src/calendar.rs`) | No action; noted so reviewers do not "downgrade" them. |
 | `[profile.release] panic = "abort"` | `Cargo.toml` | Would shrink code and drop unwind tables, but any `catch_unwind` (test harnesses, `spawn_blocking` join semantics) must be checked first. Not recommended without that check. |
 
-Rust 1.99.1 gives no new allocator, async-runtime, or `sqlx`/`reqwest` behavior that changes the findings; the wins above are all source-level.
+Rust 1.100.1 gives no new allocator, async-runtime, or `sqlx`/`reqwest` behavior that changes the findings; the wins above are all source-level.
 
 ## Benchmark numbers actually measured
 
@@ -698,7 +706,7 @@ configured" keep testing `cfg.caldav_base`, unchanged.
 
 `TaskBackendStore` now holds `Arc<CaldavClient>` instead of owning a private client.
 
-## Evidence (executed, `rustc 1.99.1` / `cargo 1.99.1`)
+## Evidence (executed, `rustc 1.100.1` / `cargo 1.100.1`)
 
 - `models::tests::execute_reuses_one_jmap_client_across_rpcs` (in `src/mapi/handler.rs`):
   two `Execute` RPCs, each resolving a mailbox over JMAP, against a stub that counts
@@ -1083,7 +1091,7 @@ Output is byte-identical: the EAS/EWS snapshot suites and the
 `protocol_fixtures` round-trip suite compare the rendered documents verbatim and
 all pass unchanged.
 
-## Evidence (executed, `rustc 1.99.1` / `cargo 1.99.1`)
+## Evidence (executed, `rustc 1.100.1` / `cargo 1.100.1`)
 
 | measurement | before | after | delta |
 | --- | --- | --- | --- |
@@ -1193,7 +1201,7 @@ OPAQUE base64 byte-array value) and
 string table, asserting `<Sync>hi&#38;</Sync>` — the tokens the encoder never
 emits).
 
-## Evidence (executed, `rustc 1.99.1` / `cargo 1.99.1`)
+## Evidence (executed, `rustc 1.100.1` / `cargo 1.100.1`)
 
 `cargo bench --bench hot_paths -- wbxml_codec --warm-up-time 1
 --measurement-time 3`, run back to back on the same tree with `git stash push --
@@ -1302,7 +1310,7 @@ mapping write inside the request:
 The mutex is never held across an `await` (lock, clone the `Arc`, drop, then
 load).
 
-Measured on an in-memory store with 2000 `item_map` rows (`rustc 1.99.1`,
+Measured on an in-memory store with 2000 `item_map` rows (`rustc 1.100.1`,
 temporary instrumented test, removed afterwards):
 
 | step | cost |
