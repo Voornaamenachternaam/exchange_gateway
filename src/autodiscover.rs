@@ -298,6 +298,13 @@ fn parse_culture_from_accept_language(accept_lang: Option<&str>) -> String {
     // e.g. "en-US", "de-DE", "zh-Hans-CN"
     let parts: Vec<&str> = tag_lower.split('-').collect();
     let language = parts[0];
+    // The header is attacker-controlled: a non-RFC-5646 token (e.g.
+    // `<script>`) must never reach the `<Culture>` element, where it would
+    // produce malformed XML / injection. Only accept a plausible language
+    // subtag; anything else falls back to the documented default.
+    if !is_culture_subtag(language) {
+        return DEFAULT_CULTURE.to_string();
+    }
 
     // Find the region subtag (2-letter or 3-letter after optional script).
     // RFC 5646: region subtag is 2 alpha (ISO 3166-1) or 3 digits.
@@ -307,8 +314,15 @@ fn parse_culture_from_accept_language(accept_lang: Option<&str>) -> String {
         .rev()
         .find(|s| s.len() == 2 && s.chars().all(|c| c.is_ascii_alphabetic()));
 
-    let country = region.unwrap_or(&language);
+    let country = region.copied().unwrap_or(language);
     format!("{}:{}", language, country)
+}
+
+/// A culture subtag is a short ASCII-alphanumeric token (RFC 5646 language
+/// subtags are 2-8 alpha; regions are 2 alpha or 3 digits). This rejects every
+/// character that could break out of the `<Culture>` XML element.
+fn is_culture_subtag(s: &str) -> bool {
+    (2..=8).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
 pub fn extract_email_from_body_xml(body: &str) -> Option<String> {
@@ -680,7 +694,7 @@ fn handle_mobilesync_xml(
 </Response>
 </Autodiscover>"#,
         MOBILESYNC_RESPONSE_NS = MOBILESYNC_RESPONSE_NS,
-        culture = culture,
+        culture = xml_escape(&culture),
         email = email_escaped,
         as_url = as_url,
         display_name_element = display_name_element,
@@ -909,3 +923,6 @@ pub fn handle_autodiscover_soap(host: &str, body: &str) -> AdResponse {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod junk_tests;

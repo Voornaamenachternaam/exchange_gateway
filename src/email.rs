@@ -506,16 +506,18 @@ fn render_jmap_email_as_ews_message_inner(
     )
 }
 
-/// The exact number of bytes `xml_escape` emits for `s`: each of the five XML
-/// metacharacters expands (`&`→`&amp;` 5, `<`/`>`→`&lt;`/`&gt;` 4,
-/// `"`/`'`→`&quot;`/`&apos;` 6) and every other byte passes through unchanged.
-/// Used to bound a render without multiplying a whole body by the worst case.
+/// The exact number of bytes `xml_escape` emits for `s`: the five XML
+/// metacharacters and a carriage return expand (`&`→`&amp;` 5, `<`/`>`→
+/// `&lt;`/`&gt;` 4, `"`/`'`→`&quot;`/`&apos;` 6, `\r`→`&#13;` 5) and every
+/// other byte passes through unchanged. Used to bound a render without
+/// multiplying a whole body by the worst case.
 pub(crate) fn xml_escaped_len(s: &str) -> usize {
     s.bytes()
         .map(|b| match b {
             b'&' => 5,
             b'<' | b'>' => 4,
             b'"' | b'\'' => 6,
+            b'\r' => 5,
             _ => 1,
         })
         .fold(0usize, usize::saturating_add)
@@ -526,7 +528,7 @@ pub(crate) fn xml_escaped_len(s: &str) -> usize {
 /// MIME payload of `mime_len` bytes.
 ///
 /// The escaped portion is counted EXACTLY: [`xml_escaped_len`] sums each byte's
-/// real `xml_escape` expansion (`&amp;`/`&lt;`/`&gt;`/`&quot;`/`&apos;`), so a
+/// real `xml_escape` expansion (`&amp;`/`&lt;`/`&gt;`/`&quot;`/`&apos;`/`&#13;`), so a
 /// large ASCII body is not multiplied by a worst-case 6× factor and falsely
 /// rejected as oversized. A fixed per-element markup allowance plus the header
 /// markup and the base64 MIME (`ceil(n/3)*4`) complete the bound. Callers use

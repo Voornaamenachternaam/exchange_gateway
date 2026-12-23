@@ -25,7 +25,6 @@
 
 use crate::auth::CredentialCheck;
 use anyhow::{Result, anyhow};
-use dashmap::DashMap;
 use moka::Expiry;
 use moka::sync::Cache;
 use percent_encoding::percent_decode_str;
@@ -1621,6 +1620,13 @@ impl CalendarWriteError {
 /// while eliminating redundant HTTP GETs per method call.
 const SESSION_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// Capacity of the per-username session cache. A TTL alone does not bound the
+/// map: every username that ever authenticated would pin an `Arc<JmapSession>`
+/// until the process exits, so a high-cardinality user churn grows it without
+/// bound (ROADMAP item 14). `moka` reclaims both expired and over-capacity
+/// entries.
+const SESSION_CACHE_MAX_ENTRIES: u64 = 10_000;
+
 /// How long a *positive* JMAP credential probe is trusted before the next
 /// probe. Kept short so a password changed directly on Stalwart takes effect
 /// within this window even before the gateway's own eviction kicks in.
@@ -1673,8 +1679,12 @@ fn build_submission_success_patch(
 pub struct JmapClient {
     base_url: String,
     client: reqwest::Client,
-    /// Cached sessions keyed by username, with expiry time.
-    session_cache: Arc<DashMap<String, (Instant, Arc<JmapSession>)>>,
+    /// Cached sessions keyed by username.
+    ///
+    /// Bounded by `max_capacity` AND expired after [`SESSION_CACHE_TTL`]: a TTL
+    /// check alone left every username's entry in the map forever, so a
+    /// high-cardinality user churn grew it without bound (ROADMAP item 14).
+    session_cache: Cache<String, Arc<JmapSession>>,
     /// Credential-probe cache keyed by `username:sha256(password)`.
     ///
     /// The EAS/EWS front doors authenticate every request; without this, each
@@ -1714,11 +1724,18 @@ pub struct JmapClient {
     max_response_bytes: usize,
 }
 
-/// Per-account `Identity/get` cache: `username:accountId` → (fetched-at, list).
-type IdentityCache = Arc<DashMap<String, (Instant, Arc<Vec<JmapIdentity>>)>>;
+/// Per-account `Identity/get` cache: `username:accountId` → list.
+///
+/// Bounded and expiring like the session cache: an identity list is small but a
+/// per-(user, account) entry retained forever would grow with the number of
+/// accounts the gateway ever served (ROADMAP item 14).
+type IdentityCache = Cache<String, Arc<Vec<JmapIdentity>>>;
 
 /// How long a resolved `Identity/get` list is reused for submission.
 const IDENTITY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Capacity of the `Identity/get` cache (see [`IdentityCache`]).
+const IDENTITY_CACHE_MAX_ENTRIES: u64 = 10_000;
 
 /// A JMAP `Identity` object (RFC 8621 §6) — the properties the submission
 /// path needs.
@@ -2097,6 +2114,22 @@ impl std::fmt::Display for ApiResponseTooLarge {
 
 impl std::error::Error for ApiResponseTooLarge {}
 
+/// A `CalendarEvent/get` that authoritatively reported the requested id in
+/// `notFound` (RFC 8621 §5.1). Distinct from a transport/backend failure so a
+/// caller can answer "the item is gone" instead of a retryable error.
+#[derive(Debug)]
+pub struct CalendarEventMissing {
+    pub id: String,
+}
+
+impl std::fmt::Display for CalendarEventMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CalendarEvent not found: {}", self.id)
+    }
+}
+
+impl std::error::Error for CalendarEventMissing {}
+
 /// Ceiling on one JMAP API response body. A `Mailbox/query` walk or an
 /// `Email/get` page is bounded by the request, but the RESPONSE is authored by
 /// the backend; `resp.json()`/`resp.text()` previously buffered whatever it
@@ -2164,6 +2197,46 @@ async fn read_body_bounded(
     Ok(body)
 }
 
+/// Largest backend ERROR body retained for a log/error message.
+///
+/// An error page is attacker-influenced backend output: reading it whole with
+/// `Response::text()` buffers however much the server sends, so every failure
+/// path keeps at most this prefix instead.
+const ERROR_BODY_PREVIEW_BYTES: usize = 4 * 1024;
+
+/// Read up to `limit` bytes of an ERROR response body for the message/log.
+///
+/// Unlike [`read_body_bounded`], a body LARGER than `limit` is not an error:
+/// the prefix is kept and the rest discarded, so an oversized error page still
+/// yields its explanation without an unbounded allocation.
+/// Read at most `limit` bytes of an error body into a lossy string.
+///
+/// Bounds: at most `limit` INPUT bytes are buffered (the chunk is sliced, so a
+/// single huge chunk cannot over-allocate), and `String::from_utf8_lossy`
+/// expands each invalid byte to a 3-byte U+FFFD — so the returned string is
+/// `<= 3 * limit` bytes. `limit` is a constant (`ERROR_BODY_PREVIEW_BYTES`), so
+/// the worst case is a fixed 12 KiB per error, never the server's body size.
+async fn read_error_preview(mut resp: reqwest::Response, limit: usize) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let remaining = limit.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if chunk.len() >= remaining {
+                    buf.extend_from_slice(&chunk[..remaining]);
+                    break;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 impl JmapClient {
     /// Standard Email/get property list (RFC 8621 §4.1.3) covering everything
     /// the gateway needs to render EWS/EAS: the metadata used by SyncFolderItems
@@ -2196,6 +2269,25 @@ impl JmapClient {
         "inReplyTo",
         "references",
         "header:raw",
+    ];
+    /// RFC 8621 §4.1.4 `bodyProperties`: the body-part metadata the gateway
+    /// needs. Stalwart honors this list LITERALLY, so omitting `name`,
+    /// `disposition` or `cid` returns `null` for every attachment — which
+    /// loses EAS/EWS attachment names and the inline `Content-ID`
+    /// (`PR_ATTACH_CONTENT_ID`). `value` carries the decoded text/html body
+    /// when `fetchTextBodyValues`/`fetchHTMLBodyValues` is set.
+    pub(crate) const BODY_PROPERTIES: &[&str] = &[
+        "partId",
+        "blobId",
+        "size",
+        "name",
+        "type",
+        "charset",
+        "disposition",
+        "cid",
+        "language",
+        "location",
+        "value",
     ];
     /// Create a new JMAP client pointing at the Stalwart JMAP endpoint.
     pub fn new(base_url: &str) -> Result<Self> {
@@ -2241,7 +2333,10 @@ impl JmapClient {
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             client,
-            session_cache: Arc::new(DashMap::new()),
+            session_cache: Cache::builder()
+                .max_capacity(SESSION_CACHE_MAX_ENTRIES)
+                .time_to_live(SESSION_CACHE_TTL)
+                .build(),
             session_auth: Cache::builder()
                 .max_capacity(max_entries.max(1))
                 .expire_after(SessionAuthExpiry {
@@ -2251,9 +2346,50 @@ impl JmapClient {
                 .build(),
             health_probes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             request_permits: Arc::new(tokio::sync::Semaphore::new(DEFAULT_MAX_CONCURRENT_REQUESTS)),
-            identity_cache: Arc::new(DashMap::new()),
+            identity_cache: Cache::builder()
+                .max_capacity(IDENTITY_CACHE_MAX_ENTRIES)
+                .time_to_live(IDENTITY_CACHE_TTL)
+                .build(),
             max_response_bytes: MAX_API_RESPONSE_BYTES,
         })
+    }
+
+    /// Override the session/identity cache TTLs and capacities.
+    ///
+    /// The production values ([`SESSION_CACHE_TTL`], [`IDENTITY_CACHE_TTL`])
+    /// are minutes long, so a test that must observe expiry cannot use them.
+    /// This rebuilds both caches with the given limits; `AppState` keeps the
+    /// defaults.
+    pub fn with_cache_limits(
+        mut self,
+        session_ttl: std::time::Duration,
+        identity_ttl: std::time::Duration,
+        max_entries: u64,
+    ) -> Self {
+        let max_entries = max_entries.max(1);
+        self.session_cache = Cache::builder()
+            .max_capacity(max_entries)
+            .time_to_live(session_ttl)
+            .build();
+        self.identity_cache = Cache::builder()
+            .max_capacity(max_entries)
+            .time_to_live(identity_ttl)
+            .build();
+        self
+    }
+
+    /// Number of live (unexpired) entries in the session cache, after running
+    /// pending maintenance. Observability for the reclamation tests.
+    pub fn session_cache_entries(&self) -> u64 {
+        self.session_cache.run_pending_tasks();
+        self.session_cache.entry_count()
+    }
+
+    /// Number of live (unexpired) entries in the identity cache, after running
+    /// pending maintenance.
+    pub fn identity_cache_entries(&self) -> u64 {
+        self.identity_cache.run_pending_tasks();
+        self.identity_cache.entry_count()
     }
 
     /// Get the base URL for this JMAP client.
@@ -2308,18 +2444,35 @@ impl JmapClient {
     }
 
     /// Swap the scheme+host[+port] of a JMAP URL template (e.g. `downloadUrl`
-    /// or `uploadUrl`) with the configured internal `base_url`, preserving the
-    /// path, query, and `{accountId}`/`{blobId}` placeholders.
+    /// or `uploadUrl`) with the ORIGIN of the configured internal `base_url`,
+    /// preserving the path, query, and `{accountId}`/`{blobId}` placeholders.
     ///
-    /// Returns `None` if `template` is not a valid URL with a host part.
+    /// Only the origin is swapped: `base_url` may itself carry a path (the
+    /// default `GATEWAY_JMAP_BASE` is `http://stalwart:8080/jmap`), and the
+    /// session template path already includes the `/jmap` prefix. Prepending
+    /// the whole base would double it (`/jmap/jmap/upload/...`), which 404s.
+    ///
+    /// Returns `None` if `template` is not a valid URL with a host part or
+    /// `base_url` is not an http(s) origin.
     fn internalize_template(template: &str, base_url: &str) -> Option<String> {
-        // Find where the path begins (3rd '/' after the scheme, or first '/' overall).
+        let base = url::Url::parse(base_url).ok()?;
+        if !matches!(base.scheme(), "http" | "https") {
+            return None;
+        }
+        let origin = base.origin().ascii_serialization();
+        // The authority ends at the first '/', '?', or '#' after the scheme.
+        // Using the first '/' alone is wrong for a query-only template such as
+        // `http://host?upload=/raw/{accountId}`: the first slash is INSIDE the
+        // query, so the origin rebase would drop the `?upload=` and post to the
+        // wrong path. Splitting on any of the three keeps a query-only template
+        // query-only and preserves a path+query template verbatim.
         let scheme_end = template.find("://")?;
         let after_scheme = &template[scheme_end + 3..];
-        let path_start = after_scheme.find('/').map(|p| scheme_end + 3 + p)?;
-        let template_path = &template[path_start..];
-        let base = base_url.trim_end_matches('/');
-        Some(format!("{base}{template_path}"))
+        let rest = match after_scheme.find(['/', '?', '#']) {
+            Some(i) => &after_scheme[i..],
+            None => "",
+        };
+        Some(format!("{origin}{rest}"))
     }
 
     /// Build the download URL for a blob, validating that `blob_id` conforms
@@ -2384,15 +2537,15 @@ impl JmapClient {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_error_preview(resp, ERROR_BODY_PREVIEW_BYTES).await;
             return Err(anyhow!("JMAP blob download returned {}: {}", status, body));
         }
 
-        Ok(resp
-            .bytes()
-            .await
-            .map_err(|e| anyhow!("JMAP blob download body read failed: {}", e))?
-            .to_vec())
+        // Bounded like every other backend read: this download is used for
+        // meeting requests, contact photos and MIME sources, so a hostile or
+        // malfunctioning backend must not be able to stream an unbounded body
+        // into memory.
+        read_body_bounded(resp, self.max_response_bytes, false).await
     }
 
     /// Download a blob like [`Self::download_blob`], but with a hard byte cap
@@ -2433,7 +2586,7 @@ impl JmapClient {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_error_preview(resp, ERROR_BODY_PREVIEW_BYTES).await;
             return Err(anyhow!("JMAP blob download returned {}: {}", status, body));
         }
 
@@ -2457,7 +2610,7 @@ impl JmapClient {
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
             let chunk = chunk.map_err(|e| anyhow!("JMAP blob download stream failed: {}", e))?;
-            if buf.len() + chunk.len() > max_bytes {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
                 return Err(anyhow::Error::new(BlobTooLarge { limit: max_bytes }));
             }
             buf.extend_from_slice(&chunk);
@@ -2546,7 +2699,7 @@ impl JmapClient {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_error_preview(resp, ERROR_BODY_PREVIEW_BYTES).await;
             return Err(match status.as_u16() {
                 401 | 403 => BlobFetchError::AccessDenied(format!(
                     "JMAP blob download returned {}: {}",
@@ -2609,7 +2762,7 @@ impl JmapClient {
                 BlobFetchError::Server(anyhow!("JMAP blob download stream failed: {}", e))
             })?;
             let chunk_start = position;
-            let chunk_end = position + chunk.len() as u64;
+            let chunk_end = position.saturating_add(chunk.len() as u64);
             match &range {
                 // One chunk can straddle the window boundaries: copy only
                 // the intersection of [chunk_start, chunk_end) with the
@@ -2622,14 +2775,17 @@ impl JmapClient {
                     }
                 }
                 None => {
-                    data.extend_from_slice(&chunk);
-                    if data.len() > max_bytes {
+                    // Check BEFORE growing the buffer: a check after
+                    // `extend_from_slice` would let a single oversized chunk
+                    // allocate past the cap before it was refused.
+                    if data.len().saturating_add(chunk.len()) > max_bytes {
                         return Err(BlobFetchError::TooLarge {
                             total: chunk_end,
                             limit: max_bytes,
                             consumed: chunk_end,
                         });
                     }
+                    data.extend_from_slice(&chunk);
                 }
             }
             position = chunk_end;
@@ -2784,7 +2940,7 @@ impl JmapClient {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_error_preview(resp, ERROR_BODY_PREVIEW_BYTES).await;
             return Err(anyhow!("JMAP blob upload returned {}: {}", status, body));
         }
 
@@ -2792,7 +2948,11 @@ impl JmapClient {
         // or via a Location header. RFC 8620 §3.2 defines the response as a
         // JSON object `{"accountId", "blobId", "type", "size"}`; a quoted
         // string or a bare id is also accepted for older servers.
-        let response_body = resp.text().await.unwrap_or_default();
+        //
+        // The body is bounded before decode: an upload acknowledgment is tiny,
+        // so a huge one is a malfunctioning/hostile backend, not a blob id.
+        let response_bytes = read_body_bounded(resp, self.max_response_bytes, false).await?;
+        let response_body = String::from_utf8_lossy(&response_bytes);
         let trimmed = response_body.trim();
         let blob_id = match serde_json::from_str::<serde_json::Value>(trimmed) {
             Ok(serde_json::Value::String(s)) => s,
@@ -2821,12 +2981,9 @@ impl JmapClient {
         username: &str,
         password: &SecretString,
     ) -> Result<Arc<JmapSession>> {
-        // Check the cache first — return if not expired.
-        if let Some(entry) = self.session_cache.get(username)
-            && entry.key().as_str() == username
-            && entry.value().0 > Instant::now()
-        {
-            return Ok(entry.value().1.clone());
+        // Check the cache first — `moka` drops the entry once the TTL passes.
+        if let Some(session) = self.session_cache.get(username) {
+            return Ok(session);
         }
 
         let url = format!("{}/session", self.base_url);
@@ -2844,7 +3001,7 @@ impl JmapClient {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_error_preview(resp, ERROR_BODY_PREVIEW_BYTES).await;
             return Err(anyhow!(
                 "JMAP session request returned {}: {}",
                 status,
@@ -2852,9 +3009,11 @@ impl JmapClient {
             ));
         }
 
-        let mut session: JmapSession = resp
-            .json()
-            .await
+        // The session body is backend-authored: bound it BEFORE decode so a
+        // hostile/malfunctioning server cannot drive an unbounded allocation
+        // through `Response::json()` (which buffers whatever it is sent).
+        let body = read_body_bounded(resp, self.max_response_bytes, false).await?;
+        let mut session: JmapSession = serde_json::from_slice(&body)
             .map_err(|e| anyhow!("Failed to parse JMAP session: {}", e))?;
         // Override the API URL with the configured base URL.
         // Stalwart's session returns the external apiUrl (e.g.
@@ -2911,11 +3070,27 @@ impl JmapClient {
             session.event_source_url = internal;
         }
 
-        // Cache the session with expiry
-        let expires = Instant::now() + SESSION_CACHE_TTL;
+        // Likewise pin the upload URL (RFC 8621 §4.1.2 `uploadUrl`) to the
+        // configured internal `base_url`. Uploads carry the user's Basic auth
+        // and the message/attachment bytes; the session advertises the
+        // external hostname (the normal production topology), and
+        // `upload_blob_bytes` refuses to send credentials to a different
+        // origin, so without this rebase every upload would fail.
+        if let Some(internal) = Self::internalize_template(&session.upload_url, &self.base_url)
+            && internal != session.upload_url
+        {
+            debug!(
+                target: "jmap",
+                session_upload_url = %session.upload_url,
+                "Overriding session uploadUrl with internal base for blob uploads"
+            );
+            session.upload_url = internal;
+        }
+
+        // Cache the session; `moka` expires it after SESSION_CACHE_TTL.
         let session = Arc::new(session);
         self.session_cache
-            .insert(username.to_string(), (expires, session.clone()));
+            .insert(username.to_string(), session.clone());
 
         Ok(session)
     }
@@ -3106,7 +3281,7 @@ impl JmapClient {
                         "path": "/ids",
                     },
                     "properties": properties,
-                    "bodyProperties": ["partId", "blobId", "size", "type", "charset", "value"],
+                    "bodyProperties": Self::BODY_PROPERTIES,
                     // RFC 8621 §4.4.1: without these arguments the server only
                     // returns body values for text/plain parts. Requesting both
                     // text and HTML values lets the gateway serve Type 2 (HTML)
@@ -3594,15 +3769,22 @@ impl JmapClient {
 
         for (method, data, _) in response.method_responses {
             if method == "Email/query" {
+                // RFC 8621 §5.5: `ids` is a String[] and is REQUIRED. A
+                // missing/non-array value or a non-string element is a
+                // malformed result, not an empty page: answering `Ok([])` would
+                // turn a backend bug into a successful "no messages match" (the
+                // category collector would report an empty category set).
                 let ids = data
                     .get("ids")
                     .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_str().map(String::from))
-                            .collect()
+                    .ok_or_else(|| anyhow!("Email/query result has no `ids` array: {data}"))?
+                    .iter()
+                    .map(|x| {
+                        x.as_str()
+                            .map(String::from)
+                            .ok_or_else(|| anyhow!("Email/query returned a non-string id: {x}"))
                     })
-                    .unwrap_or_default();
+                    .collect::<Result<Vec<String>>>()?;
                 return Ok(ids);
             }
             // RFC 8620 §3.6.2: a failed invocation comes back as a method-level
@@ -3868,7 +4050,7 @@ impl JmapClient {
             "accountId": account_id,
             "ids": chunk,
             "properties": props,
-            "bodyProperties": ["partId", "blobId", "size", "type", "charset", "value"],
+            "bodyProperties": Self::BODY_PROPERTIES,
         });
         if fetch_bodies {
             // RFC 8621 §4.4.1: without these arguments the server returns
@@ -3954,7 +4136,7 @@ impl JmapClient {
             "accountId": account_id,
             "ids": [email_id],
             "properties": json!(Self::MAIL_PROPERTIES),
-            "bodyProperties": ["partId", "blobId", "size", "type", "charset", "value"],
+            "bodyProperties": Self::BODY_PROPERTIES,
         });
         if fetch_bodies {
             arguments["fetchTextBodyValues"] = json!(true);
@@ -6135,7 +6317,10 @@ impl JmapClient {
         let resp = self
             .api_call(
                 self.base_url(),
-                &["urn:ietf:params:jmap:core"],
+                // RFC 9404: `Blob/get` requires the `urn:ietf:params:jmap:blob`
+                // capability in `using`. Stalwart enforces it (a request that
+                // omits it is rejected), so the script blob could not be read.
+                &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:blob"],
                 vec![(
                     "Blob/get",
                     json!({
@@ -6316,10 +6501,8 @@ impl JmapClient {
         password: &SecretString,
     ) -> Result<Arc<Vec<JmapIdentity>>> {
         let key = format!("{username}:{account_id}");
-        if let Some(entry) = self.identity_cache.get(&key)
-            && entry.0.elapsed() < IDENTITY_CACHE_TTL
-        {
-            return Ok(entry.1.clone());
+        if let Some(list) = self.identity_cache.get(&key) {
+            return Ok(list);
         }
         let resp = self
             .api_call(
@@ -6352,8 +6535,7 @@ impl JmapClient {
             return Err(anyhow!("Identity/get returned no identities for account"));
         }
         let list = Arc::new(list);
-        self.identity_cache
-            .insert(key, (Instant::now(), list.clone()));
+        self.identity_cache.insert(key, list.clone());
         Ok(list)
     }
 
@@ -8039,8 +8221,20 @@ impl JmapClient {
             // HTML 200, or any other non-JMAP responder can return one without
             // ever having authenticated anyone. Require the body to be a real
             // RFC 8621 §2 JMAP session object; a parse failure is a backend
-            // error (retryable), never a cached positive.
-            match resp.json::<JmapSession>().await {
+            // error (retryable), never a cached positive. The body is bounded
+            // BEFORE decode like every other backend response: this probe
+            // fronts every EAS/EWS request, so an unbounded read here would be
+            // an unauthenticated-path allocation sink.
+            let body = match read_body_bounded(resp, self.max_response_bytes, false).await {
+                Ok(body) => body,
+                Err(e) => {
+                    return CredentialCheck::BackendError(format!(
+                        "JMAP session response was not readable: {}",
+                        e
+                    ));
+                }
+            };
+            match serde_json::from_slice::<JmapSession>(&body) {
                 Ok(_) => CredentialCheck::Valid,
                 Err(e) => CredentialCheck::BackendError(format!(
                     "JMAP session response was not a valid session object: {}",
@@ -8061,7 +8255,7 @@ impl JmapClient {
             // cache entry expires on its own.
             CredentialCheck::Invalid
         } else {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_error_preview(resp, ERROR_BODY_PREVIEW_BYTES).await;
             CredentialCheck::BackendError(format!(
                 "JMAP session request returned {}: {}",
                 status, body
@@ -9163,12 +9357,16 @@ impl JmapClient {
                     return Ok((ics, id, etag));
                 }
             }
+            // RFC 8620 §5.3: only an explicit `notFound` entry for THIS id is
+            // authoritative. A malformed `notFound` (or one naming another id)
+            // proves nothing, so it falls through to the retryable read error.
             if method == "CalendarEvent/get"
-                && let Some(not_found) = data.get("notFound")
-                && !not_found.is_null()
-                && not_found.as_array().is_none_or(|a| !a.is_empty())
+                && let Some(ids) = data.get("notFound").and_then(|v| v.as_array())
+                && ids.iter().any(|v| v.as_str() == Some(event_id))
             {
-                return Err(anyhow!("CalendarEvent not found: {}", event_id));
+                return Err(anyhow::Error::new(CalendarEventMissing {
+                    id: event_id.to_string(),
+                }));
             }
         }
 
@@ -10694,6 +10892,10 @@ fn copy_import_entry(source: &Value, mailbox_ids: Value) -> Result<Value> {
     Ok(Value::Object(entry))
 }
 
+#[cfg(test)]
+mod body_bound_tests;
+#[cfg(test)]
+mod cache_tests;
 #[cfg(test)]
 mod junk_tests;
 #[cfg(test)]

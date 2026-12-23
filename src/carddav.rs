@@ -14,6 +14,19 @@ use tracing::warn;
 pub struct CarddavClient {
     pub base: String,
     pub client: Client,
+    /// Ceiling on ONE vCard RESOURCE body.
+    ///
+    /// A vCard carries its photo base64-inflated (4/3) and folded (RFC 6350
+    /// §3.2), so a single resource is legitimately larger than one line of a
+    /// LISTING; it is bounded by [`crate::contacts::contact_vcard_body_cap`]
+    /// (derived from the contact-photo cap) rather than by the listing
+    /// ceiling, which would refuse a legitimate maximum-size photo.
+    pub vcard_body_cap: usize,
+    /// Ceiling on a LISTING body (an `addressbook-query` REPORT or the
+    /// fallback PROPFIND multistatus). Defaults to
+    /// [`MAX_CARDDAV_BODY_BYTES`]; injectable so a test can drive the
+    /// oversized-listing fallback without materialising a 32 MiB body.
+    pub listing_body_cap: usize,
 }
 
 /// Represents a contact entry from CardDAV.
@@ -29,12 +42,138 @@ fn dav_status_code(text: &str) -> Option<u16> {
     text.split_whitespace().find_map(|t| t.parse::<u16>().ok())
 }
 
+/// What one `<response>` in a DAV multistatus says about its resource.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DavMember {
+    /// The server answered for the resource (or for the collection itself).
+    Present,
+    /// The server authoritatively reports the resource as gone (404/410).
+    Gone,
+    /// The server could NOT answer for this resource (any other non-2xx), so
+    /// the listing cannot be trusted to be complete.
+    Failed,
+}
+
+/// Classify one `<response>` of a CardDAV multistatus (RFC 4918 §13.1.2).
+///
+/// RFC 4918 §13.1.2 distinguishes the RESOURCE status (a direct `<status>`
+/// child of `<response>`) from a PROPSTAT status (nested inside
+/// `<propstat>`). Only a response-level 404/410 means the contact is absent; a
+/// propstat 404 just says the requested property is missing while the contact
+/// is live. Any OTHER non-2xx — including the collection-level 507 a truncated
+/// multistatus carries (RFC 6352 §8.6.2) — means the server could not answer,
+/// so a listing built from this multistatus would silently omit a live member
+/// and the EAS diff would then report it as deleted.
+fn classify_dav_response(resp_elem: &roxmltree::Node<'_, '_>) -> DavMember {
+    let mut gone = false;
+    for st in resp_elem.children().filter(|n| n.has_tag_name("status")) {
+        let Some(code) = st.text().and_then(dav_status_code) else {
+            continue;
+        };
+        if (200..300).contains(&code) {
+            continue;
+        }
+        if code == 404 || code == 410 {
+            gone = true;
+        } else {
+            return DavMember::Failed;
+        }
+        break;
+    }
+    for ps in resp_elem.children().filter(|n| n.has_tag_name("propstat")) {
+        for st in ps.children().filter(|n| n.has_tag_name("status")) {
+            let Some(code) = st.text().and_then(dav_status_code) else {
+                continue;
+            };
+            // A 404 PROPSTAT means the property is missing, not the resource.
+            if (200..300).contains(&code) || code == 404 {
+                continue;
+            }
+            return DavMember::Failed;
+        }
+    }
+    if gone {
+        DavMember::Gone
+    } else {
+        DavMember::Present
+    }
+}
+
+/// The identity of a listing href: the absolute URL it resolves to against the
+/// addressbook home.
+///
+/// Used for membership comparison (listing dedup, the multiget-served set) AND
+/// by `contacts::plan_contact_diff`, so a contact keeps its ServerId when a
+/// later listing spells the SAME resource differently. RFC 4918 §9.1 lets a
+/// multistatus answer a bare leaf name (`a.vcf`) or a path
+/// (`/dav/card/u/a.vcf`) for the same resource, so comparing raw strings would
+/// treat one contact as two — and `contacts::contact_server_id` hashes the
+/// href, so the client would be handed two ServerIds for it. An href that
+/// cannot be resolved compares against itself.
+pub(crate) fn href_identity(home: &str, href: &str) -> String {
+    reqwest::Url::parse(home)
+        .and_then(|base| base.join(href))
+        .map(|url| url.to_string())
+        .unwrap_or_else(|_| href.to_string())
+}
+
+/// Ceiling on a CardDAV LISTING body.
+///
+/// An `addressbook-query` multistatus carries every vCard of the address book
+/// (inline photos included) and is entirely backend-authored, so it is bounded
+/// BEFORE decode. The value IS CalDAV's `MAX_CALDAV_BODY_BYTES` — one ceiling
+/// for every DAV body — and a larger listing is refused with the typed
+/// [`crate::caldav::CalDavBodyTooLarge`] instead of buffered whole. An
+/// oversized `addressbook-query` REPORT then degrades to the per-resource
+/// fallback (each card has its own, larger single-resource ceiling); an
+/// oversized PROPFIND is a hard refusal.
+pub(crate) const MAX_CARDDAV_BODY_BYTES: usize = crate::caldav::MAX_CALDAV_BODY_BYTES;
+
+/// Read a CardDAV response body, refusing one past `limit` with the typed
+/// [`crate::caldav::CalDavBodyTooLarge`].
+///
+/// `Content-Length` short-circuits the read; without it the body is streamed
+/// with a running total so the ceiling is enforced BEFORE the bytes are
+/// retained. Typed (not a plain `anyhow!`) so a caller can tell a bound from a
+/// transport failure, exactly as the CalDAV reader does.
+pub(crate) async fn read_body_capped_to(
+    mut resp: reqwest::Response,
+    limit: usize,
+) -> Result<String> {
+    if let Some(len) = resp.content_length()
+        && len as usize > limit
+    {
+        return Err(anyhow::Error::new(crate::caldav::CalDavBodyTooLarge {
+            limit,
+        }));
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| anyhow!("CardDAV body read failed: {}", e))?
+    {
+        if buf.len().saturating_add(chunk.len()) > limit {
+            return Err(anyhow::Error::new(crate::caldav::CalDavBodyTooLarge {
+                limit,
+            }));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 impl CarddavClient {
     /// Construct a new CardDAV client from configuration.
     pub fn new(cfg: &Config) -> Result<Self> {
         let client = Client::builder().timeout(Duration::from_secs(30)).build()?;
         let base = Self::sanitize_base_url(&cfg.carddav_base);
-        Ok(Self { base, client })
+        Ok(Self {
+            base,
+            client,
+            vcard_body_cap: crate::contacts::contact_vcard_body_cap(cfg),
+            listing_body_cap: MAX_CARDDAV_BODY_BYTES,
+        })
     }
 
     /// Derive CardDAV base from CalDAV base if not explicitly configured.
@@ -42,10 +181,15 @@ impl CarddavClient {
     /// so a CalDAV base of `http://host:port/dav` (or `.../dav/`) maps to
     /// `http://host:port/dav/card`. Any other shape keeps its path and gains
     /// a `/card` segment.
-    pub fn from_caldav_base(caldav_base: &str) -> Result<Self> {
+    pub fn from_caldav_base(caldav_base: &str, vcard_body_cap: usize) -> Result<Self> {
         let base = Self::derive_base_from_caldav(caldav_base);
         let client = Client::builder().timeout(Duration::from_secs(30)).build()?;
-        Ok(Self { base, client })
+        Ok(Self {
+            base,
+            client,
+            vcard_body_cap,
+            listing_body_cap: MAX_CARDDAV_BODY_BYTES,
+        })
     }
 
     /// Pure derivation of the CardDAV base from a CalDAV base, used by both
@@ -176,10 +320,15 @@ impl CarddavClient {
             .ok_or_else(|| anyhow!("CardDAV GET failed: 404 Not Found"))
     }
 
-    /// [`Self::get_contact`], but a 404 is `Ok(None)`: the member the server
-    /// listed has vanished (a deletion race), which a caller may skip. Any
-    /// other failure is still an error — a listing that silently dropped an
-    /// unreadable member would read as "this contact has no photo".
+    /// [`Self::get_contact`], but a 404/410 is `Ok(None)`: the member the
+    /// server listed has vanished (a deletion race, RFC 9110 §15.5.5), which a
+    /// caller may skip. Any other failure is still an error — a listing that
+    /// silently dropped an unreadable member would read as "this contact has
+    /// no photo".
+    ///
+    /// The body is bounded by [`Self::vcard_body_cap`], NOT by the listing
+    /// ceiling: one vCard's photo is base64-inflated, so a legitimate
+    /// maximum-size photo is larger than a listing line.
     pub async fn get_contact_optional(
         &self,
         username: &str,
@@ -213,7 +362,9 @@ impl CarddavClient {
             .basic_auth(username, Some(password))
             .send()
             .await?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        if resp.status() == reqwest::StatusCode::NOT_FOUND
+            || resp.status() == reqwest::StatusCode::GONE
+        {
             return Ok(None);
         }
         if !resp.status().is_success() {
@@ -224,7 +375,16 @@ impl CarddavClient {
             .get("ETag")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
-        Ok(Some((resp.text().await?, etag)))
+        let body = read_body_capped_to(resp, self.vcard_body_cap).await?;
+        // A 2xx with a blank body is NOT a contact: a vCard is delimited by
+        // BEGIN:VCARD/END:VCARD (RFC 6350 §3.3), so an empty resource is a
+        // backend fault. Reporting it as "absent" would drop a listed member
+        // from a SUCCESSFUL listing, which the EAS diff then reports as a
+        // deletion — fail closed instead.
+        if body.trim().is_empty() {
+            return Err(anyhow!("CardDAV GET returned an empty vCard for {}", href));
+        }
+        Ok(Some((body, etag)))
     }
 
     /// Create or update a contact.
@@ -373,7 +533,7 @@ impl CarddavClient {
         if resp.status() != reqwest::StatusCode::MULTI_STATUS {
             return Ok(None);
         }
-        let xml = resp.text().await?;
+        let xml = read_body_capped_to(resp, self.listing_body_cap).await?;
         let doc =
             roxmltree::Document::parse(&xml).map_err(|e| anyhow!("XML parse error: {}", e))?;
         let mut hrefs = Vec::new();
@@ -390,47 +550,16 @@ impl CarddavClient {
             // "no photo". This is checked BEFORE excluding the empty/collection
             // href: RFC 6352 §8.6.2 permits a truncated multistatus with a
             // collection-level 507, and that href ends in '/'.
-            // RFC 4918 §13.1.2 distinguishes the RESOURCE status (a direct
-            // `<status>` child of `<response>`) from a PROPSTAT status (nested
-            // inside `<propstat>`). Only a response-level 404/410 means the
-            // contact is absent; a propstat 404 just says the requested
-            // property (here `getetag`) is missing while the contact is live.
-            let mut gone = false;
-            for st in resp_elem.children().filter(|n| n.has_tag_name("status")) {
-                let Some(code) = st.text().and_then(dav_status_code) else {
-                    continue;
-                };
-                if (200..300).contains(&code) {
-                    continue;
-                }
-                if code == 404 || code == 410 {
-                    gone = true;
-                } else {
-                    member_failed = true;
-                }
-                break;
-            }
-            // A non-2xx PROPSTAT status is a per-PROPERTY failure, not resource
-            // absence. A 404 (property missing) keeps the href; anything else
-            // (e.g. a 507 collection truncation, RFC 6352 §8.6.2) makes the
-            // listing unusable.
-            for ps in resp_elem.children().filter(|n| n.has_tag_name("propstat")) {
-                for st in ps.children().filter(|n| n.has_tag_name("status")) {
-                    let Some(code) = st.text().and_then(dav_status_code) else {
-                        continue;
-                    };
-                    if (200..300).contains(&code) || code == 404 {
-                        continue;
-                    }
+            match classify_dav_response(&resp_elem) {
+                DavMember::Failed => {
                     member_failed = true;
                     break;
                 }
-                if member_failed {
-                    break;
-                }
+                DavMember::Gone => continue,
+                DavMember::Present => {}
             }
             // The collection itself is not a member (trailing slash).
-            if href.is_empty() || href.ends_with('/') || gone {
+            if href.is_empty() || href.ends_with('/') {
                 continue;
             }
             hrefs.push(href.to_string());
@@ -482,7 +611,27 @@ impl CarddavClient {
             return self.list_contacts_fallback(username, password).await;
         }
 
-        let xml = resp.text().await?;
+        let xml = match read_body_capped_to(resp, self.listing_body_cap).await {
+            Ok(xml) => xml,
+            // A SUCCESSFUL REPORT whose aggregate body exceeds the listing
+            // ceiling is not an unusable address book: every individual card
+            // may still fit its own (base64-inflated) ceiling. Degrade to
+            // PROPFIND + per-resource GETs — the same fallback the Tasks/Notes
+            // `calendar-query` path uses for an oversized aggregate — instead
+            // of failing the collection forever while the backend keeps
+            // sending the same listing.
+            Err(e)
+                if e.downcast_ref::<crate::caldav::CalDavBodyTooLarge>()
+                    .is_some() =>
+            {
+                tracing::warn!(
+                    target: "carddav",
+                    "addressbook-query REPORT exceeds the listing ceiling; falling back to per-resource GETs"
+                );
+                return self.list_contacts_fallback(username, password).await;
+            }
+            Err(e) => return Err(e),
+        };
         let doc =
             roxmltree::Document::parse(&xml).map_err(|e| anyhow!("XML parse error: {}", e))?;
 
@@ -491,6 +640,19 @@ impl CarddavClient {
 
         // Process each <D:response> element containing a contact
         for resp_elem in doc.descendants().filter(|n| n.has_tag_name("response")) {
+            // RFC 6352 §8.6.2 permits a TRUNCATED multistatus, and a member the
+            // server could not answer for must not be dropped: an omitted live
+            // contact is indistinguishable from a deleted one, and the EAS diff
+            // would report it as such.
+            match classify_dav_response(&resp_elem) {
+                DavMember::Failed => {
+                    return Err(anyhow!(
+                        "CardDAV addressbook-query answered a per-member error; the listing is incomplete"
+                    ));
+                }
+                DavMember::Gone => continue,
+                DavMember::Present => {}
+            }
             let href_elem = resp_elem.descendants().find(|n| n.has_tag_name("href"));
             let etag_elem = resp_elem.descendants().find(|n| n.has_tag_name("getetag"));
             let addr_elem = resp_elem
@@ -586,30 +748,62 @@ impl CarddavClient {
             return Err(anyhow!("CardDAV PROPFIND failed: {}", resp.status()));
         }
 
-        let xml = resp.text().await?;
+        let xml = read_body_capped_to(resp, self.listing_body_cap).await?;
         let doc =
             roxmltree::Document::parse(&xml).map_err(|e| anyhow!("XML parse error: {}", e))?;
 
         let mut contacts = Vec::new();
         let new_sync_token = None;
 
-        // Collect hrefs/etags first
+        // Collect hrefs/etags first. A member the server could not answer for
+        // makes the whole inventory unusable: the individual GETs below are
+        // driven by this list, so a silently omitted member would vanish from a
+        // SUCCESSFUL listing and the EAS diff would report it as deleted.
         let mut items = Vec::new();
+        let mut listed: std::collections::HashSet<String> = std::collections::HashSet::new();
         for resp_elem in doc.descendants().filter(|n| n.has_tag_name("response")) {
             let href_elem = resp_elem.descendants().find(|n| n.has_tag_name("href"));
             let etag_elem = resp_elem.descendants().find(|n| n.has_tag_name("getetag"));
+
+            // RFC 6352 §8.6.2 permits a TRUNCATED multistatus: the collection
+            // itself (and any member the server could not answer for) carries
+            // a 4xx/5xx status. Only a resource-level 404/410 means the member
+            // is gone (RFC 4918 §13.1.2); anything else must fail the listing
+            // rather than shrink it.
+            match classify_dav_response(&resp_elem) {
+                DavMember::Failed => {
+                    return Err(anyhow!(
+                        "CardDAV PROPFIND answered a per-member error; the address book inventory is incomplete"
+                    ));
+                }
+                DavMember::Gone => continue,
+                DavMember::Present => {}
+            }
 
             if let (Some(href_node), Some(etag_node)) = (href_elem, etag_elem) {
                 let href = href_node.text().unwrap_or("").trim().to_string();
                 let etag = etag_node.text().unwrap_or("").trim().to_string();
                 if !href.is_empty() && etag != "\"\"" && !href.ends_with('/') {
-                    items.push((href, etag));
+                    // Two spellings of one resource must yield ONE contact.
+                    if listed.insert(href_identity(&home, &href)) {
+                        items.push((href, etag));
+                    }
                 }
             }
         }
 
+        // The hrefs the multiget REPORT actually served, keyed by RESOLVED
+        // identity (see `href_identity`): the REPORT may spell a member
+        // `/dav/card/u/a.vcf` where PROPFIND answered `a.vcf`, and a raw-string
+        // comparison would then fetch and return the same contact twice under
+        // two ServerIds. Every PROPFIND item NOT in this set is fetched
+        // individually below, so a REPORT that omits a member's `<address-data>`
+        // (or answers a partial multistatus) cannot make a live contact vanish
+        // from a successful listing.
+        let mut served: std::collections::HashSet<String> = std::collections::HashSet::new();
+
         // Batch fetch vCards in a single multiget REPORT for remaining items
-        // (More efficient than individual GETs)
+        // (More efficient than individual GETs).
         if !items.is_empty() {
             // Build a multi-get REPORT using <address-data> requests
             let report_body = r#"<?xml version="1.0"?>
@@ -633,7 +827,7 @@ impl CarddavClient {
                 .await?;
 
             if resp.status().is_success()
-                && let Ok(xml) = resp.text().await
+                && let Ok(xml) = read_body_capped_to(resp, self.listing_body_cap).await
                 && let Ok(doc) = roxmltree::Document::parse(&xml)
             {
                 for resp_elem in doc.descendants().filter(|n| n.has_tag_name("response")) {
@@ -652,6 +846,7 @@ impl CarddavClient {
                             .trim()
                             .to_string();
                         if !vcard.is_empty() && !href.is_empty() && etag != "\"\"" {
+                            served.insert(href_identity(&home, &href));
                             contacts.push(Contact {
                                 href,
                                 etag: Some(etag),
@@ -660,35 +855,47 @@ impl CarddavClient {
                         }
                     }
                 }
-                return Ok((contacts, new_sync_token));
             }
         }
 
-        // If REPORT fails, fall back to individual GETs
+        // Fetch every item the multiget did NOT serve (the REPORT was
+        // unsupported, oversized, unparseable, or simply omitted the member)
+        // through an individual GET. Each GET is bounded to the vCard ceiling,
+        // and a body that cannot be read is an ERROR: a successful listing that
+        // silently OMITS a synced contact makes the EAS diff report it as
+        // deleted, so a bound or transport failure must never be read as "this
+        // contact does not exist".
         for (href, etag) in items {
-            let contact_url = format!("{}{}", home, href);
-            match self
-                .client
-                .get(&contact_url)
-                .basic_auth(username, Some(password))
-                .send()
-                .await
-            {
-                Ok(resp) => {
-                    let status = resp.status();
-                    let body = resp.text().await.ok();
-                    if let (true, Some(vcard)) =
-                        (status.is_success(), body.filter(|t| !t.is_empty()))
-                    {
-                        contacts.push(Contact {
-                            href,
-                            etag: Some(etag),
-                            vcard,
-                        });
-                    }
-                }
-                _ => continue,
+            if served.contains(&href_identity(&home, &href)) {
+                continue;
             }
+            // Route through `get_contact_optional`: it resolves the href with
+            // `Url::join` (RFC 4918 §9.1 lets a REPORT answer a bare leaf name
+            // OR an absolute path, and plain concatenation would double a
+            // root-relative path into `<home>/dav/card/u/x.vcf` → 404 → a live
+            // contact reported as deleted), enforces the configured origin
+            // before attaching the user's credentials, and applies the
+            // single-resource vCard ceiling.
+            let (vcard, get_etag) = match self.get_contact_optional(username, password, &href).await
+            {
+                // RFC 9110 §15.5.5: the resource vanished between PROPFIND and
+                // GET, so it is genuinely not part of this listing.
+                Ok(None) => continue,
+                Ok(Some((vcard, get_etag))) => (vcard, get_etag),
+                // `.with_context` keeps the typed `CalDavBodyTooLarge` in the
+                // error chain, so a caller can still downcast the refusal.
+                Err(e) => return Err(e.context(format!("CardDAV GET {href} failed"))),
+            };
+            // Pair the body with the ETag from the SAME read. Using the earlier
+            // PROPFIND ETag would store a revision that may not match the body
+            // (a concurrent edit between PROPFIND and GET), and the next diff
+            // could then suppress the correction. Fall back to the PROPFIND
+            // ETag only when the GET omits one.
+            contacts.push(Contact {
+                href,
+                etag: get_etag.or(Some(etag)),
+                vcard,
+            });
         }
 
         Ok((contacts, new_sync_token))
