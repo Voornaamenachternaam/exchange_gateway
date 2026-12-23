@@ -37,7 +37,7 @@ grep -q '^EXPOSE 8134$' Dockerfile || fail "Dockerfile must EXPOSE 8134"
 grep -q 'localhost:8134/health/ready' Dockerfile || fail "Dockerfile healthcheck must use :8134/health/ready"
 
 log "static: cloudflared ingress targets localhost:8134"
-grep -q 'localhost:8134' CLOUDFLARED_SETUP.md || fail "CLOUDFLARED_SETUP.md must target localhost:8134"
+grep -q 'localhost:8134' docs/CLOUDFLARED_SETUP.md || fail "docs/CLOUDFLARED_SETUP.md must target localhost:8134"
 
 log "static: public ingress denies the unauthenticated /metrics surface"
 [[ -f cloudflared/config.yml ]] || fail "missing cloudflared/config.yml"
