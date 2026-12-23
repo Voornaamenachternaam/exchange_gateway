@@ -1,0 +1,11 @@
+---
+source: src/ews/tests.rs
+expression: text
+---
+<?xml version="1.0" encoding="utf-8"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
+  <s:Header>
+    <t:ServerVersionInfo MajorVersion="15" MinorVersion="2" MajorBuildNumber="2562" MinorBuildNumber="45" Version="Exchange2016" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types" />
+  </s:Header>
+  <s:Body><m:ExportItemsResponse xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><m:ResponseMessages><m:ExportItemsResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:ItemId Id="em-m1" ChangeKey="em-m1"/><m:Data>PHQ6TWVzc2FnZT48dDpNaW1lQ29udGVudCBDaGFyYWN0ZXJTZXQ9IlVURi04Ij5VM1ZpYW1WamREb2dhR1ZzYkc4TkNrWnliMjA2SUhOQVpYaGhiWEJzWlM1amIyME5DZzBLUW05a2VRMEs8L3Q6TWltZUNvbnRlbnQ+PHQ6SXRlbUlkIElkPSJlbS1tMSIgQ2hhbmdlS2V5PSJlbS1tMSIgLz48dDpDb252ZXJzYXRpb25JZCBJZD0idDEiIENoYW5nZUtleT0iZW0tbTEiIC8+PHQ6U3ViamVjdD5oZWxsbzwvdDpTdWJqZWN0Pjx0OlNlbmRlcj48dDpNYWlsYm94Pjx0Ok5hbWU+UzwvdDpOYW1lPjx0OkVtYWlsQWRkcmVzcz5zQGV4YW1wbGUuY29tPC90OkVtYWlsQWRkcmVzcz48L3Q6TWFpbGJveD48L3Q6U2VuZGVyPjx0OlRvUmVjaXBpZW50cz48dDpNYWlsYm94Pjx0Ok5hbWU+UjwvdDpOYW1lPjx0OkVtYWlsQWRkcmVzcz5yQGV4YW1wbGUuY29tPC90OkVtYWlsQWRkcmVzcz48L3Q6TWFpbGJveD48L3Q6VG9SZWNpcGllbnRzPjx0OkNjUmVjaXBpZW50cz48L3Q6Q2NSZWNpcGllbnRzPjx0OkJjY1JlY2lwaWVudHM+PC90OkJjY1JlY2lwaWVudHM+PHQ6U2l6ZT4xMDwvdDpTaXplPjx0OkRhdGVUaW1lUmVjZWl2ZWQ+MjAyNi0xMS0xMFQxMjowMDowMFo8L3Q6RGF0ZVRpbWVSZWNlaXZlZD48dDpEYXRlVGltZVNlbnQ+MjAyNi0xMS0xMFQxMjowMDowMFo8L3Q6RGF0ZVRpbWVTZW50Pjx0OkltcG9ydGFuY2U+Tm9ybWFsPC90OkltcG9ydGFuY2U+PHQ6SXNSZWFkPmZhbHNlPC90OklzUmVhZD48dDpJc0RyYWZ0PmZhbHNlPC90OklzRHJhZnQ+PHQ6SGFzQXR0YWNobWVudHM+ZmFsc2U8L3Q6SGFzQXR0YWNobWVudHM+PHQ6UHJldmlldz5oaTwvdDpQcmV2aWV3Pjx0OkJvZHkgQm9keVR5cGU9IlRleHQiPmhpPC90OkJvZHk+PC90Ok1lc3NhZ2U+</m:Data></m:ExportItemsResponseMessage></m:ResponseMessages></m:ExportItemsResponse></s:Body>
+</s:Envelope>

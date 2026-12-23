@@ -157,7 +157,7 @@ compose) and serves **every** client-facing surface from that one origin
 | `/mapi/emsmdb`, `/mapi/nspi` | MAPI/HTTP + NSPI |
 | `/OAB/{guid}/{file}` | Offline Address Book download |
 | `/ecp`, `/ecp/{*path}` | Exchange Control Panel |
-| `/health`, `/health/live`, `/health/ready`, `/metrics` | Health + metrics |
+| `/health`, `/health/live`, `/health/ready`, `/metrics` | Health + metrics (`/metrics` is unauthenticated: deny it at the public ingress) |
 
 Autodiscover renders every service URL from the single `GATEWAY_HOST`
 (e.g. `<EwsUrl>https://{GATEWAY_HOST}/EWS/Exchange.asmx</EwsUrl>`,
@@ -167,7 +167,14 @@ EWS, MAPI, OAB and ECP endpoints all live on **Hostname A**
 for `calendar.` + your real domain) - no additional tunnel route is needed
 for any of them. The tunnel forwards the full request path unchanged, so
 path shape (casing, trailing slash) is normalised inside the gateway's axum
-router — there is no per-path tunnel rule to add (AUDIT.md §17/§19/§20). The
+router — no per-path tunnel rule is needed for the protocol endpoints
+(AUDIT.md §17/§19/§20). The exception is `/metrics`: it is served
+**unauthenticated** on an exact route, and the tunnel forwards every path to
+the same origin, so loopback-only publishing does NOT keep it off a public
+hostname. Deny `^/metrics$` at the public ingress (a path rule with
+`service: http_status:404` before each hostname's forward rule, as in
+`cloudflared/config.yml`; a dashboard-managed tunnel needs the equivalent
+path rule or a WAF/Access deny on every public hostname). The
 two existing Zero-Trust routes
 (`calendar.example.com` and `autodiscover.example.com` to port 8134;
 placeholders for `calendar.` + your real domain and `autodiscover.` +

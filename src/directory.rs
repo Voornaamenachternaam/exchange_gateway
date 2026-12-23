@@ -201,7 +201,9 @@ pub struct JmapDirectory {
     jmap_client: JmapClient,
     username: String,
     password: SecretString,
-    runtime: Runtime,
+    /// `None` only while the value is being dropped: [`Drop`] takes it so the
+    /// runtime can be shut down in the background instead of blocking.
+    runtime: Option<Runtime>,
 }
 
 /// The account ID passed as the `accountId` argument to the `x:Account/*` and
@@ -234,8 +236,16 @@ impl JmapDirectory {
             jmap_client: client,
             username,
             password: SecretString::from(password.to_string()),
-            runtime,
+            runtime: Some(runtime),
         }) as Arc<dyn DirectoryLookup>)
+    }
+
+    /// The directory's own runtime, used to drive the async JMAP calls from the
+    /// synchronous [`DirectoryLookup`] surface.
+    fn runtime(&self) -> Result<&Runtime, DirectoryError> {
+        self.runtime
+            .as_ref()
+            .ok_or_else(|| DirectoryError::Internal("directory runtime is shut down".to_string()))
     }
 
     /// Whether the directory is usable: a JMAP base and admin credentials are
@@ -257,7 +267,7 @@ impl JmapDirectory {
             args.insert("limit".to_string(), json!(limit));
             args.insert("position".to_string(), json!(0));
         }
-        let rt = &self.runtime;
+        let rt = self.runtime()?;
         let client = self.jmap_client.clone();
         let username = self.username.clone();
         let password = self.password.clone();
@@ -311,7 +321,7 @@ impl JmapDirectory {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let rt = &self.runtime;
+        let rt = self.runtime()?;
         let client = self.jmap_client.clone();
         let username = self.username.clone();
         let password = self.password.clone();
@@ -353,6 +363,20 @@ impl JmapDirectory {
             }
             Ok(list)
         })
+    }
+}
+
+impl Drop for JmapDirectory {
+    /// `Runtime::drop` waits on the blocking pool, which PANICS when it runs
+    /// inside an async context — and `AppState` (which owns the directory) is
+    /// dropped from `main`'s async context at shutdown, and from every async
+    /// test. Shut the runtime down in the background instead: no lookup is in
+    /// flight (each one holds `&self` through `block_on`), so there is nothing
+    /// to flush.
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
     }
 }
 
@@ -460,7 +484,7 @@ impl DirectoryLookup for JmapDirectory {
         }
 
         let lower = email.to_lowercase();
-        let rt = &self.runtime;
+        let rt = self.runtime()?;
         let client = self.jmap_client.clone();
         let username = self.username.clone();
         let password = self.password.clone();
@@ -583,7 +607,7 @@ impl DirectoryLookup for JmapDirectory {
         }
 
         let lower = email.to_lowercase();
-        let rt = &self.runtime;
+        let rt = self.runtime()?;
         let client = self.jmap_client.clone();
         let username = self.username.clone();
         let password = self.password.clone();

@@ -375,6 +375,21 @@ async fn get_sieve_script_reads_blob_text() {
             .unwrap_or(false),
         "Blob/get must ask for data:asText: {args}"
     );
+    // RFC 9404: `Blob/get` requires the blob capability in `using`; Stalwart
+    // rejects a request that omits it ("requires capability
+    // urn:ietf:params:jmap:blob which is not present in the using property").
+    let blob_request: Value =
+        serde_json::from_str(&blobs[0]).expect("Blob/get request body is JSON");
+    assert!(
+        blob_request
+            .get("using")
+            .and_then(|v| v.as_array())
+            .map(|u| u
+                .iter()
+                .any(|v| v.as_str() == Some("urn:ietf:params:jmap:blob")))
+            .unwrap_or(false),
+        "Blob/get must declare the blob capability in `using`: {blob_request}"
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -1,0 +1,5 @@
+---
+source: src/eas/tests.rs
+expression: body
+---
+<?xml version="1.0" encoding="utf-8"?><Find xmlns="Find:" xmlns:airsync="AirSync:" xmlns:email="Email:" xmlns:email2="Email2:" xmlns:gal="GAL:" xmlns:itemoperations="ItemOperations:"><Status>1</Status><Response><itemoperations:Store>Mailbox</itemoperations:Store><Status>1</Status><Result><airsync:Class>Email</airsync:Class><airsync:ServerId>em-a</airsync:ServerId><airsync:CollectionId>mbx</airsync:CollectionId><Properties><email:Subject>subject-a</email:Subject><email:DateReceived>2026-11-10T12:00:00Z</email:DateReceived><email:From>&quot;S&quot; &lt;s@example.com&gt;</email:From><email:Importance>1</email:Importance><email:Read>0</email:Read><email2:IsDraft>0</email2:IsDraft><Preview>p</Preview><HasAttachments>0</HasAttachments></Properties></Result><Range>0-0</Range><Total>2</Total></Response></Find>
