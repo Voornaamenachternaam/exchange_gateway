@@ -25,6 +25,14 @@ const DEFAULT_BODY_TIMEOUT_LARGE_SECS: u64 = 300;
 /// AUDIT.md §18 — Cloudflare rejects request bodies above 100 MB, so the
 /// gateway's MAPI ceiling stays below that at 90 MiB.
 const DEFAULT_MAPI_MAX_BODY_BYTES: usize = 90 * 1024 * 1024;
+/// ROADMAP item 18 — ceiling on a single RESPONSE body handed back to a client.
+///
+/// The gateway renders responses from backend data (a MIME source, an OAB, an
+/// EWS item set); a single response is bounded so one oversized render cannot
+/// saturate the connection or the process. Chosen well above the largest
+/// legitimate payload (a 50 MiB attachment base64-inflated inside one EWS item)
+/// and below the 512 MiB point where a proxy would time out anyway.
+const DEFAULT_MAX_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_MAPI_BODY_BYTES_CEILING: usize = 90 * 1024 * 1024;
 
 const ENV_BIND: &str = "GATEWAY_BIND";
@@ -70,6 +78,7 @@ const ENV_TRUSTED_PROXY_HEADER: &str = "GATEWAY_TRUSTED_PROXY_HEADER";
 const ENV_LOG_REDACT_QUERY: &str = "GATEWAY_LOG_REDACT_QUERY";
 /// AUDIT.md §18 — MAPI/HTTP request body ceiling, bytes (max 90 MiB).
 const ENV_MAPI_MAX_BODY_BYTES: &str = "GATEWAY_MAPI_MAX_BODY_BYTES";
+const ENV_MAX_RESPONSE_BYTES: &str = "GATEWAY_MAX_RESPONSE_BYTES";
 const ENV_JMAP_BASE: &str = "GATEWAY_JMAP_BASE";
 const ENV_CARDDAV_BASE: &str = "GATEWAY_CARDDAV_BASE";
 const ENV_EMAIL_ENABLED: &str = "GATEWAY_EMAIL_ENABLED";
@@ -164,6 +173,12 @@ pub struct Config {
     pub max_attachment_bytes: usize,
     #[serde(default = "default_max_body_bytes")]
     pub max_body_bytes: usize,
+    /// ROADMAP item 18 — ceiling on a single response body (bytes). A response
+    /// whose declared `Content-Length` exceeds it is replaced with a 500 by
+    /// `validation::guard_response_size` instead of being streamed out.
+    /// Configurable via `GATEWAY_MAX_RESPONSE_BYTES`.
+    #[serde(default = "default_max_response_bytes")]
+    pub max_response_bytes: usize,
     /// AUDIT.md §13 — body-read budget for control commands, seconds. Applied
     /// to EAS commands other than SendMail/SmartReply/SmartForward, EWS
     /// operations other than CreateItem/SendItem/UpdateItem, and every
@@ -465,6 +480,10 @@ fn default_max_body_bytes() -> usize {
     derived_max_body_bytes(DEFAULT_MAX_ATTACHMENT_BYTES)
 }
 
+fn default_max_response_bytes() -> usize {
+    DEFAULT_MAX_RESPONSE_BYTES
+}
+
 /// AUDIT.md §18 — the single source of truth for every request-body ceiling:
 /// a base64-encoded attachment inflates by 4/3, plus a 1 MiB envelope margin
 /// for the WBXML/SOAP/ROP wrapper.
@@ -744,6 +763,12 @@ impl Config {
     /// Effective MAPI/HTTP request-body ceiling.
     pub fn max_mapi_body_bytes(&self) -> usize {
         self.mapi_max_body_bytes
+    }
+
+    /// ROADMAP item 18 — ceiling on a single response body (bytes). A floor of
+    /// 1 KiB keeps a misconfigured `0` from refusing every response.
+    pub fn max_response_bytes(&self) -> usize {
+        self.max_response_bytes.max(1024)
     }
 
     /// AUDIT.md §15 — whether the request arrived over a scheme the operator
@@ -1617,6 +1642,11 @@ fn apply_environment_overrides(cfg: &mut Config) -> anyhow::Result<()> {
     apply_env_usize(cfg, ENV_MAPI_MAX_BODY_BYTES, |c, v| {
         c.mapi_max_body_bytes = v;
     });
+
+    // ROADMAP item 18 — response-body ceiling.
+    apply_env_usize(cfg, ENV_MAX_RESPONSE_BYTES, |c, v| {
+        c.max_response_bytes = v;
+    });
     Ok(())
 }
 
@@ -1870,6 +1900,7 @@ impl Default for Config {
             mapi_notification_wait_secs: DEFAULT_MAPI_NOTIFICATION_WAIT_SECS,
             mapi_pending_period_ms: DEFAULT_MAPI_PENDING_PERIOD_MS,
             mapi_max_body_bytes: DEFAULT_MAPI_MAX_BODY_BYTES,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             server_version: default_server_version(),
             server_exchange_version: default_server_exchange_version(),
             smime_cert_store_dir: String::new(),

@@ -1,8 +1,9 @@
 use super::{
-    CarddavContact, CarddavPhoto, ContactsMutation, EAS_CONTACT_PICTURE_MAX_BASE64,
-    EasContactFields, HashSet, K_NAME, K_NOTE, classify_carddav_photo, contact_address_records,
-    decode_photo_data_capped, jscard_has_email, merge_vcards, parse_contacts_mutations,
-    photo_blob_id, picture_exceeds_eas_limit, picture_media_type, render_eas_contact,
+    CarddavContact, CarddavPhoto, ContactsMutation, ContactsMutationResult, ContactsOpKind,
+    EAS_CONTACT_PICTURE_MAX_BASE64, EasContactFields, HashSet, K_NAME, K_NOTE,
+    classify_carddav_photo, contact_address_records, decode_photo_data_capped, jscard_has_email,
+    merge_vcards, parse_contacts_mutations, photo_blob_id, picture_exceeds_eas_limit,
+    picture_media_type, render_contacts_mutation_responses, render_eas_contact,
     validate_image_structure, vcard, vcard_from_eas, verify_contact_photo_round_trip,
     verify_contact_round_trip,
 };
@@ -831,4 +832,286 @@ fn validate_image_structure_rejects_signature_only_and_accepts_complete() {
     assert!(validate_image_structure(&gif));
     let gif_trunc = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
     assert!(!validate_image_structure(&gif_trunc));
+}
+
+/// The contact-photo ceiling is `min(configured max_attachment_bytes,
+/// DEFAULT_MAX_ATTACHMENT_BYTES)`: a LOWER operator bound wins (its memory
+/// limit must hold), and a higher one is clamped to the value the MAPI
+/// `has_photo` indicator classifies against, so the advertised set and the
+/// served set always agree.
+#[test]
+fn contact_photo_cap_is_the_lower_of_the_configured_and_default_ceilings() {
+    let mut cfg = crate::config::Config::default();
+    let default_cap = crate::config::DEFAULT_MAX_ATTACHMENT_BYTES;
+
+    cfg.max_attachment_bytes = default_cap / 4;
+    assert_eq!(super::contact_photo_cap(&cfg), default_cap / 4);
+
+    cfg.max_attachment_bytes = default_cap;
+    assert_eq!(super::contact_photo_cap(&cfg), default_cap);
+
+    cfg.max_attachment_bytes = default_cap * 2;
+    assert_eq!(super::contact_photo_cap(&cfg), default_cap);
+
+    // One byte past the default is still clamped TO the default.
+    cfg.max_attachment_bytes = default_cap + 1;
+    assert_eq!(super::contact_photo_cap(&cfg), default_cap);
+
+    // The accessor floors a nonsensical value at 1 KiB, and the photo cap
+    // must not undercut that floor.
+    cfg.max_attachment_bytes = 0;
+    assert_eq!(super::contact_photo_cap(&cfg), 1024);
+}
+
+/// The single-resource vCard ceiling must FIT a maximum-size photo (base64
+/// inflates by 4/3 and RFC 6350 §3.2 folding adds 3 octets per 74) while still
+/// being derived from — and lowered by — the configured attachment cap.
+#[test]
+fn contact_vcard_body_cap_fits_a_max_size_photo() {
+    let cfg = crate::config::Config::default();
+    let photo = super::contact_photo_cap(&cfg);
+    let cap = super::contact_vcard_body_cap(&cfg);
+    assert!(
+        cap > photo,
+        "the vCard cap ({cap}) must exceed the {photo}-byte photo ceiling"
+    );
+
+    // Measure the REAL worst case instead of re-asserting the cap's own
+    // formula: a vCard carrying a maximum-size photo is base64 (ceil(photo/3)*4
+    // octets) and then folded by the serializer at 75 octets per physical line
+    // (RFC 6350 §3.2), which adds CRLF + space for every continuation line. A
+    // cap that only counted the base64 length rejects a legitimate
+    // maximum-size photo.
+    let base64_len = photo.div_ceil(3) * 4;
+    let card = crate::vcard::Vcard {
+        properties: vec![crate::vcard::Property::Photo("A".repeat(base64_len))],
+    };
+    let serialized = card.to_string();
+    assert!(
+        serialized.len() <= cap,
+        "a serialized maximum-size photo vCard ({} bytes) must fit the {cap}-byte cap \
+         derived for a {photo}-byte photo",
+        serialized.len()
+    );
+
+    // A LOWER configured attachment ceiling lowers both caps: the operator's
+    // memory bound wins over the fixed default.
+    let cfg = crate::config::Config {
+        max_attachment_bytes: 3 * 1024,
+        ..crate::config::Config::default()
+    };
+    assert_eq!(super::contact_photo_cap(&cfg), 3 * 1024);
+    assert!(super::contact_vcard_body_cap(&cfg) < cap);
+}
+
+/// A receipt echoes a client-supplied ServerId, which can contain XML-special
+/// characters (`&`, `<`, quotes). It MUST be escaped so the Sync reply stays
+/// well-formed. Pinned so a future renderer change cannot drop the escaping.
+#[test]
+fn render_contacts_mutation_responses_escapes_client_server_ids() {
+    let results = vec![
+        ContactsMutationResult {
+            server_id: "contact-a&b<c>\"d".to_string(),
+            status: "1",
+            op_kind: ContactsOpKind::Change,
+        },
+        ContactsMutationResult {
+            server_id: "contact-e&f".to_string(),
+            status: "6",
+            op_kind: ContactsOpKind::Delete,
+        },
+    ];
+    let xml = render_contacts_mutation_responses(&results);
+    assert!(
+        !xml.contains("a&b") && xml.contains("a&amp;b&lt;c&gt;"),
+        "the ServerId must be XML-escaped: {xml}"
+    );
+    assert!(
+        xml.contains("e&amp;f"),
+        "the delete id must be escaped: {xml}"
+    );
+    assert!(xml.starts_with("<Responses>") && xml.ends_with("</Responses>"));
+}
+
+/// The receipt bound must cover the id a FAILED `Add` echoes.
+///
+/// A successful `Add` is acknowledged with the gateway-minted
+/// `contact-<32 hex>` ServerId, but a failed one repeats the id the client
+/// SUPPLIED (the parser accepts it unbounded). Sizing the bound on the minted
+/// placeholder alone under-reserves the failure receipt, and the receipts-only
+/// Sync fallback would then exceed the response ceiling after its writes had
+/// committed. Mutation caught: bounding every `Add` receipt by the placeholder.
+#[test]
+fn receipt_bound_covers_the_client_server_id_a_failed_add_echoes() {
+    let supplied = "s".repeat(300);
+    let mutations = vec![ContactsMutation::Add {
+        client_id: Some("c1".to_string()),
+        server_id: supplied.clone(),
+        vcard: "BEGIN:VCARD\r\nFN:A\r\nEND:VCARD\r\n".to_string(),
+    }];
+    let bound = super::contacts_mutation_receipt_bound(&mutations);
+    // The WORST-CASE receipt for this mutation is the FAILURE echo of the
+    // client's own id (an escaping-heavy id expands further still).
+    let failure = super::render_contacts_mutation_responses(&[ContactsMutationResult {
+        server_id: supplied.clone(),
+        status: "6",
+        op_kind: ContactsOpKind::Add,
+    }]);
+    assert!(
+        failure.len() <= bound,
+        "the bound ({bound}) must cover a failed Add's echoed id ({} bytes)",
+        failure.len()
+    );
+    // An escaping-heavy id is the true worst case: the bound must cover it too.
+    let escaped = "<&>".repeat(100);
+    let mutations = vec![ContactsMutation::Add {
+        client_id: Some("c1".to_string()),
+        server_id: escaped.clone(),
+        vcard: "BEGIN:VCARD\r\nFN:A\r\nEND:VCARD\r\n".to_string(),
+    }];
+    let bound = super::contacts_mutation_receipt_bound(&mutations);
+    let failure = super::render_contacts_mutation_responses(&[ContactsMutationResult {
+        server_id: escaped,
+        status: "6",
+        op_kind: ContactsOpKind::Add,
+    }]);
+    assert!(
+        failure.len() <= bound,
+        "the bound ({bound}) must cover an escaping-heavy failed Add id ({} bytes)",
+        failure.len()
+    );
+}
+
+/// Control: a successful `Add` receipt (the minted `contact-<32 hex>` form) also
+/// fits the bound, so the larger of the two outcomes really is what is reserved.
+#[test]
+fn receipt_bound_covers_the_minted_id_of_a_successful_add() {
+    let mutations = vec![ContactsMutation::Add {
+        client_id: Some("c1".to_string()),
+        server_id: "short".to_string(),
+        vcard: "BEGIN:VCARD\r\nFN:A\r\nEND:VCARD\r\n".to_string(),
+    }];
+    let bound = super::contacts_mutation_receipt_bound(&mutations);
+    let success = super::render_contacts_mutation_responses(&[ContactsMutationResult {
+        server_id: format!("contact-{}", "0".repeat(32)),
+        status: "1",
+        op_kind: ContactsOpKind::Add,
+    }]);
+    assert!(
+        success.len() <= bound,
+        "the bound ({bound}) must cover a successful Add's minted id ({} bytes)",
+        success.len()
+    );
+    assert!(
+        bound <= success.len() + 8,
+        "the bound must stay tight (one byte of status + wrappers): {bound}"
+    );
+}
+
+/// The three-way classification of `plan_contact_diff`: an unseen href is an
+/// Add, a seen href with a different ETag is a Change, an unchanged href is
+/// nothing, and a mapped row whose href vanished is a Delete. Mutation caught:
+/// comparing ServerIds instead of hrefs, or treating an ETag mismatch as an Add
+/// (which would hand the client a second ServerId for one contact).
+#[test]
+fn plan_contact_diff_classifies_add_change_and_delete() {
+    let row = |href: &str, server_id: &str, etag: &str| crate::storage::ContactRow {
+        id: 0,
+        owner: "u".to_string(),
+        carddav_href: href.to_string(),
+        server_id: server_id.to_string(),
+        etag: Some(etag.to_string()),
+        vcard: None,
+        updated_at: None,
+    };
+    let contact = |href: &str, etag: &str| CarddavContact {
+        href: href.to_string(),
+        etag: Some(etag.to_string()),
+        vcard: "BEGIN:VCARD\r\nFN:A\r\nEND:VCARD\r\n".to_string(),
+    };
+    let current = vec![
+        contact("same.vcf", "\"e1\""),
+        contact("edited.vcf", "\"e2-new\""),
+        contact("new.vcf", "\"e3\""),
+    ];
+    let delivered = vec![
+        row("same.vcf", "contact-same", "\"e1\""),
+        row("edited.vcf", "contact-edited", "\"e2-old\""),
+        row("gone.vcf", "contact-gone", "\"e0\""),
+    ];
+
+    let plan = super::plan_contact_diff(&current, &delivered, None);
+    assert_eq!(plan.adds.len(), 1, "only the unseen href is an Add");
+    assert_eq!(plan.adds[0].0, super::contact_server_id("new.vcf"));
+    assert_eq!(plan.changes.len(), 1, "only the changed ETag is a Change");
+    assert_eq!(plan.changes[0].0, "contact-edited");
+    assert_eq!(
+        plan.deletes,
+        vec!["contact-gone".to_string()],
+        "only the vanished href is a Delete"
+    );
+}
+
+/// A CardDAV spelling change between two listings (`a.vcf` vs
+/// `/dav/card/u/a.vcf`, RFC 4918 §9.1) must NOT churn the delivered ServerId:
+/// the same resource matches by RESOLVED identity, so it is an unchanged entry
+/// (or a Change when the ETag moved), never a Delete + Add pair.
+///
+/// Mutation caught: dropping `href_base` from the comparison (raw hrefs), which
+/// emits a Delete for the stored spelling and an Add under a NEW ServerId for
+/// the same contact — a full contact churn whenever an oversized REPORT falls
+/// back to PROPFIND.
+#[test]
+fn plan_contact_diff_keeps_the_server_id_across_an_href_spelling_change() {
+    let row = |href: &str, server_id: &str, etag: &str| crate::storage::ContactRow {
+        id: 0,
+        owner: "u".to_string(),
+        carddav_href: href.to_string(),
+        server_id: server_id.to_string(),
+        etag: Some(etag.to_string()),
+        vcard: None,
+        updated_at: None,
+    };
+    let contact = |href: &str, etag: &str| CarddavContact {
+        href: href.to_string(),
+        etag: Some(etag.to_string()),
+        vcard: "BEGIN:VCARD\r\nFN:A\r\nEND:VCARD\r\n".to_string(),
+    };
+    let base = Some("http://dav.example/dav/card/u/");
+    let current = vec![
+        contact("a.vcf", "\"e1\""),
+        contact("/dav/card/u/b.vcf", "\"e2-new\""),
+    ];
+    let delivered = vec![
+        row("/dav/card/u/a.vcf", "contact-a", "\"e1\""),
+        row("b.vcf", "contact-b", "\"e2-old\""),
+    ];
+
+    let plan = super::plan_contact_diff(&current, &delivered, base);
+    assert!(
+        plan.adds.is_empty(),
+        "a spelling change is not a new contact: {:?}",
+        plan.adds.iter().map(|(id, _)| id).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        plan.deletes,
+        Vec::<String>::new(),
+        "the stored spelling must not be reported as deleted"
+    );
+    assert_eq!(plan.changes.len(), 1, "only the ETag change is a Change");
+    assert_eq!(
+        plan.changes[0].0, "contact-b",
+        "the delivered ServerId is preserved across the spelling change"
+    );
+    assert!(
+        plan.changes[0].1.href.contains("b.vcf"),
+        "the CURRENT spelling is delivered"
+    );
+
+    // Control: without a base the two spellings are different resources, so the
+    // same input DOES churn — this is exactly what the identity comparison
+    // prevents on the CardDAV path.
+    let raw = super::plan_contact_diff(&current, &delivered, None);
+    assert_eq!(raw.adds.len(), 2);
+    assert_eq!(raw.deletes.len(), 2);
 }

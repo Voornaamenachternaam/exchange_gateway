@@ -17,6 +17,7 @@
 
 use crate::carddav::Contact as CarddavContact;
 use crate::jscard::{jscard_to_vcard, vcard_to_jscard};
+use crate::storage::ContactRow;
 use crate::util::resolve_xml_reference;
 use crate::vcard::{self, Adr, Email, Name, Parameter, Property, Tel, Vcard};
 use anyhow::{Context as _, anyhow};
@@ -1193,9 +1194,218 @@ pub async fn jmap_contacts_backend(
 /// Windowed contacts Sync delivery (MS-ASCMD §2.2.3.199 / §2.2.3.116):
 /// the `<Add>/<Change>/<Delete>` fragment plus whether the response window
 /// clipped with undelivered changes (`<MoreAvailable/>`).
+#[derive(Debug)]
 pub struct ContactsSyncResult {
     pub commands_xml: String,
     pub more_available: bool,
+}
+
+/// The `<MoreAvailable/>` tag a clipped Contacts Sync page must carry
+/// ([MS-ASCMD] §2.2.3.116). It is NOT part of the fixed envelope: a page that
+/// delivers every pending change does not emit it, so only a page that will
+/// clip has to pay for it (see `diff_contacts`).
+pub(crate) const CONTACTS_MORE_AVAILABLE_TAG: &str = "<MoreAvailable/>";
+
+/// A Contacts Sync page cannot hold even its FIRST pending command.
+///
+/// Typed so the EAS handler can tell this apart from a backend failure: the
+/// client's own mutations have already been applied and their receipts
+/// rendered, so answering a bare Status 6 would discard the only proof the
+/// client gets that its writes succeeded. Nothing has been committed for the
+/// page (the error is raised before the first command), so acknowledging the
+/// mutations and asking for another Sync is safe.
+#[derive(Debug)]
+pub struct ContactsPageBudgetExceeded {
+    /// Bytes the first command needs (including the optional tag when more
+    /// changes remain).
+    pub needed: usize,
+    /// Bytes the page may use (`max_response_bytes` minus the fixed envelope).
+    pub budget: usize,
+}
+
+impl std::fmt::Display for ContactsPageBudgetExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "one contact needs {} bytes but the Contacts Sync response budget is {}",
+            self.needed, self.budget
+        )
+    }
+}
+
+impl std::error::Error for ContactsPageBudgetExceeded {}
+
+/// The receipts for the client's own Sync mutations cannot fit the response
+/// ceiling, so the batch must be REFUSED before any write commits.
+///
+/// A receipt is the ONLY proof the client gets that a write succeeded (an
+/// `Add`'s receipt carries the minted ServerId the client needs to change or
+/// delete the contact later). A write whose receipt the router's response
+/// ceiling then refuses has committed with no deliverable acknowledgement, and
+/// a retry would rebuild the same over-ceiling receipts — an endless loop. The
+/// handler therefore checks this bound BEFORE applying any mutation and answers
+/// a retryable Status 6 with nothing written.
+#[derive(Debug)]
+pub struct ContactsReceiptBudgetExceeded {
+    /// Bytes the batch's receipts need.
+    pub needed: usize,
+    /// Bytes the reply may spend on them (`max_response_bytes` minus the fixed
+    /// envelope and the optional `<MoreAvailable/>`).
+    pub budget: usize,
+}
+
+impl std::fmt::Display for ContactsReceiptBudgetExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the mutation receipts need {} bytes but the Contacts Sync response budget for them is {}",
+            self.needed, self.budget
+        )
+    }
+}
+
+impl std::error::Error for ContactsReceiptBudgetExceeded {}
+
+/// Exact upper bound on the bytes the receipts for `mutations` add to a Sync
+/// reply (the `<Responses>…</Responses>` fragment).
+///
+/// An `Add` that SUCCEEDS mints a `contact-<32 hex>` ServerId (40 bytes, all
+/// XML-safe), but an `Add` that FAILS echoes the ServerId the client SUPPLIED
+/// (a `Responses/Add` receipt carries `ServerId`, [MS-ASCMD] §2.2.3.7.2, and
+/// [`mutation_failure`] repeats the request's id), which the parser accepts
+/// without a length check and which only the request body ceiling bounds. The
+/// bound therefore takes, per mutation, the larger of the two rendered ids: the
+/// renderer escapes each id independently, so summing the per-item maximum is an
+/// exact upper bound for ANY mix of successes and failures. `Change`/`Delete`
+/// echo the client's ServerId in both outcomes, and every status is one byte, so
+/// those are already exact. Built with the real renderer so it cannot drift.
+pub fn contacts_mutation_receipt_bound(mutations: &[ContactsMutation]) -> usize {
+    if mutations.is_empty() {
+        return 0;
+    }
+    let placeholder = format!("contact-{}", "0".repeat(32));
+    let results: Vec<ContactsMutationResult> = mutations
+        .iter()
+        .map(|m| {
+            let (success_id, failure_id, op_kind) = match m {
+                ContactsMutation::Add { server_id, .. } => {
+                    (placeholder.clone(), server_id.clone(), ContactsOpKind::Add)
+                }
+                ContactsMutation::Change { server_id, .. } => {
+                    (server_id.clone(), server_id.clone(), ContactsOpKind::Change)
+                }
+                ContactsMutation::Delete { server_id } => {
+                    (server_id.clone(), server_id.clone(), ContactsOpKind::Delete)
+                }
+            };
+            let server_id = if xml_escape(&failure_id).len() > xml_escape(&success_id).len() {
+                failure_id
+            } else {
+                success_id
+            };
+            ContactsMutationResult {
+                server_id,
+                status: "1",
+                op_kind,
+            }
+        })
+        .collect();
+    render_contacts_mutation_responses(&results).len()
+}
+
+/// Bytes a Contacts Sync `<Commands>` fragment may occupy once everything
+/// else in the reply is accounted for.
+///
+/// `reserved_bytes` MUST be the EXACT fixed size of the rest of the response —
+/// the `Sync` wrapper, this collection's `<Collection>` skeleton (Class,
+/// SyncKey, CollectionId, Status and the `<Commands>` wrapper), the mutation
+/// `<Responses>` echoed into the same reply, and every collection already
+/// rendered before this one (see `eas::contacts_sync_reserved_bytes`). The
+/// optional `<MoreAvailable/>` tag is charged by `diff_contacts` only while a
+/// pending change remains, so a page that delivers everything is not refused
+/// for those 16 bytes. The fragment is plain XML and its WBXML encoding is
+/// never larger (each element costs a one-byte tag token instead of
+/// `2*len(tag)+2` octets, plus a short string-length prefix), so bounding the
+/// XML fragment this way keeps the final body inside the router's ceiling.
+///
+/// A blanket percentage headroom is WRONG in both directions: at a small
+/// ceiling it under-reserves (the real envelope is ~500 bytes, so a page can
+/// be committed and then refused with a 500, and the committed `contact_map`
+/// rows suppress the redelivery on the client's retry), and at a large one it
+/// over-reserves (a command that would fit the whole reply is refused with
+/// Status 6 and can never drain).
+fn contacts_sync_budget(max_response_bytes: usize, reserved_bytes: usize) -> usize {
+    max_response_bytes.saturating_sub(reserved_bytes)
+}
+
+/// The delivery set computed from the authoritative snapshot and the rows the
+/// gateway has already delivered.
+struct ContactDiffPlan {
+    adds: Vec<(String, CarddavContact)>,
+    changes: Vec<(String, CarddavContact)>,
+    deletes: Vec<String>,
+}
+
+/// The identity of a contact href for diffing: the absolute URL it resolves to
+/// against the addressbook home, else the href itself.
+///
+/// RFC 4918 §9.1 lets one resource be spelled `a.vcf` or `/dav/card/u/a.vcf`,
+/// and an `addressbook-query` REPORT and the PROPFIND fallback may answer
+/// different spellings for the SAME card — so comparing raw strings would
+/// delete the delivered row and re-add the contact under a new ServerId.
+/// `None` (the JMAP backend, whose hrefs are opaque `jmap://` ids) compares raw.
+fn contact_href_identity(href_base: Option<&str>, href: &str) -> String {
+    match href_base {
+        Some(base) => crate::carddav::href_identity(base, href),
+        None => href.to_string(),
+    }
+}
+
+/// Diff `current` (the backend snapshot) against `delivered` (the gateway's
+/// `contact_map` rows, one per DELIVERED contact).
+///
+/// An href the map has never seen is an Add (its ServerId is derived from the
+/// href, so a re-list yields the same id), a seen href with a different ETag is
+/// a Change, and a mapped row whose href is absent from the snapshot is a
+/// Delete. Hrefs are compared by RESOLVED identity (`href_base` is the CardDAV
+/// addressbook home), so a spelling change between two listings keeps the
+/// contact's delivered ServerId instead of Delete+Add churn.
+fn plan_contact_diff(
+    current: &[CarddavContact],
+    delivered: &[ContactRow],
+    href_base: Option<&str>,
+) -> ContactDiffPlan {
+    let by_href: std::collections::HashMap<String, &ContactRow> = delivered
+        .iter()
+        .map(|row| (contact_href_identity(href_base, &row.carddav_href), row))
+        .collect();
+    let current_hrefs: std::collections::HashSet<String> = current
+        .iter()
+        .map(|c| contact_href_identity(href_base, &c.href))
+        .collect();
+
+    let mut plan = ContactDiffPlan {
+        adds: Vec::new(),
+        changes: Vec::new(),
+        deletes: Vec::new(),
+    };
+    for contact in current {
+        match by_href.get(&contact_href_identity(href_base, &contact.href)) {
+            Some(row) if row.etag.as_deref() != contact.etag.as_deref() => {
+                plan.changes.push((row.server_id.clone(), contact.clone()));
+            }
+            Some(_) => {}
+            None => plan
+                .adds
+                .push((contact_server_id(&contact.href), contact.clone())),
+        }
+    }
+    plan.deletes = delivered
+        .iter()
+        .filter(|row| !current_hrefs.contains(&contact_href_identity(href_base, &row.carddav_href)))
+        .map(|row| row.server_id.clone())
+        .collect();
+    plan
 }
 
 /// Shared diff logic: `current` is the authoritative backend snapshot. The
@@ -1207,6 +1417,8 @@ async fn diff_contacts(
     device_id: &str,
     current: &[CarddavContact],
     window: Option<usize>,
+    reserved_bytes: usize,
+    href_base: Option<&str>,
 ) -> anyhow::Result<ContactsSyncResult> {
     let state_collection_id = format!("8::{}", device_id);
 
@@ -1216,48 +1428,33 @@ async fn diff_contacts(
         .await?
         .unwrap_or_default();
 
-    let current_hrefs: std::collections::HashSet<_> = current.iter().map(|c| &c.href).collect();
-
-    let db_contacts_by_server_id: std::collections::HashMap<_, _> = state
-        .storage
-        .get_all_contacts_for_owner(username)
-        .await?
-        .into_iter()
-        .map(|row| (row.server_id.clone(), row))
-        .collect();
-
-    let db_contacts_by_href: std::collections::HashMap<_, _> = db_contacts_by_server_id
-        .values()
-        .map(|row| (row.carddav_href.clone(), row))
-        .collect();
-
-    let mut adds: Vec<(String, CarddavContact)> = Vec::new();
-    let mut changes: Vec<(String, CarddavContact)> = Vec::new();
-    let mut deletes: Vec<String> = Vec::new();
-
-    for c in current {
-        if let Some(db_row) = db_contacts_by_href.get(&c.href) {
-            if db_row.etag.as_deref() != c.etag.as_deref() {
-                changes.push((db_row.server_id.clone(), c.clone()));
-            }
-        } else {
-            let new_server_id = contact_server_id(&c.href);
-            adds.push((new_server_id, c.clone()));
-        }
-    }
-
-    for (server_id, db_row) in db_contacts_by_server_id {
-        if !current_hrefs.contains(&db_row.carddav_href) {
-            deletes.push(server_id.clone());
-        }
-    }
+    let delivered_rows = state.storage.get_all_contacts_for_owner(username).await?;
+    let ContactDiffPlan {
+        adds,
+        changes,
+        deletes,
+    } = plan_contact_diff(current, &delivered_rows, href_base);
 
     // ---- Window the delivery set (MS-ASCMD §2.2.3.199 / §2.2.3.116) -----
     // The gateway's diff state (contact_map) is only mutated for DELIVERED
     // ops, so anything beyond the window re-diffs on the client's follow-up
     // Sync (spec: after <MoreAvailable/> "the client MUST synchronize again
     // to continue getting items from the server"). `None` = unlimited.
+    //
+    // The window is bounded by COUNT **and BYTES**. The router refuses a
+    // response past `max_response_bytes` (`validation::guard_response_size`),
+    // and a refused reply is never delivered — so a page that committed its
+    // contact_map rows and SyncKey would be lost forever (this diff compares
+    // against the map, not against the client's key). Sizing the page to the
+    // ceiling keeps every acknowledged page deliverable; the remainder stays
+    // undelivered and re-diffs after `<MoreAvailable/>`.
     let limit = window.unwrap_or(usize::MAX).max(1);
+    let budget = contacts_sync_budget(state.cfg.max_response_bytes(), reserved_bytes);
+    // Every pending change, in delivery order. `<MoreAvailable/>` is only
+    // required while something remains UNDELIVERED, so the LAST change may use
+    // those 16 bytes: a page that delivers everything must not be refused for a
+    // tag it will never emit.
+    let total_pending = adds.len() + changes.len() + deletes.len();
     let mut adds = adds.into_iter();
     let mut changes = changes.into_iter();
     let mut deletes = deletes.into_iter();
@@ -1266,8 +1463,39 @@ async fn diff_contacts(
     let mut delivered = 0usize;
     let mut clipped = false;
 
+    // `Ok(true)` when `rendered` fits the page (together with `<MoreAvailable/>`
+    // while more changes remain); `Ok(false)` when the page must clip BEFORE it;
+    // a typed error when even the FIRST command cannot fit, because such a page
+    // can never make progress (an endless `<MoreAvailable/>` loop otherwise).
+    let fits = |response: &str, rendered: &str, delivered: usize| -> anyhow::Result<bool> {
+        let required = if delivered + 1 >= total_pending {
+            0
+        } else {
+            CONTACTS_MORE_AVAILABLE_TAG.len()
+        };
+        let needed = response
+            .len()
+            .saturating_add(rendered.len())
+            .saturating_add(required);
+        if needed <= budget {
+            return Ok(true);
+        }
+        if delivered == 0 {
+            return Err(anyhow::Error::new(ContactsPageBudgetExceeded {
+                needed,
+                budget,
+            }));
+        }
+        Ok(false)
+    };
+
     for (server_id, contact) in adds.by_ref() {
         if delivered >= limit {
+            clipped = true;
+            break;
+        }
+        let rendered = render_eas_add(&server_id, &contact);
+        if !fits(&response, &rendered, delivered)? {
             clipped = true;
             break;
         }
@@ -1283,11 +1511,16 @@ async fn diff_contacts(
                 Some(&contact.vcard),
             )
             .await?;
-        response.push_str(&render_eas_add(&server_id, &contact));
+        response.push_str(&rendered);
         delivered += 1;
     }
     for (server_id, contact) in changes.by_ref() {
         if delivered >= limit {
+            clipped = true;
+            break;
+        }
+        let rendered = render_eas_change(&server_id, &contact);
+        if !fits(&response, &rendered, delivered)? {
             clipped = true;
             break;
         }
@@ -1302,7 +1535,7 @@ async fn diff_contacts(
                 Some(&contact.vcard),
             )
             .await?;
-        response.push_str(&render_eas_change(&server_id, &contact));
+        response.push_str(&rendered);
         delivered += 1;
     }
     for server_id in deletes.by_ref() {
@@ -1310,14 +1543,18 @@ async fn diff_contacts(
             clipped = true;
             break;
         }
-        // Remove the row only once the delete is delivered; an undelivered
-        // delete keeps its row and re-diffs next Sync.
-        state.storage.delete_contact(username, &server_id).await?;
-        let _ = write!(
-            response,
+        let rendered = format!(
             r#"<Delete><ServerId>{}</ServerId></Delete>"#,
             xml_escape(&server_id)
         );
+        if !fits(&response, &rendered, delivered)? {
+            clipped = true;
+            break;
+        }
+        // Remove the row only once the delete is delivered; an undelivered
+        // delete keeps its row and re-diffs next Sync.
+        state.storage.delete_contact(username, &server_id).await?;
+        response.push_str(&rendered);
         delivered += 1;
     }
 
@@ -1359,10 +1596,22 @@ pub async fn sync_contacts(
     _client_sync_key: Option<&str>,
     device_id: &str,
     window: Option<usize>,
+    reserved_bytes: usize,
 ) -> anyhow::Result<ContactsSyncResult> {
     match jmap_contacts_backend(state, username, password).await {
         ContactsBackend::Jmap => match collect_jmap_contacts(state, username, password).await {
-            Ok(cards) => return diff_contacts(state, username, device_id, &cards, window).await,
+            Ok(cards) => {
+                return diff_contacts(
+                    state,
+                    username,
+                    device_id,
+                    &cards,
+                    window,
+                    reserved_bytes,
+                    None,
+                )
+                .await;
+            }
             // JMAP was selected: a transient read failure must surface as a
             // retryable error, not a CardDAV snapshot whose href-derived
             // ServerIds would churn the client's contact identity.
@@ -1373,7 +1622,7 @@ pub async fn sync_contacts(
         }
         ContactsBackend::Carddav => {}
     }
-    sync_contacts_carddav(state, username, password, device_id, window).await
+    sync_contacts_carddav(state, username, password, device_id, window, reserved_bytes).await
 }
 
 /// Collect all contacts from the JMAP backend as CarddavContact values,
@@ -1387,7 +1636,7 @@ async fn collect_jmap_contacts(
         .jmap_client
         .as_ref()
         .ok_or_else(|| anyhow!("JMAP client not configured"))?;
-    list_contacts_jmap(jmap, username, password).await
+    list_contacts_jmap(jmap, username, password, contact_photo_cap(&state.cfg)).await
 }
 
 /// Photo blobs downloaded concurrently while listing contacts. Each download
@@ -1395,6 +1644,43 @@ async fn collect_jmap_contacts(
 /// small bound keeps a large address book's listing latency divided by ~8
 /// without flooding the backend.
 const CONTACT_PHOTO_DOWNLOAD_CONCURRENCY: usize = 8;
+
+/// Per-photo ceiling shared by EVERY contact-photo path (listing, single-card
+/// render, targeted read).
+///
+/// Capped at [`crate::config::DEFAULT_MAX_ATTACHMENT_BYTES`] because the MAPI
+/// `HasAttachments` indicator is derived from the LISTING vCard with that
+/// ceiling (`mapi::converters::parse_vcard_line`): a photo above it is never
+/// advertised, so a larger download could never be served consistently. A
+/// LOWER configured `max_attachment_bytes` is still honoured — the operator's
+/// memory bound wins, and the indicator stays exact because the listing uses
+/// the same value.
+pub fn contact_photo_cap(cfg: &crate::config::Config) -> usize {
+    cfg.max_attachment_bytes()
+        .min(crate::config::DEFAULT_MAX_ATTACHMENT_BYTES)
+}
+
+/// Ceiling on ONE contact's vCard bytes.
+///
+/// A vCard carries its photo as base64, so the bytes on the wire are the photo
+/// inflated by 4/3 (rounded UP to the next 4-byte group) and then FOLDED per
+/// RFC 6350 §3.2: every continuation line carries 74 octets plus the leading
+/// space and the CRLF, so a long content line grows by 3 bytes per 74 octets
+/// (77/74). Derived from [`contact_photo_cap`] so a legitimate maximum-size
+/// photo always fits while a hostile or malfunctioning backend still cannot
+/// stream an unbounded single-resource body. The trailing 1 MiB carries the
+/// other property lines and the `PHOTO;ENCODING=b;TYPE=…:` prefix.
+pub fn contact_vcard_body_cap(cfg: &crate::config::Config) -> usize {
+    let photo = contact_photo_cap(cfg);
+    let base64_len = photo.saturating_add(2).saturating_div(3).saturating_mul(4);
+    // Round the base64 length up to a whole number of continuation lines, then
+    // charge each one the full 77 octets (74 content + space + CRLF).
+    let folded_len = base64_len
+        .saturating_add(73)
+        .saturating_div(74)
+        .saturating_mul(77);
+    folded_len.saturating_add(1024 * 1024)
+}
 
 /// List all contacts from the JMAP Contacts backend as `CarddavContact`
 /// values, downloading photo blobs so rendering stays self-contained.
@@ -1407,6 +1693,7 @@ pub async fn list_contacts_jmap(
     jmap: &crate::jmap::JmapClient,
     username: &str,
     password: &str,
+    photo_cap: usize,
 ) -> anyhow::Result<Vec<CarddavContact>> {
     let secret = secrecy::SecretString::from(password.to_string());
     let account_id = jmap.get_contacts_account_id(username, &secret).await?;
@@ -1418,6 +1705,11 @@ pub async fn list_contacts_jmap(
     // `sha256(vcard)`, which IS the contact `ChangeKey` (Stalwart exposes no
     // `@etag`), and make the next `SyncFolderItems` report the whole address
     // book as modified.
+    //
+    // Each download is capped at `photo_cap` DURING the transfer, so a
+    // hostile/oversized photo is refused before it is buffered (and before it
+    // is base64-inflated into the vCard); the cap is per photo, and the
+    // concurrency bound above is what keeps the aggregate bounded.
     //
     // Order is preserved by the captured index: callers build full snapshots
     // and derive ChangeKeys positionally in the EAS diff, so the returned Vec
@@ -1432,10 +1724,10 @@ pub async fn list_contacts_jmap(
         let mut v = jscard_to_vcard(&card.card, &card.id);
         if let Some(blob) = photo_blob_id(&card.card) {
             match jmap
-                .download_blob(account_id, &blob, username, secret)
+                .download_blob_capped(account_id, &blob, username, secret, photo_cap)
                 .await
             {
-                Ok(bytes) => {
+                Ok((bytes, _)) => {
                     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
                     v.properties
                         .push(Property::Photo(format!("data:image/jpeg;base64,{b64}")));
@@ -2346,13 +2638,24 @@ async fn sync_contacts_carddav(
     password: &str,
     device_id: &str,
     window: Option<usize>,
+    reserved_bytes: usize,
 ) -> anyhow::Result<ContactsSyncResult> {
     let carddav = state
         .carddav_client
         .as_ref()
         .ok_or_else(|| anyhow!("CardDAV client not configured"))?;
     let (contacts, _sync_token) = carddav.list_contacts(username, password, None).await?;
-    diff_contacts(state, username, device_id, &contacts, window).await
+    let home = carddav.addressbook_home(username);
+    diff_contacts(
+        state,
+        username,
+        device_id,
+        &contacts,
+        window,
+        reserved_bytes,
+        Some(&home),
+    )
+    .await
 }
 
 // --------------------------------------------------------------------------
@@ -2366,8 +2669,22 @@ pub async fn apply_contacts_mutations(
     username: &str,
     password: &str,
     mutations_xml: &str,
+    max_receipt_bytes: usize,
 ) -> anyhow::Result<Vec<ContactsMutationResult>> {
     let mutations = parse_contacts_mutations(mutations_xml)?;
+    // Refuse the WHOLE batch before any write if its receipts cannot fit the
+    // response ceiling. Committing a write whose receipt the router then
+    // refuses loses the only acknowledgement the client gets (an `Add`'s
+    // minted ServerId is lost) and a retry rebuilds the same over-ceiling
+    // receipts, so the batch would never drain. Nothing has been written yet,
+    // so a retryable Status 6 is safe and honest.
+    let receipt_bound = contacts_mutation_receipt_bound(&mutations);
+    if receipt_bound > max_receipt_bytes {
+        return Err(anyhow::Error::new(ContactsReceiptBudgetExceeded {
+            needed: receipt_bound,
+            budget: max_receipt_bytes,
+        }));
+    }
     let mut results = Vec::new();
 
     // JMAP-first: use it whenever the configured client is present and the
@@ -3019,7 +3336,7 @@ pub async fn resolve_contact_photo(
         return Ok(None);
     }
     let secret = secrecy::SecretString::from(password.to_string());
-    let cap = state.cfg.max_attachment_bytes();
+    let cap = contact_photo_cap(&state.cfg);
     let mut failure: Option<anyhow::Error> = None;
     // Malformed inline data is a backend DATA error, not a cacheable "no
     // photo" (the caller must not answer HasChanged=false for it): remember

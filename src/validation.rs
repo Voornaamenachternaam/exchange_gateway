@@ -61,6 +61,62 @@ pub async fn validate_request(
     Ok(next.run(req).await)
 }
 
+/// Middleware that refuses a response body past the configured ceiling.
+///
+/// ROADMAP item 18: the gateway renders responses from backend data (a MIME
+/// source, an OAB, an EWS item set), and one oversized render must not be
+/// streamed out to the client. This is a CEILING, not a truncation: a truncated
+/// WBXML/SOAP/ROP body would be a corrupt protocol message, so an over-limit
+/// response becomes a plain 500 the client retries.
+///
+/// Scope, stated explicitly:
+/// - It runs INSIDE `CompressionLayer`, so it sees the uncompressed body and
+///   its original `Content-Length` (the compressed length is not the payload
+///   the client decodes).
+/// - It only bounds a response whose length is KNOWN. The length comes from a
+///   declared `Content-Length` header OR from the body's exact size hint: hyper
+///   adds `Content-Length` while writing the response, so a plain `String` body
+///   carries NO such header at middleware level and inspecting the header alone
+///   would let every in-memory body through. A streaming response with no
+///   declared length and no exact size passes through untouched — bounding that
+///   needs a counting body wrapper at the render site, which the individual
+///   renderers already do (ExportItems, OAB, blob downloads).
+/// - It cannot un-allocate a body the handler already built; the per-surface
+///   pre-render guards do that. This is the last net.
+pub async fn guard_response_size(
+    State(state): State<Arc<AppState>>,
+    req: Request<Body>,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let path = req.uri().path().to_string();
+    let limit = state.cfg.max_response_bytes();
+    let response = next.run(req).await;
+
+    let declared = response
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        .or_else(|| {
+            axum::body::HttpBody::size_hint(response.body())
+                .exact()
+                .and_then(|n| usize::try_from(n).ok())
+        });
+    match declared {
+        Some(len) if len > limit => {
+            warn!(
+                target: "validation",
+                path = %path,
+                size = len,
+                limit = limit,
+                "Response body exceeds the configured ceiling; refusing to stream it"
+            );
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+        _ => Ok(response),
+    }
+}
+
 pub fn validate_sync_key(sync_key: &str) -> bool {
     !sync_key.is_empty() && sync_key.len() <= MAX_SYNC_KEY_LEN
 }

@@ -550,8 +550,12 @@ pub struct ContactSource {
 }
 
 impl ContactSource {
-    pub fn new(vcard: &str, href: &str) -> Self {
-        let parsed = parse_vcard(vcard);
+    /// `photo_cap` is the EFFECTIVE attachment ceiling the photo lookup will
+    /// apply ([`crate::contacts::contact_photo_cap`]), so the advertised
+    /// `HasAttachments` and the served attachment table cannot disagree: a
+    /// photo the lookup refuses must not set the indicator.
+    pub fn new(vcard: &str, href: &str, photo_cap: usize) -> Self {
+        let parsed = parse_vcard_with_photo_cap(vcard, photo_cap);
         Self {
             vcard: strip_photo_property(vcard),
             has_photo: parsed.has_photo,
@@ -860,6 +864,9 @@ struct ParsedVcard {
     /// An INLINE photo (data: URI or bare base64) is present, i.e. the contact
     /// carries the single virtual attachment `RopOpenAttachment(0)` serves.
     has_photo: bool,
+    /// The attachment ceiling the photo lookup will apply; the indicator is
+    /// computed against it so the advertised and served sets agree.
+    photo_cap: usize,
 }
 
 #[derive(Default, Clone)]
@@ -996,7 +1003,14 @@ impl ParsedVcard {
 }
 
 fn parse_vcard(data: &str) -> ParsedVcard {
-    let mut out = ParsedVcard::default();
+    parse_vcard_with_photo_cap(data, crate::config::DEFAULT_MAX_ATTACHMENT_BYTES)
+}
+
+fn parse_vcard_with_photo_cap(data: &str, photo_cap: usize) -> ParsedVcard {
+    let mut out = ParsedVcard {
+        photo_cap,
+        ..ParsedVcard::default()
+    };
     let mut folded = String::with_capacity(data.len());
     // RFC 6350 line folding: a CRLF followed by a space is a continuation.
     for line in data.split('\n') {
@@ -1079,10 +1093,7 @@ fn parse_vcard_line(line: &str, out: &mut ParsedVcard) {
             // bounds the base64 decode — a folder listing must not allocate an
             // unbounded buffer per contact.
             out.has_photo |= matches!(
-                crate::contacts::classify_carddav_photo(
-                    value,
-                    crate::config::DEFAULT_MAX_ATTACHMENT_BYTES
-                ),
+                crate::contacts::classify_carddav_photo(value, out.photo_cap),
                 crate::contacts::CarddavPhoto::Found(..)
             );
         }
