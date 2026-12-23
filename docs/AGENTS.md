@@ -18,7 +18,9 @@ EAS specs v20250520 (16.1); older EAS compat NOT needed.
 - `cargo clippy --all-targets` — must be 0 warnings. `#[allow(clippy::too_many_arguments)]` is the accepted escape for irreducible request params (email.rs, jmap.rs, eas.rs handle_email_sync).
 - `cargo clippy --lib --bins -- -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::unreachable -D clippy::todo -D clippy::unimplemented` — the never-crash lint gate; must be 0 with no `#[allow]`.
 - `cargo build --release` — ~5min, must be warning-free.
-- Precedence for gaps: existing deps → new quality deps → Rust 1.100.1 std → custom code.
+- Precedence for gaps: existing deps → new high-quality deps → pinned-toolchain
+  std / zero-cost idioms → custom code (canonical text: `ROADMAP.md` §2;
+  performance rules: "Performance" below).
 
 ## Never crash
 People trust a mail server with years of correspondence; a crash loses their work and their trust. **This outranks anything**: never ship a feature through a panic path, and fix a crash before building on top of it.
@@ -49,6 +51,20 @@ These are cross-cutting, not owned by any single roadmap item: they are checked 
 - **Tests must be able to fail.** For every new guard/cancel/teardown test, state the mutation it catches (remove the guard, remove the cancel, bypass the handler) and assert the mechanism (handler path/resolver path/live count), not just the end state. Use a controllable fake (a listener that accepts and never answers) instead of an unroutable URL that lets the task exit on its own. Consider `cargo-mutants` on changed guard/cancel files.
 - **Docs/constants in sync.** When a limit/name changes, grep the repo for the old value and update every comment/doc in the same PR.
 
+## Performance — dependency-first, Rust-first, then measured speed
+Sync latency is part of correctness (a delta must fit inside the client's
+timeout), but speed never outranks "Never crash" or "Untrusted input & resource
+bounds": an optimisation that removes a cap, a validation or a fail-closed
+check is a defect, not a win.
+- **E → N → R → C, in that order.** Reuse crates already in the tree (`memchr`, `bytes`, `smallvec`, `phf`, `const-hex`, `itertools`, `quick-xml`, `roxmltree`, `serde_json`, `dashmap`, `moka`); add a maintained crate only where those cannot do it; use the pinned toolchain's std and zero-cost idioms next; write bespoke byte-scanning, parsing or encoding code last. A PR that adds custom scanning/parsing must say why the existing crate could not.
+- **Hot paths do not allocate per iteration.** Per-request middleware, per-item render (`sync_delta_application_data`), per-element WBXML codec and per-attendee normalisation are hot. Name the reused buffer, or state the upper bound on allocations. Safe in-place tools: `write!`/`writeln!` into an existing `String` with `let _ =` (never `.expect()` — never-crash lint), `String::into_bytes`, `str::from_utf8(bytes)?.to_owned()` (one copy, not `String::from_utf8(bytes.to_vec())`), `Vec::retain`/`drain`/`extract_if`, `Cow<'_, str>` to borrow when nothing changes, `SmallVec` for small bounded working sets, `Bytes`/`BytesMut` to slice without copying, and `Arc<T>` returns instead of cloning session/config structs. `as_mut_vec`, `from_utf8_unchecked` and `set_len` are `unsafe` → forbidden.
+- **Zero-cost abstractions, not boxed ones.** Return `impl Iterator`/`&[T]`, take `&str`/`&[u8]` in internal signatures, do not `Box<dyn Iterator>` or `.clone()` inside closures, do not use `sort_by_key` where the key allocates (`sort_by` comparing borrowed fields), and hoist constants out of loops into `const`/`LazyLock`/`phf` instead of rebuilding `Vec`/`String`/`format!` per call.
+- **SIMD/SWAR within the safety policy.** Hand-written SIMD is out of scope: `unsafe_code = "forbid"` blocks `core::arch` and `#[target_feature]`, and `std::simd` is not stable. What is expected: (a) byte/substring scans go through `memchr` (`memmem`, `memchr_iter`), which dispatches to SIMD at runtime — the EAS body walk (`src/eas.rs:733`) and restrict matcher (`src/mapi/restrict.rs:1135`) already do; (b) write scans as loops over slices/`chunks_exact(8)` that LLVM can auto-vectorise, with no per-byte `String`/`Vec` growth; (c) when `memchr` cannot express the scan (ASCII class testing, case folding, newline counting), use SWAR on `u64`/`u128` — safe arithmetic, portable, and often already vectorised. Never add `-C target-cpu=native`: the release image must run on any x86-64/arm64 host (runtime dispatch gives the same win portably).
+- **Measure before claiming.** Every speedup lands with a `benches/hot_paths.rs` case (or an extension of one) and a retained table (baseline vs after, same machine, same profile, `black_box`-guarded) in the PR and, for anything structural, in `docs/Performance.md`. No timing claim from an unretained run — that is the standard `Performance.md` already sets.
+- **Do not fight the build profile.** `lto = "thin"`, `codegen-units = 1`, `opt-level = 3`, `overflow-checks = false` are chosen values. A change to any of them needs a measurement and a portability check; a local `#[inline]` sweep needs one too (binary bloat costs instruction cache).
+- **A new dependency is an audit.** Record the verified-latest version, why the existing crates fail, and audit it on untrusted paths per "Untrusted input & resource bounds"; conversely, do not keep a direct dependency nothing calls (Hygiene). A dev-dependency that exists only to toggle a feature (`tokio-test` enabling `tokio/test-util`) is declared as that feature on the real crate, not kept as a dead crate.
+- **Perf changes keep both gates green.** The never-crash lint set, the bound boundary tests and the bench smoke run must still pass; a micro-optimisation that deletes a boundary test or a `MAX_*` check is rejected.
+
 ## General review checklist (recurring review findings)
 Run these against every changed function before submitting; they are the classes of defect reviews keep finding:
 - **Fail closed.** A backend/storage error must become a typed error, never a partial success or an empty/`Ok(empty)` value. Do not swallow errors with `.ok()`, `unwrap_or_default()` or `if let Ok` on a path whose failure would lose or corrupt data.
@@ -62,13 +78,14 @@ Run these against every changed function before submitting; they are the classes
 - **Test validity.** What mutation makes this test fail? Does it assert the mechanism (handler/resolver/live count), not just the end state?
 - **Spec fidelity.** Wire shapes, status codes and field types cite the exact `[MS-*]` section; do not guess. Every MUST clause the code deviates from is a risk-register row.
 - **Hygiene.** No dead code, no unused dependencies/params, no stale comments or commented-out code; new deps are the highest-quality available and documented in the PR.
+- **Hot-path cost.** Does the changed hot path allocate per iteration, rebuild a constant, clone a shared struct, or scan bytes without `memchr`? If a speedup is claimed, where is the measured before/after table?
 
 ## Definition of Done (self-review gate)
 Do not declare a task done, commit, push, or open/update a PR until all of the following exist. Put the answers in the PR description (or a `REVIEW.md` on the branch).
 1. **Requirement → change → test** mapping for EVERY bullet of the task, not just the headline.
 2. **Risk register.** Every decision to accept a risk, or to mark something "pre-existing / out of scope / acceptable / already bounded", with its justification. No silent acceptances — if you decided it in your head, write it down.
 3. **What was NOT verified**, explicitly.
-4. **Gate evidence:** the exact commands and results (test counts, `clippy --all-targets`, the never-crash lints, release build, `rustfmt`).
+4. **Gate evidence:** the exact commands and results (test counts, `clippy --all-targets`, the never-crash lints, release build, `rustfmt`); for any performance-touching change, also the `benches/hot_paths.rs` case and the retained baseline-vs-after table.
 5. **No "exhaustive"/"complete"/"perfect"/"verified"** unless the covered matrix and the command/test evidence are listed right there. If a dimension is untested, say "untested".
 6. **Concurrency/lifecycle evidence.** For every shared cache/registry/background task changed: an ordering rule, a cancellation path, an early-exit cleanup/restart path, and a deterministic interleaving test (a stress loop does not satisfy this).
 7. **Wire-format evidence.** For every binary/wire format changed: a field-by-field table with exact spec sections, an independent spec-based parse test (not the builder's inverse), and every MUST-clause deviation in the risk register.

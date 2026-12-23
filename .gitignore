@@ -19,7 +19,6 @@ gha-creds-*.json
 .vscode/
 *.swp
 *.swo
-*.md
 # The PR template must stay tracked even though *.md is ignored above.
 !/.github/PULL_REQUEST_TEMPLATE.md
 

@@ -1,9 +1,11 @@
 # Proposal — performance & "dependency/Rust-first" conventions in `AGENTS.md`
 
-**Status:** proposal. `AGENTS.md`, `ROADMAP.md` and
-`.github/PULL_REQUEST_TEMPLATE.md` are NOT edited here. Already applied in this
-PR: the `Performance.md` toolchain label (`1.99.1` → `1.100.1`) and the
-unused-dependency cleanup — see §10 items 2 and 3.
+**Status:** APPLIED. The §6 text is now in `docs/AGENTS.md`, the §8 sentence in
+`docs/ROADMAP.md`, and the §7 edits in `.github/PULL_REQUEST_TEMPLATE.md`
+(same PR #2150). Also applied earlier in that PR: the `Performance.md`
+toolchain label (`1.99.1` → `1.100.1`) and the unused-dependency cleanup — see
+§10 items 2 and 3. Two deliberate additions to the pasted §6b text are recorded
+in §11.
 
 **Date:** 2026-12-23
 **Pinned toolchain:** Rust 1.100.1 (`Cargo.toml` `rust-version`), edition 2024.
@@ -369,8 +371,11 @@ already-tracked `.md` file is unaffected — including
 
 ## 10. Open items
 
-1. **Still open — apply the text?** The edits in §6 and §7 are mechanical once
-   approved; they are not in this PR.
+1. **DONE in this PR — text applied.** `docs/AGENTS.md` (line-21 precedence
+   bullet, new "Performance" section, review-checklist bullet, DoD item 4),
+   `docs/ROADMAP.md` §2 cross-reference, and `.github/PULL_REQUEST_TEMPLATE.md`
+   (rule 6, §0 blocker, §6C, §2 column, §10 bench block, §14 bullet, §15
+   checkbox).
 2. **DONE in this PR — `Performance.md` version.** Every `1.99.1` label is now
    `1.100.1`, matching `Cargo.toml` `rust-version`. The audit ran on 1.99.1, so
    a "Version note" at the top of the file records that the numbers and pasted
@@ -402,3 +407,15 @@ already-tracked `.md` file is unaffected — including
    §6C cell therefore cites the §6 row (or a per-case `Vec::capacity`
    assertion); if allocation regression tracking is wanted later, it belongs in
    a separate `--features bench-alloc` bench binary, not in `hot_paths`.
+
+## 11. Deviations from the pasted text (recorded, not silent)
+
+Two additions were made while applying §6b; both are verifiable in the tree and
+neither changes a rule:
+
+1. The SIMD/SWAR bullet names the two precedent sites it refers to
+   (`src/eas.rs:733`, `src/mapi/restrict.rs:1135`) instead of saying "already do",
+   so a reader can check the claim.
+2. The "a new dependency is an audit" bullet records the `tokio-test` lesson from
+   this PR (§10.3): a dev-dependency that exists only to toggle a feature is
+   replaced by that feature on the real crate, not kept as a dead crate.
