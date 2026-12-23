@@ -53,6 +53,19 @@ tunnel: <YOUR-TUNNEL-UUID>
 credentials-file: ~/.cloudflared/<YOUR-TUNNEL-UUID>.json
 
 ingress:
+  # The gateway serves `/metrics` UNAUTHENTICATED on an exact route. The tunnel
+  # forwards the request path unchanged, so publishing the origin on loopback
+  # does NOT isolate that surface from a public hostname. Deny it at the public
+  # ingress BEFORE the hostname's forward rule. (A dashboard-managed tunnel
+  # needs the equivalent path rule / WAF deny for `/metrics` on every public
+  # hostname — see CLOUDFLARED_SETUP.md.)
+  - hostname: autodiscover.<GATEWAY_MAIL_DOMAIN>
+    path: ^/metrics$
+    service: http_status:404
+  - hostname: <GATEWAY_HOST>
+    path: ^/metrics$
+    service: http_status:404
+
   # Autodiscover — the Android "Exchange" wizard, Outlook Android, and
   # Classic Outlook POX discovery probe
   # https://autodiscover.example.com/autodiscover/autodiscover.xml per
