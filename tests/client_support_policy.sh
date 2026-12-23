@@ -21,19 +21,19 @@ require() {
 require README.md 'Classic Outlook for Windows, Version 2408, Build 16.0.17932.21056, 64-bit'
 require README.md 'Outlook Android 5.2645.1'
 require README.md '**Unsupported; use Classic Outlook**'
-require DEPLOY_RUNBOOK.md '## 5. Add the account in Classic Outlook for Windows'
-require DEPLOY_RUNBOOK.md '**Classic Outlook Version 2408 Build 16.0.17932.21056 (64-bit)**'
-require DEPLOY_RUNBOOK.md 'MAPI/HTTP mailbox: `/mapi/emsmdb`'
-require DEPLOY_RUNBOOK.md 'NSPI address book: `/mapi/nspi`'
-require DEPLOY_RUNBOOK.md 'EWS supporting services: `/EWS/Exchange.asmx`'
-require DEPLOY_RUNBOOK.md '**New Outlook for Windows must not be used for this account.**'
-require DEPLOY_RUNBOOK.md 'Android remains a separate EAS path'
-require CLOUDFLARED_SETUP.md '**Use Classic Outlook for Windows, not New Outlook.**'
-require CLOUDFLARED_SETUP.md 'Classic Outlook uses MAPI `NotificationWait`, not EAS'
-require AGENTS.md 'Classic Outlook for Windows Version 2408 Build 16.0.17932.21056 (64-bit)'
-require AGENTS.md 'Outlook Android 5.2645.1'
-require AGENTS.md 'Toolchain: Rust 1.100.1'
-require ROADMAP.md '**RESOLVED — use-case blocker**'
+require docs/DEPLOY_RUNBOOK.md '## 5. Add the account in Classic Outlook for Windows'
+require docs/DEPLOY_RUNBOOK.md '**Classic Outlook Version 2408 Build 16.0.17932.21056 (64-bit)**'
+require docs/DEPLOY_RUNBOOK.md 'MAPI/HTTP mailbox: `/mapi/emsmdb`'
+require docs/DEPLOY_RUNBOOK.md 'NSPI address book: `/mapi/nspi`'
+require docs/DEPLOY_RUNBOOK.md 'EWS supporting services: `/EWS/Exchange.asmx`'
+require docs/DEPLOY_RUNBOOK.md '**New Outlook for Windows must not be used for this account.**'
+require docs/DEPLOY_RUNBOOK.md 'Android remains a separate EAS path'
+require docs/CLOUDFLARED_SETUP.md '**Use Classic Outlook for Windows, not New Outlook.**'
+require docs/CLOUDFLARED_SETUP.md 'Classic Outlook uses MAPI `NotificationWait`, not EAS'
+require docs/AGENTS.md 'Classic Outlook for Windows Version 2408 Build 16.0.17932.21056 (64-bit)'
+require docs/AGENTS.md 'Outlook Android 5.2645.1'
+require docs/AGENTS.md 'Toolchain: Rust 1.100.1'
+require docs/ROADMAP.md '**The requested use-case is not ready for deployment.**'
 require tests/CLASSIC_OUTLOOK_ACCEPTANCE.md 'Version 2408, Build'
 require tests/CLASSIC_OUTLOOK_ACCEPTANCE.md '16.0.17932.21056, 64-bit'
 require tests/CLASSIC_OUTLOOK_ACCEPTANCE.md '**NOT PRODUCTION-APPROVED until evidence is supplied**'
@@ -56,15 +56,15 @@ fi
 # Android is EAS-only in this deployment. Match explicit connection claims,
 # not a list that happens to contain both Android and Classic protocol names.
 if git grep -n -E 'Android.{0,60}(connects?|uses?) (via |over |through )?MAPI/HTTP|Android.{0,60}MAPI/HTTP (client|surface)|MAPI/HTTP.{0,40}(for|to) Android' -- \
-    src README.md DEPLOY_RUNBOOK.md CLOUDFLARED_SETUP.md docker-compose.yml \
-    cloudflared/config.yml AGENTS.md | grep -q .; then
+    src README.md docs/DEPLOY_RUNBOOK.md docs/CLOUDFLARED_SETUP.md docker-compose.yml \
+    cloudflared/config.yml docs/AGENTS.md | grep -q .; then
   fail 'Android is incorrectly described as a MAPI/HTTP client'
 fi
 
-if grep -Fq 'Add the account in New Outlook' DEPLOY_RUNBOOK.md; then
+if grep -Fq 'Add the account in New Outlook' docs/DEPLOY_RUNBOOK.md; then
   fail 'New Outlook onboarding returned to the deployment runbook'
 fi
-if grep -Fq 'Classic Outlook for Windows cannot reach this EAS endpoint' CLOUDFLARED_SETUP.md; then
+if grep -Fq 'Classic Outlook for Windows cannot reach this EAS endpoint' docs/CLOUDFLARED_SETUP.md; then
   fail 'New Outlook limitation was incorrectly assigned to Classic Outlook'
 fi
 
