@@ -6,8 +6,10 @@
 #   * docker-compose.yml publishes the gateway on 127.0.0.1 only,
 #   * the Dockerfile exposes/health-checks the same port (8134),
 #   * every cloudflared FORWARD rule targets exactly http://localhost:8134 (the
-#     address the container is published on) for BOTH public hostnames, and no
-#     rule uses a wildcard/all-interfaces origin,
+#     address the container is published on) for BOTH public hostnames; no rule
+#     uses a wildcard/all-interfaces origin, a catch-all forward (no hostname),
+#     or a wildcard hostname, and each hostname's ^/metrics$ deny
+#     (http_status:403/404) precedes its forward rule,
 #   * a real container built from the Dockerfile is reachable at that EXACT
 #     host address and REFUSED on the host's non-loopback address,
 #   * `docker compose config` accepts the compose file.
@@ -36,7 +38,7 @@ grep -Eq '^[[:space:]]*-[[:space:]]*"?127\.0\.0\.1:8134:8134"?[[:space:]]*$' "${
   || fail "compose must publish exactly 127.0.0.1:8134:8134"
 non_loopback="$(grep -E '^[[:space:]]*-[[:space:]]*"?([0-9.]+:)?8134:8134"?[[:space:]]*$' "${COMPOSE_FILE}" \
   | grep -v '127.0.0.1:8134:8134' || true)"
-[[ -z "${non_loopback}" ]] || fail "compose publishes 8134 on a non-loopback interface: ${non_loopback}"
+[[ -z "${non_loopback}" ]] || fail "compose must publish container port 8134 ONLY as 127.0.0.1:8134:8134, saw: ${non_loopback}"
 
 log "static: Dockerfile exposes and health-checks 8134"
 grep -q '^EXPOSE 8134$' Dockerfile || fail "Dockerfile must EXPOSE 8134"
@@ -49,11 +51,11 @@ import re
 import sys
 from urllib.parse import urlsplit
 
-# A `- hostname:` or bare `- service:` starts an ingress entry; the indented
-# `path:`/`service:` lines belong to the most recent one.
+# A `- hostname:`, `- service:`, or `- path:` starts an ingress entry; the
+# indented `path:`/`service:` lines belong to the most recent one.
 entries = []
 for raw in open("cloudflared/config.yml"):
-    line = raw.split("#", 1)[0].rstrip()
+    line = re.sub(r"(^|\s)#.*$", "", raw).rstrip()
     if not line.strip():
         continue
     m = re.match(r"\s*-\s*hostname:\s*(\S+)", line)
@@ -64,6 +66,10 @@ for raw in open("cloudflared/config.yml"):
     if m:
         entries.append({"hostname": None, "path": None, "service": m.group(1)})
         continue
+    m = re.match(r"\s*-\s*path:\s*(\S+)", line)
+    if m:
+        entries.append({"hostname": None, "path": m.group(1), "service": None})
+        continue
     m = re.match(r"\s*path:\s*(\S+)", line)
     if m and entries:
         entries[-1]["path"] = m.group(1)
@@ -73,15 +79,19 @@ for raw in open("cloudflared/config.yml"):
         entries[-1]["service"] = m.group(1)
 
 def exact_origin(service):
-    parts = urlsplit(service)
-    return (
-        parts.scheme == "http"
-        and parts.hostname == "localhost"
-        and parts.port == 8134
-        and parts.path in ("", "/")
-        and not parts.query
-        and not parts.fragment
-    )
+    try:
+        parts = urlsplit(service)
+        return (
+            parts.scheme == "http"
+            and parts.hostname == "localhost"
+            and parts.port == 8134
+            and parts.path in ("", "/")
+            and not parts.query
+            and not parts.fragment
+        )
+    except ValueError:
+        # A malformed port (e.g. `localhost:notaport`) is not an exact origin.
+        return False
 
 bad = []
 forwarded = set()
