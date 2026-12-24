@@ -32,12 +32,23 @@ log() { echo "[external-probe] $*" >&2; }
 
 for value in "${GATEWAY_HOST}" "${GATEWAY_MAIL_DOMAIN}"; do
   case "${value,,}" in
-    *example.com*|*example.org*|*replace*|*your-*)
+    *example.com*|*example.org*|*replace*|*your-*|*"<"*|*">"*)
       echo "FAIL: ${value} still looks like a placeholder; run this against the real deployment." >&2
       exit 2
       ;;
+    *) : ;;
   esac
 done
+
+if [[ -n "${GATEWAY_USER:-}" ]]; then
+  case "${GATEWAY_USER,,}" in
+    *example.com*|*example.org*|*replace*|*"<"*|*">"*)
+      echo "FAIL: GATEWAY_USER still looks like a placeholder; use a real mailbox." >&2
+      exit 2
+      ;;
+    *) : ;;
+  esac
+fi
 
 # http_code URL [extra curl args...] -> status code (000 on a transport error).
 http_code() {

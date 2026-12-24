@@ -42,15 +42,15 @@ log "static: Dockerfile exposes and health-checks 8134"
 grep -q '^EXPOSE 8134$' Dockerfile || fail "Dockerfile must EXPOSE 8134"
 grep -q 'localhost:8134/health/ready' Dockerfile || fail "Dockerfile healthcheck must use :8134/health/ready"
 
-log "static: every cloudflared FORWARD rule targets the exact compose address http://localhost:8134"
+log "static: cloudflared forwards both hostnames to exactly http://localhost:8134 and denies /metrics"
 [[ -f cloudflared/config.yml ]] || fail "missing cloudflared/config.yml"
-python3 - <<'PY' || fail "cloudflared forward services must be exactly http://localhost:8134 for both public hostnames"
+python3 - <<'PY' || fail "cloudflared/config.yml must forward BOTH public hostnames to exactly http://localhost:8134 and deny ^/metrics$ before each forward rule"
 import re
 import sys
 from urllib.parse import urlsplit
 
-# Parse ingress entries: a `- hostname:` (or a bare `- service:`) starts an
-# entry; the indented `service:`/`path:` lines belong to the most recent one.
+# A `- hostname:` or bare `- service:` starts an ingress entry; the indented
+# `path:`/`service:` lines belong to the most recent one.
 entries = []
 for raw in open("cloudflared/config.yml"):
     line = raw.split("#", 1)[0].rstrip()
@@ -58,30 +58,23 @@ for raw in open("cloudflared/config.yml"):
         continue
     m = re.match(r"\s*-\s*hostname:\s*(\S+)", line)
     if m:
-        entries.append({"hostname": m.group(1), "service": None})
+        entries.append({"hostname": m.group(1), "path": None, "service": None})
         continue
     m = re.match(r"\s*-\s*service:\s*(\S+)", line)
     if m:
-        entries.append({"hostname": None, "service": m.group(1)})
+        entries.append({"hostname": None, "path": None, "service": m.group(1)})
+        continue
+    m = re.match(r"\s*path:\s*(\S+)", line)
+    if m and entries:
+        entries[-1]["path"] = m.group(1)
         continue
     m = re.match(r"\s*service:\s*(\S+)", line)
     if m and entries:
         entries[-1]["service"] = m.group(1)
 
-forward = [
-    e
-    for e in entries
-    if (e["service"] or "").startswith(("http://", "https://"))
-]
-if not forward:
-    print("::error::cloudflared/config.yml has no http forward rule", file=sys.stderr)
-    sys.exit(1)
-
-bad = []
-forwarded_hosts = set()
-for entry in forward:
-    parts = urlsplit(entry["service"])
-    exact = (
+def exact_origin(service):
+    parts = urlsplit(service)
+    return (
         parts.scheme == "http"
         and parts.hostname == "localhost"
         and parts.port == 8134
@@ -89,66 +82,53 @@ for entry in forward:
         and not parts.query
         and not parts.fragment
     )
-    if not exact:
-        bad.append(entry["service"])
-        continue
-    if entry["hostname"]:
-        forwarded_hosts.add(entry["hostname"])
 
-if bad:
-    print(
-        "::error::cloudflared forward service(s) must be exactly "
-        "http://localhost:8134 (the compose loopback publication), saw: "
-        + ", ".join(bad),
-        file=sys.stderr,
-    )
-    sys.exit(1)
-
-# The /metrics deny entries answer http_status:404 and are not forward rules,
-# so both public hostnames must still be represented here.
-if len(forwarded_hosts) < 2:
-    print(
-        "::error::expected a forward rule for BOTH public hostnames, saw: "
-        + (", ".join(sorted(forwarded_hosts)) or "<none>"),
-        file=sys.stderr,
-    )
-    sys.exit(1)
-
-# No wildcard or all-interfaces origin may be introduced.
+bad = []
+forwarded = set()
+denied = set()
 for entry in entries:
     service = entry["service"] or ""
     if "*" in service or "0.0.0.0" in service or "[::]" in service:
-        print("::error::cloudflared service uses a wildcard origin: " + service, file=sys.stderr)
-        sys.exit(1)
+        bad.append("wildcard/all-interfaces origin: " + service)
+        continue
+    if service.startswith(("http://", "https://")):
+        host = entry["hostname"]
+        if not host:
+            # A forward rule with no hostname is a catch-all: it serves every
+            # unlisted hostname, i.e. wildcard exposure.
+            bad.append("catch-all forward rule (no hostname): " + service)
+        elif "*" in host:
+            bad.append("wildcard hostname: " + host)
+        elif not exact_origin(service):
+            bad.append(host + " -> " + service)
+        elif host not in denied:
+            # The /metrics deny must precede the forward rule for this host.
+            bad.append(host + " forwards before its ^/metrics$ deny rule")
+        else:
+            forwarded.add(host)
+    if entry["path"] == "^/metrics$":
+        host = entry["hostname"]
+        if not host:
+            bad.append("^/metrics$ deny rule has no hostname")
+        elif service not in ("http_status:403", "http_status:404"):
+            bad.append(host + " /metrics is not denied (service: " + (service or "<none>") + ")")
+        else:
+            denied.add(host)
+
+if bad:
+    print("::error::cloudflared ingress is not the exact loopback + deny shape: " + "; ".join(bad), file=sys.stderr)
+    sys.exit(1)
+if len(forwarded) != 2:
+    print("::error::expected exactly TWO public forward hostnames, saw: " + (", ".join(sorted(forwarded)) or "<none>"), file=sys.stderr)
+    sys.exit(1)
+if forwarded != denied:
+    print("::error::every forwarded hostname must also deny ^/metrics$ (forwarded=" + ", ".join(sorted(forwarded)) + "; denied=" + (", ".join(sorted(denied)) or "<none>") + ")", file=sys.stderr)
+    sys.exit(1)
 PY
 
 for doc in docs/CLOUDFLARED_SETUP.md docs/DEPLOY_RUNBOOK.md; do
   grep -q 'http://localhost:8134' "${doc}" || fail "${doc} must document http://localhost:8134"
 done
-
-log "static: public ingress denies the unauthenticated /metrics surface"
-python3 - <<'PY' || fail "every public cloudflared hostname must deny ^/metrics$ before its forward rule"
-import re
-import sys
-
-hosts = []
-denied = set()
-for line in open("cloudflared/config.yml"):
-    host = re.match(r"\s*-\s*hostname:\s*(\S+)", line)
-    if host:
-        hosts.append(host.group(1))
-        continue
-    if re.match(r"\s*path:\s*\^/metrics\$", line) and hosts:
-        denied.add(hosts[-1])
-missing = [h for h in hosts if h not in denied]
-if missing:
-    print(
-        "::error::cloudflared hostname(s) forward /metrics publicly: "
-        + ", ".join(sorted(set(missing))),
-        file=sys.stderr,
-    )
-    sys.exit(1)
-PY
 
 log "validate compose file"
 "${DOCKER[@]}" compose -f "${COMPOSE_FILE}" config -q || fail "docker compose config rejected ${COMPOSE_FILE}"
@@ -260,8 +240,12 @@ if [[ -n "${EXT_IP}" && "${EXT_IP}" != "127.0.0.1" ]]; then
   # Negative check: prove the gateway is NOT served on the public interface.
   # Clear-text HTTP is intentional here - it is a probe of our own container.
   probe_url="http://${EXT_IP}:${TUNNEL_PORT}/health/live" # NOSONAR intentional clear-text probe
-  if curl -fsS -o /dev/null --max-time 2 "${probe_url}"; then # NOSONAR intentional clear-text probe
-    fail "gateway is reachable on the public interface ${EXT_IP}:${TUNNEL_PORT}"
+  # 000 = the connection was refused (not published here). ANY HTTP status
+  # means the port IS reachable on the public interface, even a 4xx/5xx, so
+  # `curl -f` (which treats 4xx/5xx as failure) would miss the exposure.
+  probe_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 "${probe_url}" 2>/dev/null || true)" # NOSONAR intentional clear-text probe
+  if [[ "${probe_code}" != "000" ]]; then
+    fail "gateway is reachable on the public interface ${EXT_IP}:${TUNNEL_PORT} (HTTP ${probe_code})"
   fi
   log "public interface refused the connection (expected)"
 else

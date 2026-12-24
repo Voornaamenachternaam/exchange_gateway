@@ -91,7 +91,8 @@ regression; each needs the listed follow-up before it can be called solved.
    shipped `cloudflared/config.yml` already forwards both hostnames to
    `http://localhost:8134`; keep them identical in the operator copy.
    `tests/deployment_connectivity.sh` fails closed if any forward rule targets
-   anything but that exact address (a LAN IP, `0.0.0.0`, or a wildcard).
+   anything but that exact address (a LAN IP, `0.0.0.0`, a wildcard, or a
+   catch-all rule with no hostname).
    Alternatively, retain the LAN-IP routes but change the Compose publication
    to that **specific LAN IP** and update the gate accordingly.
 
