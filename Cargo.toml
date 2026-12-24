@@ -17,7 +17,7 @@ serde = { version = "^1.0.230", features = ["derive", "rc", "std"] }
 serde_json = "^1.0.157"
 toml = "^1.2.3"
 anyhow = "^1.0.105"
-thiserror = "^2.0.23"
+thiserror = "^2.0.24"
 uuid = { version = "^1.30.0", features = ["v4", "v7", "serde"] }
 chrono = { version = "^0.4.46", features = ["serde", "clock", "std"] }
 chrono-tz = "^0.10.4"
