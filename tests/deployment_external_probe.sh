@@ -72,7 +72,9 @@ body="$(body_of "https://${GATEWAY_HOST}/health/live")"
 
 log "autodiscover host ${AUTODISCOVER_HOST}: reachable over TLS"
 if [[ -n "${GATEWAY_USER:-}" ]]; then
-  pox='<?xml version="1.0"?><Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/outlook/requestschema/2006"><Request><EMailAddress>'"${GATEWAY_USER}"'</EMailAddress><AcceptableResponseSchema>http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a</AcceptableResponseSchema></Request></Autodiscover>'
+  # `&` is legal in a quoted local part and would break the XML unescaped.
+  user_xml="${GATEWAY_USER//&/&amp;}"
+  pox='<?xml version="1.0"?><Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/outlook/requestschema/2006"><Request><EMailAddress>'"${user_xml}"'</EMailAddress><AcceptableResponseSchema>http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a</AcceptableResponseSchema></Request></Autodiscover>'
   ad_body="$(body_of "https://${AUTODISCOVER_HOST}/autodiscover/autodiscover.xml" \
     -H 'Content-Type: application/xml; charset=utf-8' --data "${pox}")"
   case "${ad_body}" in

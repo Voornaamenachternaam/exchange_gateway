@@ -53,6 +53,14 @@ from urllib.parse import urlsplit
 
 # A `- hostname:`, `- service:`, or `- path:` starts an ingress entry; the
 # indented `path:`/`service:` lines belong to the most recent one.
+def unquote(value):
+    # YAML allows a scalar to be single- or double-quoted; strip the matching
+    # pair so a quoted hostname/service compares equal to an unquoted one.
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    return value
+
+
 entries = []
 for raw in open("cloudflared/config.yml"):
     line = re.sub(r"(^|\s)#.*$", "", raw).rstrip()
@@ -60,23 +68,23 @@ for raw in open("cloudflared/config.yml"):
         continue
     m = re.match(r"\s*-\s*hostname:\s*(\S+)", line)
     if m:
-        entries.append({"hostname": m.group(1), "path": None, "service": None})
+        entries.append({"hostname": unquote(m.group(1)), "path": None, "service": None})
         continue
     m = re.match(r"\s*-\s*service:\s*(\S+)", line)
     if m:
-        entries.append({"hostname": None, "path": None, "service": m.group(1)})
+        entries.append({"hostname": None, "path": None, "service": unquote(m.group(1))})
         continue
     m = re.match(r"\s*-\s*path:\s*(\S+)", line)
     if m:
-        entries.append({"hostname": None, "path": m.group(1), "service": None})
+        entries.append({"hostname": None, "path": unquote(m.group(1)), "service": None})
         continue
     m = re.match(r"\s*path:\s*(\S+)", line)
     if m and entries:
-        entries[-1]["path"] = m.group(1)
+        entries[-1]["path"] = unquote(m.group(1))
         continue
     m = re.match(r"\s*service:\s*(\S+)", line)
     if m and entries:
-        entries[-1]["service"] = m.group(1)
+        entries[-1]["service"] = unquote(m.group(1))
 
 def exact_origin(service):
     try:
@@ -191,7 +199,7 @@ fi
 TUNNEL_PORT="$(python3 -c '
 import re, sys
 for raw in open("cloudflared/config.yml"):
-    line = raw.split("#", 1)[0]
+    line = re.sub(r"(^|\s)#.*$", "", raw)
     m = re.search(r"http://localhost:(\d+)", line)
     if m:
         print(m.group(1)); break
