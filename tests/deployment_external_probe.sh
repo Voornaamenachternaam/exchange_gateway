@@ -8,7 +8,7 @@
 #
 # Proves, over public HTTPS with the default trust store:
 #   * the canonical gateway host serves `/health/live`,
-#   * the autodiscover host answers over TLS,
+#   * the autodiscover host returns the gateway's Autodiscover document over TLS,
 #   * the unauthenticated `/metrics` surface is denied at the public ingress on
 #     BOTH hostnames (ROADMAP item 21 / cloudflared `^/metrics$` rule),
 #   * the bare root domain is NOT routed to the gateway, and an unlisted
@@ -82,8 +82,13 @@ if [[ -n "${GATEWAY_USER:-}" ]]; then
     *) fail "https://${AUTODISCOVER_HOST}/autodiscover/autodiscover.xml did not advertise the gateway endpoints" ;;
   esac
 else
-  code="$(http_code "https://${AUTODISCOVER_HOST}/autodiscover/autodiscover.xml")"
-  [[ "${code}" != "000" ]] || fail "https://${AUTODISCOVER_HOST} is not reachable over TLS"
+  # Without a mailbox, require the gateway's Autodiscover document (not a
+  # Cloudflare no-route 404), which proves the host is actually routed.
+  ad_body="$(body_of "https://${AUTODISCOVER_HOST}/autodiscover/autodiscover.xml")"
+  case "${ad_body}" in
+    *"<Autodiscover"*) : ;;
+    *) fail "https://${AUTODISCOVER_HOST}/autodiscover/autodiscover.xml did not return an Autodiscover response (host not routed?)" ;;
+  esac
 fi
 
 log "public ingress denies /metrics on BOTH hostnames"

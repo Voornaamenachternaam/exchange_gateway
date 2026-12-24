@@ -220,8 +220,10 @@ for attempt in 1 2 3; do
     build_ok=1
     break
   fi
-  log "docker build failed (attempt ${attempt}/3); retrying in $((attempt * 15))s"
-  sleep $((attempt * 15))
+  if [[ "${attempt}" -lt 3 ]]; then
+    log "docker build failed (attempt ${attempt}/3); retrying in $((attempt * 15))s"
+    sleep $((attempt * 15))
+  fi
 done
 [[ "${build_ok}" == "1" ]] || fail "docker build failed after 3 attempts"
 

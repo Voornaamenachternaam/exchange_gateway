@@ -164,7 +164,8 @@ GATEWAY_USER=user@<your domain> \
 ```
 
 It asserts: `https://$GATEWAY_HOST/health/live` is 200; the autodiscover host
-answers over TLS (and, with `GATEWAY_USER`, advertises `<ASUrl>`/`<EwsUrl>`);
+returns the Autodiscover document over TLS (and, with `GATEWAY_USER`,
+advertises `<ASUrl>`/`<EwsUrl>`);
 `/metrics` is denied (403/404) on BOTH hostnames; the bare root domain is not
 routed to the gateway; and an unlisted subdomain does not reach it either (no
 wildcard route). The CI gate `tests/deployment_connectivity.sh` covers the
