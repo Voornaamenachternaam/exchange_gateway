@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 import unittest
 
 import ci_outcomes as co
@@ -212,6 +213,38 @@ class RepositoryMatchTest(unittest.TestCase):
         for permission in ("contents: write", "actions: write", "issues: write", "pull-requests: write"):
             with self.subTest(permission=permission):
                 self.assertIn(permission, blob)
+
+    def test_the_token_is_scoped_to_the_steps_that_need_it(self):
+        # Catches: GH_TOKEN in the job env, which would put a write-scoped token
+        # in the environment of the step that runs branch code (cargo/clippy).
+        blob = (ROOT / ".github" / "workflows" / "ci-triage.yml").read_text(encoding="utf-8")
+        self.assertNotIn("\n    env:\n      GH_TOKEN", blob)
+        self.assertIn("persist-credentials: false", blob)
+        prepare = blob.index("bash scripts/ci_autofix.sh prepare")
+        push = blob.index("bash scripts/ci_autofix.sh push")
+        self.assertLess(prepare, push)
+
+    def test_the_repair_script_holds_no_token_while_it_runs_branch_code(self):
+        # Catches: moving the token into `prepare`, which executes code taken from
+        # the branch under repair.
+        blob = (ROOT / "scripts" / "ci_autofix.sh").read_text(encoding="utf-8")
+        prepare = blob.split("  push)")[0]
+        self.assertNotIn("GH_TOKEN", prepare)
+        self.assertIn("GH_TOKEN", blob.split("  push)")[1])
+        self.assertIn(r"^[0-9a-f]{40}$", blob)
+
+    def test_the_new_workflows_pin_third_party_actions_to_a_commit(self):
+        # Catches: `uses: dtolnay/rust-toolchain@master`, a moving ref (S7637).
+        offenders = []
+        for path in ("ci-triage.yml", "fuzz.yml", "repo-hardening.yml"):
+            for line in (ROOT / ".github" / "workflows" / path).read_text(encoding="utf-8").splitlines():
+                match = re.search(r"uses:\s*'?([\w.-]+)/[\w.-]+@([^'\s]+)", line)
+                if not match or match.group(1) == "actions":
+                    continue
+                ref = match.group(2)
+                if not re.fullmatch(r"[0-9a-f]{40}", ref):
+                    offenders.append(f"{path}: {line.strip()}")
+        self.assertEqual([], offenders)
 
     def test_the_triage_workflow_watches_every_gate_workflow(self):
         # Catches: adding a gate workflow that never reaches the triage loop.

@@ -48,12 +48,12 @@ case "${mode}" in
 
     expected="$(printf '%s' "${payload}" | jq -c '.required_status_checks.contexts | sort')"
     actual="$(jq -c '.required_status_checks.contexts | sort' /tmp/protection-readback.json)"
-    if [ "${expected}" != "${actual}" ]; then
+    if [[ "${expected}" != "${actual}" ]]; then
       echo "::error::read-back mismatch: expected ${expected}, got ${actual}"
       exit 1
     fi
     strict="$(jq -r '.required_status_checks.strict' /tmp/protection-readback.json)"
-    if [ "${strict}" != "true" ]; then
+    if [[ "${strict}" != "true" ]]; then
       echo "::error::read-back says strict=${strict}; a stale branch must re-run the gate"
       exit 1
     fi

@@ -46,7 +46,7 @@ decision is a pure function (`tests/ci_outcomes.py`, unit-tested in
 | `resolve` | the run passed | the tracked issue is closed; the sticky PR comment is marked resolved |
 | `ignore` | `cancelled`/`stale` (superseded by a newer push), `neutral`, `skipped` | nothing, deliberately |
 | `retry` | **only** infrastructure steps failed (set up, checkout, toolchain install, cache, dependency fetch) | `gh run rerun --failed`, once: a second failure escalates |
-| `autofix` | **only** mechanically fixable steps failed — `cargo fmt`, the fuzz lockfile, `clippy --fix` — on a same-repository, non-scheduled branch | `scripts/ci_autofix.sh` repairs, commits, pushes **without `[skip ci]`**, and the push re-runs the gate |
+| `autofix` | **only** mechanically fixable steps failed — `cargo fmt`, the fuzz lockfile, `clippy --fix` — on a same-repository, non-scheduled branch | `scripts/ci_autofix.sh prepare` repairs and commits in a step with **no credential**, then `scripts/ci_autofix.sh push` pushes **without `[skip ci]`** in a step that runs no branch code, and the push re-runs the gate |
 | `escalate` | everything else: a failing test, a compile error, a coverage/perf/connectivity budget, a mutant survivor | one deduplicated issue (branch runs) or one sticky PR comment (PR runs) naming the failing job and step |
 
 Deduplication is by a marker in the body: `ci-triage:<workflow>:<branch>`. A
@@ -65,6 +65,30 @@ instead of filing a new one.
 The script checks out the **default branch** for the decision logic, so a
 failing branch never supplies the code that decides what to do with it.
 
+### Why the repair is two phases
+
+`prepare` runs `cargo fmt` / `clippy --fix`, so it executes code from the branch
+being repaired (build scripts, proc macros). That step therefore runs with no
+token in scope at all: the checkout uses `persist-credentials: false`, and
+`GH_TOKEN` is declared per step — only the `push` step and the `gh` steps have
+it. A branch that steals its environment gets nothing it can push with. `push`
+receives the token, pushes one already-prepared commit, and runs no branch code.
+The token travels in an environment-provided git config value
+(`GIT_CONFIG_VALUE_0`), never in argv and never on disk.
+
+`test_the_token_is_scoped_to_the_steps_that_need_it` and
+`test_the_repair_script_holds_no_token_while_it_runs_branch_code` fail if that
+separation is broken.
+
+Because the fetch in `prepare` is unauthenticated, the repository must be
+public (this one is); in a private repository the fetch fails and the run
+escalates, which is the safe direction.
+
+Third-party actions in the new workflows are pinned to a commit SHA
+(`test_the_new_workflows_pin_third_party_actions_to_a_commit`), and
+`cargo-fuzz` is installed by pinned `cargo install` rather than an installer
+action.
+
 ## 3. Gaps this closes, and how they are pinned
 
 | Gap | Where it is fixed | Test that fails if it regresses |
@@ -74,6 +98,8 @@ failing branch never supplies the code that decides what to do with it.
 | A lockfile fix landed with `[skip ci]` | `ci.yml` (commit moved after the gates, no skip marker) | the triage test that every gate workflow is watched |
 | Fuzzing only compiled | `fuzz.yml` (`cargo fuzz run`, nightly + `run-fuzz`) | `test_the_triage_workflow_watches_every_gate_workflow` |
 | Benchmarks were recorded, never compared | `tests/bench_budget.py` + `performance.yml` | `bench_budget_tests.py` |
+| The repair step held a write token while it ran branch code | `ci-triage.yml` (per-step `GH_TOKEN`, `persist-credentials: false`) + the two-phase `ci_autofix.sh` | `test_the_token_is_scoped_to_the_steps_that_need_it`, `test_the_repair_script_holds_no_token_while_it_runs_branch_code` |
+| A branch name reached a shell as code | `/tmp/key.txt` (the marker is read as data) | `test_the_branch_derived_marker_is_never_interpolated_into_a_shell_script` |
 
 ## 4. Operating it
 

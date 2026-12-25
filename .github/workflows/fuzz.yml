@@ -51,12 +51,14 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Install the nightly toolchain cargo-fuzz needs
-        uses: dtolnay/rust-toolchain@nightly
-
-      - name: Install cargo-fuzz (pinned)
-        uses: taiki-e/install-action@v2
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # ratchet:dtolnay/rust-toolchain@stable
         with:
-          tool: cargo-fuzz@0.13.2
+          toolchain: nightly
+
+      - name: Install cargo-fuzz (pinned, from crates.io)
+        # No third-party installer action: a pinned `cargo install` keeps the
+        # supply chain to the crate itself (S7637).
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
 
       - name: Restore the corpus for this target
         uses: actions/cache@v6.1.0

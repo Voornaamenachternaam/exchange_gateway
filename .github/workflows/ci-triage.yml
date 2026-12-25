@@ -44,22 +44,28 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GITHUB_REPOSITORY: ${{ github.repository }}
       RUN_ID: ${{ github.event.workflow_run.id }}
     steps:
       - name: Checkout the default branch (the trusted decision script)
-        uses: actions/checkout@v7
+        # S7631: this workflow_run checkout takes NO code from the triggering run.
+        # The ref is the default branch and `persist-credentials: false` keeps any
+        # git credential out of the tree, so nothing a failing branch contains can
+        # reach a token. NOSONAR: trusted default-branch ref, by design.
+        uses: actions/checkout@v7 # NOSONAR
         with:
           ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
 
       - name: Build the run document
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}" > /tmp/run-raw.json
           gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/jobs" > /tmp/jobs-raw.json
           same_repo=false
-          if [ "$(jq -r '.head_repository.full_name // ""' /tmp/run-raw.json)" = "${GITHUB_REPOSITORY}" ]; then
+          if [[ "$(jq -r '.head_repository.full_name // ""' /tmp/run-raw.json)" == "${GITHUB_REPOSITORY}" ]]; then
             same_repo=true
           fi
           pr_number="$(jq -r '.pull_requests[0].number // empty' /tmp/run-raw.json)"
@@ -96,7 +102,7 @@ jobs:
 
       - name: Install the Rust toolchain (autofix only)
         if: steps.decide.outputs.action == 'autofix'
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # ratchet:dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
           components: clippy,rustfmt
@@ -113,21 +119,31 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-cargo-triage-
 
-      - name: Repair mechanically and push (autofix)
+      - name: Repair mechanically (autofix, no credentials in scope)
+        # Runs the formatter over branch code, so this step gets no token at all:
+        # the checkout above persisted none and GH_TOKEN is not in the job env.
         if: steps.decide.outputs.action == 'autofix'
         run: |
           set +e
-          bash scripts/ci_autofix.sh /tmp/decision.json /tmp/run.json
+          bash scripts/ci_autofix.sh prepare /tmp/decision.json /tmp/run.json
           code=$?
           set -e
           case "${code}" in
-            0) echo "repair pushed; that push re-runs the gate" ;;
+            0) echo "repair prepared" ;;
             3) echo "::notice::the branch moved since the failed run; the newer head gets its own triage" ;;
             *) echo "::error::the mechanical repair failed (exit ${code}); escalating to a human"; exit "${code}" ;;
           esac
 
+      - name: Push the repair (credentials only, no branch code runs here)
+        if: steps.decide.outputs.action == 'autofix'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/ci_autofix.sh push /tmp/run.json
+
       - name: Retry the failed jobs once (retry)
         if: steps.decide.outputs.action == 'retry'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh run rerun "${RUN_ID}" --failed
 
       - name: Render the failure body
@@ -139,6 +155,8 @@ jobs:
 
       - name: File or update the tracked issue (escalate, branch run)
         if: steps.decide.outputs.action == 'escalate' && env.PR_NUMBER == ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           key="$(cat /tmp/key.txt)"
@@ -146,7 +164,7 @@ jobs:
           existing="$(gh issue list --state open --limit 200 --json number,body \
             | jq -r --arg k "${key}" '.[] | select(.body | contains($k)) | .number' | head -n 1)"
           title="CI failure: $(jq -r .workflow /tmp/run.json) on $(jq -r '.branch // "default"' /tmp/run.json)"
-          if [ -n "${existing}" ]; then
+          if [[ -n "${existing}" ]]; then
             gh issue comment "${existing}" --body-file /tmp/body.md
             echo "updated issue #${existing}"
           else
@@ -157,12 +175,14 @@ jobs:
 
       - name: Post or update the sticky PR comment (escalate, PR run)
         if: steps.decide.outputs.action == 'escalate' && env.PR_NUMBER != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           key="$(cat /tmp/key.txt)"
           existing="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments?per_page=100" \
             | jq -r --arg k "${key}" '.[] | select(.body | contains($k)) | .id' | head -n 1)"
-          if [ -n "${existing}" ]; then
+          if [[ -n "${existing}" ]]; then
             gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing}" -F body=@/tmp/body.md > /dev/null
             echo "updated comment ${existing}"
           else
@@ -172,12 +192,14 @@ jobs:
 
       - name: Close the tracked issue (resolve)
         if: steps.decide.outputs.action == 'resolve'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           key="$(cat /tmp/key.txt)"
           existing="$(gh issue list --state open --limit 200 --json number,body \
             | jq -r --arg k "${key}" '.[] | select(.body | contains($k)) | .number' | head -n 1)"
-          if [ -n "${existing}" ]; then
+          if [[ -n "${existing}" ]]; then
             gh issue close "${existing}" --comment "Resolved: this workflow passed at $(jq -r .head_sha /tmp/run.json)."
             echo "closed issue #${existing}"
           else
@@ -186,12 +208,14 @@ jobs:
 
       - name: Mark the sticky PR comment resolved (resolve)
         if: steps.decide.outputs.action == 'resolve' && env.PR_NUMBER != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           key="$(cat /tmp/key.txt)"
           existing="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments?per_page=100" \
             | jq -r --arg k "${key}" '.[] | select(.body | contains($k)) | .id' | head -n 1)"
-          if [ -n "${existing}" ]; then
+          if [[ -n "${existing}" ]]; then
             printf '%s\n\nResolved: this workflow passed at %s.\n' \
               "$(gh api "repos/${GITHUB_REPOSITORY}/issues/comments/${existing}" --jq .body)" \
               "$(jq -r .head_sha /tmp/run.json)" > /tmp/body.md
@@ -201,10 +225,12 @@ jobs:
 
       - name: Report an automation failure
         if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           body="The CI triage automation failed while handling run ${RUN_ID}: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          if [ -n "${PR_NUMBER:-}" ]; then
+          if [[ -n "${PR_NUMBER:-}" ]]; then
             gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -f body="${body}" > /dev/null || true
           else
             gh issue create --title "CI triage automation failed" --body "${body}" || true
