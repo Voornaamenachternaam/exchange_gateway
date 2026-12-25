@@ -130,11 +130,18 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          while IFS= read -r path; do
+          # `mapfile` (not process substitution): a list-generation failure must
+          # fail the step, not silently dispatch nothing.
+          mapfile -t workflows < <(python3 tests/ci_outcomes.py --dispatch-workflows)
+          if [[ "${#workflows[@]}" -eq 0 ]]; then
+            echo "::error::the required-workflow list is empty; the pushed head would be unvalidated"
+            exit 1
+          fi
+          for path in "${workflows[@]}"; do
             gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/workflows/$(basename "${path}")/dispatches" \
               -f ref="${GITHUB_HEAD_REF}"
             echo "dispatched $(basename "${path}") on ${GITHUB_HEAD_REF}"
-          done < <(python3 tests/ci_outcomes.py --dispatch-workflows)
+          done
 
       - name: Refuse a stale fuzz lockfile on the default branch
         # The default branch cannot receive the commit above, so a regenerated

@@ -45,6 +45,8 @@ Usage:
     ci_outcomes.py --payload              # branch-protection PUT body
     ci_outcomes.py --check-workflows      # exit 1 if a required check is unnamed
     ci_outcomes.py --dispatch-workflows   # the workflows a new head must dispatch
+    ci_outcomes.py --select-pr PULLS.json --repository O/R --head-sha SHA
+                  --default-branch main   # the one PR whose head is that commit
 """
 
 from __future__ import annotations
@@ -408,6 +410,33 @@ def required_workflows(root):
     return found
 
 
+def select_pr(pulls, head_sha, repository, default_branch):
+    """The number of the one open pull request whose head IS this commit.
+
+    `GET /commits/{sha}/pulls` can return several associated pull requests (the
+    same commit can be proposed against more than one base). Picking the first
+    would post the triage to an unrelated pull request, so the candidates must
+    match the head commit and the base repository; a remaining tie is broken by
+    the default branch, and an unresolved tie yields None (no record) rather
+    than a guess.
+    """
+    candidates = [
+        pull
+        for pull in pulls
+        if pull.get("state") == "open"
+        and (pull.get("head") or {}).get("sha") == head_sha
+        and ((pull.get("base") or {}).get("repo") or {}).get("full_name") == repository
+    ]
+    if len(candidates) == 1:
+        return candidates[0].get("number")
+    into_default = [
+        pull for pull in candidates if (pull.get("base") or {}).get("ref") == default_branch
+    ]
+    if len(into_default) == 1:
+        return into_default[0].get("number")
+    return None
+
+
 def _load(path):
     return json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
 
@@ -426,6 +455,10 @@ def main(argv=None):
     group.add_argument("--render", metavar="RUN.json")
     group.add_argument("--payload", action="store_true")
     group.add_argument("--check-workflows", action="store_true")
+    group.add_argument("--select-pr", metavar="PULLS.json")
+    parser.add_argument("--repository", help="owner/repo for --select-pr")
+    parser.add_argument("--head-sha", help="the run's head commit for --select-pr")
+    parser.add_argument("--default-branch", help="the default branch for --select-pr")
     group.add_argument(
         "--dispatch-workflows",
         action="store_true",
@@ -443,6 +476,16 @@ def main(argv=None):
             print("::error::required checks with no workflow job name: " + ", ".join(missing))
             return 1
         print(f"all {len(REQUIRED_CHECKS)} required checks are declared by a workflow job")
+        return 0
+    if args.select_pr:
+        for name in ("repository", "head_sha", "default_branch"):
+            if not getattr(args, name):
+                parser.error(f"--select-pr needs --{name.replace('_', '-')}")
+        number = select_pr(
+            _load(args.select_pr), args.head_sha, args.repository, args.default_branch
+        )
+        if number is not None:
+            print(number)
         return 0
     if args.dispatch_workflows:
         for path in required_workflows(args.root):

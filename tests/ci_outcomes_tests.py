@@ -615,3 +615,99 @@ class RequiredWorkflowDispatchTest(unittest.TestCase):
         # check and the push.
         script = (ROOT / "scripts" / "ci_autofix.sh").read_text(encoding="utf-8")
         self.assertIn('--force-with-lease="refs/heads/${branch}:${failed_sha}"', script)
+
+
+class SelectPrTest(unittest.TestCase):
+    """`GET /commits/{sha}/pulls` may list several PRs; only one is the run's."""
+
+    SHA = "a" * 40
+
+    def pull(self, number, sha=SHA, state="open", repo="o/r", base="main"):
+        return {
+            "number": number,
+            "state": state,
+            "head": {"sha": sha},
+            "base": {"ref": base, "repo": {"full_name": repo}},
+        }
+
+    def test_the_single_matching_open_pull_request_is_selected(self):
+        self.assertEqual(co.select_pr([self.pull(7)], self.SHA, "o/r", "main"), 7)
+
+    def test_a_pull_request_for_another_commit_is_not_selected(self):
+        # Catches: posting the triage to a PR that merely shares the base repo.
+        pulls = [self.pull(7, sha="b" * 40)]
+        self.assertIsNone(co.select_pr(pulls, self.SHA, "o/r", "main"))
+
+    def test_a_pull_request_in_another_repository_is_not_selected(self):
+        # Catches: a fork's own PR entry (base repo = the fork) being used.
+        pulls = [self.pull(7, repo="fork/r")]
+        self.assertIsNone(co.select_pr(pulls, self.SHA, "o/r", "main"))
+
+    def test_a_closed_pull_request_is_not_selected(self):
+        pulls = [self.pull(7, state="closed")]
+        self.assertIsNone(co.select_pr(pulls, self.SHA, "o/r", "main"))
+
+    def test_two_candidates_are_broken_by_the_default_branch(self):
+        # Catches: `[0]` picking the release-branch PR for a main failure.
+        pulls = [self.pull(8, base="release/1"), self.pull(9, base="main")]
+        self.assertEqual(co.select_pr(pulls, self.SHA, "o/r", "main"), 9)
+
+    def test_an_unresolvable_tie_yields_no_number(self):
+        # Catches: guessing between two equally valid destinations.
+        pulls = [self.pull(8, base="release/1"), self.pull(9, base="release/2")]
+        self.assertIsNone(co.select_pr(pulls, self.SHA, "o/r", "main"))
+
+    def test_the_cli_prints_the_number(self):
+        import contextlib
+        import io
+        import json
+        import tempfile
+
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as handle:
+            json.dump([self.pull(11)], handle)
+            path = handle.name
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = co.main([
+                "--select-pr", path, "--repository", "o/r",
+                "--head-sha", self.SHA, "--default-branch", "main",
+            ])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue().strip(), "11")
+
+
+class DispatchListStagingTest(unittest.TestCase):
+    """The publish job must not run branch code to build the dispatch list."""
+
+    def test_the_list_is_derived_before_the_branch_is_checked_out(self):
+        # Catches: `publish` replacing the workspace with the failed commit, so the
+        # next step ran the BRANCH's ci_outcomes.py with this job's write token.
+        publish = job_block("publish")
+        derive = publish.index("--dispatch-workflows")
+        checkout = publish.index('ci_autofix.sh" publish')
+        self.assertLess(derive, checkout)
+        self.assertIn('install -m 0755 tests/ci_outcomes.py "${RUNNER_TEMP}/ci_outcomes.py"', publish)
+        self.assertIn('mapfile -t workflows < "${RUNNER_TEMP}/dispatch.txt"', publish)
+
+    def test_an_empty_dispatch_list_fails_the_step(self):
+        # Catches: `done < <(cmd)` swallowing a list-generation failure, so the
+        # loop ran zero times and the step still succeeded.
+        publish = job_block("publish")
+        self.assertNotIn("done < <(python3 tests/ci_outcomes.py", publish)
+        self.assertIn('if [[ "${#workflows[@]}" -eq 0 ]]', publish)
+
+
+class CoverageDispatchTest(unittest.TestCase):
+    def test_new_code_coverage_runs_on_a_dispatched_head(self):
+        # Catches: the triage dispatching Coverage for a pushed head, where the
+        # diff step was pull_request-only, so the required check passed unmeasured.
+        text = (ROOT / ".github" / "workflows" / "coverage.yml").read_text(encoding="utf-8")
+        self.assertIn(
+            "if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'",
+            text,
+        )
+        self.assertIn(
+            "COMPARE_BRANCH: ${{ github.base_ref || github.event.repository.default_branch }}",
+            text,
+        )
+        self.assertIn('--compare-branch "origin/${COMPARE_BRANCH}"', text)

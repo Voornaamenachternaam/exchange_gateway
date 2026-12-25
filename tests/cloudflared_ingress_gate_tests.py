@@ -490,6 +490,24 @@ class MainExitCodeTest(unittest.TestCase):
         self.assertEqual(self.run_main([self.write_bytes(exact)])[0], 0)
         self.assertEqual(self.run_main([self.write_bytes(exact + b"x")])[0], 2)
 
+    def test_a_top_level_origin_request_scalar_is_refused(self):
+        # Catches: cloudflared decodes `Configuration.OriginRequest` as a STRUCT, so
+        # `originRequest: false` at the top level refuses the whole document; the
+        # gate used to ignore every non-`ingress` scalar.
+        text = "originRequest: false\n" + TEMPLATE
+        self.assertIn("originRequest must be a block mapping", parse_error(text))
+
+    def test_a_top_level_warp_routing_scalar_is_refused(self):
+        # Catches: the same struct-typed key on the other field.
+        text = "warp-routing: true\n" + TEMPLATE
+        self.assertIn("warp-routing must be a block mapping", parse_error(text))
+
+    def test_an_unmodelled_top_level_scalar_is_still_ignored(self):
+        # Catches: over-rejecting `credentials-file`, which cloudflared collects in
+        # its untyped inline `Settings` map rather than in `Configuration`.
+        text = "credentials-file: /etc/cloudflared/tunnel.json\n" + TEMPLATE
+        self.assertEqual(problems(text), [])
+
     def test_a_multibyte_config_over_the_byte_limit_is_refused(self):
         # Catches: measuring characters instead of bytes - the file is below MAX
         # characters and above MAX bytes, which the old `len(text)` check accepted.

@@ -69,13 +69,18 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: New-code coverage (diff-cover)
-        if: github.event_name == 'pull_request'
+        # A `workflow_dispatch` run is how the triage validates a head it pushed
+        # with the workflow token; skipping the diff there would report the
+        # required "overall + new code" check without measuring new code.
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        env:
+          COMPARE_BRANCH: ${{ github.base_ref || github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           python3 -m pip install --quiet --only-binary :all: diff-cover==12.0.0
-          git fetch --no-tags origin "${{ github.base_ref }}"
+          git fetch --no-tags origin "${COMPARE_BRANCH}"
           diff-cover lcov.info \
-            --compare-branch "origin/${{ github.base_ref }}" \
+            --compare-branch "origin/${COMPARE_BRANCH}" \
             --html-report diff-coverage.html \
             --json-report diff-coverage.json \
             --fail-under "${MIN_NEW_CODE_COVERAGE}" | tee diff-coverage.txt

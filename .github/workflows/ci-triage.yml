@@ -98,8 +98,14 @@ jobs:
             # destination at all: the PR-comment steps need a number and the
             # branch-issue steps refuse a foreign branch. Resolve the PR from the
             # head commit instead. Repair stays disabled for forks (`same_repo`).
-            pr_number="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${head_sha}/pulls" \
-              --jq '[.[] | select(.state == "open")][0].number // empty')"
+            # The association can list several pull requests (the same commit may
+            # be proposed against more than one base), so the choice is made from
+            # the head commit, the base repository and the default branch - never
+            # from "the first open one".
+            gh api "repos/${GITHUB_REPOSITORY}/commits/${head_sha}/pulls" > /tmp/pulls.json
+            pr_number="$(python3 tests/ci_outcomes.py --select-pr /tmp/pulls.json \
+              --repository "${GITHUB_REPOSITORY}" --head-sha "${head_sha}" \
+              --default-branch "${default_branch}")"
           fi
           # Only the newest run of this workflow on this branch and event may change
           # a record: an older success must not close a newer failure's issue, and an
@@ -400,6 +406,20 @@ jobs:
           set -euo pipefail
           install -m 0755 scripts/ci_autofix.sh "${RUNNER_TEMP}/ci_autofix.sh"
 
+      - name: Derive the dispatch list from the trusted checkout
+        # `publish` checks the failed commit out in the workspace, so a later step
+        # that ran `tests/ci_outcomes.py` from there would execute branch code with
+        # this job's write token. The list is derived HERE, from the default-branch
+        # checkout, and read from outside the repository afterwards.
+        run: |
+          set -euo pipefail
+          install -m 0755 tests/ci_outcomes.py "${RUNNER_TEMP}/ci_outcomes.py"
+          python3 "${RUNNER_TEMP}/ci_outcomes.py" --dispatch-workflows > "${RUNNER_TEMP}/dispatch.txt"
+          if [[ ! -s "${RUNNER_TEMP}/dispatch.txt" ]]; then
+            echo "::error::the required-workflow list is empty; a repaired head would be unvalidated"
+            exit 1
+          fi
+
       - name: Write the run document
         env:
           RUN: ${{ needs.triage.outputs.run }}
@@ -445,11 +465,16 @@ jobs:
         run: |
           set -euo pipefail
           branch="$(jq -r '.branch' /tmp/run.json)"
-          while IFS= read -r path; do
+          mapfile -t workflows < "${RUNNER_TEMP}/dispatch.txt"
+          if [[ "${#workflows[@]}" -eq 0 ]]; then
+            echo "::error::the required-workflow list is empty; the repaired head would be unvalidated"
+            exit 1
+          fi
+          for path in "${workflows[@]}"; do
             gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/workflows/$(basename "${path}")/dispatches" \
               -f ref="${branch}"
             echo "dispatched $(basename "${path}") on ${branch}"
-          done < <(python3 tests/ci_outcomes.py --dispatch-workflows)
+          done
 
       - name: Render the failure body
         if: env.NO_CHANGE == 'true' || needs.repair.result != 'success'

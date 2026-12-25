@@ -94,7 +94,12 @@ A run's `pull_requests` list is empty for some runs (notably fork-origin
 `pull_request` runs). The PR is then resolved from the head commit
 (`GET /repos/{owner}/{repo}/commits/{sha}/pulls`), so a fork failure gets its
 sticky comment instead of no record at all; repair stays disabled for forks
-(`SAME_REPO`). An older
+(`SAME_REPO`). That association can list several pull requests (one commit may be
+proposed against more than one base), so the choice is not "the first open one":
+`ci_outcomes.select_pr` requires the open PR whose `head.sha` is exactly the run's
+commit and whose base repository is this repository, breaks a remaining tie with
+the default branch, and returns nothing when the tie cannot be broken — no record
+is better than a record on the wrong pull request. An older
 success must not close a newer failure's issue, and an older failure must not
 reopen one after the newer head went green. The branch-issue path additionally
 requires `SAME_REPO`, so a fork run can never close an internal issue.
@@ -152,10 +157,17 @@ branch therefore never share a runner:
 3. `publish` — a fresh runner that checks out the **default branch**, fetches the
    authorized failed commit, applies the patch with git plumbing (no build script
    runs), validates every changed path, compare-and-swaps the destination and
-   pushes. This is the only job with the token.
+   pushes. This is the only job with the token. Because `publish` leaves the
+   workspace holding the **failed commit's tree**, everything a later step needs
+   is staged outside it first: the repair script and the dispatch list
+   (`ci_outcomes.py --dispatch-workflows`) are copied to `$RUNNER_TEMP` before the
+   checkout, and the dispatch step reads them from there — otherwise it would run
+   the branch's own `tests/ci_outcomes.py` with this job's write token.
 
 The push is made with the workflow token, which does not trigger workflows, so
 `publish` explicitly dispatches **every required workflow** for the repaired head
+(a list that is read with `mapfile`, so a failed generation fails the step instead
+of dispatching nothing)
 — the push invalidated all of them, not only the one that failed, and the list is
 derived from `REQUIRED_CHECKS` (`ci_outcomes.py --dispatch-workflows`), so a check
 that moves to another workflow cannot be left undispached. The same applies to

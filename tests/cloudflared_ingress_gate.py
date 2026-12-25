@@ -118,6 +118,14 @@ def _tokens(text: str) -> list[tuple[int, int, str]]:
     return tokens
 
 
+# cloudflared decodes the file into `configFileSettings`
+# (`Configuration` inline + `Settings map[string]interface{}` inline), and
+# `Configuration` types these two keys as STRUCTS. A scalar for either one fails
+# that decode ("cannot unmarshal !!bool into config.OriginRequestConfig"), while
+# every other top-level key lands in the untyped `Settings` map and is ignored.
+STRUCT_KEYS = ("originRequest", "warp-routing")
+
+
 def _split_key(lineno: int, text: str) -> tuple[str, str]:
     if text[:1] in ("{", "["):
         raise IngressError(f"line {lineno}: flow collections are not supported")
@@ -198,6 +206,13 @@ def parse(text: str) -> list[dict[str, object]]:
         if key != "ingress":
             if not value:
                 raise IngressError(f"line {lineno}: unsupported nested mapping {key!r}")
+            if key in STRUCT_KEYS:
+                # A top-level `originRequest`/`warp-routing` is decoded into a
+                # struct, so a scalar refuses the whole document.
+                raise IngressError(
+                    f"line {lineno}: {key} must be a block mapping of options,"
+                    f" got {value!r}"
+                )
             _scalar(lineno, value)
             index += 1
             continue
