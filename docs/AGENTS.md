@@ -68,6 +68,7 @@ check is a defect, not a win.
 ## General review checklist (recurring review findings)
 Run these against every changed function before submitting; they are the classes of defect reviews keep finding:
 - **Fail closed.** A backend/storage error must become a typed error, never a partial success or an empty/`Ok(empty)` value. Do not swallow errors with `.ok()`, `unwrap_or_default()` or `if let Ok` on a path whose failure would lose or corrupt data.
+- **A check must be able to say "I don't know".** A validator that matches a few spellings silently approves everything it did not recognise, and a probe that keeps an empty body after a TLS/timeout error reports "not exposed". Lesson: `tests/deployment_connectivity.sh` parsed the cloudflared ingress with line regexes, so a rule written as a `service: >-` block scalar was SKIPPED and the wildcard hostname/catch-all it carried passed; and `tests/deployment_external_probe.sh` swallowed curl's exit status, so an unresolvable/TLS-failing host "proved" it was unrouted. A gate or probe must parse strictly and FAIL on any shape it does not model, and must treat "the measurement did not complete" as a failure — never as a pass. Cover it with a test that feeds the unparsable shape (and a refused connection) and asserts the refusal.
 - **Idempotency & atomicity.** Multi-step writes are one transaction or explicitly ordered so a retry completes (never duplicates, never leaves a half-applied state). Replays of the same client operation must be safe.
 - **Boundaries.** Empty/`None`/zero/duplicate/oversized inputs, first and last element, exactly-at-limit and one-past.
 - **Concurrency & lifecycle.** Lock/ordering/reentrancy; a concurrent request must not corrupt shared state or starve a writer. Ask: can an older read overwrite a newer result; can a task be inserted after its owner was removed; is every await cancellable; does an early return remove the registry entry so a later acquire restarts?
@@ -2537,8 +2538,14 @@ boundary). ROADMAP item 12 documents the Find round-3/round-4 behavior.
   then records the `hot_paths` Criterion benches).
 - A6: `.github/workflows/deployment-connectivity.yml` +
   `tests/deployment_connectivity.sh` (compose publishes `127.0.0.1:8134:8134`
-  only, Dockerfile `EXPOSE 8134`, cloudflared targets `localhost:8134`, built
-  image reachable on loopback and refused on the host's non-loopback IP).
+  only, Dockerfile `EXPOSE 8134`, cloudflared targets `localhost:8134` with no
+  path restriction for exactly the expected hostname pair, built image reachable
+  on loopback and refused on the host's non-loopback IP). The ingress rules are
+  validated by `tests/cloudflared_ingress_gate.py`, a strict YAML-subset parser:
+  a rule it cannot model (`>-` block scalar, flow mapping, anchor, tag, tab
+  indentation) FAILS the gate, never silently passes. The operator-run
+  `tests/deployment_external_probe.sh` covers the public HTTPS half and has a
+  `--self-test` (local HTTP server + a reserved `.invalid` name) that CI runs.
   `A6_SKIP_IMAGE_BUILD=1` runs the static checks only.
 - A7: new junk-test modules `src/autodiscover/junk_tests.rs`,
   `src/ecp/junk_tests.rs`, `src/oab/junk_tests.rs`,

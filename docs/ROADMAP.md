@@ -90,9 +90,12 @@ regression; each needs the listed follow-up before it can be called solved.
    The shipped `docker-compose.yml` publishes `127.0.0.1:8134:8134` and the
    shipped `cloudflared/config.yml` already forwards both hostnames to
    `http://localhost:8134`; keep them identical in the operator copy.
-   `tests/deployment_connectivity.sh` fails closed if any forward rule targets
-   anything but that exact address (a LAN IP, `0.0.0.0`, a wildcard, or a
-   catch-all rule with no hostname).
+   `tests/deployment_connectivity.sh` (via `tests/cloudflared_ingress_gate.py`)
+   fails closed if any forward rule targets anything but that exact address (a
+   LAN IP, `0.0.0.0`, a wildcard, or a catch-all rule with no hostname), if the
+   forwarded hostnames are not exactly the expected pair, if a forward carries a
+   `path:` restriction (the protocol paths would go unserved), or if a rule uses
+   a YAML construct the validator does not parse.
    Alternatively, retain the LAN-IP routes but change the Compose publication
    to that **specific LAN IP** and update the gate accordingly.
 
@@ -104,8 +107,11 @@ regression; each needs the listed follow-up before it can be called solved.
 4. Ensure `calendar` and `autodiscover` resolve through the tunnel and are
    proxied. Do not place browser-oriented Cloudflare Access authentication in
    front of native Exchange clients. Verify both public hostnames, the
-   `/metrics` deny, and the absence of a root/wildcard route with
-   `tests/deployment_external_probe.sh` after deployment.
+   Exchange protocol paths through the canonical route, the advertised
+   Autodiscover endpoints, the `/metrics` deny, and the absence of a
+   root/wildcard route with `tests/deployment_external_probe.sh` after
+   deployment. The probe samples paths, so confirm route scope/absence in the
+   Zero Trust dashboard as well.
 
 5. Keep HTTP on the gateway and TLS termination at Cloudflare, as requested.
 

@@ -163,13 +163,28 @@ GATEWAY_USER=user@<your domain> \
   bash tests/deployment_external_probe.sh
 ```
 
-It asserts: `https://$GATEWAY_HOST/health/live` is 200; the autodiscover host
-returns the Autodiscover document over TLS (and, with `GATEWAY_USER`,
-advertises `<ASUrl>`/`<EwsUrl>`);
-`/metrics` is denied (403/404) on BOTH hostnames; the bare root domain is not
-routed to the gateway; and an unlisted subdomain does not reach it either (no
-wildcard route). The CI gate `tests/deployment_connectivity.sh` covers the
-loopback/tunnel-target half; this script covers the public HTTPS half.
+It asserts: `https://$GATEWAY_HOST/health/live` is 200; the canonical host
+forwards the Exchange PROTOCOL paths (EAS `OPTIONS` answers 200, an
+unauthenticated EWS request answers 401 — a route limited to `/health*` answers
+404 for both); the autodiscover host returns the Autodiscover document over TLS
+and, with `GATEWAY_USER`, advertises exactly
+`https://$GATEWAY_HOST/Microsoft-Server-ActiveSync` and
+`https://$GATEWAY_HOST/EWS/Exchange.asmx`; `/metrics` is denied (403/404) on
+BOTH hostnames; the bare root domain is not routed to the gateway; and an
+unlisted subdomain does not reach it either (no wildcard route). A DNS failure,
+TLS failure, timeout or refused connection on a negative check FAILS the probe
+instead of being read as "not routed": only a completed HTTP exchange, or an
+absent DNS record, proves a hostname is unrouted.
+
+The probe samples a few paths, so it cannot prove that a route serves ONLY
+those paths. Verify in the Zero Trust dashboard (the target tunnel is
+dashboard-managed) or in the active local ingress file that the canonical
+hostname's route has no path restriction, that `^/metrics$` is denied on both
+hostnames, and that no root or wildcard hostname route exists. The CI gate
+`tests/deployment_connectivity.sh` covers the loopback/tunnel-target half and
+rejects a path-limited forward and an unexpected hostname pair statically; this
+script covers the live public HTTPS half. `--self-test` exercises the probe's
+transport-failure classification without a deployment (CI runs it).
 
 ---
 

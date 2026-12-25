@@ -8,27 +8,203 @@
 #
 # Proves, over public HTTPS with the default trust store:
 #   * the canonical gateway host serves `/health/live`,
-#   * the autodiscover host returns the gateway's Autodiscover document over TLS,
+#   * the canonical host forwards the Exchange PROTOCOL paths, not only
+#     `/health*` (an EAS `OPTIONS` answers 200, an unauthenticated EWS request
+#     answers the gateway's 401 challenge; a route limited to the health path
+#     answers 404 for both),
+#   * the autodiscover host returns the gateway's Autodiscover document over
+#     TLS, and - with GATEWAY_USER - advertises exactly the canonical
+#     `https://$GATEWAY_HOST/...` endpoints,
 #   * the unauthenticated `/metrics` surface is denied at the public ingress on
 #     BOTH hostnames (ROADMAP item 21 / cloudflared `^/metrics$` rule),
 #   * the bare root domain is NOT routed to the gateway, and an unlisted
-#     subdomain does not reach it either (no wildcard host exposure).
+#     subdomain does not reach it either (no wildcard host exposure). A
+#     transport failure (TLS, timeout, refused connection) is FAILED, never
+#     accepted as "not routed": only a completed HTTP exchange, or an absent
+#     DNS record (which cannot route anywhere), proves a hostname is unrouted.
+#
+# This is a SAMPLING check, not a path inventory: it cannot see a route that
+# forwards paths it never requests, so route absence for the whole host must be
+# confirmed in the Cloudflare dashboard / active ingress as well (see
+# docs/DEPLOY_RUNBOOK.md §3.1 and docs/CLOUDFLARED_SETUP.md Step 7).
 #
 # Required env:
 #   GATEWAY_HOST          public EAS/EWS host, e.g. calendar.example.com
 #   GATEWAY_MAIL_DOMAIN   root/mail domain,      e.g. example.com
 # Optional:
 #   GATEWAY_USER          if set, the Autodiscover POX body is asserted to
-#                         advertise the gateway's EWS/ActiveSync endpoints.
+#                         advertise the canonical EWS/ActiveSync endpoints.
+#
+# Usage: deployment_external_probe.sh [--self-test]
+# `--self-test` pins the transport-failure classification against a local HTTP
+# server and a reserved `.invalid` name (CI runs it; it needs no deployment).
 set -euo pipefail
+
+fail() { echo "::error::$*" >&2; exit 1; }
+log() { echo "[external-probe] $*" >&2; }
+
+FETCH_BODY=""
+FETCH_STATUS="000"
+
+# fetch URL [extra curl args...] -> curl's EXIT STATUS; sets FETCH_STATUS (the
+# final HTTP status, 000 when no response was received) and FETCH_BODY. Callers
+# MUST inspect the return status: an empty body with no status is a transport
+# failure, not an answer from the deployment.
+fetch() {
+  local url="$1"
+  shift
+  local body_file rc=0
+  body_file="$(mktemp "${TMPDIR:-/tmp}/deployment-probe.XXXXXX")" || return 99
+  # `--max-filesize` bounds what this probe retains: a deployment that answers a
+  # probe path with a huge body is a failure (curl exit 63), not a body to load.
+  FETCH_STATUS="$(curl -sS -o "${body_file}" -w '%{http_code}' \
+    --connect-timeout 10 --max-time 30 --max-filesize 1048576 "$@" "${url}" 2>/dev/null)" || rc=$?
+  FETCH_BODY=""
+  if [[ -s "${body_file}" ]]; then
+    FETCH_BODY="$(cat "${body_file}")"
+  fi
+  rm -f "${body_file}"
+  [[ -n "${FETCH_STATUS}" ]] || FETCH_STATUS="000"
+  return "${rc}"
+}
+
+# route_verdict URL -> `exposed`, `clear`, `dns-absent` or `inconclusive:RC:STATUS`.
+# Only a COMPLETED exchange whose body is not the gateway's, or an absent DNS
+# record, proves the hostname is unrouted.
+route_verdict() {
+  local url="$1"
+  local rc=0
+  fetch "${url}" || rc=$?
+  case "${rc}" in
+    0)
+      if [[ "${FETCH_BODY}" == "alive" ]]; then
+        echo "exposed"
+      else
+        echo "clear"
+      fi
+      ;;
+    6) echo "dns-absent" ;;
+    *) echo "inconclusive:${rc}:${FETCH_STATUS}" ;;
+  esac
+}
+
+# check_not_routed LABEL URL -> fails unless the hostname provably does not
+# reach the gateway.
+check_not_routed() {
+  local label="$1"
+  local url="$2"
+  local verdict detail
+  verdict="$(route_verdict "${url}")"
+  case "${verdict}" in
+    clear)
+      log "${label}: ${url} answered HTTP ${FETCH_STATUS} and did not serve the gateway"
+      ;;
+    dns-absent)
+      log "${label}: ${url} does not resolve (no DNS record, so no route)"
+      ;;
+    exposed)
+      fail "${label}: ${url} served the gateway liveness body; that route must not exist"
+      ;;
+    inconclusive:*)
+      detail="${verdict#inconclusive:}"
+      fail "${label}: ${url}: the exchange did not complete (curl exit ${detail%%:*}, HTTP ${detail##*:}); a TLS failure, timeout or refused connection does not prove the hostname is unrouted - fix the path and re-run"
+      ;;
+    *)
+      fail "${label}: ${url}: unexpected probe verdict ${verdict}"
+      ;;
+  esac
+}
+
+# self_test pins the helper classification with NO deployment and NO public
+# network: a local HTTP server serves the gateway's liveness body, a reserved
+# `.invalid` name cannot resolve, and a closed port cannot connect. Mutation it
+# catches: if `fetch` drops curl's exit status (the pre-fix `body_of` swallowed
+# it with `|| true`), the closed port is classified `clear` instead of
+# `inconclusive`, and an unroutable host would pass as "not routed".
+SELF_TEST_DIR=""
+SELF_TEST_PID=""
+self_test_cleanup() {
+  if [[ -n "${SELF_TEST_PID}" ]]; then
+    kill "${SELF_TEST_PID}" 2>/dev/null || true
+  fi
+  if [[ -n "${SELF_TEST_DIR}" ]]; then
+    rm -rf "${SELF_TEST_DIR}"
+  fi
+}
+
+self_test() {
+  local port_file port failures=0
+  SELF_TEST_DIR="$(mktemp -d)" || { echo "FAIL: mktemp"; exit 1; }
+  trap self_test_cleanup EXIT
+  port_file="${SELF_TEST_DIR}/port"
+  mkdir -p "${SELF_TEST_DIR}/www/health"
+  printf 'alive' > "${SELF_TEST_DIR}/www/health/live"
+  python3 - "${SELF_TEST_DIR}/www" "${port_file}" <<'PY' &
+import functools
+import http.server
+import socketserver
+import sys
+
+
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+
+handler = functools.partial(QuietHandler, directory=sys.argv[1])
+with socketserver.TCPServer(("127.0.0.1", 0), handler) as httpd:
+    with open(sys.argv[2], "w", encoding="ascii") as handle:
+        handle.write(str(httpd.server_address[1]))
+    httpd.serve_forever()
+PY
+  SELF_TEST_PID=$!
+  local waited=0
+  while [[ ! -s "${port_file}" && "${waited}" -lt 100 ]]; do
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  [[ -s "${port_file}" ]] || { echo "FAIL: local HTTP server did not start"; exit 1; }
+  port="$(cat "${port_file}")"
+
+  expect_verdict() {
+    local want="$1"
+    local url="$2"
+    local got
+    got="$(route_verdict "${url}")"
+    if [[ "${got}" == "${want}" ]]; then
+      echo "ok    ${want} <- ${url}"
+    else
+      echo "FAIL  want=${want} got=${got} <- ${url}"
+      failures=$((failures + 1))
+    fi
+  }
+
+  expect_verdict exposed "http://127.0.0.1:${port}/health/live"
+  expect_verdict clear "http://127.0.0.1:${port}/absent"
+  expect_verdict dns-absent "http://no-such-deployment-probe.invalid/health/live"
+  # Port 1 is privileged and unused: curl cannot connect (exit 7, no status).
+  expect_verdict "inconclusive:7:000" "http://127.0.0.1:1/health/live"
+
+  if [[ "${failures}" -ne 0 ]]; then
+    echo "external-probe self-test FAILED (${failures} case(s))" >&2
+    exit 1
+  fi
+  echo "external-probe self-test passed"
+}
+
+case "${1:-}" in
+  --self-test)
+    self_test
+    exit 0
+    ;;
+  "") : ;;
+  *) fail "usage: $0 [--self-test]" ;;
+esac
 
 : "${GATEWAY_HOST:?set GATEWAY_HOST, e.g. calendar.example.com}"
 : "${GATEWAY_MAIL_DOMAIN:?set GATEWAY_MAIL_DOMAIN, e.g. example.com}"
 
 AUTODISCOVER_HOST="autodiscover.${GATEWAY_MAIL_DOMAIN}"
-
-fail() { echo "::error::$*" >&2; exit 1; }
-log() { echo "[external-probe] $*" >&2; }
 
 for value in "${GATEWAY_HOST}" "${GATEWAY_MAIL_DOMAIN}"; do
   case "${value,,}" in
@@ -50,42 +226,69 @@ if [[ -n "${GATEWAY_USER:-}" ]]; then
   esac
 fi
 
-# http_code URL [extra curl args...] -> status code (000 on a transport error).
-http_code() {
-  local url="$1"
-  shift
-  curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 30 "$@" "${url}" 2>/dev/null || true
-}
-
-# body_of URL [extra curl args...] -> response body (empty on a transport error).
-body_of() {
-  local url="$1"
-  shift
-  curl -sS --connect-timeout 10 --max-time 30 "$@" "${url}" 2>/dev/null || true
-}
-
 log "canonical host ${GATEWAY_HOST}: /health/live over HTTPS"
-code="$(http_code "https://${GATEWAY_HOST}/health/live")"
-[[ "${code}" == "200" ]] || fail "https://${GATEWAY_HOST}/health/live answered ${code}, expected 200"
-body="$(body_of "https://${GATEWAY_HOST}/health/live")"
-[[ "${body}" == "alive" ]] || fail "https://${GATEWAY_HOST}/health/live did not return the gateway liveness body"
+exit_code=0
+fetch "https://${GATEWAY_HOST}/health/live" || exit_code=$?
+[[ "${exit_code}" == "0" ]] \
+  || fail "https://${GATEWAY_HOST}/health/live did not complete (curl exit ${exit_code}); check DNS and TLS"
+[[ "${FETCH_STATUS}" == "200" ]] || fail "https://${GATEWAY_HOST}/health/live answered ${FETCH_STATUS}, expected 200"
+[[ "${FETCH_BODY}" == "alive" ]] || fail "https://${GATEWAY_HOST}/health/live did not return the gateway liveness body"
+
+log "canonical host ${GATEWAY_HOST}: Exchange protocol paths are forwarded (not only /health*)"
+exit_code=0
+fetch "https://${GATEWAY_HOST}/Microsoft-Server-ActiveSync" -X OPTIONS || exit_code=$?
+[[ "${exit_code}" == "0" ]] \
+  || fail "https://${GATEWAY_HOST}/Microsoft-Server-ActiveSync (OPTIONS) did not complete (curl exit ${exit_code}); the tunnel route may be limited to /health*"
+# EAS `OPTIONS` is answered before authentication (200 + Allow/MS-ASProtocolVersions
+# headers). A tunnel route limited to the health paths answers 404 here.
+[[ "${FETCH_STATUS}" == "200" ]] \
+  || fail "https://${GATEWAY_HOST}/Microsoft-Server-ActiveSync (OPTIONS) answered ${FETCH_STATUS}, expected 200: the canonical route must forward the protocol paths (and the edge must send X-Forwarded-Proto: https)"
+exit_code=0
+fetch "https://${GATEWAY_HOST}/EWS/Exchange.asmx" --data '' || exit_code=$?
+[[ "${exit_code}" == "0" ]] \
+  || fail "https://${GATEWAY_HOST}/EWS/Exchange.asmx did not complete (curl exit ${exit_code}); the tunnel route may be limited to /health*"
+# An unauthenticated EWS request answers the gateway's Basic challenge.
+[[ "${FETCH_STATUS}" == "401" ]] \
+  || fail "https://${GATEWAY_HOST}/EWS/Exchange.asmx answered ${FETCH_STATUS}, expected the gateway's 401 challenge: the canonical route must forward the protocol paths"
+log "canonical host forwards ActiveSync and EWS, not only the health paths"
 
 log "autodiscover host ${AUTODISCOVER_HOST}: reachable over TLS"
 if [[ -n "${GATEWAY_USER:-}" ]]; then
   # `&` is legal in a quoted local part and would break the XML unescaped.
   user_xml="${GATEWAY_USER//&/&amp;}"
   pox='<?xml version="1.0"?><Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/outlook/requestschema/2006"><Request><EMailAddress>'"${user_xml}"'</EMailAddress><AcceptableResponseSchema>http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a</AcceptableResponseSchema></Request></Autodiscover>'
-  ad_body="$(body_of "https://${AUTODISCOVER_HOST}/autodiscover/autodiscover.xml" \
-    -H 'Content-Type: application/xml; charset=utf-8' --data "${pox}")"
-  case "${ad_body}" in
-    *"<ASUrl>"*|*"<EwsUrl>"*) : ;;
-    *) fail "https://${AUTODISCOVER_HOST}/autodiscover/autodiscover.xml did not advertise the gateway endpoints" ;;
+  exit_code=0
+  fetch "https://${AUTODISCOVER_HOST}/autodiscover/autodiscover.xml" \
+    -H 'Content-Type: application/xml; charset=utf-8' --data "${pox}" || exit_code=$?
+  [[ "${exit_code}" == "0" ]] \
+    || fail "https://${AUTODISCOVER_HOST}/autodiscover/autodiscover.xml did not complete (curl exit ${exit_code}); check DNS and TLS"
+  [[ "${FETCH_STATUS}" == "200" ]] \
+    || fail "https://${AUTODISCOVER_HOST}/autodiscover/autodiscover.xml answered ${FETCH_STATUS}, expected 200"
+  # The advertised endpoints MUST point at the canonical gateway: a stale or
+  # differently configured gateway behind this hostname would otherwise pass.
+  expected_as="<ASUrl>https://${GATEWAY_HOST}/Microsoft-Server-ActiveSync</ASUrl>"
+  expected_ews="<EwsUrl>https://${GATEWAY_HOST}/EWS/Exchange.asmx</EwsUrl>"
+  case "${FETCH_BODY}" in
+    *"${expected_as}"*) : ;;
+    *) fail "https://${AUTODISCOVER_HOST}/autodiscover/autodiscover.xml did not advertise ${expected_as}" ;;
   esac
+  case "${FETCH_BODY}" in
+    *"${expected_ews}"*) : ;;
+    *) fail "https://${AUTODISCOVER_HOST}/autodiscover/autodiscover.xml did not advertise ${expected_ews}" ;;
+  esac
+  log "autodiscover advertises the canonical ${GATEWAY_HOST} endpoints"
 else
-  # Without a mailbox, require the gateway's Autodiscover document (not a
-  # Cloudflare no-route 404), which proves the host is actually routed.
-  ad_body="$(body_of "https://${AUTODISCOVER_HOST}/autodiscover/autodiscover.xml")"
-  case "${ad_body}" in
+  # Without a mailbox the gateway answers its own Autodiscover document (not a
+  # Cloudflare no-route 404), which proves the host is routed, but it advertises
+  # no endpoint URLs - so say so rather than imply they were checked.
+  log "GATEWAY_USER is not set: the advertised ASUrl/EwsUrl are NOT verified"
+  exit_code=0
+  fetch "https://${AUTODISCOVER_HOST}/autodiscover/autodiscover.xml" || exit_code=$?
+  [[ "${exit_code}" == "0" ]] \
+    || fail "https://${AUTODISCOVER_HOST}/autodiscover/autodiscover.xml did not complete (curl exit ${exit_code}); check DNS and TLS"
+  [[ "${FETCH_STATUS}" == "200" ]] \
+    || fail "https://${AUTODISCOVER_HOST}/autodiscover/autodiscover.xml answered ${FETCH_STATUS}, expected 200"
+  case "${FETCH_BODY}" in
     *"<Autodiscover"*) : ;;
     *) fail "https://${AUTODISCOVER_HOST}/autodiscover/autodiscover.xml did not return an Autodiscover response (host not routed?)" ;;
   esac
@@ -93,26 +296,23 @@ fi
 
 log "public ingress denies /metrics on BOTH hostnames"
 for host in "${GATEWAY_HOST}" "${AUTODISCOVER_HOST}"; do
-  code="$(http_code "https://${host}/metrics")"
+  exit_code=0
+  fetch "https://${host}/metrics" || exit_code=$?
+  [[ "${exit_code}" == "0" ]] \
+    || fail "https://${host}/metrics did not complete (curl exit ${exit_code}); cannot prove the deny"
   # 404 is the shipped cloudflared path rule; 403 is an equivalent WAF/Access
   # deny. Anything else (200 in particular) exposes the unauthenticated surface.
-  case "${code}" in
+  case "${FETCH_STATUS}" in
     403 | 404) : ;;
-    *) fail "https://${host}/metrics answered ${code}; the public ingress must deny it (404/403)" ;;
+    *) fail "https://${host}/metrics answered ${FETCH_STATUS}; the public ingress must deny it (404/403)" ;;
   esac
 done
 
 log "bare root domain is not routed to the gateway"
-root_body="$(body_of "https://${GATEWAY_MAIL_DOMAIN}/health/live")"
-if [[ "${root_body}" == "alive" ]]; then
-  fail "https://${GATEWAY_MAIL_DOMAIN}/health/live served the gateway; do not create a root-domain route"
-fi
+check_not_routed "root domain" "https://${GATEWAY_MAIL_DOMAIN}/health/live"
 
 log "no wildcard host exposure (an unlisted subdomain must not reach the gateway)"
 probe_host="roadmap-probe-$$.${GATEWAY_MAIL_DOMAIN}"
-wild_body="$(body_of "https://${probe_host}/health/live")"
-if [[ "${wild_body}" == "alive" ]]; then
-  fail "https://${probe_host}/health/live served the gateway; a wildcard route exposes unlisted hostnames"
-fi
+check_not_routed "wildcard" "https://${probe_host}/health/live"
 
 echo "external HTTPS deployment probe passed for ${GATEWAY_HOST} and ${AUTODISCOVER_HOST}"
