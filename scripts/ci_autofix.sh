@@ -45,6 +45,24 @@ case "${mode}" in
       echo "::error::the decision named no fixer"
       exit 1
     fi
+    # The decision file is produced by tests/ci_outcomes.py, but this script also
+    # accepts one from whoever runs it, so the commands are allowlisted here too:
+    # an unlisted string is refused rather than executed.
+    allowed=(
+      "cargo fmt --all"
+      "cargo fetch --manifest-path fuzz/Cargo.toml"
+      "cargo clippy --fix --all-targets --allow-dirty --allow-staged"
+    )
+    for fixer in "${fixers[@]}"; do
+      permitted=false
+      for candidate in "${allowed[@]}"; do
+        [[ "${fixer}" == "${candidate}" ]] && permitted=true
+      done
+      if [[ "${permitted}" != true ]]; then
+        echo "::error::refusing to run a fixer that is not allowlisted: ${fixer}"
+        exit 1
+      fi
+    done
 
     git config user.name "github-actions[bot]"
     git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -57,7 +75,8 @@ case "${mode}" in
 
     for fixer in "${fixers[@]}"; do
       echo "running: ${fixer}"
-      # The fixers are fixed argv strings from tests/ci_outcomes.py, never input.
+      # Allowlisted above against the three fixed strings, so the word split below
+      # cannot introduce anything that was not checked.
       # shellcheck disable=SC2086
       ${fixer}
     done

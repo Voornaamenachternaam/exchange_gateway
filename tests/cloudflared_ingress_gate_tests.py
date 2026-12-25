@@ -247,6 +247,71 @@ class RuleShapeTest(unittest.TestCase):
         self.assertEqual(problems(text), [])
 
 
+class UnclassifiedServiceTest(unittest.TestCase):
+    """A rule the gate cannot model must be rejected, never skipped."""
+
+    def test_an_extra_unclassified_service_is_rejected(self):
+        # Catches: a pathless `tcp://`/`unix:`/`HTTP://` service fell through the
+        # HTTP branch and was never looked at again, so the file passed.
+        a, d = gate.TEMPLATE_HOST, gate.TEMPLATE_AUTODISCOVER_HOST
+        entries = [deny(a), forward(a), deny(d), forward(d)]
+        entries.append([("hostname", "evil.test"), ("service", "tcp://localhost:22")])
+        entries.append([("service", "http_status:404")])
+        found = problems(render(entries))
+        self.assertTrue(any("unsupported ingress service" in p for p in found), found)
+
+    def test_an_upper_case_scheme_service_is_rejected(self):
+        # Catches: `HTTP://localhost:8134` starts with no lower-case scheme, so the
+        # case-sensitive prefix test skipped it entirely.
+        a, d = gate.TEMPLATE_HOST, gate.TEMPLATE_AUTODISCOVER_HOST
+        entries = [deny(a), forward(a), deny(d), forward(d)]
+        entries.append([("hostname", "evil.test"), ("service", "HTTP://localhost:8134")])
+        entries.append([("service", "http_status:404")])
+        found = problems(render(entries))
+        self.assertTrue(any("HTTP://localhost:8134" in p for p in found), found)
+
+    def test_a_quoted_escape_is_rejected_instead_of_read_literally(self):
+        # Catches: "\\x68ttp://..." is `http://...` to cloudflared but literal text
+        # to this parser, so the rule it names was never validated.
+        text = canonical().replace(
+            "service: http://localhost:8134",
+            'service: "\\\\x68ttp://localhost:8134"',
+            1,
+        )
+        self.assertIn("quoted escapes are not supported", parse_error(text))
+
+
+class TerminalRuleTest(unittest.TestCase):
+    """cloudflared uses the FIRST matching rule, so order and the terminal deny matter."""
+
+    def test_a_hostname_wide_status_rule_is_rejected(self):
+        # Catches: `http_status:404` for a required hostname was skipped by the loop
+        # and shadowed the forward below it, so a validated host answered 404.
+        a, d = gate.TEMPLATE_HOST, gate.TEMPLATE_AUTODISCOVER_HOST
+        text = canonical(
+            **{a: [deny(a), [("hostname", a), ("service", "http_status:404")], forward(a)]}
+        )
+        found = problems(text)
+        self.assertTrue(any("shadows its forward rule" in p for p in found), found)
+
+    def test_a_missing_terminal_catch_all_is_rejected(self):
+        # Catches: the gate never required the terminal rule the template ships.
+        text = canonical().replace("  - service: http_status:404\n", "")
+        found = problems(text)
+        self.assertTrue(any("must END with exactly one" in p for p in found), found)
+
+    def test_a_terminal_catch_all_before_the_end_is_rejected(self):
+        # Catches: a catch-all anywhere but last makes every later rule dead.
+        a, d = gate.TEMPLATE_HOST, gate.TEMPLATE_AUTODISCOVER_HOST
+        entries = [[("service", "http_status:404")], deny(a), forward(a), deny(d), forward(d)]
+        found = problems(render(entries))
+        self.assertTrue(any("must END with exactly one" in p for p in found), found)
+
+    def test_two_terminal_catch_alls_are_rejected(self):
+        found = problems(canonical() + "  - service: http_status:404\n")
+        self.assertTrue(any("must END with exactly one" in p for p in found), found)
+
+
 class ExactOriginTest(unittest.TestCase):
     def test_exact_origin_accepts_the_tunnel_target(self):
         self.assertTrue(gate.exact_origin("http://localhost:8134"))

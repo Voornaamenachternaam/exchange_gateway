@@ -17,7 +17,16 @@
 #
 # The ingress rules are validated by tests/cloudflared_ingress_gate.py, which
 # FAILS on any YAML construct it does not model (`>-` block scalars, flow
-# mappings, anchors, ...): a rule it cannot parse can never silently pass.
+# mappings, anchors, ...) and on any rule outside the exact shape (an extra
+# `tcp://`/`HTTP://` service, a hostname-wide status rule that shadows a
+# forward, a missing or misplaced terminal catch-all): a rule it cannot model
+# can never silently pass.
+#
+# The container half binds the deployment's OWN origin address (127.0.0.1:8134),
+# so run it on an isolated host: on the deployment host it either collides with
+# the running gateway or, if the gateway is down, answers tunnel traffic that
+# was meant for it. Against a live deployment, run the static half plus
+# tests/deployment_external_probe.sh instead.
 #
 # Expected hostnames: with GATEWAY_HOST and GATEWAY_MAIL_DOMAIN unset this
 # validates the repo TEMPLATE against its shipped placeholders. Set BOTH to
@@ -119,19 +128,11 @@ fi
 
 # The tunnel connects to `http://localhost:<port>`. Bind that EXACT address so
 # the gate proves the published mapping is reachable where cloudflared dials it,
-# not merely on some arbitrary loopback port.
-TUNNEL_PORT="$(python3 - "${CLOUDFLARED_CONFIG}" <<'PY'
-import re, sys
-for raw in open(sys.argv[1]):
-    line = re.sub(r"(^|\s)#.*$", "", raw)
-    m = re.search(r"http://localhost:(\d+)", line)
-    if m:
-        print(m.group(1)); break
-else:
-    sys.exit(1)
-PY
-)" || fail "${CLOUDFLARED_CONFIG} has no http://localhost:<port> service"
-[[ "${TUNNEL_PORT}" == "8134" ]] || fail "tunnel port ${TUNNEL_PORT} does not match the compose container port 8134"
+# not merely on some arbitrary loopback port. The port is the one the validator
+# above already proved (`exact_origin` accepts only `http://localhost:8134`), so
+# it is reused here instead of being re-parsed from the file: a second, stricter
+# reader would reject spellings the validator normalises (`http://LOCALHOST:8134`).
+TUNNEL_PORT=8134
 cleanup() { "${DOCKER[@]}" rm -f "${CONTAINER}" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
@@ -178,6 +179,8 @@ curl --noproxy '*' -fsS -o /dev/null --max-time 2 "http://localhost:${TUNNEL_POR
 log "container is live at the tunnel address http://localhost:${TUNNEL_PORT}"
 
 log "assert the container's published host IP is 127.0.0.1"
+# The single quotes are deliberate: `{{...}}` is docker's Go template, not shell.
+# shellcheck disable=SC2016
 HOST_IP="$("${DOCKER[@]}" inspect "${CONTAINER}" \
   --format '{{range $p, $conf := .HostConfig.PortBindings}}{{range $conf}}{{.HostIp}}{{end}}{{end}}')"
 [[ "${HOST_IP}" == "127.0.0.1" ]] || fail "container published on ${HOST_IP:-<unset>}, expected 127.0.0.1"

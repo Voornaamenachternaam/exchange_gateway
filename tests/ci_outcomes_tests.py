@@ -246,6 +246,55 @@ class RepositoryMatchTest(unittest.TestCase):
                     offenders.append(f"{path}: {line.strip()}")
         self.assertEqual(offenders, [])
 
+    def test_a_workflow_level_name_does_not_satisfy_a_required_check(self):
+        # Catches: `name: CI` at the top of ci.yml satisfied the "CI" required check
+        # after the job's own `name:` was renamed, leaving `main` unprotected.
+        text = (
+            "name: Run cargo test, clippy, fmt, and fuzz check\n"
+            "on:\n  push:\n\n"
+            "jobs:\n  test:\n    runs-on: ubuntu-latest\n"
+        )
+        missing = co.missing_required_checks([text])
+        self.assertIn("Run cargo test, clippy, fmt, and fuzz check", missing)
+
+
+    def test_a_job_name_under_jobs_still_satisfies_a_required_check(self):
+        text = (
+            "name: CI\non:\n  push:\n\n"
+            "jobs:\n  test:\n    name: Locked dependency set (A8)\n    runs-on: ubuntu-latest\n"
+        )
+        missing = co.missing_required_checks([text])
+        self.assertNotIn("Locked dependency set (A8)", missing)
+
+
+    def test_the_repair_script_allowlists_exactly_the_mechanical_steps(self):
+        # Catches: the script runs `.fixers[]` verbatim, so a decision file handed to
+        # it by anyone could run an arbitrary command. The allowlist may not drift
+        # from MECHANICAL_STEPS, or a legitimate repair would be refused.
+        script = (ROOT / "scripts" / "ci_autofix.sh").read_text(encoding="utf-8")
+        for command in co.MECHANICAL_STEPS.values():
+            self.assertIn('"' + " ".join(command) + '"', script)
+
+
+    def test_a_no_change_repair_escalates_instead_of_failing_silently(self):
+        # Catches: exit 2 from prepare failed the step while every escalate step was
+        # keyed on action == 'escalate', so no issue and no comment were ever filed.
+        workflow = (ROOT / ".github" / "workflows" / "ci-triage.yml").read_text(encoding="utf-8")
+        self.assertIn("no_change=true", workflow)
+        self.assertIn("steps.repair.outputs.no_change == 'true'", workflow)
+        self.assertIn("steps.repair.outputs.no_change != 'true'", workflow)
+
+
+    def test_the_admin_token_job_checks_out_the_default_branch(self):
+        # Catches: `apply` exposed BRANCH_PROTECTION_TOKEN to a script from the ref a
+        # maintainer dispatched from, so a feature-branch script could exfiltrate it.
+        workflow = (ROOT / ".github" / "workflows" / "repo-hardening.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertEqual(workflow.count("ref: ${{ github.event.repository.default_branch }}"), 2)
+        self.assertEqual(workflow.count("persist-credentials: false"), 2)
+
+
     def test_the_triage_workflow_watches_every_gate_workflow(self):
         # Catches: adding a gate workflow that never reaches the triage loop.
         blob = (ROOT / ".github" / "workflows" / "ci-triage.yml").read_text(encoding="utf-8")

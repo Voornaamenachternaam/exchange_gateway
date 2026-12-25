@@ -44,6 +44,7 @@ from __future__ import annotations
 import argparse
 import json
 import pathlib
+import re
 import sys
 
 # Job names that must pass before `main` can move. Each one is asserted to exist
@@ -251,14 +252,36 @@ def github_payload():
     }
 
 
+JOB_ID = re.compile(r"^  ([\w.-]+):\s*$")
+JOB_NAME = re.compile(r"^    name: (\S.*?)\s*$")
+
+
 def missing_required_checks(workflow_texts):
-    """Required checks that no workflow declares as a job `name:` (fail-closed)."""
+    """Required checks that no workflow declares as a JOB `name:` (fail-closed).
+
+    Only a `name:` directly under a job id inside `jobs:` counts. A workflow-level
+    `name:` (or any other `name:` in the file) is not a check context, so accepting
+    one would let a renamed job keep passing this guard.
+    """
     declared = set()
     for text in workflow_texts:
+        in_jobs = False
+        in_job = False
         for line in text.splitlines():
-            line = line.strip()
-            if line.startswith("name: "):
-                declared.add(line[len("name: ") :].strip().strip("'\""))
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            if not line.startswith(" "):
+                in_jobs = line.startswith("jobs:")
+                in_job = False
+                continue
+            if not in_jobs:
+                continue
+            if JOB_ID.match(line):
+                in_job = True
+                continue
+            name = JOB_NAME.match(line) if in_job else None
+            if name:
+                declared.add(name.group(1).strip("'\""))
     return [check for check in REQUIRED_CHECKS if check not in declared]
 
 

@@ -60,6 +60,13 @@ instead of filing a new one.
 - push an empty commit when a repair changes nothing (`ci_autofix.sh` exits 2);
 - push when the branch has moved since the failed run (it exits 3, a no-op:
   the newer head gets its own triage);
+- run anything but the three allowlisted fixers: `prepare` re-checks every
+  command against `cargo fmt --all` / `cargo fetch --manifest-path
+  fuzz/Cargo.toml` / `cargo clippy --fix ...` and refuses the rest, so a
+  decision file handed to the script cannot run arbitrary code;
+- leave a failure unfiled: a repair that changes nothing (exit 2) sets
+  `no_change`, the escalate steps fire on it as well as on `escalate`, and the
+  triage run is left red so the Actions list shows it too;
 - close a pull request, merge, dismiss a review or approve anything.
 
 The script checks out the **default branch** for the decision logic, so a

@@ -41,6 +41,7 @@ TEMPLATE_HOST = "<GATEWAY_HOST>"
 TEMPLATE_AUTODISCOVER_HOST = "autodiscover.<GATEWAY_MAIL_DOMAIN>"
 METRICS_PATH = "^/metrics$"
 DENY_SERVICES = ("http_status:403", "http_status:404")
+TERMINAL_SERVICE = "http_status:404"
 ENTRY_KEYS = ("hostname", "path", "service", "originRequest")
 MAX_CONFIG_BYTES = 1 << 20
 
@@ -117,7 +118,20 @@ def _scalar(lineno: int, value: str) -> str:
     if value[:1] in ("'", '"'):
         if len(value) < 2 or value[-1] != value[0]:
             raise IngressError(f"line {lineno}: unterminated quoted scalar")
-        return value[1:-1]
+        inner = value[1:-1]
+        # YAML escapes would let a value mean something other than what this
+        # gate reads (`"\x68ttp://..."` is `http://...` to cloudflared).
+        if "\\" in value[0] + inner:
+            raise IngressError(
+                f"line {lineno}: quoted escapes are not supported - write the plain"
+                " value so the gate validates exactly what the connector reads"
+            )
+        if value[0] == "'" and "''" in inner:
+            raise IngressError(
+                f"line {lineno}: quoted '' escapes are not supported - write the"
+                " plain value so the gate validates exactly what the connector reads"
+            )
+        return inner
     return value
 
 
@@ -250,7 +264,8 @@ def validate(
     problems: list[str] = []
     forwarded: set[str] = set()
     denied: set[str] = set()
-    for entry in entries:
+    catchalls: list[int] = []
+    for position, entry in enumerate(entries):
         service = entry.get("service")
         if not isinstance(service, str):
             problems.append(f"ingress entry without a service: {entry}")
@@ -286,11 +301,50 @@ def validate(
                 problems.append(host + " /metrics is not denied (service: " + service + ")")
             else:
                 denied.add(host)
+        elif service == TERMINAL_SERVICE:
+            if isinstance(host, str) and host:
+                # cloudflared uses the first matching rule, so a hostname-wide
+                # status rule makes the forward below it unreachable.
+                problems.append(
+                    host + " status rule (service: " + service + ") shadows its"
+                    " forward rule: cloudflared uses the FIRST match, so this"
+                    " hostname never reaches the gateway"
+                )
+            elif path is not None:
+                problems.append(
+                    f"unsupported status rule path {path!r}: only the {METRICS_PATH}"
+                    " deny is validated by this gate"
+                )
+            else:
+                catchalls.append(position)
         elif path is not None:
             problems.append(
                 f"unsupported ingress path {path!r}: only the {METRICS_PATH} deny is"
                 " validated by this gate"
             )
+        else:
+            # Anything else (a `tcp://`/`unix:` socket, a scheme this gate does not
+            # model, an upper-case `HTTP://` origin) would be a rule the gate
+            # cannot judge, so it is rejected instead of skipped.
+            problems.append(
+                "unsupported ingress service (only http(s) forwards, the "
+                + METRICS_PATH
+                + " deny and the terminal "
+                + TERMINAL_SERVICE
+                + " are allowed): "
+                + service
+            )
+    if catchalls != [len(entries) - 1]:
+        problems.append(
+            "the ingress sequence must END with exactly one hostname-less "
+            + TERMINAL_SERVICE
+            + " catch-all (found it at position "
+            + (", ".join(str(p + 1) for p in catchalls) or "<nowhere>")
+            + " of "
+            + str(len(entries))
+            + "): every rule after the catch-all is dead, and without it an"
+            " unlisted hostname has no terminal rule"
+        )
     if forwarded != expected_hosts:
         problems.append(
             "forwarded hostnames ("

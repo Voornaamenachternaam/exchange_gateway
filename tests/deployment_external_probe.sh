@@ -45,6 +45,7 @@ log() { echo "[external-probe] $*" >&2; }
 
 FETCH_BODY=""
 FETCH_STATUS="000"
+ROUTE_VERDICT=""
 
 # fetch URL [extra curl args...] -> curl's EXIT STATUS; sets FETCH_STATUS (the
 # final HTTP status, 000 when no response was received) and FETCH_BODY. Callers
@@ -71,21 +72,27 @@ fetch() {
 # route_verdict URL -> `exposed`, `clear`, `dns-absent` or `inconclusive:RC:STATUS`.
 # Only a COMPLETED exchange whose body is not the gateway's, or an absent DNS
 # record, proves the hostname is unrouted.
+# route_verdict URL [extra curl args...] -> prints the verdict and sets
+# ROUTE_VERDICT. Callers that need FETCH_STATUS too must call it directly (not in
+# `$( )`): a command substitution runs in a subshell, so the status of the
+# request would never reach them.
 route_verdict() {
   local url="$1"
+  shift
   local rc=0
-  fetch "${url}" || rc=$?
+  fetch "${url}" "$@" || rc=$?
   case "${rc}" in
     0)
       if [[ "${FETCH_BODY}" == "alive" ]]; then
-        echo "exposed"
+        ROUTE_VERDICT="exposed"
       else
-        echo "clear"
+        ROUTE_VERDICT="clear"
       fi
       ;;
-    6) echo "dns-absent" ;;
-    *) echo "inconclusive:${rc}:${FETCH_STATUS}" ;;
+    6) ROUTE_VERDICT="dns-absent" ;;
+    *) ROUTE_VERDICT="inconclusive:${rc}:${FETCH_STATUS}" ;;
   esac
+  echo "${ROUTE_VERDICT}"
 }
 
 # check_not_routed LABEL URL -> fails unless the hostname provably does not
@@ -94,7 +101,10 @@ check_not_routed() {
   local label="$1"
   local url="$2"
   local verdict detail
-  verdict="$(route_verdict "${url}")"
+  # No command substitution: this call must leave FETCH_STATUS of THIS request in
+  # place, or the diagnostic below reports another request's status.
+  route_verdict "${url}" >/dev/null
+  verdict="${ROUTE_VERDICT}"
   case "${verdict}" in
     clear)
       log "${label}: ${url} answered HTTP ${FETCH_STATUS} and did not serve the gateway"
@@ -170,7 +180,9 @@ PY
     local want="$1"
     local url="$2"
     local got
-    got="$(route_verdict "${url}")"
+    # `--noproxy '*'`: the fixture is a local listener and `.invalid` tests this
+    # host's DNS, so an `http_proxy`/`ALL_PROXY` in the caller must not be used.
+    got="$(route_verdict "${url}" --noproxy '*')"
     if [[ "${got}" == "${want}" ]]; then
       echo "ok    ${want} <- ${url}"
     else

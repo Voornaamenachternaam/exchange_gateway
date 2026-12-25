@@ -2544,10 +2544,18 @@ boundary). ROADMAP item 12 documents the Find round-3/round-4 behavior.
   path restriction for exactly the expected hostname pair, built image reachable
   on loopback and refused on the host's non-loopback IP). The ingress rules are
   validated by `tests/cloudflared_ingress_gate.py`, a strict YAML-subset parser:
-  a rule it cannot model (`>-` block scalar, flow mapping, anchor, tag, tab
-  indentation) FAILS the gate, never silently passes. The operator-run
+  a rule it cannot model (`>-` block scalar, flow mapping, quoted escapes,
+  anchor, tag, tab indentation) or that is outside the exact shape (an extra
+  `tcp://`/`unix:`/`HTTP://` service, a pathless status rule for a forwarded
+  hostname, a terminal catch-all that is missing or not last) FAILS the gate,
+  never silently passes. Order is part of the shape: cloudflared uses the FIRST
+  matching rule, so a hostname-wide `http_status:404` above the forward makes
+  that hostname unreachable even though both rules are individually valid. The operator-run
   `tests/deployment_external_probe.sh` covers the public HTTPS half and has a
   `--self-test` (local HTTP server + a reserved `.invalid` name) that CI runs.
+  The container half binds the deployment's own `127.0.0.1:8134`, so run it on
+  an isolated host, never on the deployment host; against a live deployment run
+  the static half plus the public probe.
   Both tools speak plain HTTP to our own listener on purpose (TLS terminates at
   Cloudflare), so each `http://` literal carries
   `# NOSONAR intentional clear-text probe` with that reason: a clear-text

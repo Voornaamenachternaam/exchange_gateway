@@ -122,6 +122,7 @@ jobs:
       - name: Repair mechanically (autofix, no credentials in scope)
         # Runs the formatter over branch code, so this step gets no token at all:
         # the checkout above persisted none and GH_TOKEN is not in the job env.
+        id: repair
         if: steps.decide.outputs.action == 'autofix'
         run: |
           set +e
@@ -130,12 +131,15 @@ jobs:
           set -e
           case "${code}" in
             0) echo "repair prepared" ;;
+            2) echo "no_change=true" >> "$GITHUB_OUTPUT"
+               echo "::notice::the mechanical repair produced no change; escalating to a human" ;;
             3) echo "::notice::the branch moved since the failed run; the newer head gets its own triage" ;;
-            *) echo "::error::the mechanical repair failed (exit ${code}); escalating to a human"; exit "${code}" ;;
+            *) echo "::error::the mechanical repair failed (exit ${code}); escalating to a human"
+               echo "no_change=true" >> "$GITHUB_OUTPUT" ;;
           esac
 
       - name: Push the repair (credentials only, no branch code runs here)
-        if: steps.decide.outputs.action == 'autofix'
+        if: steps.decide.outputs.action == 'autofix' && steps.repair.outputs.no_change != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash scripts/ci_autofix.sh push /tmp/run.json
@@ -147,14 +151,14 @@ jobs:
         run: gh run rerun "${RUN_ID}" --failed
 
       - name: Render the failure body
-        if: steps.decide.outputs.action == 'escalate'
+        if: steps.decide.outputs.action == 'escalate' || steps.repair.outputs.no_change == 'true'
         run: |
           set -euo pipefail
           python3 tests/ci_outcomes.py --render /tmp/run.json > /tmp/body.md
           cat /tmp/body.md
 
       - name: File or update the tracked issue (escalate, branch run)
-        if: steps.decide.outputs.action == 'escalate' && env.PR_NUMBER == ''
+        if: steps.decide.outputs.action == 'escalate' || steps.repair.outputs.no_change == 'true' && env.PR_NUMBER == ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -174,7 +178,7 @@ jobs:
           fi
 
       - name: Post or update the sticky PR comment (escalate, PR run)
-        if: steps.decide.outputs.action == 'escalate' && env.PR_NUMBER != ''
+        if: steps.decide.outputs.action == 'escalate' || steps.repair.outputs.no_change == 'true' && env.PR_NUMBER != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -223,8 +227,18 @@ jobs:
             echo "marked comment ${existing} resolved"
           fi
 
+      - name: Fail this triage run after a failed or empty repair
+        # The issue/comment above is now the human's record; this keeps the run red
+        # too, so the disposition is visible in the Actions list, not only in a body.
+        if: steps.repair.outputs.no_change == 'true'
+        run: |
+          echo "::error::the mechanical repair did not produce a pushable commit; a human must act"
+          exit 1
+
       - name: Report an automation failure
-        if: failure()
+        # Not when the run is red only because the escalation above said so: that
+        # path already filed the human record, and a second comment would be noise.
+        if: failure() && steps.repair.outputs.no_change != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
