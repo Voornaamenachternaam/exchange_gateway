@@ -38,6 +38,12 @@
 # Usage: deployment_external_probe.sh [--self-test]
 # `--self-test` pins the transport-failure classification against a local HTTP
 # server and a reserved `.invalid` name (CI runs it; it needs no deployment).
+#
+# Requires curl 8.4.0 or newer: the 1 MiB body bound uses `--max-filesize`, which
+# only aborts an unknown-length transfer from 8.4.0 on (curl's max-filesize docs:
+# "before curl 8.4.0, when the file size is not known prior to download, for such
+# files this option has no effect"). An older curl is refused at startup rather
+# than silently retaining an unbounded body.
 set -euo pipefail
 
 fail() { echo "::error::$*" >&2; exit 1; }
@@ -67,6 +73,23 @@ fetch() {
   rm -f "${body_file}"
   [[ -n "${FETCH_STATUS}" ]] || FETCH_STATUS="000"
   return "${rc}"
+}
+
+# require_curl -> refuses a curl older than 8.4.0, whose `--max-filesize` does not
+# bound an unknown-length response (see the header). Major and minor are compared
+# as integers: 8.10 is newer than 8.4.
+require_curl() {
+  local version major minor
+  version="$(curl --version 2>/dev/null | sed -n '1s/^curl \([0-9][0-9.]*\).*/\1/p')"
+  if [[ -z "${version}" ]]; then
+    fail "cannot read the curl version; the probe needs curl >= 8.4.0 for its body bound"
+  fi
+  major="${version%%.*}"
+  minor="${version#*.}"
+  minor="${minor%%.*}"
+  if ((major < 8 || (major == 8 && minor < 4))); then
+    fail "curl ${version} is older than 8.4.0: --max-filesize does not bound an unknown-length response there, so the probe's 1 MiB body bound would not hold"
+  fi
 }
 
 # route_verdict URL -> `exposed`, `clear`, `dns-absent` or `inconclusive:RC:STATUS`.
@@ -149,6 +172,9 @@ self_test() {
   port_file="${SELF_TEST_DIR}/port"
   mkdir -p "${SELF_TEST_DIR}/www/health"
   printf 'alive' > "${SELF_TEST_DIR}/www/health/live"
+  # One byte over the probe's 1 MiB bound: `fetch` must fail the transfer
+  # (curl exit 63) instead of retaining the body.
+  head -c 1048577 /dev/zero | tr '\0' 'x' > "${SELF_TEST_DIR}/www/oversized"
   python3 - "${SELF_TEST_DIR}/www" "${port_file}" <<'PY' &
 import functools
 import http.server
@@ -161,8 +187,15 @@ class QuietHandler(http.server.SimpleHTTPRequestHandler):
         pass
 
 
+class QuietServer(socketserver.TCPServer):
+    # The oversized-body case aborts the transfer mid-response, which makes the
+    # handler's write fail; that is the fixture working, not an error to print.
+    def handle_error(self, request, client_address):
+        pass
+
+
 handler = functools.partial(QuietHandler, directory=sys.argv[1])
-with socketserver.TCPServer(("127.0.0.1", 0), handler) as httpd:
+with QuietServer(("127.0.0.1", 0), handler) as httpd:
     with open(sys.argv[2], "w", encoding="ascii") as handle:
         handle.write(str(httpd.server_address[1]))
     httpd.serve_forever()
@@ -183,7 +216,10 @@ PY
     # `--noproxy '*'`: the fixture is a local listener and `.invalid` tests this
     # host's DNS, so an `http_proxy`/`ALL_PROXY` in the caller must not be used.
     got="$(route_verdict "${url}" --noproxy '*')"
-    if [[ "${got}" == "${want}" ]]; then
+    # `want` may end in `*` where only the curl exit code is stable across
+    # versions (the reported HTTP status of an aborted transfer is not).
+    # shellcheck disable=SC2053
+    if [[ "${got}" == ${want} ]]; then
       echo "ok    ${want} <- ${url}"
     else
       echo "FAIL  want=${want} got=${got} <- ${url}"
@@ -198,6 +234,30 @@ PY
   expect_verdict dns-absent "http://no-such-deployment-probe.invalid/health/live" # NOSONAR intentional plain-HTTP loopback fixture
   # Port 1 is privileged and unused: curl cannot connect (exit 7, no status).
   expect_verdict "inconclusive:7:000" "http://127.0.0.1:1/health/live" # NOSONAR intentional plain-HTTP loopback fixture
+  # The body bound: 1 MiB + 1 byte is refused, not loaded (curl exit 63).
+  expect_verdict "inconclusive:63:*" "http://127.0.0.1:${port}/oversized" # NOSONAR intentional plain-HTTP loopback fixture
+
+  # The curl floor is compared as integers, not as a decimal string: 8.10 is
+  # NEWER than 8.4, so a decimal compare would refuse a supported curl.
+  local fake_dir
+  fake_dir="${SELF_TEST_DIR}/fake-bin"
+  mkdir -p "${fake_dir}"
+  if (printf '#!/bin/sh\necho "curl 8.3.0 (x86_64-pc-linux-gnu)"\n' > "${fake_dir}/curl" \
+      && chmod +x "${fake_dir}/curl" \
+      && PATH="${fake_dir}:${PATH}" require_curl) >/dev/null 2>&1; then
+    echo "FAIL  curl 8.3.0 was accepted (the 1 MiB body bound does not hold there)"
+    failures=$((failures + 1))
+  else
+    echo "ok    curl 8.3.0 is refused"
+  fi
+  if (printf '#!/bin/sh\necho "curl 8.10.0 (x86_64-pc-linux-gnu)"\n' > "${fake_dir}/curl" \
+      && chmod +x "${fake_dir}/curl" \
+      && PATH="${fake_dir}:${PATH}" require_curl) >/dev/null 2>&1; then
+    echo "ok    curl 8.10.0 is accepted"
+  else
+    echo "FAIL  curl 8.10.0 was refused (major/minor compared as a decimal string?)"
+    failures=$((failures + 1))
+  fi
 
   if [[ "${failures}" -ne 0 ]]; then
     echo "external-probe self-test FAILED (${failures} case(s))" >&2
@@ -205,6 +265,8 @@ PY
   fi
   echo "external-probe self-test passed"
 }
+
+require_curl
 
 case "${1:-}" in
   --self-test)

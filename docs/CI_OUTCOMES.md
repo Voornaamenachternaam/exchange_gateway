@@ -22,8 +22,18 @@ BRANCH_PROTECTION_TOKEN=<admin token> \
 `--check` is offline and token-free, and it fails when a required check name no
 longer matches a workflow job `name:`. `--apply` needs a token with
 `administration: write` (the workflow `GITHUB_TOKEN` cannot manage branch
-protection) and asserts the read-back: the exact context set and `strict: true`
-(a stale branch must re-run the gate before it can merge).
+protection) and asserts the read-back: the exact context set, `strict: true`, and
+that force pushes and deletions are blocked while conversation resolution is
+required.
+
+**`--apply` never replaces an existing policy silently.** A `PUT` on
+`/branches/{branch}/protection` replaces the WHOLE classic policy, so the script
+first snapshots whatever is there to `/tmp/protection-before-<branch>.json` and
+refuses to continue unless `BRANCH_PROTECTION_REPLACE=1` is set deliberately.
+Without that guard an operator following this procedure would delete required PR
+reviews or push restrictions that someone else added, while the read-back
+reported success for the checks it did set. The branch is percent-encoded as one
+path segment (`release#1` is a valid branch name).
 
 `.github/workflows/repo-hardening.yml` runs `--check` on every dispatch and
 weekly (so a rename is caught), and `--apply` only when a maintainer dispatches
@@ -32,7 +42,9 @@ it with `apply: true`.
 Required: `CI`'s test job, the A8 locked-dependency job, the A1 wire-level
 acceptance job, coverage, the A6 connectivity job and the A5 performance job.
 Not required, on purpose: `Fuzz` (nightly and label-gated), `Mutation testing`
-(label-gated), `Live Stalwart qualification` (weekly).
+(label-gated), `Live Stalwart qualification` (weekly). A check that does not run
+for every pull request cannot be required — an ordinary PR would have no result
+to merge on.
 
 ## 2. Triage (`.github/workflows/ci-triage.yml`)
 
@@ -44,54 +56,97 @@ decision is a pure function (`tests/ci_outcomes.py`, unit-tested in
 | Disposition | When | What happens |
 | --- | --- | --- |
 | `resolve` | the run passed | the tracked issue is closed; the sticky PR comment is marked resolved |
-| `ignore` | `cancelled`/`stale` (superseded by a newer push), `neutral`, `skipped` | nothing, deliberately |
-| `retry` | **only** infrastructure steps failed (set up, checkout, toolchain install, cache, dependency fetch) | `gh run rerun --failed`, once: a second failure escalates |
-| `autofix` | **only** mechanically fixable steps failed — `cargo fmt`, the fuzz lockfile, `clippy --fix` — on a same-repository, non-scheduled branch | `scripts/ci_autofix.sh prepare` repairs and commits in a step with **no credential**, then `scripts/ci_autofix.sh push` pushes **without `[skip ci]`** in a step that runs no branch code, and the push re-runs the gate |
-| `escalate` | everything else: a failing test, a compile error, a coverage/perf/connectivity budget, a mutant survivor | one deduplicated issue (branch runs) or one sticky PR comment (PR runs) naming the failing job and step |
+| `ignore` | an allowlisted non-failure conclusion: `cancelled`/`stale` (superseded by a newer push), `neutral`, `skipped` | nothing, deliberately |
+| `retry` | **only** infrastructure steps failed (set up, checkout, toolchain install, cache, dependency fetch), or a job failed outside any step | `gh run rerun --failed`, once: a second failure escalates |
+| `autofix` | **only** mechanically fixable steps failed — `cargo fmt`, the fuzz lockfile, `clippy --fix` — on a same-repository, non-default branch, and every failed job has a failed step | `repair` produces a patch with **no credential**, `publish` applies it to the failed commit on a fresh runner, pushes, and the triage dispatches the gate for the repaired head |
+| `escalate` | everything else: a failing test, a compile error, a coverage/perf/connectivity budget, a mutant survivor, a `timed_out`/`startup_failure`/`action_required` run, a conclusion this automation does not model, or a failure with no failing step | one deduplicated issue (branch runs) or one sticky PR comment (PR runs) naming the failing job and step |
 
-Deduplication is by a marker in the body: `ci-triage:<workflow>:<branch>`. A
-second failure of the same workflow on the same branch updates the same item
-instead of filing a new one.
+A `timed_out` run is a failed gate: GitHub reports it instead of `failure`, and
+the step that timed out carries `timed_out` as its conclusion. An unrecognised
+conclusion is escalated rather than ignored — a check must be able to say "I
+don't know".
+
+Deduplication is by a marker in the body:
+`ci-triage:<workflow>:<branch-slug>-<digest>`. A second failure of the same
+workflow on the same branch updates the same item instead of filing a new one.
+The branch name is chosen by whoever opens the pull request, so it is slugged
+(anything outside `A-Za-z0-9._/-` becomes `_`) and the marker carries an
+8-character SHA-256 prefix of the raw `(workflow, branch)` pair: a branch named
+`x-->` cannot close the HTML comment the marker lives in, and two branches whose
+names differ only outside the slug (`feature/x` vs `feature_x`) cannot share a
+tracked item.
+
+### Only the newest run changes a record
+
+Every step that creates, updates or closes a record is gated on
+`RUN_IS_CURRENT`: this run must be the newest run of the same workflow on the
+same branch and event (and, for a PR, still be the PR's head commit). An older
+success must not close a newer failure's issue, and an older failure must not
+reopen one after the newer head went green. The branch-issue path additionally
+requires `SAME_REPO`, so a fork run can never close an internal issue.
+
+The workflow has **no `concurrency:` group**. GitHub keeps one running and one
+pending member per group and REPLACES the pending one, so a branch-wide group
+would drop a completion that never gets a disposition. Exclusivity is logical
+(newest run wins) and the repair push is a compare-and-swap.
 
 ### What the automation is not allowed to do
 
 - edit tested code (only `cargo fmt` / `clippy --fix` / `fuzz/Cargo.lock`);
 - push to a branch it does not own (fork or scheduled run → escalate);
+- push to the **default branch** (a protected branch rejects a new commit whose
+  required checks have not passed — GH006 — and the workflow token triggers no
+  run that could produce them) → escalate with the fix command;
 - push an empty commit when a repair changes nothing (`ci_autofix.sh` exits 2);
-- push when the branch has moved since the failed run (it exits 3, a no-op:
-  the newer head gets its own triage);
+- push when the branch has moved since the failed run (it exits 3, a no-op: the
+  newer head gets its own triage) or when the branch was deleted (it is NOT
+  recreated — the owner's stop wins);
 - run anything but the three allowlisted fixers: `prepare` re-checks every
   command against `cargo fmt --all` / `cargo fetch --manifest-path
   fuzz/Cargo.toml` / `cargo clippy --fix ...` and refuses the rest, so a
   decision file handed to the script cannot run arbitrary code;
-- leave a failure unfiled: a repair that changes nothing (exit 2) sets
-  `no_change`, the escalate steps fire on it as well as on `escalate`, and the
-  triage run is left red so the Actions list shows it too;
+- publish anything but a **modification of an existing `*.rs` file or
+  `fuzz/Cargo.lock`**: `publish` rejects an added, deleted, renamed or chmod-ed
+  file and any other path, so a branch build script cannot smuggle a workflow or
+  a script into the pushed commit;
+- leave a failure unfiled: a repair that changes nothing (exit 2) or does not
+  complete sets `no_change`, the escalate steps fire on it as well as on
+  `escalate`, and the triage run is left red so the Actions list shows it too;
 - close a pull request, merge, dismiss a review or approve anything.
 
-The script checks out the **default branch** for the decision logic, so a
-failing branch never supplies the code that decides what to do with it.
+The decision is made from a checkout of the **default branch**, so a failing
+branch never supplies the code that decides what to do with it.
 
-### Why the repair is two phases
+### Why the repair runs on three runners
 
 `prepare` runs `cargo fmt` / `clippy --fix`, so it executes code from the branch
-being repaired (build scripts, proc macros). That step therefore runs with no
-token in scope at all: the checkout uses `persist-credentials: false`, and
-`GH_TOKEN` is declared per step — only the `push` step and the `gh` steps have
-it. A branch that steals its environment gets nothing it can push with. `push`
-receives the token, pushes one already-prepared commit, and runs no branch code.
-The token travels in an environment-provided git config value
-(`GIT_CONFIG_VALUE_0`), never in argv and never on disk.
+being repaired (build scripts, proc macros). Staging the script outside the
+checkout is not enough: a branch build script can rewrite anything that a later
+step on the same runner executes, including the staged copy. The token and the
+branch therefore never share a runner:
 
-The checkout in `prepare` also replaces the working tree, so it replaces
-`scripts/ci_autofix.sh` too: the job therefore copies the script from the
-default-branch checkout to `$RUNNER_TEMP` **before** anything runs, and both
-phases execute that copy. Otherwise the `push` step would run a script supplied
-by the branch it just checked out, with the token in scope.
+1. `triage` — decides, retries, files/resolves the record. Runs no branch code.
+   Holds `actions: write` (rerun/dispatch), `issues: write`,
+   `pull-requests: write` and `contents: read`.
+2. `repair` — `persist-credentials: false`, `contents: read`, no `GH_TOKEN` in
+   the job env, and no write permission at all. It checks the branch out, runs
+   the allowlisted fixers, and uploads a patch of the diff as an artifact.
+3. `publish` — a fresh runner that checks out the **default branch**, fetches the
+   authorized failed commit, applies the patch with git plumbing (no build script
+   runs), validates every changed path, compare-and-swaps the destination and
+   pushes. This is the only job with the token.
+
+The push is made with the workflow token, which does not trigger workflows, so
+`publish` explicitly dispatches the failed workflow for the repaired head. A
+dispatched run validates that head; GitHub counts `push`/`pull_request`-triggered
+checks for a PR's required status checks, so a maintainer must still confirm the
+PR's checks/merge readiness after a repair.
 
 `test_the_token_is_scoped_to_the_steps_that_need_it`,
+`test_the_repair_runs_in_a_credential_free_job`,
+`test_the_publish_job_runs_no_branch_code`,
 `test_the_repair_script_holds_no_token_while_it_runs_branch_code` and
-`test_the_push_phase_runs_a_script_staged_outside_the_repository` fail if that
+`test_the_repair_only_touches_rust_sources_and_the_fuzz_lockfile` fail if that
 separation is broken.
 
 Because the fetch in `prepare` is unauthenticated, the repository must be
@@ -109,12 +164,22 @@ action.
 | --- | --- | --- |
 | A red gate blocked nothing | `scripts/apply-branch-protection.sh`, `repo-hardening.yml` | `RepositoryMatchTest.test_every_required_check_matches_the_repository`, `test_a_renamed_check_is_reported` |
 | A failure was never filed or retried | `ci-triage.yml` + `tests/ci_outcomes.py` | `ClassifyTest.*`, `RenderTest.*` |
-| A lockfile fix landed with `[skip ci]` | `ci.yml` (commit moved after the gates, no skip marker) | the triage test that every gate workflow is watched |
+| A `timed_out` gate was ignored | `ci_outcomes.FAILED_CONCLUSIONS`/`FAILED_STEP_CONCLUSIONS` | `test_a_timed_out_run_gets_a_failure_disposition` |
+| A mixed run was autofixed over an unexplained failure | `ci_outcomes.unexplained_failed_jobs` | `test_a_mixed_mechanical_and_unexplained_job_is_not_autofixed` |
+| A lockfile fix landed with `[skip ci]` | `ci.yml` (commit moved after the gates, no skip marker, PR heads only) | the triage test that every gate workflow is watched |
+| A direct push to the protected default branch | `ci.yml` (refuses a stale lockfile there), `ci_outcomes.classify` (autofix refuses the default branch) | `test_the_protected_default_branch_is_never_pushed_to` |
 | Fuzzing only compiled | `fuzz.yml` (`cargo fuzz run`, nightly + `run-fuzz`) | `test_the_triage_workflow_watches_every_gate_workflow` |
 | Benchmarks were recorded, never compared | `tests/bench_budget.py` + `performance.yml` | `bench_budget_tests.py` |
-| The repair step held a write token while it ran branch code | `ci-triage.yml` (per-step `GH_TOKEN`, `persist-credentials: false`) + the two-phase `ci_autofix.sh` | `test_the_token_is_scoped_to_the_steps_that_need_it`, `test_the_repair_script_holds_no_token_while_it_runs_branch_code` |
-| The push step would run a branch-supplied script (the repair checkout replaces the tree) | the trusted copy staged in `$RUNNER_TEMP` before `prepare` | `test_the_push_phase_runs_a_script_staged_outside_the_repository` |
+| A removed benchmark looked present in a cached result directory | `performance.yml` (`rm -rf target/criterion` before `cargo bench`) | the budget's vanished-benchmark case |
+| A fork's `main` branch supplied the baseline | `performance.yml` (only `push`/`workflow_dispatch` on `main`) | `gh run list` query in the workflow |
+| The repair step held a write token while it ran branch code | the `repair` job (no token, `contents: read`) + `ci_autofix.sh`'s `prepare`/`publish` split on two runners | `test_the_repair_runs_in_a_credential_free_job`, `test_the_repair_script_holds_no_token_while_it_runs_branch_code` |
+| The push step would run a branch-supplied script (the repair checkout replaces the tree) | the trusted copy staged in `$RUNNER_TEMP` before `prepare`, and the separate `publish` runner | `test_the_repair_script_is_staged_outside_the_repository`, `test_the_publish_job_runs_no_branch_code` |
 | A branch name reached a shell as code | `/tmp/key.txt` (the marker is read as data) | `test_the_branch_derived_marker_is_never_interpolated_into_a_shell_script` |
+| An older run closed a newer failure's record | `RUN_IS_CURRENT` on every record step | `test_every_record_change_is_gated_on_the_newest_run` |
+| A pending triage run was replaced by the concurrency group | no `concurrency:` block | `test_the_triage_workflow_has_no_concurrency_group` |
+| The publisher could recreate a deleted branch | `ci_autofix.sh publish` (`git ls-remote` compare-and-swap) | `test_the_repair_push_is_a_compare_and_swap` |
+| The repaired head was never validated | the dispatch step in `publish` | `test_the_repaired_head_is_dispatched_for_validation` |
+| `--apply` replaced an existing protection policy | `apply-branch-protection.sh` (snapshot + `BRANCH_PROTECTION_REPLACE=1`) | `test_an_existing_protection_is_snapshotted_and_not_replaced_silently` |
 
 ## 4. Operating it
 
@@ -122,8 +187,30 @@ action.
   `ci-triage.yml`; the unit test fails otherwise.
 - A renamed job must be updated in `REQUIRED_CHECKS`; `--check` and the unit
   test fail otherwise.
-- To bootstrap or replace the benchmark baseline, run the `Performance` workflow
-  on `main` once: the artifact `performance` of the latest green `main` run is
-  what the next run compares against.
-- To triage by hand, reproduce the decision:
-  `python3 tests/ci_outcomes.py --decide run.json`.
+- **Benchmark baseline.** The baseline is the `performance` artifact of the
+  latest successful `push` (or `workflow_dispatch`) run on `main`. To accept a
+  slowdown that exceeds the budget, dispatch `Performance` **on `main`** with
+  `reset_baseline: true`: that run records and uploads a fresh artifact without
+  comparing, and becomes the baseline for the next run. A manual run without the
+  input still compares, so an accepted slowdown cannot be "fixed" by re-running.
+- **Branch protection.** `--apply` refuses to replace an existing policy; review
+  `/tmp/protection-before-<branch>.json` and re-run with
+  `BRANCH_PROTECTION_REPLACE=1` only when the replacement is intended.
+- **To triage by hand**, reproduce the decision from the same document the
+  workflow builds (a raw run response is NOT enough — classification needs the
+  job steps):
+
+  ```bash
+  gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"      > /tmp/run-raw.json
+  gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs" > /tmp/jobs-raw.json
+  jq -s --argjson same_repo true --arg default_branch main \
+     --arg workflow_path "$(jq -r .path /tmp/run-raw.json)" '
+     .[0] as $run | {workflow: $run.name, conclusion: $run.conclusion,
+       event: $run.event, branch: $run.head_branch, default_branch: $default_branch,
+       workflow_path: $workflow_path, head_sha: $run.head_sha, url: $run.html_url,
+       attempt: ($run.run_attempt // 1), same_repo: $same_repo,
+       jobs: [.[1].jobs[] | {name: .name, conclusion: .conclusion,
+         steps: [.steps[]? | {name: .name, conclusion: .conclusion}]}]}' \
+     /tmp/run-raw.json /tmp/jobs-raw.json > /tmp/run.json
+  python3 tests/ci_outcomes.py --decide /tmp/run.json
+  ```

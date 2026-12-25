@@ -6,16 +6,21 @@ the Actions page, so this module turns the run into one of five dispositions and
 nothing else:
 
     resolve   the run passed; close the tracked failure (auto-resolution)
-    ignore    cancelled/stale (superseded by a newer push) or a non-failure
+    ignore    an allowlisted non-failure conclusion: cancelled/stale (superseded
+              by a newer push), neutral or skipped
     retry     only infrastructure steps failed (setup/checkout/cache/install):
               re-run the failed jobs once, because no repository content is at
               fault
     autofix   only mechanically fixable steps failed (rustfmt drift, the fuzz
-              lockfile, clippy's machine-applicable lints) on a same-repository
-              branch: apply the fix, push it, then re-run
+              lockfile, clippy's machine-applicable lints) on a same-repository,
+              non-default branch: a credential-free job produces a patch, a
+              separate runner applies it to the failed commit and pushes it, and
+              the gate is then dispatched for the repaired head
     escalate  anything a machine must not decide (a failing test, a compile
-              error, a coverage/perf/connectivity budget, a mutant survivor):
-              file or update one deduplicated issue (or one sticky PR comment)
+              error, a coverage/perf/connectivity budget, a mutant survivor, a
+              conclusion this automation does not model, a failure with no
+              failing step): file or update one deduplicated issue (or one sticky
+              PR comment)
 
 The classification, the body rendering and the branch-protection payload are
 pure functions over a small JSON document, so all of it is unit-tested offline
@@ -28,9 +33,11 @@ link to the run so a human can override with the same facts.
 Input document (written by `.github/workflows/ci-triage.yml`):
 
     {"workflow": "CI", "conclusion": "failure", "event": "pull_request",
-     "branch": "feature-x", "same_repo": true, "attempt": 1, "url": "...",
-     "head_sha": "...", "jobs": [{"name": "...", "conclusion": "failure",
-                                  "steps": [{"name": "...", "conclusion": "failure"}]}]}
+     "branch": "feature-x", "default_branch": "main", "same_repo": true,
+     "workflow_path": ".github/workflows/ci.yml", "attempt": 1, "url": "...",
+     "head_sha": "...",
+     "jobs": [{"name": "...", "conclusion": "failure",
+               "steps": [{"name": "...", "conclusion": "failure"}]}]}
 
 Usage:
     ci_outcomes.py --decide RUN.json      # disposition as JSON (for the workflow)
@@ -42,6 +49,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import pathlib
 import re
@@ -92,6 +100,35 @@ MECHANICAL_STEPS = {
 # never a release, never a fork).
 AUTOFIX_EVENTS = frozenset({"push", "pull_request"})
 
+# Conclusions that carry no failure and need no action. Everything else that is
+# not `success` is a failure disposition: `timed_out` is a red gate (GitHub
+# reports it instead of `failure`), `startup_failure`/`action_required` mean the
+# gate never produced a result, and an unknown value must be escalated rather
+# than silently dropped ("a check must be able to say I don't know").
+IGNORED_CONCLUSIONS = frozenset({"cancelled", "stale", "neutral", "skipped"})
+FAILED_CONCLUSIONS = frozenset({"failure", "timed_out", "startup_failure", "action_required"})
+
+# A step that timed out is a failed step: GitHub reports the run as `timed_out`
+# and the step as `timed_out`, never as `failure`.
+FAILED_STEP_CONCLUSIONS = frozenset({"failure", "timed_out"})
+
+
+def _marker(workflow, branch):
+    """The dedupe marker for one (workflow, branch), safe to embed in a body.
+
+    The branch name is chosen by whoever opens the pull request, so it must not
+    be able to close the HTML comment the marker lives in (`-->`) or split the
+    line. The sanitized slug keeps the marker readable; the digest keeps two
+    branches whose names differ only outside the slug (e.g. `feature/x` and
+    `feature_x`) - and a branch whose name CONTAINS another branch's marker -
+    from sharing one tracked item.
+    """
+    raw = f"{workflow}\x00{branch}"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+    slug = re.sub(r"[^A-Za-z0-9._/-]", "_", workflow)
+    slug += ":" + re.sub(r"[^A-Za-z0-9._/-]", "_", branch or "default")
+    return f"ci-triage:{slug}-{digest}"
+
 
 def _decision(action, reason, run, fixers=()):
     workflow = str(run.get("workflow") or "unknown")
@@ -101,7 +138,7 @@ def _decision(action, reason, run, fixers=()):
         "reason": reason,
         # One tracked item per (workflow, branch): a second failure updates the
         # first instead of filing a new issue.
-        "key": f"ci-triage:{workflow}:{branch or 'default'}",
+        "key": _marker(workflow, branch),
         "fixers": list(fixers),
         "workflow": workflow,
         "branch": branch,
@@ -116,7 +153,7 @@ def failing_steps(run):
     for job in run.get("jobs") or []:
         job_name = str(job.get("name") or "")
         for step in job.get("steps") or []:
-            if str(step.get("conclusion") or "") == "failure":
+            if str(step.get("conclusion") or "") in FAILED_STEP_CONCLUSIONS:
                 failed.append((job_name, str(step.get("name") or "")))
     return failed
 
@@ -125,8 +162,14 @@ def failing_jobs(run):
     return [
         str(job.get("name") or "")
         for job in run.get("jobs") or []
-        if str(job.get("conclusion") or "") == "failure"
+        if str(job.get("conclusion") or "") in FAILED_CONCLUSIONS
     ]
+
+
+def unexplained_failed_jobs(run):
+    """Failed jobs with no failed step: nothing in the repository explains them."""
+    explained = {job for job, _ in failing_steps(run)}
+    return [job for job in failing_jobs(run) if job not in explained]
 
 
 def attempt_of(run):
@@ -145,22 +188,37 @@ def classify(run):
     conclusion = str(run.get("conclusion") or "")
     if conclusion == "success":
         return _decision("resolve", "the run passed", run)
-    if conclusion in {"cancelled", "stale"}:
-        return _decision("ignore", f"{conclusion}: superseded by a newer run", run)
-    if conclusion != "failure":
-        return _decision("ignore", f"conclusion {conclusion!r} carries no failure", run)
-
-    failed = failing_steps(run)
-    attempt = attempt_of(run)
-
-    if not failed:
-        # A job that failed without a failing step (cancelled mid-job, runner
-        # lost): nothing in the repository explains it, so retry, then escalate.
-        if attempt < MAX_ATTEMPTS:
-            return _decision("retry", "job failed outside any step (runner or job-level)", run)
+    if conclusion in IGNORED_CONCLUSIONS:
+        return _decision("ignore", f"{conclusion}: no failure to act on", run)
+    if conclusion not in FAILED_CONCLUSIONS:
+        # Fail closed: a conclusion this module does not model is not evidence of
+        # success, so it must reach a human instead of being dropped.
         return _decision(
             "escalate",
-            "job failed outside any step twice; needs a human",
+            f"conclusion {conclusion!r} is not one this automation models; a human must decide",
+            run,
+        )
+
+    failed = failing_steps(run)
+    unexplained = unexplained_failed_jobs(run)
+    attempt = attempt_of(run)
+
+    if not failed or unexplained:
+        # A job that failed without a failing step (cancelled mid-job, runner
+        # lost): nothing in the repository explains it, so retry, then escalate.
+        # A MIXED run (a mechanical step in one job, an unexplained job next to
+        # it) is unexplained too: repairing the formatting would not explain the
+        # other job, and the next run would fail again.
+        detail = ", ".join(unexplained) if unexplained else "no failing job in the run document"
+        if attempt < MAX_ATTEMPTS:
+            return _decision(
+                "retry",
+                f"job failed outside any step (runner or job-level): {detail}",
+                run,
+            )
+        return _decision(
+            "escalate",
+            f"job failed outside any step twice; needs a human: {detail}",
             run,
         )
 
@@ -178,8 +236,20 @@ def classify(run):
         )
 
     mechanical = all(step in MECHANICAL_STEPS for _, step in failed)
-    same_repo = bool(run.get("same_repo")) and str(run.get("event") or "") in AUTOFIX_EVENTS
-    if mechanical and same_repo:
+    # A protected default branch cannot receive a direct push: GitHub rejects any
+    # push whose new commit has no passing required checks (GH006), and a push
+    # made with the workflow token triggers no workflow to produce them. Repairing
+    # a PR branch is the only push this automation may make.
+    branch = str(run.get("branch") or "")
+    default_branch = str(run.get("default_branch") or "")
+    writable = (
+        bool(run.get("same_repo"))
+        and str(run.get("event") or "") in AUTOFIX_EVENTS
+        and bool(branch)
+        and bool(default_branch)
+        and branch != default_branch
+    )
+    if mechanical and writable:
         commands = []
         for _, step in failed:
             command = " ".join(MECHANICAL_STEPS[step])
@@ -195,7 +265,7 @@ def classify(run):
         return _decision(
             "escalate",
             "mechanically fixable, but the branch is not writable by this automation "
-            "(fork or scheduled run): run the fix locally",
+            "(fork, scheduled run, or the protected default branch): run the fix locally",
             run,
             fixers=[" ".join(MECHANICAL_STEPS[step]) for _, step in failed],
         )
@@ -207,25 +277,43 @@ def classify(run):
     )
 
 
+def _cell(value, limit=200):
+    """One markdown cell/span from untrusted text.
+
+    A pull request names its own jobs and steps, so the run document carries text
+    the PR author wrote: it must not be able to break the table (`|`), the inline
+    code span (a backtick), or the layout (a newline).
+    """
+    text = re.sub(r"\s+", " ", str(value)).strip()
+    text = text.replace("|", "\\|").replace("`", "'")
+    return text[:limit] + ("..." if len(text) > limit else "")
+
+
 def render(run, decision):
     """The issue (or sticky PR comment) body for an escalated failure."""
     lines = [
         f"<!-- {decision['key']} -->",
-        f"`{decision['workflow']}` failed on `{decision['branch'] or 'default branch'}`.",
+        f"`{_cell(decision['workflow'])}` failed on `{_cell(decision['branch'] or 'default branch')}`.",
         "",
         f"- Run: {decision['url']}",
         f"- Head: `{decision['head_sha'][:12]}`",
         f"- Attempt: {run.get('attempt') or 1}",
-        f"- Why this is a human decision: {decision['reason']}",
+        f"- Why this is a human decision: {_cell(decision['reason'], 500)}",
         "",
         "| Job | Step |",
         "| --- | --- |",
     ]
     failed = failing_steps(run)
-    if failed:
-        lines.extend(f"| {job} | {step} |" for job, step in failed)
-    else:
-        lines.extend(f"| {job} | (job failed outside any step) |" for job in failing_jobs(run))
+    # Render the failed steps AND every job that failed without a step, so a mixed
+    # run does not hide the unexplained job behind the step table.
+    rows = [f"| {_cell(job)} | {_cell(step)} |" for job, step in failed]
+    rows.extend(
+        f"| {_cell(job)} | (job failed outside any step) |"
+        for job in unexplained_failed_jobs(run)
+    )
+    if not rows:
+        rows = ["| (no job data) | (the run document carries no failed job) |"]
+    lines.extend(rows)
     if decision.get("fixers"):
         lines.extend(["", "Commands that repair this class of failure locally:", "", "```", *decision["fixers"], "```"])
     lines.extend(

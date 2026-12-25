@@ -315,7 +315,12 @@ class TerminalRuleTest(unittest.TestCase):
 class ExactOriginTest(unittest.TestCase):
     def test_exact_origin_accepts_the_tunnel_target(self):
         self.assertTrue(gate.exact_origin("http://localhost:8134"))
-        self.assertTrue(gate.exact_origin("http://localhost:8134/"))
+
+    def test_exact_origin_rejects_a_trailing_slash(self):
+        # Catches: accepting `http://localhost:8134/`, which cloudflared refuses
+        # (`u.Path != ""` in ingress/ingress.go validateIngress), so the gate
+        # would call a config valid that the connector cannot load.
+        self.assertFalse(gate.exact_origin("http://localhost:8134/"))
 
     def test_exact_origin_rejects_every_other_origin(self):
         for service in (
@@ -329,6 +334,44 @@ class ExactOriginTest(unittest.TestCase):
         ):
             with self.subTest(service=service):
                 self.assertFalse(gate.exact_origin(service))
+
+
+class OriginRequestTest(unittest.TestCase):
+    def test_the_shipped_options_are_accepted(self):
+        # Catches: a gate so strict that the template it ships cannot pass.
+        self.assertEqual(problems(TEMPLATE), [])
+
+    def test_bastion_mode_is_rejected(self):
+        # Catches: `originRequest.bastionMode: true`, which cloudflared turns into
+        # its bastion proxy service (`cfg.BastionMode` in ingress/ingress.go
+        # validateIngress), so the forward no longer reaches http://localhost:8134.
+        a, d = gate.TEMPLATE_HOST, gate.TEMPLATE_AUTODISCOVER_HOST
+        text = (
+            "ingress:\n"
+            f"  - hostname: {a}\n    path: ^/metrics$\n    service: http_status:404\n"
+            f"  - hostname: {a}\n    service: http://localhost:8134\n"
+            "    originRequest:\n      bastionMode: true\n"
+            f"  - hostname: {d}\n    path: ^/metrics$\n    service: http_status:404\n"
+            f"  - hostname: {d}\n    service: http://localhost:8134\n"
+            "  - service: http_status:404\n"
+        )
+        self.assertIn("originRequest.bastionMode", parse_error(text))
+
+    def test_an_unmodelled_origin_option_is_rejected(self):
+        # Catches: an originRequest key this gate does not model (e.g. a proxy
+        # hop) being trusted to leave the destination alone.
+        text = TEMPLATE.replace("      connectTimeout: 30s\n", "      proxyAddress: 10.0.0.9\n", 1)
+        self.assertIn("originRequest.proxyAddress", parse_error(text))
+
+
+class WhitespaceTest(unittest.TestCase):
+    def test_a_no_break_space_does_not_make_a_deny_exact(self):
+        # Catches: `str.strip()` removing U+00A0, so `path: ^/metrics$` + NBSP was
+        # read as the exact deny while cloudflared keeps the NBSP and never matches
+        # /metrics - the path-less forward below it would then serve the surface.
+        text = TEMPLATE.replace("    path: ^/metrics$\n", "    path: ^/metrics$\u00a0\n", 1)
+        found = problems(text)
+        self.assertTrue(any("forwards before its ^/metrics$ deny rule" in p for p in found), found)
 
 
 class MainExitCodeTest(unittest.TestCase):

@@ -154,7 +154,8 @@ containers share `my-bridge-network`.
 `curl` on loopback proves the container is up; it does NOT prove the tunnel
 routes both public hostnames. After the tunnel is healthy, run the operator
 probe against the real deployment (it uses the system trust store and needs the
-public DNS records):
+public DNS records, and it refuses to run on a curl older than 8.4.0, whose
+`--max-filesize` does not bound an unknown-length response):
 
 ```bash
 GATEWAY_HOST=calendar.<your domain> \

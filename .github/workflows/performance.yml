@@ -10,6 +10,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      reset_baseline:
+        description: "Record a new benchmark baseline instead of comparing against the stored one (use after an accepted slowdown)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -50,20 +55,34 @@ jobs:
         run: bash tests/performance_gate.sh
 
       - name: Record Criterion benchmarks
-        run: cargo bench --locked --bench hot_paths -- --save-baseline ci
+        run: |
+          set -euo pipefail
+          # The cache restores all of `target`, including the previous run's
+          # `target/criterion`, and Criterion does not delete the output of a
+          # benchmark that no longer runs - so a removed benchmark would look
+          # present and pass the budget. Start from an empty result directory.
+          rm -rf target/criterion
+          cargo bench --locked --bench hot_paths -- --save-baseline ci
 
       - name: Download the benchmark baseline from the latest green main run
         # A5: the numbers were recorded and never compared. Best-effort on
         # purpose - the first run after this lands has nothing to download, and
         # tests/bench_budget.py says so out loud and bootstraps instead.
+        #
+        # Only a `push` (or an explicit `workflow_dispatch`, which is how a
+        # maintainer replaces the baseline) on `main` may supply it: a fork's
+        # pull_request run whose head branch happens to be called `main` is not a
+        # baseline.
+        if: ${{ !inputs.reset_baseline }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           : > /tmp/baseline-status
-          run_id="$(gh run list --workflow performance.yml --branch main --status success --limit 1 \
-            --json databaseId --jq '.[0].databaseId // empty')"
+          run_id="$(gh run list --workflow performance.yml --branch main --status success --limit 20 \
+            --json databaseId,event \
+            --jq '[.[] | select(.event == "push" or .event == "workflow_dispatch")][0].databaseId // empty')"
           if [ -z "${run_id}" ]; then
             echo "no successful main run to take a baseline from" > /tmp/baseline-status
             exit 0
@@ -74,16 +93,27 @@ jobs:
             echo "main run ${run_id} has no 'performance' artifact yet" > /tmp/baseline-status
           fi
 
+      - name: Note a deliberate baseline reset
+        if: ${{ inputs.reset_baseline }}
+        run: |
+          echo "baseline reset requested: this run records a new baseline (no comparison)" > /tmp/baseline-status
+
       - name: Fail a benchmark that regressed past its budget
         # A5: a benchmark that vanished, an unreadable estimate or a regression
         # past BENCH_MAX_REGRESSION_PCT fails here (a missing baseline does not).
         env:
           BENCH_MAX_REGRESSION_PCT: "20"
         run: |
-          python3 tests/bench_budget.py \
-            --current-dir target/criterion \
-            --baseline-dir /tmp/baseline-criterion \
-            --status-file /tmp/baseline-status
+          if [[ "${{ inputs.reset_baseline }}" == "true" ]]; then
+            python3 tests/bench_budget.py \
+              --current-dir target/criterion \
+              --status-file /tmp/baseline-status
+          else
+            python3 tests/bench_budget.py \
+              --current-dir target/criterion \
+              --baseline-dir /tmp/baseline-criterion \
+              --status-file /tmp/baseline-status
+          fi
 
       - name: Upload performance artifacts
         if: always()

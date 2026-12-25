@@ -15,14 +15,45 @@ import unittest
 import ci_outcomes as co
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+TRIAGE_WORKFLOW = (ROOT / ".github" / "workflows" / "ci-triage.yml").read_text(encoding="utf-8")
 
 
-def run_doc(conclusion="failure", event="pull_request", same_repo=True, attempt=1, jobs=None, branch="feature-x", workflow="CI"):
+def job_block(name):
+    """The YAML text of one job (from `  <name>:` to the next job at that indent)."""
+    start = TRIAGE_WORKFLOW.index(f"\n  {name}:\n")
+    rest = TRIAGE_WORKFLOW[start + 1 :]
+    lines = rest.splitlines()
+    kept = [lines[0]]
+    for line in lines[1:]:
+        if re.match(r"^  [\w.-]+:\s*$", line):
+            break
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def step_blocks(text):
+    """Split a job's `steps:` list into one text block per `- name:` entry."""
+    blocks = []
+    current = None
+    for line in text.splitlines():
+        if re.match(r"^\s{6}- ", line) or re.match(r"^\s{6}-\s", line):
+            if current:
+                blocks.append("\n".join(current))
+            current = [line]
+        elif current is not None:
+            current.append(line)
+    if current:
+        blocks.append("\n".join(current))
+    return blocks
+
+
+def run_doc(conclusion="failure", event="pull_request", same_repo=True, attempt=1, jobs=None, branch="feature-x", workflow="CI", default_branch="main"):
     return {
         "workflow": workflow,
         "conclusion": conclusion,
         "event": event,
         "branch": branch,
+        "default_branch": default_branch,
         "same_repo": same_repo,
         "attempt": attempt,
         "url": "https://github.com/o/r/actions/runs/1",
@@ -52,9 +83,36 @@ class ClassifyTest(unittest.TestCase):
 
     def test_neutral_and_skipped_are_not_failures(self):
         # Catches: filing an issue for a job that was skipped on purpose.
-        for conclusion in ("neutral", "skipped", ""):
+        for conclusion in ("neutral", "skipped"):
             with self.subTest(conclusion=conclusion):
                 self.assertEqual(co.classify(run_doc(conclusion=conclusion))["action"], "ignore")
+
+    def test_an_unmodelled_conclusion_is_escalated_not_dropped(self):
+        # Catches: reading an unknown (or empty) conclusion as "no failure", which
+        # silently drops the run - the opposite of a fail-closed triage.
+        for conclusion in ("", "weird-future-conclusion"):
+            with self.subTest(conclusion=conclusion):
+                decision = co.classify(run_doc(conclusion=conclusion))
+                self.assertEqual(decision["action"], "escalate")
+                self.assertIn("not one this automation models", decision["reason"])
+
+    def test_a_timed_out_run_gets_a_failure_disposition(self):
+        # Catches: GitHub reporting a timed-out gate as `timed_out` instead of
+        # `failure`, which used to return `ignore` and leave the gate untriaged.
+        timed_out = [{"name": "J", "conclusion": "timed_out", "steps": [{"name": "Run cargo test", "conclusion": "timed_out"}]}]
+        decision = co.classify(run_doc(conclusion="timed_out", attempt=2, jobs=timed_out))
+        self.assertEqual(decision["action"], "escalate")
+        self.assertIn("Run cargo test", decision["reason"])
+        infra = [{"name": "J", "conclusion": "timed_out", "steps": [{"name": "Checkout code", "conclusion": "timed_out"}]}]
+        self.assertEqual(co.classify(run_doc(conclusion="timed_out", jobs=infra))["action"], "retry")
+
+    def test_a_startup_failure_is_a_failure_disposition(self):
+        # Catches: `startup_failure`/`action_required` being ignored, so a gate
+        # that never ran looked like a run with nothing to do.
+        for conclusion in ("startup_failure", "action_required"):
+            with self.subTest(conclusion=conclusion):
+                decision = co.classify(run_doc(conclusion=conclusion, attempt=2))
+                self.assertEqual(decision["action"], "escalate")
 
     def test_infrastructure_only_failure_is_retried_once(self):
         # Catches: escalating a runner/tooling break as a code defect.
@@ -96,6 +154,42 @@ class ClassifyTest(unittest.TestCase):
                 self.assertIn("not writable", decision["reason"])
                 self.assertEqual(decision["fixers"], ["cargo fmt --all"])
 
+    def test_the_protected_default_branch_is_never_pushed_to(self):
+        # Catches: an autofix push to `main`, which GitHub rejects with GH006
+        # (the new commit has no passing required checks) and which the workflow
+        # token cannot re-trigger; the repair must escalate instead.
+        for event in ("push", "pull_request"):
+            with self.subTest(event=event):
+                decision = co.classify(
+                    run_doc(event=event, branch="main", jobs=[job("J", "failure", ["Run cargo fmt"])])
+                )
+                self.assertEqual(decision["action"], "escalate")
+                self.assertIn("protected default branch", decision["reason"])
+                self.assertEqual(decision["fixers"], ["cargo fmt --all"])
+
+    def test_an_unknown_default_branch_is_not_written_to(self):
+        # Catches: guessing the branch is writable when the run document does not
+        # say which branch is protected (fail closed).
+        for default_branch in ("", None):
+            with self.subTest(default_branch=default_branch):
+                decision = co.classify(
+                    run_doc(default_branch=default_branch, jobs=[job("J", "failure", ["Run cargo fmt"])])
+                )
+                self.assertEqual(decision["action"], "escalate")
+
+    def test_a_mixed_mechanical_and_unexplained_job_is_not_autofixed(self):
+        # Catches: repairing the formatting in one job while another job failed
+        # with no failing step, which would hide the unexplained failure behind a
+        # new head that fails again.
+        jobs = [
+            job("J", "failure", ["Run cargo fmt"]),
+            {"name": "K", "conclusion": "failure", "steps": [{"name": "Run cargo test", "conclusion": "success"}]},
+        ]
+        decision = co.classify(run_doc(jobs=jobs))
+        self.assertEqual(decision["action"], "retry")
+        self.assertIn("K", decision["reason"])
+        self.assertEqual(co.classify(run_doc(attempt=2, jobs=jobs))["action"], "escalate")
+
     def test_mixed_mechanical_and_real_failures_escalate(self):
         # Catches: auto-pushing a formatting fix over an unexplained test
         # failure, which would hide the failure behind a new head.
@@ -131,7 +225,19 @@ class ClassifyTest(unittest.TestCase):
         )
         self.assertEqual(first["key"], second["key"])
         self.assertNotEqual(first["key"], other["key"])
-        self.assertTrue(first["key"].startswith("ci-triage:CI:"))
+        self.assertTrue(first["key"].startswith("ci-triage:CI:feature-x-"))
+        # The marker is written into an HTML comment, so a hostile branch name
+        # must not be able to close it, and two branches whose names differ only
+        # outside the slug must not share a tracked item.
+        hostile = co.classify(
+            run_doc(branch="x-->#pwned", jobs=[job("J", "failure", ["Run cargo test"])])
+        )
+        self.assertNotIn("-->", hostile["key"])
+        self.assertNotIn("\n", hostile["key"])
+        self.assertNotEqual(
+            co.classify(run_doc(branch="feature/x", jobs=[job("J", "failure", ["Run cargo test"])]))["key"],
+            co.classify(run_doc(branch="feature_x", jobs=[job("J", "failure", ["Run cargo test"])]))["key"],
+        )
 
 
 class RenderTest(unittest.TestCase):
@@ -151,11 +257,37 @@ class RenderTest(unittest.TestCase):
         body = co.render(run, co.classify(run))
         self.assertIn("cargo fmt --all", body)
 
+    def test_body_escapes_a_branch_supplied_job_name(self):
+        # Catches: a pull request naming a job `a | b` (or with a backtick or a
+        # newline) breaking out of the table/code span and writing arbitrary
+        # markdown into the issue body.
+        doc = run_doc(
+            jobs=[job("a | b\n## injected", "failure", ["step `x` | y"])],
+            workflow="CI` | `x",
+        )
+        body = co.render(doc, co.classify(doc))
+        self.assertIn("| a \\| b ## injected |", body)
+        self.assertNotIn("| a | b", body)
+        self.assertNotIn("\n## injected", body)
+        self.assertNotIn("`x`", body)
+
     def test_body_reports_a_job_that_failed_outside_any_step(self):
         # Catches: an empty table for a job-level failure.
         jobs = [{"name": "J", "conclusion": "failure", "steps": []}]
         run = run_doc(attempt=2, jobs=jobs)
         self.assertIn("(job failed outside any step)", co.render(run, co.classify(run)))
+
+    def test_body_lists_the_unexplained_job_next_to_a_failed_step(self):
+        # Catches: the mixed run whose body lists only the failed step, hiding the
+        # job that failed outside any step from the human who must decide.
+        jobs = [
+            job("J", "failure", ["Run cargo test"]),
+            {"name": "K", "conclusion": "failure", "steps": [{"name": "Run cargo test", "conclusion": "success"}]},
+        ]
+        run = run_doc(attempt=2, jobs=jobs)
+        body = co.render(run, co.classify(run))
+        self.assertIn("| J | Run cargo test |", body)
+        self.assertIn("| K | (job failed outside any step) |", body)
 
 
 class PayloadTest(unittest.TestCase):
@@ -215,23 +347,79 @@ class RepositoryMatchTest(unittest.TestCase):
                 self.assertIn(permission, blob)
 
     def test_the_token_is_scoped_to_the_steps_that_need_it(self):
-        # Catches: GH_TOKEN in the job env, which would put a write-scoped token
-        # in the environment of the step that runs branch code (cargo/clippy).
-        blob = (ROOT / ".github" / "workflows" / "ci-triage.yml").read_text(encoding="utf-8")
+        # Catches: GH_TOKEN in a job env, which would put a write-scoped token in
+        # the environment of the step that runs branch code (cargo/clippy).
+        blob = TRIAGE_WORKFLOW
         self.assertNotIn("\n    env:\n      GH_TOKEN", blob)
         self.assertIn("persist-credentials: false", blob)
-        prepare = blob.index('bash "${RUNNER_TEMP}/ci_autofix.sh" prepare')
-        push = blob.index('bash "${RUNNER_TEMP}/ci_autofix.sh" push')
-        self.assertLess(prepare, push)
+        self.assertEqual(blob.count("          persist-credentials: false"), 3)
 
-    def test_the_repair_script_holds_no_token_while_it_runs_branch_code(self):
-        # Catches: moving the token into `prepare`, which executes code taken from
-        # the branch under repair.
-        blob = (ROOT / "scripts" / "ci_autofix.sh").read_text(encoding="utf-8")
-        prepare = blob.split("  push)")[0]
-        self.assertNotIn("GH_TOKEN", prepare)
-        self.assertIn("GH_TOKEN", blob.split("  push)")[1])
-        self.assertIn(r"^[0-9a-f]{40}$", blob)
+    def test_the_repair_runs_in_a_credential_free_job(self):
+        # Catches: running `prepare` (which executes branch build scripts) in a job
+        # that holds the token or a write permission, which is a privilege
+        # escalation no step-level scoping can prevent.
+        repair = job_block("repair")
+        self.assertIn('bash "${RUNNER_TEMP}/ci_autofix.sh" prepare', repair)
+        self.assertNotIn("GH_TOKEN: ${{", repair)
+        self.assertNotIn("contents: write", repair)
+        self.assertNotIn("actions: write", repair)
+        self.assertNotIn("issues: write", repair)
+
+    def test_the_publish_job_runs_no_branch_code(self):
+        # Catches: pushing from the runner that executed branch code, where a
+        # branch-controlled build script can replace the script the token-bearing
+        # step executes.
+        publish = job_block("publish")
+        self.assertIn('bash "${RUNNER_TEMP}/ci_autofix.sh" publish', publish)
+        self.assertNotIn("ci_autofix.sh\" prepare", publish)
+        self.assertIn("actions/download-artifact", publish)
+        self.assertIn("GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}", publish)
+
+    def test_every_record_change_is_gated_on_the_newest_run(self):
+        # Catches: an older run closing a newer failure's issue (or reopening one
+        # after the newer head went green) - the branch concurrency group used to
+        # serialise these but never ordered them by commit.
+        markers = ("gh issue create", "gh issue comment", "gh issue close", "issues/comments/")
+        checked = 0
+        for block in step_blocks(job_block("triage")):
+            if "Report an automation failure" in block:
+                continue
+            if any(marker in block for marker in markers):
+                checked += 1
+                with self.subTest(job="triage", step=block.splitlines()[0]):
+                    self.assertIn("env.RUN_IS_CURRENT == 'true'", block)
+        for block in step_blocks(job_block("publish")):
+            if "Report an automation failure" in block:
+                continue
+            if any(marker in block for marker in markers):
+                checked += 1
+                with self.subTest(job="publish", step=block.splitlines()[0]):
+                    self.assertIn("env.NO_CHANGE == 'true'", block)
+        # 2 issue steps + 2 PR-comment steps in triage, 1 issue + 1 comment in publish.
+        self.assertEqual(checked, 6)
+
+    def test_the_triage_workflow_has_no_concurrency_group(self):
+        # Catches: a branch-wide `concurrency:` group, which REPLACES a pending run
+        # (GitHub keeps one pending member), so that completion never gets a
+        # disposition. Exclusivity must be logical, not a queue.
+        self.assertNotIn("\nconcurrency:", TRIAGE_WORKFLOW)
+
+    def test_the_repair_push_is_a_compare_and_swap(self):
+        # Catches: publishing over a moved or deleted branch (the owner's stop, or
+        # a newer head that has its own triage) and recreating a deleted ref.
+        script = (ROOT / "scripts" / "ci_autofix.sh").read_text(encoding="utf-8")
+        publish = script.split("  publish)")[1]
+        self.assertIn('git ls-remote origin "refs/heads/${branch}"', publish)
+        self.assertIn('"${remote_sha}" != "${failed_sha}"', publish)
+        self.assertIn("no longer exists", publish)
+
+    def test_the_repaired_head_is_dispatched_for_validation(self):
+        # Catches: relying on the push to re-run the gate. A push made with the
+        # workflow token triggers no workflow, so the repaired head would never be
+        # validated and could not satisfy required checks.
+        publish = job_block("publish")
+        self.assertIn("/dispatches", publish)
+        self.assertIn('"${branch}"', publish)
 
     def test_the_new_workflows_pin_third_party_actions_to_a_commit(self):
         # Catches: `uses: dtolnay/rust-toolchain@master`, a moving ref (S7637).
@@ -277,13 +465,39 @@ class RepositoryMatchTest(unittest.TestCase):
 
 
     def test_a_no_change_repair_escalates_instead_of_failing_silently(self):
-        # Catches: exit 2 from prepare failed the step while every escalate step was
+        # Catches: exit 2 from prepare failing the step while every escalate step was
         # keyed on action == 'escalate', so no issue and no comment were ever filed.
-        workflow = (ROOT / ".github" / "workflows" / "ci-triage.yml").read_text(encoding="utf-8")
-        self.assertIn("no_change=true", workflow)
-        self.assertIn("steps.repair.outputs.no_change == 'true'", workflow)
-        self.assertIn("steps.repair.outputs.no_change != 'true'", workflow)
+        publish = job_block("publish")
+        self.assertIn("no_change=true", TRIAGE_WORKFLOW)
+        self.assertIn("NO_CHANGE: ${{ needs.repair.outputs.no_change }}", publish)
+        self.assertIn("env.NO_CHANGE == 'true'", publish)
+        self.assertIn("needs.repair.result != 'success'", publish)
 
+    def test_the_branch_is_percent_encoded_as_one_path_segment(self):
+        # Catches: `release#1` (a valid branch name) putting the rest of the URL in
+        # the fragment, so the protection call addressed the wrong path.
+        script = (ROOT / "scripts" / "apply-branch-protection.sh").read_text(encoding="utf-8")
+        self.assertIn('branch_path="$(jq -rn --arg b "${branch}" \'$b|@uri\')"', script)
+        self.assertIn("branches/${branch_path}/protection", script)
+        self.assertNotIn("branches/${branch}/protection", script)
+
+    def test_an_existing_protection_is_snapshotted_and_not_replaced_silently(self):
+        # Catches: a full PUT that deletes required reviews, push restrictions and
+        # admin enforcement that someone else added, while the operator sees a
+        # "verified" success for the checks it did set.
+        script = (ROOT / "scripts" / "apply-branch-protection.sh").read_text(encoding="utf-8")
+        self.assertIn("protection-before-", script)
+        self.assertIn("BRANCH_PROTECTION_REPLACE", script)
+        self.assertIn('if [[ "${BRANCH_PROTECTION_REPLACE:-0}" != "1" ]]', script)
+        self.assertIn("404)", script)
+
+    def test_the_read_back_verifies_more_than_the_check_names(self):
+        # Catches: a read-back that only checks contexts and strict, leaving force
+        # pushes, deletions or a dropped conversation-resolution requirement unseen.
+        script = (ROOT / "scripts" / "apply-branch-protection.sh").read_text(encoding="utf-8")
+        for field in ("allow_force_pushes", "allow_deletions", "required_conversation_resolution"):
+            with self.subTest(field=field):
+                self.assertIn(f"{field}:", script)
 
     def test_the_admin_token_job_checks_out_the_default_branch(self):
         # Catches: `apply` exposed BRANCH_PROTECTION_TOKEN to a script from the ref a
@@ -295,15 +509,34 @@ class RepositoryMatchTest(unittest.TestCase):
         self.assertEqual(workflow.count("persist-credentials: false"), 2)
 
 
-    def test_the_push_phase_runs_a_script_staged_outside_the_repository(self):
+    def test_the_repair_script_is_staged_outside_the_repository(self):
         # Catches: `prepare` checks the failing branch out, replacing the working
-        # tree - including the repair script - so `push` (which holds the token)
-        # must run the copy staged from the default-branch checkout instead.
-        workflow = (ROOT / ".github" / "workflows" / "ci-triage.yml").read_text(encoding="utf-8")
-        self.assertIn('install -m 0755 scripts/ci_autofix.sh "${RUNNER_TEMP}/ci_autofix.sh"', workflow)
-        self.assertIn('bash "${RUNNER_TEMP}/ci_autofix.sh" prepare', workflow)
-        self.assertIn('bash "${RUNNER_TEMP}/ci_autofix.sh" push', workflow)
-        self.assertNotIn("bash scripts/ci_autofix.sh pull", workflow)
+        # tree - including the repair script - so every phase must run the copy
+        # staged from the default-branch checkout instead.
+        self.assertIn(
+            'install -m 0755 scripts/ci_autofix.sh "${RUNNER_TEMP}/ci_autofix.sh"',
+            TRIAGE_WORKFLOW,
+        )
+        self.assertEqual(TRIAGE_WORKFLOW.count('install -m 0755 scripts/ci_autofix.sh'), 2)
+        self.assertIn('bash "${RUNNER_TEMP}/ci_autofix.sh" prepare', TRIAGE_WORKFLOW)
+        self.assertIn('bash "${RUNNER_TEMP}/ci_autofix.sh" publish', TRIAGE_WORKFLOW)
+        self.assertNotIn("bash scripts/ci_autofix.sh", TRIAGE_WORKFLOW)
+
+    def test_the_repair_script_holds_no_token_while_it_runs_branch_code(self):
+        # Catches: moving the token into `prepare`, which executes code taken from
+        # the branch under repair.
+        blob = (ROOT / "scripts" / "ci_autofix.sh").read_text(encoding="utf-8")
+        prepare = blob.split("  publish)")[0]
+        self.assertNotIn("GH_TOKEN", prepare)
+        self.assertIn("GH_TOKEN", blob.split("  publish)")[1])
+        self.assertIn(r"^[0-9a-f]{40}$", blob)
+
+    def test_the_repair_only_touches_rust_sources_and_the_fuzz_lockfile(self):
+        # Catches: a repair (whose patch a branch build script could have written)
+        # adding a workflow, a script or any other file to the pushed commit.
+        script = (ROOT / "scripts" / "ci_autofix.sh").read_text(encoding="utf-8")
+        self.assertIn("*.rs | fuzz/Cargo.lock)", script)
+        self.assertEqual(script.count("repair_path_allowed"), 3)
 
     def test_the_triage_workflow_watches_every_gate_workflow(self):
         # Catches: adding a gate workflow that never reaches the triage loop.

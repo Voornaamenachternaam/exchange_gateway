@@ -43,6 +43,28 @@ METRICS_PATH = "^/metrics$"
 DENY_SERVICES = ("http_status:403", "http_status:404")
 TERMINAL_SERVICE = "http_status:404"
 ENTRY_KEYS = ("hostname", "path", "service", "originRequest")
+# `originRequest` options this gate models: none of them can change WHERE the
+# request goes. cloudflared replaces the service with its bastion proxy when
+# `originRequest.bastionMode` is true (`validateIngress` in ingress/ingress.go:
+# `else if r.Service == ServiceBastion || cfg.BastionMode`), and `proxy*` routes
+# the connection through another hop, so those - and anything this gate does not
+# know - are rejected instead of being trusted to leave the target alone.
+SAFE_ORIGIN_KEYS = frozenset(
+    {
+        "connectTimeout",
+        "tlsTimeout",
+        "tcpKeepAlive",
+        "keepAliveConnections",
+        "keepAliveTimeout",
+        "noHappyEyeballs",
+        "noTLSVerify",
+        "httpHostHeader",
+        "originServerName",
+        "caPool",
+        "disableChunkedEncoding",
+        "http2Origin",
+    }
+)
 MAX_CONFIG_BYTES = 1 << 20
 
 
@@ -75,7 +97,7 @@ def _strip_comment(lineno: int, raw: str) -> str:
         index += 1
     if quote:
         raise IngressError(f"line {lineno}: unterminated quoted scalar")
-    return "".join(out).rstrip()
+    return "".join(out).rstrip(" \t")
 
 
 def _tokens(text: str) -> list[tuple[int, int, str]]:
@@ -83,7 +105,7 @@ def _tokens(text: str) -> list[tuple[int, int, str]]:
     tokens: list[tuple[int, int, str]] = []
     for lineno, raw in enumerate(text.splitlines(), 1):
         line = _strip_comment(lineno, raw)
-        if not line.strip():
+        if not line.strip(" \t"):
             continue
         remainder = line.lstrip(" ")
         if remainder[:1] == "\t":
@@ -92,7 +114,7 @@ def _tokens(text: str) -> list[tuple[int, int, str]]:
             len(remainder) == 3 or remainder[3] in " \t"
         ):
             raise IngressError(f"line {lineno}: multiple YAML documents are not supported")
-        tokens.append((lineno, len(line) - len(remainder), remainder.strip()))
+        tokens.append((lineno, len(line) - len(remainder), remainder.strip(" \t")))
     return tokens
 
 
@@ -100,9 +122,9 @@ def _split_key(lineno: int, text: str) -> tuple[str, str]:
     if text[:1] in ("{", "["):
         raise IngressError(f"line {lineno}: flow collections are not supported")
     key, separator, value = text.partition(":")
-    if not separator or not key or key != key.strip() or any(c in key for c in " \t"):
+    if not separator or not key or key != key.strip(" \t") or any(c in key for c in " \t"):
         raise IngressError(f"line {lineno}: expected `key: value`, got {text!r}")
-    return key, value.strip()
+    return key, value.strip(" \t")
 
 
 def _scalar(lineno: int, value: str) -> str:
@@ -179,7 +201,7 @@ def parse(text: str) -> list[dict[str, object]]:
                 raise IngressError(
                     f"line {item_lineno}: every ingress entry must be a `- ` sequence item"
                 )
-            first = item_text[2:].strip()
+            first = item_text[2:].strip(" \t")
             if not item_text.startswith("- ") or not first:
                 raise IngressError(
                     f"line {item_lineno}: an ingress entry must be a non-empty mapping"
@@ -223,6 +245,12 @@ def parse(text: str) -> list[dict[str, object]]:
                             raise IngressError(
                                 f"line {sub_lineno}: originRequest.{sub_key} must be a scalar"
                             )
+                        if sub_key not in SAFE_ORIGIN_KEYS:
+                            raise IngressError(
+                                f"line {sub_lineno}: originRequest.{sub_key} can change the"
+                                " origin service (or is not modelled); only options that"
+                                " cannot redirect the request are accepted"
+                            )
                         if sub_key in origin:
                             raise IngressError(
                                 f"line {sub_lineno}: duplicate key {sub_key!r}"
@@ -251,7 +279,7 @@ def exact_origin(service: str) -> bool:
         parts.scheme == "http"
         and parts.hostname == "localhost"
         and port == 8134
-        and parts.path in ("", "/")
+        and parts.path == ""
         and not parts.query
         and not parts.fragment
     )

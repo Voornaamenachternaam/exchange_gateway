@@ -94,8 +94,11 @@ regression; each needs the listed follow-up before it can be called solved.
    fails closed if any forward rule targets anything but that exact address (a
    LAN IP, `0.0.0.0`, a wildcard, or a catch-all rule with no hostname), if the
    forwarded hostnames are not exactly the expected pair, if a forward carries a
-   `path:` restriction (the protocol paths would go unserved), or if a rule uses
-   a YAML construct the validator does not parse.
+   `path:` restriction (the protocol paths would go unserved; cloudflared itself
+   rejects any non-empty origin path, including a bare `/`), if an
+   `originRequest` option could change the origin service (`bastionMode`,
+   `proxy*`) or is not modelled, or if a rule uses a YAML construct the
+   validator does not parse.
    Alternatively, retain the LAN-IP routes but change the Compose publication
    to that **specific LAN IP** and update the gate accordingly.
 
@@ -166,10 +169,16 @@ Do not treat the gateway as production-ready until:
   tests show no lost changes or unbounded resource growth;
 - **the gate is enforced, not merely printed:** the required checks of
   `tests/ci_outcomes.py` are required status checks on `main`
-  (`scripts/apply-branch-protection.sh --apply`), every finished gate run gets a
-  disposition (`.github/workflows/ci-triage.yml`), the fuzz targets actually run
-  (`fuzz.yml`), and the benchmark numbers are compared against the `main`
-  baseline (`tests/bench_budget.py`) — see `docs/CI_OUTCOMES.md`. A release
+  (`scripts/apply-branch-protection.sh --apply`, which snapshots an existing
+  policy instead of replacing it blind), every finished gate run gets exactly
+  one disposition (`.github/workflows/ci-triage.yml`: resolve / ignore / retry /
+  autofix / escalate, with only the newest run on a branch allowed to change a
+  record), a mechanical repair runs its fixers on a credential-free runner and
+  pushes a validated patch from a separate runner that runs no branch code, the
+  repaired head is explicitly dispatched for validation, the fuzz targets
+  actually run (`fuzz.yml`), and the benchmark numbers are compared against the
+  `main` baseline with a deliberate reset path (`tests/bench_budget.py`,
+  `performance.yml` `reset_baseline`) — see `docs/CI_OUTCOMES.md`. A release
   claim that rests on a gate nobody enforced is not evidence.
 
 ## 8. External compatibility references
