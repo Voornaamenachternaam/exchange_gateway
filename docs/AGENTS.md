@@ -2546,6 +2546,11 @@ boundary). ROADMAP item 12 documents the Find round-3/round-4 behavior.
   indentation) FAILS the gate, never silently passes. The operator-run
   `tests/deployment_external_probe.sh` covers the public HTTPS half and has a
   `--self-test` (local HTTP server + a reserved `.invalid` name) that CI runs.
+  Both tools speak plain HTTP to our own listener on purpose (TLS terminates at
+  Cloudflare), so each `http://` literal carries
+  `# NOSONAR intentional clear-text probe` with that reason: a clear-text
+  hotspot on a loopback/host-interface probe is answered in place, not by
+  changing the protocol.
   `A6_SKIP_IMAGE_BUILD=1` runs the static checks only.
 - A7: new junk-test modules `src/autodiscover/junk_tests.rs`,
   `src/ecp/junk_tests.rs`, `src/oab/junk_tests.rs`,
