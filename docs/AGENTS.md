@@ -80,7 +80,7 @@ Run these against every changed function before submitting; they are the classes
 - **Spec fidelity.** Wire shapes, status codes and field types cite the exact `[MS-*]` section; do not guess. Every MUST clause the code deviates from is a risk-register row.
 - **Hygiene.** No dead code, no unused dependencies/params, no stale comments or commented-out code; new deps are the highest-quality available and documented in the PR.
 - **Hot-path cost.** Does the changed hot path allocate per iteration, rebuild a constant, clone a shared struct, or scan bytes without `memchr`? If a speedup is claimed, where is the measured before/after table?
-- **A gate result must be enforced, not printed.** A test that runs and is never read is a log. Every gate needs (a) a required status check on `main` (`REQUIRED_CHECKS` in `tests/ci_outcomes.py` + `scripts/apply-branch-protection.sh`, applied by `repo-hardening.yml`), (b) a disposition when it fails (`.github/workflows/ci-triage.yml` + `ci_outcomes.classify`), and (c) a test that fails when the wiring rots (a renamed job, a new gate workflow missing from the triage list, a fixer step name that no longer exists). Lesson: `main` had `required_status_checks.enforcement_level: off`, no ruleset and no `CODEOWNERS`, so a red SonarCloud check decorated the PR and blocked nothing; the fuzz job only ran `cargo check`, so no fuzz target ever executed in CI; the benchmark artifact was uploaded and never compared; and CI pushed the regenerated `fuzz/Cargo.lock` with `[skip ci]`, so the fix landed on a head no workflow tested. Automation may repair only mechanical classes (rustfmt, the fuzz lockfile, `clippy --fix`) on a branch it owns, must refuse an empty repair, and must escalate everything else — never edit tested code, close a PR or merge. See `docs/CI_OUTCOMES.md`.
+- **A gate result must be enforced, not printed.** A test that runs and is never read is a log. Every gate needs (a) a required status check on `main` (`REQUIRED_CHECKS` in `tests/ci_outcomes.py` + `scripts/apply-branch-protection.sh`, applied by `repo-hardening.yml`), (b) a disposition when it fails (`.github/workflows/ci-triage.yml` + `ci_outcomes.classify`), and (c) a test that fails when the wiring rots (a renamed job, a new gate workflow missing from the triage list, a fixer step name that no longer exists). Lesson: `main` had `required_status_checks.enforcement_level: off`, no ruleset and no `CODEOWNERS`, so a red SonarCloud check decorated the PR and blocked nothing; the fuzz job only ran `cargo check`, so no fuzz target ever executed in CI; the benchmark artifact was uploaded and never compared; and CI pushed the regenerated `fuzz/Cargo.lock` with `[skip ci]`, so the fix landed on a head no workflow tested. Automation may repair only mechanical classes (rustfmt, the fuzz lockfile, `clippy --fix`) on a branch it owns, must refuse an empty repair, and must escalate everything else — never edit tested code, close a PR or merge. **A repair is TWO phases so the token and branch code never meet**: `prepare` checks the failing branch out (`git checkout -B` REPLACES the whole tree, including the repair script itself) and runs the fixers with `persist-credentials: false` and no `GH_TOKEN` in scope; `push` receives the token and runs no branch code. Because that checkout replaces `scripts/ci_autofix.sh` too, the job stages a copy in `$RUNNER_TEMP` BEFORE anything runs and both phases execute the staged copy — otherwise the token-bearing step runs branch-supplied code (a bot found exactly that). Pinned by `ci_outcomes_tests.py::{test_the_token_is_scoped_to_the_steps_that_need_it, test_the_repair_script_holds_no_token_while_it_runs_branch_code, test_the_push_phase_runs_a_script_staged_outside_the_repository, test_the_admin_token_job_checks_out_the_default_branch}`. See `docs/CI_OUTCOMES.md`.
 - **Evidence is a pasted log, never a re-typed summary.** The compliance body's §10 once carried a mutation table that was transcribed from an earlier session instead of captured: it had ellipses, a line number from a scratch file that no longer existed, fabricated prompt lines (`$ autodiscover`), and a "Full transcript" with 53 lines filtered out — under a preamble promising verbatim output. Capture to a file (`... > /tmp/x.log 2>&1`), paste the file, and mark every truncation; if the file is gone, re-run the command instead of paraphrasing it.
 
 ## Definition of Done (self-review gate)
@@ -2861,3 +2861,37 @@ Gate: 2,523 green (2,342 lib + 78 bin + 3 + 1 + 14 + 6 + 5 + 4 + 10 + 15 + 11 +
 16 + 8 + 1 + 8 + 1 doc), `cargo clippy --all-targets -D warnings` 0, never-crash
 lints 0, rustfmt clean on every touched file, release build warning-free, CI
 run `50653748139` green.
+
+## Session notes — PR #2152 review triage after `f0f7791` (2026-12-25)
+- Scope: every thread created after `f0f7791cb8e76687a4771c8eeb13a2bba704e20c`
+  (2026-12-24T13:28:54Z), enumerated from BOTH `/pulls/2152/comments`
+  (inline, incl. `in_reply_to_id`) and `/pulls/2152/reviews` (CodeRabbit's
+  architecture rows live only in the review body). Result: 24 top-level
+  threads (10 CodeRabbit inline, 7 code-scanning, 7 CodeAnt) + 5 review-body
+  rows = 29 findings, 28 distinct. All concurred with; none refuted.
+- Ingress gate (A6) now judges EVERY rule, not just HTTP(S) ones: an extra
+  pathless service (`tcp://`, `unix:`, `HTTP://`) is rejected by a trailing
+  `else`, a hostname-wide `http_status:404` is rejected because cloudflared
+  uses the FIRST match, the hostname-less terminal `http_status:404` must
+  exist exactly once and be LAST, and quoted escapes (`"\x68ttp://…"`) are
+  refused by the parser instead of read literally. 40 cases.
+- `deployment_connectivity.sh` takes `TUNNEL_PORT` from the origin the
+  validator already proved; do NOT re-parse the service with a case-sensitive
+  regex (it rejected `http://LOCALHOST:8134`, which `urlsplit` normalizes).
+- Probe: `route_verdict` returns its own status (a command substitution
+  discarded `FETCH_STATUS`, so a diagnostic printed another request's code);
+  `expect_verdict` passes `--noproxy '*'` for every self-test request.
+- The mutation harness (`/tmp/ingress_mutations.py`) must strip the trailing
+  newline when deleting the terminal catch-all: `cloudflared/config.yml` has
+  NO final newline, so `replace("  - service: http_status:404\n", "")` is a
+  silent no-op and looks like a passing mutation.
+- A9: `missing_required_checks` counts only a `name:` under a job id inside
+  `jobs:`; the repair's fixers are allowlisted before execution; a no-change
+  repair escalates (exit 2) instead of failing the step with nothing filed;
+  the push phase runs the `$RUNNER_TEMP` copy of `scripts/ci_autofix.sh`.
+- Gate on `84558a3`: `CI` 51733867708, `Coverage` 51733867901, `Deployment
+  connectivity` 51733867734, `Performance` 51733867710 all green; 2,563 Rust
+  tests, 90 Python cases (40 ingress + 33 A9 + 17 budget), clippy 0, rustfmt
+  clean, SonarCloud 0 new issues; PR body rewritten to the §0–§16 compliance
+  template with pasted output and both chat follow-ups evidenced (§10.11 and
+  §4A.4).
