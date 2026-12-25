@@ -486,7 +486,7 @@ class RepositoryMatchTest(unittest.TestCase):
         # admin enforcement that someone else added, while the operator sees a
         # "verified" success for the checks it did set.
         script = (ROOT / "scripts" / "apply-branch-protection.sh").read_text(encoding="utf-8")
-        self.assertIn("protection-before-", script)
+        self.assertIn("protection-before.json", script)
         self.assertIn("BRANCH_PROTECTION_REPLACE", script)
         self.assertIn('if [[ "${BRANCH_PROTECTION_REPLACE:-0}" != "1" ]]', script)
         self.assertIn("404)", script)
@@ -548,3 +548,70 @@ class RepositoryMatchTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RequiredWorkflowDispatchTest(unittest.TestCase):
+    """A head created by a token push must have every required gate dispatched."""
+
+    def test_the_constant_matches_the_workflows_that_declare_a_required_check(self):
+        # Catches: a required check moving to another workflow while the dispatch
+        # list keeps pointing at the old one, leaving the repaired head blocked.
+        self.assertEqual(list(co.REQUIRED_WORKFLOWS), co.required_workflows(ROOT))
+
+    def test_every_dispatched_workflow_can_be_dispatched(self):
+        # Catches: listing a workflow that has no `workflow_dispatch`, whose
+        # dispatch call would 404 and fail the publish job after the push.
+        for path in co.REQUIRED_WORKFLOWS:
+            with self.subTest(path=path):
+                text = (ROOT / path).read_text(encoding="utf-8")
+                self.assertIn("workflow_dispatch", text)
+
+    def test_the_cli_prints_the_same_list(self):
+        # Catches: the workflow reading a different list than the constant.
+        import contextlib
+        import io
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(co.main(["--dispatch-workflows", "--root", str(ROOT)]), 0)
+        self.assertEqual(out.getvalue().split(), list(co.REQUIRED_WORKFLOWS))
+
+    def test_the_publish_job_dispatches_every_required_workflow(self):
+        # Catches: dispatching only the workflow that failed, which leaves the
+        # other required checks with no result on the repaired head.
+        publish = job_block("publish")
+        self.assertIn("--dispatch-workflows", publish)
+        self.assertIn("/dispatches", publish)
+        self.assertNotIn('jq -r \'.workflow_path\' /tmp/run.json', publish)
+
+    def test_the_lockfile_push_dispatches_the_required_workflows(self):
+        # Catches: the lockfile commit pushed with the workflow token carrying no
+        # check result at all, so the pull request stays blocked.
+        ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("--dispatch-workflows", ci)
+        self.assertIn("steps.lockfile.outputs.pushed == 'true'", ci)
+        self.assertIn("actions: write", ci)
+
+    def test_a_fork_run_with_no_pull_requests_resolves_the_pr_from_the_commit(self):
+        # Catches: `pull_requests: []` leaving a fork failure with no destination.
+        self.assertIn("/commits/${head_sha}/pulls", TRIAGE_WORKFLOW)
+
+    def test_the_protection_snapshot_name_does_not_grow_with_the_branch(self):
+        # Catches: a 220-byte branch name percent-encoding into a filename longer
+        # than NAME_MAX, so the snapshot write failed before the PUT.
+        script = (ROOT / "scripts" / "apply-branch-protection.sh").read_text(encoding="utf-8")
+        self.assertIn('workdir="$(mktemp -d)"', script)
+        self.assertNotIn("/tmp/protection-before-${branch_path}", script)
+
+    def test_the_repair_only_reports_supersession_after_a_successful_lookup(self):
+        # Catches: a fetch failure (network, credential) exiting 3 as "superseded",
+        # which skips the escalation a failed repair must produce.
+        script = (ROOT / "scripts" / "ci_autofix.sh").read_text(encoding="utf-8")
+        self.assertIn('git ls-remote --exit-code origin "refs/heads/${branch}"', script)
+        self.assertIn('if [[ "${lookup}" -eq 2 ]]', script)
+
+    def test_the_repair_push_carries_an_expected_sha_lease(self):
+        # Catches: a plain push recreating a branch the owner deleted between the
+        # check and the push.
+        script = (ROOT / "scripts" / "ci_autofix.sh").read_text(encoding="utf-8")
+        self.assertIn('--force-with-lease="refs/heads/${branch}:${failed_sha}"', script)

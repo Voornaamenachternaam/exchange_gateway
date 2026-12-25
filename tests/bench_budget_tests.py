@@ -10,8 +10,8 @@ import unittest
 import bench_budget as bb
 
 
-def write_estimate(root, benchmark, median_ns):
-    path = pathlib.Path(root) / benchmark / "new" / "estimates.json"
+def write_estimate(root, benchmark, median_ns, name="new"):
+    path = pathlib.Path(root) / benchmark / name / "estimates.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"median": {"point_estimate": median_ns, "confidence_interval": {}}}), encoding="utf-8")
     return path
@@ -109,6 +109,55 @@ class CompareTest(unittest.TestCase):
         # Catches: division by zero turning into a crash or an infinite budget.
         with self.assertRaises(bb.BudgetError):
             bb.compare({"a": 0.0}, {"a": 1.0})
+
+
+class NamedBaselineTest(unittest.TestCase):
+    """The same-runner A/B: one Criterion tree, two `--save-baseline` names."""
+
+    def test_two_names_in_one_tree_are_collected_separately(self):
+        # Catches: reading `new` for the candidate, which the baseline run of the
+        # same job overwrites - the comparison would then be baseline vs baseline.
+        with tempfile.TemporaryDirectory() as tmp:
+            write_estimate(tmp, "a", 1_000.0, name="candidate")
+            write_estimate(tmp, "a", 500.0, name="baseline")
+            write_estimate(tmp, "a", 999.0, name="new")
+            self.assertEqual(bb.collect(tmp, "candidate"), {"a": 1_000.0})
+            self.assertEqual(bb.collect(tmp, "baseline"), {"a": 500.0})
+
+    def test_a_missing_named_baseline_is_an_error_not_a_bootstrap(self):
+        # Catches: the baseline run silently producing nothing, which would turn
+        # the gate into "no baseline, nothing compared" and always pass.
+        with tempfile.TemporaryDirectory() as tmp:
+            write_estimate(tmp, "a", 1_000.0, name="candidate")
+            with self.assertRaises(bb.BudgetError):
+                bb.collect(tmp, "baseline")
+
+    def test_cli_compares_the_two_names(self):
+        # Catches: the flags being accepted but ignored.
+        with tempfile.TemporaryDirectory() as tmp:
+            write_estimate(tmp, "a", 2_000.0, name="candidate")
+            write_estimate(tmp, "a", 1_000.0, name="baseline")
+            self.assertEqual(
+                bb.main(["--current-dir", tmp, "--current-name", "candidate",
+                         "--baseline-dir", tmp, "--baseline-name", "baseline"]),
+                1,
+            )
+            self.assertEqual(
+                bb.main(["--current-dir", tmp, "--current-name", "candidate",
+                         "--baseline-dir", tmp, "--baseline-name", "baseline",
+                         "--max-regression-pct", "150"]),
+                0,
+            )
+
+    def test_cli_fails_when_the_named_baseline_is_absent(self):
+        # Catches: an absent named baseline being read as an empty baseline.
+        with tempfile.TemporaryDirectory() as tmp:
+            write_estimate(tmp, "a", 1_000.0, name="candidate")
+            self.assertEqual(
+                bb.main(["--current-dir", tmp, "--current-name", "candidate",
+                         "--baseline-dir", tmp, "--baseline-name", "baseline"]),
+                1,
+            )
 
 
 class CliTest(unittest.TestCase):

@@ -92,6 +92,15 @@ jobs:
             same_repo=true
           fi
           pr_number="$(jq -r '.pull_requests[0].number // empty' /tmp/run-raw.json)"
+          if [[ -z "${pr_number}" ]]; then
+            # `pull_requests` is empty for some runs (notably fork-origin
+            # pull_request runs), which used to leave the failure with NO
+            # destination at all: the PR-comment steps need a number and the
+            # branch-issue steps refuse a foreign branch. Resolve the PR from the
+            # head commit instead. Repair stays disabled for forks (`same_repo`).
+            pr_number="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${head_sha}/pulls" \
+              --jq '[.[] | select(.state == "open")][0].number // empty')"
+          fi
           # Only the newest run of this workflow on this branch and event may change
           # a record: an older success must not close a newer failure's issue, and an
           # older failure must not reopen one after the newer head went green.
@@ -424,19 +433,23 @@ jobs:
             *) echo "::error::the repair could not be published (exit ${code})"; exit 1 ;;
           esac
 
-      - name: Start the gate for the repaired head
+      - name: Start every required gate for the repaired head
         # A push made with the workflow token does not trigger workflows, so the
-        # repaired head would otherwise never run the gate it was repaired for.
+        # repaired head would otherwise never run the gate it was repaired for -
+        # and the push invalidated EVERY required check, not only the one that
+        # failed. The list is derived from REQUIRED_CHECKS (tests/ci_outcomes.py),
+        # so a check that moves to another workflow cannot be left undispached.
         if: steps.publish.outputs.published == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           branch="$(jq -r '.branch' /tmp/run.json)"
-          path="$(jq -r '.workflow_path' /tmp/run.json)"
-          gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/workflows/$(basename "${path}")/dispatches" \
-            -f ref="${branch}"
-          echo "dispatched $(basename "${path}") on ${branch}"
+          while IFS= read -r path; do
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/workflows/$(basename "${path}")/dispatches" \
+              -f ref="${branch}"
+            echo "dispatched $(basename "${path}") on ${branch}"
+          done < <(python3 tests/ci_outcomes.py --dispatch-workflows)
 
       - name: Render the failure body
         if: env.NO_CHANGE == 'true' || needs.repair.result != 'success'

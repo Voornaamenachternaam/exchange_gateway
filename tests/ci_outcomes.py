@@ -44,6 +44,7 @@ Usage:
     ci_outcomes.py --render RUN.json      # the markdown issue/comment body
     ci_outcomes.py --payload              # branch-protection PUT body
     ci_outcomes.py --check-workflows      # exit 1 if a required check is unnamed
+    ci_outcomes.py --dispatch-workflows   # the workflows a new head must dispatch
 """
 
 from __future__ import annotations
@@ -65,6 +66,19 @@ REQUIRED_CHECKS = (
     "cargo-llvm-cov (overall + new code)",
     "Loopback-only exposure + tunnel target",
     "Latency, throughput and memory stability",
+)
+
+# The workflows that declare REQUIRED_CHECKS. A push made with the workflow token
+# starts NO workflow, so a head created by the lockfile commit or by a mechanical
+# repair must have every required workflow dispatched for it - otherwise the new
+# head has no required check results and the pull request stays blocked.
+# `required_workflows()` re-derives this set from the workflow files, so a check
+# moved to another workflow fails the test instead of being silently undispached.
+REQUIRED_WORKFLOWS = (
+    ".github/workflows/ci.yml",
+    ".github/workflows/coverage.yml",
+    ".github/workflows/deployment-connectivity.yml",
+    ".github/workflows/performance.yml",
 )
 
 # Attempt 1 may be retried once; a second failure of the same shape escalates.
@@ -344,33 +358,54 @@ JOB_ID = re.compile(r"^  ([\w.-]+):\s*$")
 JOB_NAME = re.compile(r"^    name: (\S.*?)\s*$")
 
 
-def missing_required_checks(workflow_texts):
-    """Required checks that no workflow declares as a JOB `name:` (fail-closed).
+def declared_checks(workflow_text):
+    """Job `name:` values declared by one workflow file.
 
     Only a `name:` directly under a job id inside `jobs:` counts. A workflow-level
     `name:` (or any other `name:` in the file) is not a check context, so accepting
     one would let a renamed job keep passing this guard.
     """
     declared = set()
+    in_jobs = False
+    in_job = False
+    for line in workflow_text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line.startswith(" "):
+            in_jobs = line.startswith("jobs:")
+            in_job = False
+            continue
+        if not in_jobs:
+            continue
+        if JOB_ID.match(line):
+            in_job = True
+            continue
+        name = JOB_NAME.match(line) if in_job else None
+        if name:
+            declared.add(name.group(1).strip("'\""))
+    return declared
+
+
+def missing_required_checks(workflow_texts):
+    """Required checks that no workflow declares as a JOB `name:` (fail-closed)."""
+    declared = set()
     for text in workflow_texts:
-        in_jobs = False
-        in_job = False
-        for line in text.splitlines():
-            if not line.strip() or line.lstrip().startswith("#"):
-                continue
-            if not line.startswith(" "):
-                in_jobs = line.startswith("jobs:")
-                in_job = False
-                continue
-            if not in_jobs:
-                continue
-            if JOB_ID.match(line):
-                in_job = True
-                continue
-            name = JOB_NAME.match(line) if in_job else None
-            if name:
-                declared.add(name.group(1).strip("'\""))
+        declared |= declared_checks(text)
     return [check for check in REQUIRED_CHECKS if check not in declared]
+
+
+def required_workflows(root):
+    """The workflow files that declare a required check, as repo-relative paths.
+
+    Derived, never hand-written: the dispatch list must be exactly the set of
+    workflows a required check lives in, or a repaired head is left without one.
+    """
+    directory = pathlib.Path(root) / ".github" / "workflows"
+    found = []
+    for path in sorted(directory.glob("*.yml")):
+        if declared_checks(path.read_text(encoding="utf-8")) & set(REQUIRED_CHECKS):
+            found.append(path.relative_to(pathlib.Path(root)).as_posix())
+    return found
 
 
 def _load(path):
@@ -391,6 +426,11 @@ def main(argv=None):
     group.add_argument("--render", metavar="RUN.json")
     group.add_argument("--payload", action="store_true")
     group.add_argument("--check-workflows", action="store_true")
+    group.add_argument(
+        "--dispatch-workflows",
+        action="store_true",
+        help="print one repo-relative path per workflow that must be dispatched for a new head",
+    )
     parser.add_argument("--root", default=".", help="repository root (default: .)")
     args = parser.parse_args(argv)
 
@@ -403,6 +443,10 @@ def main(argv=None):
             print("::error::required checks with no workflow job name: " + ", ".join(missing))
             return 1
         print(f"all {len(REQUIRED_CHECKS)} required checks are declared by a workflow job")
+        return 0
+    if args.dispatch_workflows:
+        for path in required_workflows(args.root):
+            print(path)
         return 0
 
     run = _load(args.decide or args.render)

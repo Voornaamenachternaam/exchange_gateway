@@ -3,7 +3,7 @@
 A gate that nobody reads is a log, not a gate. This page says exactly what
 happens to a finished run, what repairs itself, and what a human must decide.
 
-## 1. Enforcement (`main` cannot move on a red gate)
+## 1. Enforcement (`main` cannot move on a red gate, once it is applied)
 
 `main` had no protection: `required_status_checks.enforcement_level` was `off`,
 there were no rulesets, so a failing gate decorated a pull request and blocked
@@ -18,6 +18,14 @@ BRANCH_PROTECTION_TOKEN=<admin token> \
   GITHUB_REPOSITORY=owner/repo \
   bash scripts/apply-branch-protection.sh --apply  # PUT, then read back and assert
 ```
+
+**This is a declaration plus an offline proof, not a live guarantee.** The
+repository declares the checks and `--check` proves every name is a real job, but
+`main` is protected only after an administrator runs `--apply` (with a token this
+repository's workflows do not hold) and the read-back asserts the policy. Until
+that has happened for a given repository, a red gate blocks nothing; the live
+`--apply` is therefore an operator step, verified by its own read-back, not by
+this document.
 
 `--check` is offline and token-free, and it fails when a required check name no
 longer matches a workflow job `name:`. `--apply` needs a token with
@@ -57,9 +65,9 @@ decision is a pure function (`tests/ci_outcomes.py`, unit-tested in
 | --- | --- | --- |
 | `resolve` | the run passed | the tracked issue is closed; the sticky PR comment is marked resolved |
 | `ignore` | an allowlisted non-failure conclusion: `cancelled`/`stale` (superseded by a newer push), `neutral`, `skipped` | nothing, deliberately |
-| `retry` | **only** infrastructure steps failed (set up, checkout, toolchain install, cache, dependency fetch), or a job failed outside any step | `gh run rerun --failed`, once: a second failure escalates |
-| `autofix` | **only** mechanically fixable steps failed — `cargo fmt`, the fuzz lockfile, `clippy --fix` — on a same-repository, non-default branch, and every failed job has a failed step | `repair` produces a patch with **no credential**, `publish` applies it to the failed commit on a fresh runner, pushes, and the triage dispatches the gate for the repaired head |
-| `escalate` | everything else: a failing test, a compile error, a coverage/perf/connectivity budget, a mutant survivor, a `timed_out`/`startup_failure`/`action_required` run, a conclusion this automation does not model, or a failure with no failing step | one deduplicated issue (branch runs) or one sticky PR comment (PR runs) naming the failing job and step |
+| `retry` | **only** infrastructure steps failed (set up, checkout, toolchain install, cache, dependency fetch) — including a `timed_out` run whose timed-out step is one of them — or a job failed outside any step (a `startup_failure`/`action_required` run reports no jobs at all) | `gh run rerun --failed`, once: a second failure of the same shape escalates |
+| `autofix` | **only** mechanically fixable steps failed — `cargo fmt`, the fuzz lockfile, `clippy --fix` — on a same-repository, non-default branch, and every failed job has a failed step | `repair` produces a patch with **no credential**, `publish` applies it to the failed commit on a fresh runner, pushes, and **every required workflow** is dispatched for the repaired head (a token push starts none, and the push invalidated all of them) |
+| `escalate` | everything else: a failing test, a compile error, a coverage/perf/connectivity budget, a mutant survivor, a `timed_out` run whose timed-out step is real work, an unexplained failure on the second attempt, or a conclusion this automation does not model | one deduplicated issue (branch runs) or one sticky PR comment (PR runs) naming the failing job and step |
 
 A `timed_out` run is a failed gate: GitHub reports it instead of `failure`, and
 the step that timed out carries `timed_out` as its conclusion. An unrecognised
@@ -80,7 +88,13 @@ tracked item.
 
 Every step that creates, updates or closes a record is gated on
 `RUN_IS_CURRENT`: this run must be the newest run of the same workflow on the
-same branch and event (and, for a PR, still be the PR's head commit). An older
+same branch and event (and, for a PR, still be the PR's head commit).
+
+A run's `pull_requests` list is empty for some runs (notably fork-origin
+`pull_request` runs). The PR is then resolved from the head commit
+(`GET /repos/{owner}/{repo}/commits/{sha}/pulls`), so a fork failure gets its
+sticky comment instead of no record at all; repair stays disabled for forks
+(`SAME_REPO`). An older
 success must not close a newer failure's issue, and an older failure must not
 reopen one after the newer head went green. The branch-issue path additionally
 requires `SAME_REPO`, so a fork run can never close an internal issue.
@@ -100,7 +114,11 @@ would drop a completion that never gets a disposition. Exclusivity is logical
 - push an empty commit when a repair changes nothing (`ci_autofix.sh` exits 2);
 - push when the branch has moved since the failed run (it exits 3, a no-op: the
   newer head gets its own triage) or when the branch was deleted (it is NOT
-  recreated — the owner's stop wins);
+  recreated — the owner's stop wins, and the push carries an
+  `--force-with-lease` of the failed commit so a deletion between the check and
+  the push is not undone); exit 3 is reported **only** when a lookup succeeded
+  and proved the branch moved or is gone — a fetch or lookup failure exits 1 and
+  escalates instead of passing as "superseded";
 - run anything but the three allowlisted fixers: `prepare` re-checks every
   command against `cargo fmt --all` / `cargo fetch --manifest-path
   fuzz/Cargo.toml` / `cargo clippy --fix ...` and refuses the rest, so a
@@ -137,9 +155,12 @@ branch therefore never share a runner:
    pushes. This is the only job with the token.
 
 The push is made with the workflow token, which does not trigger workflows, so
-`publish` explicitly dispatches the failed workflow for the repaired head. A
-dispatched run validates that head; GitHub counts `push`/`pull_request`-triggered
-checks for a PR's required status checks, so a maintainer must still confirm the
+`publish` explicitly dispatches **every required workflow** for the repaired head
+— the push invalidated all of them, not only the one that failed, and the list is
+derived from `REQUIRED_CHECKS` (`ci_outcomes.py --dispatch-workflows`), so a check
+that moves to another workflow cannot be left undispached. The same applies to
+the lockfile commit `ci.yml` pushes: that step dispatches the required workflows
+too, so the commit it creates is validated. A maintainer must still confirm the
 PR's checks/merge readiness after a repair.
 
 `test_the_token_is_scoped_to_the_steps_that_need_it`,
@@ -171,14 +192,21 @@ action.
 | Fuzzing only compiled | `fuzz.yml` (`cargo fuzz run`, nightly + `run-fuzz`) | `test_the_triage_workflow_watches_every_gate_workflow` |
 | Benchmarks were recorded, never compared | `tests/bench_budget.py` + `performance.yml` | `bench_budget_tests.py` |
 | A removed benchmark looked present in a cached result directory | `performance.yml` (`rm -rf target/criterion` before `cargo bench`) | the budget's vanished-benchmark case |
-| A fork's `main` branch supplied the baseline | `performance.yml` (only `push`/`workflow_dispatch` on `main`) | `gh run list` query in the workflow |
+| The benchmark compared two different machines (same commit: +118.9%, then -9.1%) | `performance.yml` measures the default branch's head revision **on the same runner, in the same job**, and compares that with the candidate | `bench_budget_tests.NamedBaselineTest.*` |
+| A missing `actions` permission or a failed baseline lookup passed as "no baseline" | `performance.yml` no longer calls the API for the baseline; a fetch that cannot measure it fails the gate | `bench_budget_tests.NamedBaselineTest.test_a_missing_named_baseline_is_an_error_not_a_bootstrap` |
+| A fork's `main` branch supplied the baseline | the baseline revision is the default branch's head, fetched by ref | `bench_budget_tests.NamedBaselineTest.test_two_names_in_one_tree_are_collected_separately` |
 | The repair step held a write token while it ran branch code | the `repair` job (no token, `contents: read`) + `ci_autofix.sh`'s `prepare`/`publish` split on two runners | `test_the_repair_runs_in_a_credential_free_job`, `test_the_repair_script_holds_no_token_while_it_runs_branch_code` |
 | The push step would run a branch-supplied script (the repair checkout replaces the tree) | the trusted copy staged in `$RUNNER_TEMP` before `prepare`, and the separate `publish` runner | `test_the_repair_script_is_staged_outside_the_repository`, `test_the_publish_job_runs_no_branch_code` |
 | A branch name reached a shell as code | `/tmp/key.txt` (the marker is read as data) | `test_the_branch_derived_marker_is_never_interpolated_into_a_shell_script` |
 | An older run closed a newer failure's record | `RUN_IS_CURRENT` on every record step | `test_every_record_change_is_gated_on_the_newest_run` |
 | A pending triage run was replaced by the concurrency group | no `concurrency:` block | `test_the_triage_workflow_has_no_concurrency_group` |
 | The publisher could recreate a deleted branch | `ci_autofix.sh publish` (`git ls-remote` compare-and-swap) | `test_the_repair_push_is_a_compare_and_swap` |
-| The repaired head was never validated | the dispatch step in `publish` | `test_the_repaired_head_is_dispatched_for_validation` |
+| The repaired head was never validated | the dispatch step in `publish` (every required workflow) | `test_the_publish_job_dispatches_every_required_workflow` |
+| The lockfile commit had no check result | `ci.yml` dispatches the required workflows for the pushed head | `test_the_lockfile_push_dispatches_the_required_workflows` |
+| A fork run with `pull_requests: []` had no destination | the PR resolved from the head commit in `ci-triage.yml` | `test_a_fork_run_with_no_pull_requests_resolves_the_pr_from_the_commit` |
+| A fetch failure passed as "branch superseded" | `ci_autofix.sh` (`git ls-remote --exit-code`, exit 2 = gone, anything else = escalate) | `test_the_repair_only_reports_supersession_after_a_successful_lookup` |
+| A deletion between the check and the push was undone | `ci_autofix.sh publish` (`--force-with-lease=<ref>:<failed sha>`) | `test_the_repair_push_carries_an_expected_sha_lease` |
+| A long branch name made the protection snapshot unreadable | `apply-branch-protection.sh` (`mktemp -d`, short fixed names) | `test_the_protection_snapshot_name_does_not_grow_with_the_branch` |
 | `--apply` replaced an existing protection policy | `apply-branch-protection.sh` (snapshot + `BRANCH_PROTECTION_REPLACE=1`) | `test_an_existing_protection_is_snapshotted_and_not_replaced_silently` |
 
 ## 4. Operating it
@@ -187,14 +215,16 @@ action.
   `ci-triage.yml`; the unit test fails otherwise.
 - A renamed job must be updated in `REQUIRED_CHECKS`; `--check` and the unit
   test fail otherwise.
-- **Benchmark baseline.** The baseline is the `performance` artifact of the
-  latest successful `push` (or `workflow_dispatch`) run on `main`. To accept a
-  slowdown that exceeds the budget, dispatch `Performance` **on `main`** with
-  `reset_baseline: true`: that run records and uploads a fresh artifact without
-  comparing, and becomes the baseline for the next run. A manual run without the
-  input still compares, so an accepted slowdown cannot be "fixed" by re-running.
+- **Benchmark baseline.** The baseline is the head revision of the default
+  branch, measured **on the same runner in the same job** as the candidate (two
+  `--save-baseline` names in one Criterion directory): a hosted runner is not a
+  fixed machine, and comparing an artifact recorded by another run rejected
+  unchanged code. A run that *is* the default branch's head records the baseline
+  and has nothing to compare against; a run that cannot fetch the baseline
+  revision fails rather than passing unmeasured. `reset_baseline: true` records a
+  new baseline deliberately, without comparing.
 - **Branch protection.** `--apply` refuses to replace an existing policy; review
-  `/tmp/protection-before-<branch>.json` and re-run with
+  the printed snapshot path (`<mktemp dir>/protection-before.json`) and re-run with
   `BRANCH_PROTECTION_REPLACE=1` only when the replacement is intended.
 - **To triage by hand**, reproduce the decision from the same document the
   workflow builds (a raw run response is NOT enough — classification needs the
@@ -203,14 +233,24 @@ action.
   ```bash
   gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"      > /tmp/run-raw.json
   gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs" > /tmp/jobs-raw.json
-  jq -s --argjson same_repo true --arg default_branch main \
+  jq -s --arg repo "$GITHUB_REPOSITORY" --arg default_branch main \
      --arg workflow_path "$(jq -r .path /tmp/run-raw.json)" '
      .[0] as $run | {workflow: $run.name, conclusion: $run.conclusion,
        event: $run.event, branch: $run.head_branch, default_branch: $default_branch,
        workflow_path: $workflow_path, head_sha: $run.head_sha, url: $run.html_url,
-       attempt: ($run.run_attempt // 1), same_repo: $same_repo,
+       attempt: ($run.run_attempt // 1),
+       same_repo: (($run.head_repository.full_name // "") == $repo),
        jobs: [.[1].jobs[] | {name: .name, conclusion: .conclusion,
          steps: [.steps[]? | {name: .name, conclusion: .conclusion}]}]}' \
      /tmp/run-raw.json /tmp/jobs-raw.json > /tmp/run.json
   python3 tests/ci_outcomes.py --decide /tmp/run.json
+  ```
+
+  `same_repo` is derived exactly as the workflow derives it (a fork PR therefore
+  reproduces `escalate`, not `autofix`). A run whose `pull_requests` list is empty
+  needs the PR resolved from `head_sha` first, as the workflow does:
+
+  ```bash
+  gh api "repos/$GITHUB_REPOSITORY/commits/$(jq -r .head_sha /tmp/run-raw.json)/pulls" \
+    --jq '[.[] | select(.state == "open")][0].number // empty'
   ```

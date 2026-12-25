@@ -113,8 +113,10 @@ regression; each needs the listed follow-up before it can be called solved.
    Exchange protocol paths through the canonical route, the advertised
    Autodiscover endpoints, the `/metrics` deny, and the absence of a
    root/wildcard route with `tests/deployment_external_probe.sh` after
-   deployment. The probe samples paths, so confirm route scope/absence in the
-   Zero Trust dashboard as well.
+   deployment. Set `GATEWAY_USER` for that run: without it the probe skips the
+   advertised-endpoint (`<ASUrl>`/`<EwsUrl>`) check and can still report success,
+   so the endpoint claim would be unverified. The probe samples paths, so confirm
+   route scope/absence in the Zero Trust dashboard as well.
 
 5. Keep HTTP on the gateway and TLS termination at Cloudflare, as requested.
 

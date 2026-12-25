@@ -21,9 +21,10 @@
 #
 # Usage: ci_autofix.sh prepare DECISION.json RUN.json PATCH
 #        ci_autofix.sh publish RUN.json PATCH
-# Exit status: 0 ok, 2 the repair changed nothing -> escalate, 3 the branch moved
-#              or was deleted (no-op: the newer head gets its own triage), 1
-#              anything else.
+# Exit status: 0 ok, 2 the repair changed nothing -> escalate, 3 the branch was
+#              PROVEN to have moved or to be gone (no-op: the newer head gets its
+#              own triage), 1 anything else - including a fetch or lookup failure
+#              that cannot prove either, which must escalate, not pass silently.
 set -euo pipefail
 
 # A repair may only modify these paths. `cargo fmt` and `clippy --fix` rewrite
@@ -92,8 +93,18 @@ case "${mode}" in
     git config user.name "github-actions[bot]"
     git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
     if ! git fetch --no-tags origin "refs/heads/${branch}:refs/remotes/origin/${branch}"; then
-      echo "::notice::cannot fetch ${branch}; it may have been deleted, and the newer head gets its own triage"
-      exit 3
+      # A fetch failure is ambiguous: the branch may be gone, or the network, the
+      # credential or the remote may be broken. Only a lookup that SUCCEEDS and
+      # finds no ref proves the branch was deleted; everything else is a repair
+      # failure that must escalate (exit 3 means "superseded, nothing to do").
+      lookup=0
+      git ls-remote --exit-code origin "refs/heads/${branch}" > /dev/null 2>&1 || lookup=$?
+      if [[ "${lookup}" -eq 2 ]]; then
+        echo "::notice::${branch} no longer exists; the newer head gets its own triage"
+        exit 3
+      fi
+      echo "::error::cannot fetch ${branch} (git ls-remote exit ${lookup}); the repair cannot be prepared"
+      exit 1
     fi
     git checkout -B "${branch}" "refs/remotes/origin/${branch}"
     # Start from exactly the branch tip: a reused runner must not carry a previous
@@ -185,12 +196,15 @@ case "${mode}" in
     # Everything up to the push runs no branch code: it checks out the authorized
     # commit's tree and applies a validated diff to it with git plumbing.
     if ! git fetch --no-tags origin "${failed_sha}"; then
-      remote_sha="$(git ls-remote origin "refs/heads/${branch}" | awk '{print $1}')"
-      if [[ "${remote_sha}" != "${failed_sha}" ]]; then
+      # Same rule as `prepare`: only a lookup that succeeds may report the branch
+      # as moved or gone. A failed lookup is a repair failure, not a supersession.
+      lookup=0
+      remote_sha="$(git ls-remote origin "refs/heads/${branch}" 2> /dev/null | awk '{print $1}')" || lookup=$?
+      if [[ "${lookup}" -eq 0 && "${remote_sha}" != "${failed_sha}" ]]; then
         echo "::notice::${failed_sha} is no longer on ${branch}; the newer head gets its own triage"
         exit 3
       fi
-      echo "::error::cannot fetch the failed commit ${failed_sha}"
+      echo "::error::cannot fetch the failed commit ${failed_sha} (git ls-remote exit ${lookup})"
       exit 1
     fi
     # Start from exactly the authorized tree, whatever the runner carried over.
@@ -220,7 +234,10 @@ case "${mode}" in
 
     # Compare-and-swap on the destination: the branch must still be exactly where
     # the failed run was. A deleted ref stays deleted (the owner's stop wins) and a
-    # moved one belongs to a newer head.
+    # moved one belongs to a newer head. The check below gives the readable notice;
+    # the push itself carries the same expectation as a lease, so the update is
+    # atomic - without it a deletion between the check and the push would RECREATE
+    # the branch the owner just removed.
     remote_sha="$(git ls-remote origin "refs/heads/${branch}" | awk '{print $1}')"
     if [[ -z "${remote_sha}" ]]; then
       echo "::notice::${branch} no longer exists; not recreating it"
@@ -237,13 +254,15 @@ case "${mode}" in
     if ! GIT_CONFIG_COUNT=1 \
       GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
       GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
-      git push origin "${new_sha}:refs/heads/${branch}"; then
-      remote_sha="$(git ls-remote origin "refs/heads/${branch}" | awk '{print $1}')"
-      if [[ "${remote_sha}" != "${failed_sha}" ]]; then
+      git push --force-with-lease="refs/heads/${branch}:${failed_sha}" \
+        origin "${new_sha}:refs/heads/${branch}"; then
+      lookup=0
+      remote_sha="$(git ls-remote origin "refs/heads/${branch}" 2> /dev/null | awk '{print $1}')" || lookup=$?
+      if [[ "${lookup}" -eq 0 && "${remote_sha}" != "${failed_sha}" ]]; then
         echo "::notice::${branch} moved while publishing (now ${remote_sha:-deleted}); the newer head gets its own triage"
         exit 3
       fi
-      echo "::error::the push to ${branch} failed and the branch has not moved"
+      echo "::error::the push to ${branch} failed and the branch has not moved (git ls-remote exit ${lookup})"
       exit 1
     fi
     echo "pushed ${new_sha} to ${branch}"

@@ -3,8 +3,11 @@
 
 ADDITIONAL_TESTS A5. `cargo bench --save-baseline` records numbers but nothing
 compares them, so a 3x slowdown in a hot path stayed green. This compares the
-Criterion `estimates.json` medians of the current run with the baseline
-downloaded from the latest successful run on `main`.
+Criterion `estimates.json` medians of the current run with a baseline measured
+on the SAME runner in the same job (`--baseline-dir`), because two hosted
+runners are not the same machine: comparing an artifact recorded elsewhere made
+the gate reject unchanged code (a +118.9% "regression" that passed at -9.1% on
+the next attempt of the same commit).
 
 Fail-closed by design:
   * an unreadable or malformed `estimates.json` is an ERROR, never a skip (a
@@ -15,9 +18,14 @@ Fail-closed by design:
     bootstraps it, and the message says so.
 
 Usage:
-    bench_budget.py --current-dir target/criterion [--baseline-dir DIR]
+    bench_budget.py --current-dir DIR [--current-name new]
+                    [--baseline-dir DIR] [--baseline-name new]
                     [--max-regression-pct 20] [--min-delta-ns 100]
                     [--status-file FILE] [--dump-baseline FILE]
+
+A `cargo bench --save-baseline NAME` run writes both `<bench>/new/` and
+`<bench>/NAME/`, so the same Criterion directory can hold the candidate and the
+baseline revision of one job under two names.
 
 Environment: BENCH_MAX_REGRESSION_PCT, BENCH_MIN_DELTA_NS.
 """
@@ -31,7 +39,7 @@ import pathlib
 import sys
 
 ESTIMATE_NAME = "estimates.json"
-NEW_DIR = "new"
+DEFAULT_NAME = "new"
 
 
 class BudgetError(Exception):
@@ -52,19 +60,19 @@ def _median_ns(path):
     return float(value)
 
 
-def collect(root):
-    """{benchmark id: median nanoseconds} for every `<id>/new/estimates.json`."""
+def collect(root, name=DEFAULT_NAME):
+    """{benchmark id: median nanoseconds} for every `<id>/<name>/estimates.json`."""
     root = pathlib.Path(root)
     if not root.is_dir():
         raise BudgetError(f"no benchmark artifacts at {root}")
     found = {}
-    for path in sorted(root.rglob(f"{NEW_DIR}/{ESTIMATE_NAME}")):
+    for path in sorted(root.rglob(f"{name}/{ESTIMATE_NAME}")):
         benchmark = path.parent.parent.relative_to(root).as_posix()
         if benchmark in found:
             raise BudgetError(f"duplicate benchmark id {benchmark!r} under {root}")
         found[benchmark] = _median_ns(path)
     if not found:
-        raise BudgetError(f"no `{NEW_DIR}/{ESTIMATE_NAME}` under {root}")
+        raise BudgetError(f"no `{name}/{ESTIMATE_NAME}` under {root}")
     return found
 
 
@@ -116,7 +124,9 @@ def _write(path, mapping):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--current-dir", required=True)
+    parser.add_argument("--current-name", default=DEFAULT_NAME, help="Criterion baseline name of the candidate")
     parser.add_argument("--baseline-dir", default="")
+    parser.add_argument("--baseline-name", default=DEFAULT_NAME, help="Criterion baseline name of the reference")
     parser.add_argument("--max-regression-pct", default=os.environ.get("BENCH_MAX_REGRESSION_PCT", "20"))
     parser.add_argument("--min-delta-ns", default=os.environ.get("BENCH_MIN_DELTA_NS", "100"))
     parser.add_argument("--status-file", default="", help="file holding a note about the baseline download")
@@ -128,8 +138,12 @@ def main(argv=None):
         status = pathlib.Path(args.status_file).read_text(encoding="utf-8").strip()
 
     try:
-        current = collect(args.current_dir)
-        baseline = collect(args.baseline_dir) if args.baseline_dir and pathlib.Path(args.baseline_dir).is_dir() else {}
+        current = collect(args.current_dir, args.current_name)
+        baseline = (
+            collect(args.baseline_dir, args.baseline_name)
+            if args.baseline_dir and pathlib.Path(args.baseline_dir).is_dir()
+            else {}
+        )
         failures, notes = compare(
             baseline, current, float(args.max_regression_pct), float(args.min_delta_ns)
         )

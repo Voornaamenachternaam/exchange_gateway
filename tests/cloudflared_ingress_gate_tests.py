@@ -130,6 +130,36 @@ class UnparsedRuleCannotPassTest(unittest.TestCase):
     def test_multiple_documents_fail_closed(self):
         self.assertIn("multiple YAML documents", parse_error(TEMPLATE + "\n---\n"))
 
+    def test_a_mapping_without_a_space_after_the_colon_fails_closed(self):
+        # Catches: `hostname:calendar.acme.test` read as key+value. yaml.v3 sees
+        # ONE plain scalar there and refuses the document, so the gate accepted a
+        # file the connector cannot load.
+        rule = "  - hostname:audit.invalid\n    service: http://localhost:8134\n"
+        message = parse_error(TEMPLATE.replace(CATCH_ALL, rule + CATCH_ALL))
+        self.assertIn("space after the colon", message)
+
+    def test_a_canonical_value_containing_a_colon_still_parses(self):
+        # The rule above must not reject `service: http_status:404`, whose value
+        # contains a colon after the separating space.
+        self.assertEqual(problems(TEMPLATE), [])
+
+    def test_a_scalar_origin_request_fails_closed(self):
+        # Catches: `originRequest: false` skipped the allowlist (it only ran when
+        # the key had NO inline value) although cloudflared cannot decode a scalar
+        # into its OriginRequest struct.
+        rule = (
+            "  - hostname: audit.invalid\n"
+            "    service: http://localhost:8134\n"
+            "    originRequest: false\n"
+        )
+        message = parse_error(TEMPLATE.replace(CATCH_ALL, rule + CATCH_ALL))
+        self.assertIn("originRequest must be a block mapping", message)
+
+    def test_a_scalar_origin_request_as_the_first_key_fails_closed(self):
+        rule = "  - originRequest: false\n"
+        message = parse_error(TEMPLATE.replace(CATCH_ALL, rule + CATCH_ALL))
+        self.assertIn("originRequest must be a block mapping", message)
+
 
 class RuleShapeTest(unittest.TestCase):
     def test_unexpected_forward_hostname_is_rejected(self):
@@ -322,6 +352,19 @@ class ExactOriginTest(unittest.TestCase):
         # would call a config valid that the connector cannot load.
         self.assertFalse(gate.exact_origin("http://localhost:8134/"))
 
+    def test_exact_origin_rejects_a_control_character_in_the_service(self):
+        # Catches: `urlsplit` deleting a tab before parsing, so
+        # `http://local\thost:8134` was read as the canonical target although Go's
+        # net/url (what cloudflared uses) rejects it.
+        for service in (
+            "http://local\thost:8134",
+            "http://localhost:8134\n",
+            "http://localhost:8134\r",
+            "http://localhost:8134\x7f",
+        ):
+            with self.subTest(service=service):
+                self.assertFalse(gate.exact_origin(service))
+
     def test_exact_origin_rejects_every_other_origin(self):
         for service in (
             "https://localhost:8134",
@@ -388,6 +431,13 @@ class MainExitCodeTest(unittest.TestCase):
         self.addCleanup(pathlib.Path(handle.name).unlink)
         return handle.name
 
+    def write_bytes(self, data: bytes) -> str:
+        handle = tempfile.NamedTemporaryFile("wb", suffix=".yml", delete=False)
+        handle.write(data)
+        handle.close()
+        self.addCleanup(pathlib.Path(handle.name).unlink)
+        return handle.name
+
     def test_valid_template_returns_zero(self):
         code, out, _ = self.run_main([str(REPO_ROOT / "cloudflared" / "config.yml")])
         self.assertEqual(code, 0)
@@ -431,11 +481,28 @@ class MainExitCodeTest(unittest.TestCase):
         self.assertEqual(code, 0)
 
     def test_config_size_boundary_is_exact_and_one_past(self):
-        base = TEMPLATE + "\n# "
-        exact = base + "x" * (gate.MAX_CONFIG_BYTES - len(base))
+        # The limit is BYTES, so the boundary is built in bytes: the shipped
+        # template contains non-ASCII characters, and a character-counted file of
+        # "exactly MAX" is larger than MAX on disk.
+        base = (TEMPLATE + "\n# ").encode("utf-8")
+        exact = base + b"x" * (gate.MAX_CONFIG_BYTES - len(base))
         self.assertEqual(len(exact), gate.MAX_CONFIG_BYTES)
-        self.assertEqual(self.run_main([self.write(exact)])[0], 0)
-        self.assertEqual(self.run_main([self.write(exact + "x")])[0], 2)
+        self.assertEqual(self.run_main([self.write_bytes(exact)])[0], 0)
+        self.assertEqual(self.run_main([self.write_bytes(exact + b"x")])[0], 2)
+
+    def test_a_multibyte_config_over_the_byte_limit_is_refused(self):
+        # Catches: measuring characters instead of bytes - the file is below MAX
+        # characters and above MAX bytes, which the old `len(text)` check accepted.
+        base = (TEMPLATE + "\n# ").encode("utf-8")
+        data = base + "\u00e9".encode("utf-8") * ((gate.MAX_CONFIG_BYTES - len(base)) // 2 + 1)
+        self.assertLess(len(data.decode("utf-8")), gate.MAX_CONFIG_BYTES)
+        self.assertGreater(len(data), gate.MAX_CONFIG_BYTES)
+        self.assertEqual(self.run_main([self.write_bytes(data)])[0], 2)
+
+    def test_a_non_utf8_config_is_refused(self):
+        # Catches: decoding errors escaping as a traceback instead of exit 2.
+        data = (TEMPLATE + "\n# ").encode("utf-8") + b"\xff\xfe"
+        self.assertEqual(self.run_main([self.write_bytes(data)])[0], 2)
 
 
 if __name__ == "__main__":

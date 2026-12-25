@@ -8,6 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: write # dispatch the required gates for a lockfile commit this job pushes
   contents: write
 
 jobs:
@@ -90,6 +91,7 @@ jobs:
           cargo bench --locked --bench hot_paths -- --save-baseline baseline --measurement-time 1
 
       - name: Commit the regenerated fuzz lockfile (same-repository pull requests)
+        id: lockfile
         # A9: this used to run BEFORE the gates and push with `[skip ci]`, so the
         # locked-dependency fix landed on a head no workflow ever tested. It now
         # runs only after every gate passed, and the push carries no skip marker.
@@ -110,6 +112,26 @@ jobs:
           git add fuzz/Cargo.lock
           git commit -m "ci: update the fuzz dependency lockfile"
           git push origin "HEAD:${GITHUB_HEAD_REF}"
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Start every required gate for the pushed lockfile commit
+        # A push made with the workflow token triggers no workflow, so the commit
+        # above would otherwise carry NO required check result and the pull
+        # request would stay blocked. Every required workflow is dispatched for
+        # the branch (the push invalidated all of them, not only `CI`); the list is
+        # derived from REQUIRED_CHECKS in tests/ci_outcomes.py. This job already
+        # executes the pull request's code with this token, and dispatching a
+        # workflow on a branch grants nothing a push to that branch would not.
+        if: steps.lockfile.outputs.pushed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r path; do
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/workflows/$(basename "${path}")/dispatches" \
+              -f ref="${GITHUB_HEAD_REF}"
+            echo "dispatched $(basename "${path}") on ${GITHUB_HEAD_REF}"
+          done < <(python3 tests/ci_outcomes.py --dispatch-workflows)
 
       - name: Refuse a stale fuzz lockfile on the default branch
         # The default branch cannot receive the commit above, so a regenerated

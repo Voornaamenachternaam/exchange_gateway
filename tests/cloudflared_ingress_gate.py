@@ -124,6 +124,15 @@ def _split_key(lineno: int, text: str) -> tuple[str, str]:
     key, separator, value = text.partition(":")
     if not separator or not key or key != key.strip(" \t") or any(c in key for c in " \t"):
         raise IngressError(f"line {lineno}: expected `key: value`, got {text!r}")
+    if value and value[0] not in " \t":
+        # A YAML key ends at `: ` or at a colon that ends the line. Without that
+        # separation `hostname:calendar.test` is ONE plain scalar, which the
+        # connector's yaml.v3 rejects where it expects a mapping - so accepting it
+        # here would pass a file cloudflared cannot load.
+        raise IngressError(
+            f"line {lineno}: expected `key: value` with a space after the colon,"
+            f" got {text!r}"
+        )
     return key, value.strip(" \t")
 
 
@@ -164,6 +173,13 @@ def _new_entry(lineno: int, text: str) -> dict[str, object]:
         raise IngressError(f"line {lineno}: unsupported ingress key {key!r}")
     if not value:
         raise IngressError(f"line {lineno}: ingress key {key!r} must be a scalar")
+    if key == "originRequest":
+        # cloudflared declares `OriginRequest` as a struct: a scalar (`false`) or a
+        # flow mapping fails to decode there, so the gate must refuse it too.
+        raise IngressError(
+            f"line {lineno}: originRequest must be a block mapping of options,"
+            f" got {value!r}"
+        )
     return {key: _scalar(lineno, value)}
 
 
@@ -224,6 +240,14 @@ def parse(text: str) -> list[dict[str, object]]:
                     )
                 if field in entry:
                     raise IngressError(f"line {field_lineno}: duplicate key {field!r}")
+                if field_value and field == "originRequest":
+                    # Same rule as in `_new_entry`: a scalar `originRequest` is not
+                    # a mapping cloudflared can decode, and skipping the allowlist
+                    # because there is "no inline value" was exactly the hole.
+                    raise IngressError(
+                        f"line {field_lineno}: originRequest must be a block mapping"
+                        f" of options, got {field_value!r}"
+                    )
                 if not field_value:
                     if field != "originRequest":
                         raise IngressError(
@@ -269,6 +293,12 @@ def parse(text: str) -> list[dict[str, object]]:
 
 def exact_origin(service: str) -> bool:
     """True only for the exact compose/tunnel target `http://localhost:8134`."""
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in service):
+        # `urlsplit` deletes tabs and newlines before parsing, so
+        # `http://local\thost:8134` would be read as the canonical target here
+        # while Go's `net/url` (which cloudflared uses) rejects the control
+        # character outright. Compare the raw value, not the normalised one.
+        return False
     try:
         parts = urlsplit(service)
         port = parts.port
@@ -418,16 +448,23 @@ def main(argv: list[str] | None = None) -> int:
         else {TEMPLATE_HOST, TEMPLATE_AUTODISCOVER_HOST}
     )
     try:
-        with open(args.config, encoding="utf-8") as handle:
-            text = handle.read(MAX_CONFIG_BYTES + 1)
-    except (OSError, UnicodeDecodeError) as error:
+        with open(args.config, "rb") as handle:
+            # The limit is BYTES: decoding first and measuring characters would let
+            # a file of multibyte characters exceed it and still pass.
+            raw = handle.read(MAX_CONFIG_BYTES + 1)
+    except OSError as error:
         print(f"::error::cannot read {args.config}: {error}", file=sys.stderr)
         return 2
-    if len(text) > MAX_CONFIG_BYTES:
+    if len(raw) > MAX_CONFIG_BYTES:
         print(
             f"::error::{args.config} is larger than {MAX_CONFIG_BYTES} bytes",
             file=sys.stderr,
         )
+        return 2
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        print(f"::error::{args.config} is not UTF-8: {error}", file=sys.stderr)
         return 2
     try:
         entries = parse(text)
