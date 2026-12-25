@@ -244,7 +244,7 @@ class RepositoryMatchTest(unittest.TestCase):
                 ref = match.group(2)
                 if not re.fullmatch(r"[0-9a-f]{40}", ref):
                     offenders.append(f"{path}: {line.strip()}")
-        self.assertEqual([], offenders)
+        self.assertEqual(offenders, [])
 
     def test_the_triage_workflow_watches_every_gate_workflow(self):
         # Catches: adding a gate workflow that never reaches the triage loop.
