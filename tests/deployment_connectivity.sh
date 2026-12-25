@@ -195,7 +195,7 @@ if [[ -n "${EXT_IP}" && "${EXT_IP}" != "127.0.0.1" ]]; then
   # proxy's answer for the address (a proxy 403 would look like an exposure).
   probe_code="$(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' --max-time 2 "${probe_url}" 2>/dev/null || true)" # NOSONAR intentional clear-text probe
   if [[ "${probe_code}" != "000" ]]; then
-    fail "gateway is reachable on the public interface ${EXT_IP}:${TUNNEL_PORT} (HTTP ${probe_code})"
+    fail "gateway is reachable on the public interface ${probe_url} (status ${probe_code})"
   fi
   log "public interface refused the connection (expected)"
 else

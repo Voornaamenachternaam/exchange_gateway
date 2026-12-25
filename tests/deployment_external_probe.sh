@@ -179,11 +179,13 @@ PY
     fi
   }
 
-  expect_verdict exposed "http://127.0.0.1:${port}/health/live"
-  expect_verdict clear "http://127.0.0.1:${port}/absent"
-  expect_verdict dns-absent "http://no-such-deployment-probe.invalid/health/live"
+  # The fixture is a plain-HTTP loopback server, like the gateway's own
+  # listener (TLS terminates at Cloudflare). Clear-text is intentional.
+  expect_verdict exposed "http://127.0.0.1:${port}/health/live" # NOSONAR intentional plain-HTTP loopback fixture
+  expect_verdict clear "http://127.0.0.1:${port}/absent" # NOSONAR intentional plain-HTTP loopback fixture
+  expect_verdict dns-absent "http://no-such-deployment-probe.invalid/health/live" # NOSONAR intentional plain-HTTP loopback fixture
   # Port 1 is privileged and unused: curl cannot connect (exit 7, no status).
-  expect_verdict "inconclusive:7:000" "http://127.0.0.1:1/health/live"
+  expect_verdict "inconclusive:7:000" "http://127.0.0.1:1/health/live" # NOSONAR intentional plain-HTTP loopback fixture
 
   if [[ "${failures}" -ne 0 ]]; then
     echo "external-probe self-test FAILED (${failures} case(s))" >&2
