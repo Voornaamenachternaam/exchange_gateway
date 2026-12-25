@@ -57,6 +57,15 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
+      - name: Stage the trusted repair script outside the repository
+        # `prepare` checks the failing branch out, which replaces the working tree
+        # - including this script. The push phase holds the token, so it must run a
+        # copy taken from the default-branch checkout BEFORE that happens, or a
+        # branch could ship its own script and be handed the token.
+        run: |
+          set -euo pipefail
+          install -m 0755 scripts/ci_autofix.sh "${RUNNER_TEMP}/ci_autofix.sh"
+
       - name: Build the run document
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -126,7 +135,7 @@ jobs:
         if: steps.decide.outputs.action == 'autofix'
         run: |
           set +e
-          bash scripts/ci_autofix.sh prepare /tmp/decision.json /tmp/run.json
+          bash "${RUNNER_TEMP}/ci_autofix.sh" prepare /tmp/decision.json /tmp/run.json
           code=$?
           set -e
           case "${code}" in
@@ -142,7 +151,7 @@ jobs:
         if: steps.decide.outputs.action == 'autofix' && steps.repair.outputs.no_change != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: bash scripts/ci_autofix.sh push /tmp/run.json
+        run: bash "${RUNNER_TEMP}/ci_autofix.sh" push /tmp/run.json
 
       - name: Retry the failed jobs once (retry)
         if: steps.decide.outputs.action == 'retry'

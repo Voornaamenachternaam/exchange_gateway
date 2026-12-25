@@ -83,8 +83,15 @@ receives the token, pushes one already-prepared commit, and runs no branch code.
 The token travels in an environment-provided git config value
 (`GIT_CONFIG_VALUE_0`), never in argv and never on disk.
 
-`test_the_token_is_scoped_to_the_steps_that_need_it` and
-`test_the_repair_script_holds_no_token_while_it_runs_branch_code` fail if that
+The checkout in `prepare` also replaces the working tree, so it replaces
+`scripts/ci_autofix.sh` too: the job therefore copies the script from the
+default-branch checkout to `$RUNNER_TEMP` **before** anything runs, and both
+phases execute that copy. Otherwise the `push` step would run a script supplied
+by the branch it just checked out, with the token in scope.
+
+`test_the_token_is_scoped_to_the_steps_that_need_it`,
+`test_the_repair_script_holds_no_token_while_it_runs_branch_code` and
+`test_the_push_phase_runs_a_script_staged_outside_the_repository` fail if that
 separation is broken.
 
 Because the fetch in `prepare` is unauthenticated, the repository must be
@@ -106,6 +113,7 @@ action.
 | Fuzzing only compiled | `fuzz.yml` (`cargo fuzz run`, nightly + `run-fuzz`) | `test_the_triage_workflow_watches_every_gate_workflow` |
 | Benchmarks were recorded, never compared | `tests/bench_budget.py` + `performance.yml` | `bench_budget_tests.py` |
 | The repair step held a write token while it ran branch code | `ci-triage.yml` (per-step `GH_TOKEN`, `persist-credentials: false`) + the two-phase `ci_autofix.sh` | `test_the_token_is_scoped_to_the_steps_that_need_it`, `test_the_repair_script_holds_no_token_while_it_runs_branch_code` |
+| The push step would run a branch-supplied script (the repair checkout replaces the tree) | the trusted copy staged in `$RUNNER_TEMP` before `prepare` | `test_the_push_phase_runs_a_script_staged_outside_the_repository` |
 | A branch name reached a shell as code | `/tmp/key.txt` (the marker is read as data) | `test_the_branch_derived_marker_is_never_interpolated_into_a_shell_script` |
 
 ## 4. Operating it

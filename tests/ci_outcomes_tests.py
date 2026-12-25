@@ -220,8 +220,8 @@ class RepositoryMatchTest(unittest.TestCase):
         blob = (ROOT / ".github" / "workflows" / "ci-triage.yml").read_text(encoding="utf-8")
         self.assertNotIn("\n    env:\n      GH_TOKEN", blob)
         self.assertIn("persist-credentials: false", blob)
-        prepare = blob.index("bash scripts/ci_autofix.sh prepare")
-        push = blob.index("bash scripts/ci_autofix.sh push")
+        prepare = blob.index('bash "${RUNNER_TEMP}/ci_autofix.sh" prepare')
+        push = blob.index('bash "${RUNNER_TEMP}/ci_autofix.sh" push')
         self.assertLess(prepare, push)
 
     def test_the_repair_script_holds_no_token_while_it_runs_branch_code(self):
@@ -294,6 +294,16 @@ class RepositoryMatchTest(unittest.TestCase):
         self.assertEqual(workflow.count("ref: ${{ github.event.repository.default_branch }}"), 2)
         self.assertEqual(workflow.count("persist-credentials: false"), 2)
 
+
+    def test_the_push_phase_runs_a_script_staged_outside_the_repository(self):
+        # Catches: `prepare` checks the failing branch out, replacing the working
+        # tree - including the repair script - so `push` (which holds the token)
+        # must run the copy staged from the default-branch checkout instead.
+        workflow = (ROOT / ".github" / "workflows" / "ci-triage.yml").read_text(encoding="utf-8")
+        self.assertIn('install -m 0755 scripts/ci_autofix.sh "${RUNNER_TEMP}/ci_autofix.sh"', workflow)
+        self.assertIn('bash "${RUNNER_TEMP}/ci_autofix.sh" prepare', workflow)
+        self.assertIn('bash "${RUNNER_TEMP}/ci_autofix.sh" push', workflow)
+        self.assertNotIn("bash scripts/ci_autofix.sh pull", workflow)
 
     def test_the_triage_workflow_watches_every_gate_workflow(self):
         # Catches: adding a gate workflow that never reaches the triage loop.
