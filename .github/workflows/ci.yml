@@ -7,14 +7,17 @@ on:
   pull_request:
   workflow_dispatch:
 
-permissions:
-  actions: write # dispatch the required gates for a lockfile commit this job pushes
-  contents: write
+# No default scope: a write permission is granted to the one job that needs it, so
+# a job added later cannot inherit it (SonarCloud: write permissions at job level).
+permissions: {}
 
 jobs:
   test:
     name: Run cargo test, clippy, fmt, and fuzz check
     runs-on: ubuntu-latest
+    permissions:
+      actions: write # dispatch the required gates for the lockfile commit this job pushes
+      contents: write # the fuzz lockfile push
 
     steps:
       - name: Checkout code
