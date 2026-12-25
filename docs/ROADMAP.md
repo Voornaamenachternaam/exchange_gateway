@@ -163,7 +163,14 @@ Do not treat the gateway as production-ready until:
 - the exact Stalwart v1.1.0 container and Cloudflare route shape pass live
   tests;
 - repeated restarts, abandoned sessions, backend outages, and large-mailbox
-  tests show no lost changes or unbounded resource growth.
+  tests show no lost changes or unbounded resource growth;
+- **the gate is enforced, not merely printed:** the required checks of
+  `tests/ci_outcomes.py` are required status checks on `main`
+  (`scripts/apply-branch-protection.sh --apply`), every finished gate run gets a
+  disposition (`.github/workflows/ci-triage.yml`), the fuzz targets actually run
+  (`fuzz.yml`), and the benchmark numbers are compared against the `main`
+  baseline (`tests/bench_budget.py`) — see `docs/CI_OUTCOMES.md`. A release
+  claim that rests on a gate nobody enforced is not evidence.
 
 ## 8. External compatibility references
 

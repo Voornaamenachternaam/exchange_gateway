@@ -52,6 +52,39 @@ jobs:
       - name: Record Criterion benchmarks
         run: cargo bench --locked --bench hot_paths -- --save-baseline ci
 
+      - name: Download the benchmark baseline from the latest green main run
+        # A5: the numbers were recorded and never compared. Best-effort on
+        # purpose - the first run after this lands has nothing to download, and
+        # tests/bench_budget.py says so out loud and bootstraps instead.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          : > /tmp/baseline-status
+          run_id="$(gh run list --workflow performance.yml --branch main --status success --limit 1 \
+            --json databaseId --jq '.[0].databaseId // empty')"
+          if [ -z "${run_id}" ]; then
+            echo "no successful main run to take a baseline from" > /tmp/baseline-status
+            exit 0
+          fi
+          if gh run download "${run_id}" -n performance -D /tmp/baseline-criterion; then
+            echo "main run ${run_id}" > /tmp/baseline-status
+          else
+            echo "main run ${run_id} has no 'performance' artifact yet" > /tmp/baseline-status
+          fi
+
+      - name: Fail a benchmark that regressed past its budget
+        # A5: a benchmark that vanished, an unreadable estimate or a regression
+        # past BENCH_MAX_REGRESSION_PCT fails here (a missing baseline does not).
+        env:
+          BENCH_MAX_REGRESSION_PCT: "20"
+        run: |
+          python3 tests/bench_budget.py \
+            --current-dir target/criterion \
+            --baseline-dir /tmp/baseline-criterion \
+            --status-file /tmp/baseline-status
+
       - name: Upload performance artifacts
         if: always()
         uses: actions/upload-artifact@v7

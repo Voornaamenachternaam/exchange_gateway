@@ -1,0 +1,93 @@
+name: Fuzz
+
+# ADDITIONAL_TESTS A7 follow-through: before this, CI only ran
+# `cargo check --manifest-path fuzz/Cargo.toml` (does the fuzz crate compile),
+# so no fuzz TARGET was ever executed and a crash could not be found by CI.
+#
+# Cost control: a cargo-fuzz build with ASan is minutes per target, so the sweep
+# runs nightly (all targets, bounded) and on the `run-fuzz` PR label or a manual
+# dispatch - the same label-gated pattern the live (A2) and mutation (A4)
+# workflows use. It is NOT a required check; the required set is in
+# tests/ci_outcomes.py.
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Seconds per target"
+        type: string
+        default: "120"
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    if: github.event_name != 'pull_request' || github.event.label.name == 'run-fuzz'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - wbxml_decode
+          - wbxml_roundtrip
+          - wbxml_grammar
+          - icalendar_parse
+          - icalendar_grammar
+          - mapi_rop
+          - mapi_tnef
+    env:
+      FUZZ_SECONDS: ${{ inputs.seconds || '120' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Install the nightly toolchain cargo-fuzz needs
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Install cargo-fuzz (pinned)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz@0.13.2
+
+      - name: Restore the corpus for this target
+        uses: actions/cache@v6.1.0
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-${{ matrix.target }}-
+
+      - name: Fuzz ${{ matrix.target }}
+        working-directory: fuzz
+        run: |
+          set -euo pipefail
+          if [ "${FUZZ_SECONDS}" = "120" ] && [ "${GITHUB_EVENT_NAME}" = "schedule" ]; then
+            # The nightly sweep is the long one; a PR label run stays short.
+            budget=600
+          else
+            budget="${FUZZ_SECONDS}"
+          fi
+          cargo fuzz run "${{ matrix.target }}" -- \
+            -max_total_time="${budget}" \
+            -rss_limit_mb=2048 \
+            -print_final_stats=1
+
+      - name: Upload a crash and its reproducer
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: |
+            fuzz/artifacts/${{ matrix.target }}/
+            fuzz/corpus/${{ matrix.target }}/
+          if-no-files-found: ignore
+          retention-days: 30

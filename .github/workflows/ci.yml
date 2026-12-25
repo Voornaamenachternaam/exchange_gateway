@@ -62,17 +62,11 @@ jobs:
       - name: Validate fuzz lockfile
         run: cargo fetch --manifest-path fuzz/Cargo.toml --locked
 
-      - name: Commit updated fuzz lockfile
-        if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
-        run: |
-          set -euo pipefail
-          if ! git diff --quiet -- fuzz/Cargo.lock; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add fuzz/Cargo.lock
-            git commit -m "ci: update fuzz dependency lockfile [skip ci]"
-            git push origin "HEAD:${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
-          fi
+      - name: Run the CI-policy and gate unit tests
+        # A9: the triage classifier, the required-check list and the benchmark
+        # budget are pure functions with their own tests; a renamed workflow job
+        # or a stale fixer map fails here instead of silently unprotecting main.
+        run: python3 -m unittest discover -s tests -p '*_tests.py' -v
 
       - name: Run cargo test
         # A8: `--locked` runs the exact dependency set the lockfile pins;
@@ -94,6 +88,24 @@ jobs:
           set -euo pipefail
           cargo bench --locked --bench hot_paths -- --list | sed -n '1p'
           cargo bench --locked --bench hot_paths -- --save-baseline baseline --measurement-time 1
+
+      - name: Commit the regenerated fuzz lockfile (after the gates)
+        # A9: this used to run BEFORE the gates and push with `[skip ci]`, so the
+        # locked-dependency fix landed on a head no workflow ever tested. It now
+        # runs only after every gate passed, and the push carries no skip marker,
+        # so the new head gets its own run.
+        if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- fuzz/Cargo.lock; then
+            echo "fuzz/Cargo.lock is already current"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add fuzz/Cargo.lock
+          git commit -m "ci: update the fuzz dependency lockfile"
+          git push origin "HEAD:${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
 
   dependabot:
     name: Dependabot coverage for /fuzz
