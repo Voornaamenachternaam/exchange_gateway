@@ -157,6 +157,38 @@ pub struct AuthVerifier {
     commit_lock: Arc<Mutex<()>>,
 }
 
+/// RAII guard for a credential's in-flight probe lock.
+///
+/// Holds one reference to the credential's mutex for its whole lifetime —
+/// including while still WAITING — so the prune on release can never remove an
+/// entry another waiter still needs, and cancellation of a waiter drops that
+/// reference instead of leaking the entry. The entry is removed only when no
+/// other holder or waiter references the mutex; the previous
+/// `remove(key)`-on-release could delete a NEWER acquirer's entry, letting two
+/// cold probes for the same credential run concurrently (notably on a backend
+/// outage, whose `BackendUnavailable` outcome is never cached).
+struct InflightGuard {
+    key: String,
+    inflight: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    mutex: Option<Arc<tokio::sync::Mutex<()>>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        // Release the mutex and this guard's reference FIRST: the count checked
+        // below must reflect only OTHER holders and waiters.
+        self.guard.take();
+        self.mutex.take();
+        if let dashmap::mapref::entry::Entry::Occupied(entry) =
+            self.inflight.entry(self.key.clone())
+            && Arc::strong_count(entry.get()) == 1
+        {
+            entry.remove();
+        }
+    }
+}
+
 impl AuthVerifier {
     pub fn new(cfg: &Config) -> Self {
         // Standalone constructor (unit tests, MAPI test harnesses). It is not
@@ -511,13 +543,11 @@ impl AuthVerifier {
 
         let cache_key = format!("{}:{}", username, hash_password_fast(password));
 
-        // Layer 2: serialise concurrent probes for this credential.
-        let lock = self
-            .inflight
-            .entry(cache_key.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone();
-        let _guard = lock.lock().await;
+        // Layer 2: serialise concurrent probes for this credential. The guard
+        // prunes the map entry only when no other holder or waiter references
+        // the mutex (see [`InflightGuard`]), so a waiter that finishes after a
+        // newer acquirer installed a fresh mutex cannot remove THAT entry.
+        let _guard = self.lock_inflight(&cache_key).await;
 
         // Between `verify_outcome`'s cache check and acquiring the lock a
         // concurrent winner may have cached the result for this exact
@@ -527,7 +557,6 @@ impl AuthVerifier {
                 Cached::Valid => AuthOutcome::Verified,
                 Cached::Invalid => AuthOutcome::InvalidCredentials,
             };
-            self.release_inflight(&cache_key, &_guard);
             return outcome;
         }
 
@@ -547,7 +576,6 @@ impl AuthVerifier {
                         Cached::Valid => AuthOutcome::Verified,
                         Cached::Invalid => AuthOutcome::InvalidCredentials,
                     };
-                    self.release_inflight(&cache_key, &_guard);
                     return outcome;
                 }
             }
@@ -559,18 +587,32 @@ impl AuthVerifier {
             crate::metrics::app_metrics().record_auth_backend_unavailable(self.backend_label());
         }
         self.update_breaker(username, outcome);
-        self.release_inflight(&cache_key, &_guard);
         outcome
     }
 
-    /// Release this credential's in-flight dedup slot so the map cannot grow
-    /// without bound. The slot is removed while the caller still holds the
-    /// guard; a waiter that already resolved the same `Arc` keeps its own
-    /// reference and, after acquiring, re-checks the credential cache (a hit
-    /// for a `Valid`/`Invalid` result), so the removal cannot let a duplicate
-    /// probe slip through for a cached outcome.
-    fn release_inflight(&self, cache_key: &str, _guard: &tokio::sync::MutexGuard<'_, ()>) {
-        self.inflight.remove(cache_key);
+    /// The ONE mutex for a credential's in-flight dedup slot, created atomically
+    /// if absent, and acquired.
+    ///
+    /// `DashMap::entry` is a single shard-locked get-or-insert, so two callers
+    /// that both find the key absent cannot each install their own mutex (which
+    /// would let two cold probes for the same credential run concurrently).
+    /// The returned guard is created BEFORE the lock is awaited and prunes the
+    /// map entry only when no other holder or waiter references the mutex, so
+    /// the map stays bounded and cancellation cannot pin an entry.
+    async fn lock_inflight(&self, cache_key: &str) -> InflightGuard {
+        let mutex = self
+            .inflight
+            .entry(cache_key.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let mut guard = InflightGuard {
+            key: cache_key.to_string(),
+            inflight: self.inflight.clone(),
+            mutex: Some(mutex.clone()),
+            guard: None,
+        };
+        guard.guard = Some(mutex.lock_owned().await);
+        guard
     }
 
     /// Label describing which backend arbitrates authentication, for the
