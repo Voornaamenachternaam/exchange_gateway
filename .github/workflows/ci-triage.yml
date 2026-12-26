@@ -1,0 +1,554 @@
+name: CI outcome triage
+
+# ADDITIONAL_TESTS A9: every finished gate run gets exactly one disposition, so
+# a red result cannot sit unnoticed and a mechanical break repairs itself.
+#
+#   resolve   the run passed -> the tracked issue/comment is closed
+#   ignore    cancelled/stale (superseded by a newer push), neutral or skipped
+#   retry     only runner/tooling steps failed -> re-run the failed jobs once
+#   autofix   only rustfmt / fuzz-lockfile / clippy-fixable steps failed on a
+#             same-repository, non-default branch -> repair, push, dispatch the
+#             gate for the repaired head
+#   escalate  anything a machine must not decide -> one deduplicated issue (or
+#             one sticky PR comment) naming the failing job and step
+#
+# The decision itself is made by tests/ci_outcomes.py (unit-tested offline); this
+# file only executes it. The automation never edits tested code, never closes a
+# PR, never merges and never pushes to a branch this repository does not own.
+#
+# Three jobs, in this order, because a credential must never share a runner with
+# branch code (a branch-controlled build script can rewrite anything the same
+# runner later executes):
+#
+#   triage   decides, retries, files/resolves the record. Runs no branch code.
+#   repair   checks the failing branch out and runs the fixers. NO token at all,
+#            and its runner is thrown away; it uploads a patch of the diff.
+#   publish  applies that patch to the authorized commit on a fresh runner, with
+#            the token, and runs no branch code.
+#
+# There is deliberately NO `concurrency:` block. GitHub keeps only ONE pending
+# member per concurrency group, so a branch-wide group REPLACES a pending run and
+# that completion would never get a disposition. Exclusivity is logical instead:
+# only the newest run of this workflow on this branch+event changes a record
+# (`RUN_IS_CURRENT`), and the repair is a compare-and-swap push (the destination
+# must still be at the failed commit).
+
+on:
+  workflow_run:
+    workflows:
+      - "CI"
+      - "Coverage"
+      - "Deployment connectivity"
+      - "Performance"
+      - "Mutation testing"
+      - "Fuzz"
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  triage:
+    name: Disposition of ${{ github.event.workflow_run.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: write # gh run rerun
+      contents: read # the default-branch decision script
+      issues: write
+      pull-requests: write
+    env:
+      GITHUB_REPOSITORY: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+    steps:
+      - name: Checkout the default branch (the trusted decision script)
+        # S7631: this workflow_run checkout takes NO code from the triggering run.
+        # The ref is the default branch and `persist-credentials: false` keeps any
+        # git credential out of the tree, so nothing a failing branch contains can
+        # reach a token. NOSONAR: trusted default-branch ref, by design.
+        uses: actions/checkout@v7 # NOSONAR
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Build the run document
+        id: document
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}" > /tmp/run-raw.json
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/jobs" > /tmp/jobs-raw.json
+          branch="$(jq -r '.head_branch // ""' /tmp/run-raw.json)"
+          event="$(jq -r '.event // ""' /tmp/run-raw.json)"
+          head_sha="$(jq -r '.head_sha // ""' /tmp/run-raw.json)"
+          workflow_path="$(jq -r '.path // ""' /tmp/run-raw.json)"
+          default_branch="$(jq -r '.repository.default_branch // ""' /tmp/run-raw.json)"
+          if [[ -z "${head_sha}" || -z "${workflow_path}" || -z "${default_branch}" ]]; then
+            echo "::error::the run document lacks head_sha, path or default_branch; refusing to guess"
+            exit 1
+          fi
+          same_repo=false
+          if [[ "$(jq -r '.head_repository.full_name // ""' /tmp/run-raw.json)" == "${GITHUB_REPOSITORY}" ]]; then
+            same_repo=true
+          fi
+          pr_number="$(jq -r '.pull_requests[0].number // empty' /tmp/run-raw.json)"
+          if [[ -z "${pr_number}" ]]; then
+            # `pull_requests` is empty for some runs (notably fork-origin
+            # pull_request runs), which used to leave the failure with NO
+            # destination at all: the PR-comment steps need a number and the
+            # branch-issue steps refuse a foreign branch. Resolve the PR from the
+            # head commit instead. Repair stays disabled for forks (`same_repo`).
+            # The association can list several pull requests (the same commit may
+            # be proposed against more than one base), so the choice is made from
+            # the head commit, the base repository and the default branch - never
+            # from "the first open one".
+            gh api "repos/${GITHUB_REPOSITORY}/commits/${head_sha}/pulls" > /tmp/pulls.json
+            pr_number="$(python3 tests/ci_outcomes.py --select-pr /tmp/pulls.json \
+              --repository "${GITHUB_REPOSITORY}" --head-sha "${head_sha}" \
+              --default-branch "${default_branch}")"
+          fi
+          # Only the newest run of this workflow on this branch and event may change
+          # a record: an older success must not close a newer failure's issue, and an
+          # older failure must not reopen one after the newer head went green.
+          run_is_current=false
+          if [[ -n "${branch}" ]]; then
+            newest="$(gh api --method GET \
+              "repos/${GITHUB_REPOSITORY}/actions/workflows/$(basename "${workflow_path}")/runs" \
+              -f branch="${branch}" -f event="${event}" -f per_page=1 \
+              --jq '.workflow_runs[0].id // empty' || true)"
+            [[ "${newest}" == "${RUN_ID}" ]] && run_is_current=true
+          fi
+          if [[ -n "${pr_number}" ]]; then
+            pr_head="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr_number}" --jq '.head.sha' || true)"
+            [[ "${pr_head}" == "${head_sha}" ]] || run_is_current=false
+          fi
+          {
+            echo "SAME_REPO=${same_repo}"
+            echo "PR_NUMBER=${pr_number}"
+            echo "RUN_IS_CURRENT=${run_is_current}"
+            echo "BRANCH=${branch}"
+          } >> "$GITHUB_ENV"
+          {
+            echo "run_is_current=${run_is_current}"
+            echo "same_repo=${same_repo}"
+            echo "pr_number=${pr_number}"
+            echo "branch=${branch}"
+          } >> "$GITHUB_OUTPUT"
+          jq -s --argjson same_repo "${same_repo}" --arg default_branch "${default_branch}" --arg workflow_path "${workflow_path}" '
+            .[0] as $run | {
+              workflow: $run.name,
+              conclusion: $run.conclusion,
+              event: $run.event,
+              branch: $run.head_branch,
+              default_branch: $default_branch,
+              workflow_path: $workflow_path,
+              head_sha: $run.head_sha,
+              url: $run.html_url,
+              attempt: ($run.run_attempt // 1),
+              same_repo: $same_repo,
+              jobs: [.[1].jobs[] | {
+                name: .name,
+                conclusion: .conclusion,
+                steps: [.steps[]? | {name: .name, conclusion: .conclusion}]
+              }]
+            }' /tmp/run-raw.json /tmp/jobs-raw.json > /tmp/run.json
+          jq -c '{workflow, conclusion, event, branch, attempt, same_repo}' /tmp/run.json
+
+      - name: Decide
+        id: decide
+        run: |
+          set -euo pipefail
+          python3 tests/ci_outcomes.py --decide /tmp/run.json > /tmp/decision.json
+          cat /tmp/decision.json
+          jq -r .key /tmp/decision.json > /tmp/key.txt
+          echo "action=$(jq -r .action /tmp/decision.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Export the decision for the repair jobs
+        id: export
+        run: |
+          set -euo pipefail
+          {
+            echo "decision<<DECISION_EOF"
+            jq -c . /tmp/decision.json
+            echo "DECISION_EOF"
+            echo "run<<RUN_EOF"
+            jq -c . /tmp/run.json
+            echo "RUN_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Note a stale run whose record the newer head owns
+        if: env.RUN_IS_CURRENT != 'true' && (steps.decide.outputs.action == 'escalate' || steps.decide.outputs.action == 'resolve')
+        run: |
+          echo "::notice::${BRANCH:-default} has a newer run of this workflow; that run owns the record, so this one changes nothing"
+
+      - name: Retry the failed jobs once (retry)
+        if: steps.decide.outputs.action == 'retry' && env.RUN_IS_CURRENT == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh run rerun "${RUN_ID}" --failed
+
+      - name: Render the failure body (escalate)
+        if: steps.decide.outputs.action == 'escalate'
+        run: |
+          set -euo pipefail
+          python3 tests/ci_outcomes.py --render /tmp/run.json > /tmp/body.md
+          cat /tmp/body.md
+
+      - name: File or update the tracked issue (escalate, branch run)
+        if: steps.decide.outputs.action == 'escalate' && env.RUN_IS_CURRENT == 'true' && env.SAME_REPO == 'true' && env.PR_NUMBER == ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          key="$(cat /tmp/key.txt)"
+          gh label create ci-failure --color B60205 --description "A gate failed and needs a human" 2>/dev/null || true
+          existing="$(gh issue list --state open --limit 200 --json number,body \
+            | jq -r --arg k "${key}" '.[] | select(.body | contains($k)) | .number' | head -n 1)"
+          title="CI failure: $(jq -r .workflow /tmp/run.json) on $(jq -r '.branch // "default"' /tmp/run.json)"
+          if [[ -n "${existing}" ]]; then
+            gh issue comment "${existing}" --body-file /tmp/body.md
+            echo "updated issue #${existing}"
+          else
+            if ! gh issue create --title "${title}" --body-file /tmp/body.md --label ci-failure; then
+              gh issue create --title "${title}" --body-file /tmp/body.md
+            fi
+          fi
+
+      - name: Post or update the sticky PR comment (escalate, PR run)
+        if: steps.decide.outputs.action == 'escalate' && env.RUN_IS_CURRENT == 'true' && env.PR_NUMBER != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          key="$(cat /tmp/key.txt)"
+          # `--slurp` makes --paginate one JSON array of pages, so the jq below sees
+          # every comment on a long PR (a plain --paginate concatenates pages).
+          existing="$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments?per_page=100" \
+            | jq -r --arg k "${key}" '.[][] | select(.body | contains($k)) | .id' | head -n 1)"
+          if [[ -n "${existing}" ]]; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing}" -F body=@/tmp/body.md > /dev/null
+            echo "updated comment ${existing}"
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -F body=@/tmp/body.md > /dev/null
+            echo "posted a new comment on #${PR_NUMBER}"
+          fi
+
+      - name: Close the tracked issue (resolve)
+        if: steps.decide.outputs.action == 'resolve' && env.RUN_IS_CURRENT == 'true' && env.SAME_REPO == 'true' && env.PR_NUMBER == ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          key="$(cat /tmp/key.txt)"
+          existing="$(gh issue list --state open --limit 200 --json number,body \
+            | jq -r --arg k "${key}" '.[] | select(.body | contains($k)) | .number' | head -n 1)"
+          if [[ -n "${existing}" ]]; then
+            gh issue close "${existing}" --comment "Resolved: this workflow passed at $(jq -r .head_sha /tmp/run.json)."
+            echo "closed issue #${existing}"
+          else
+            echo "no tracked issue for ${key}"
+          fi
+
+      - name: Mark the sticky PR comment resolved (resolve)
+        if: steps.decide.outputs.action == 'resolve' && env.RUN_IS_CURRENT == 'true' && env.PR_NUMBER != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          key="$(cat /tmp/key.txt)"
+          # `--slurp` makes --paginate one JSON array of pages, so the jq below sees
+          # every comment on a long PR (a plain --paginate concatenates pages).
+          existing="$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments?per_page=100" \
+            | jq -r --arg k "${key}" '.[][] | select(.body | contains($k)) | .id' | head -n 1)"
+          if [[ -n "${existing}" ]]; then
+            printf '%s\n\nResolved: this workflow passed at %s.\n' \
+              "$(gh api "repos/${GITHUB_REPOSITORY}/issues/comments/${existing}" --jq .body)" \
+              "$(jq -r .head_sha /tmp/run.json)" > /tmp/body.md
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing}" -F body=@/tmp/body.md > /dev/null
+            echo "marked comment ${existing} resolved"
+          fi
+
+      - name: Report an automation failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          body="The CI triage automation failed while handling run ${RUN_ID}: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          if [[ -n "${PR_NUMBER:-}" ]]; then
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -f body="${body}" > /dev/null || true
+          else
+            gh issue create --title "CI triage automation failed" --body "${body}" || true
+          fi
+    outputs:
+      action: ${{ steps.decide.outputs.action }}
+      decision: ${{ steps.export.outputs.decision }}
+      run: ${{ steps.export.outputs.run }}
+      run_is_current: ${{ steps.document.outputs.run_is_current }}
+      same_repo: ${{ steps.document.outputs.same_repo }}
+      pr_number: ${{ steps.document.outputs.pr_number }}
+      branch: ${{ steps.document.outputs.branch }}
+
+  repair:
+    name: Prepare the mechanical repair (no credential)
+    needs: triage
+    if: needs.triage.outputs.action == 'autofix' && needs.triage.outputs.run_is_current == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Read-only on purpose: this job executes branch code (cargo/rustfmt build
+    # scripts), so it must hold no token that could write anywhere.
+    permissions:
+      contents: read
+    env:
+      GITHUB_REPOSITORY: ${{ github.repository }}
+    steps:
+      - name: Checkout the default branch (the trusted repair script)
+        uses: actions/checkout@v7 # NOSONAR
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Stage the trusted repair script outside the repository
+        # `prepare` checks the failing branch out, which replaces the working tree
+        # - including this script - so the copy is taken from the default-branch
+        # checkout BEFORE anything runs.
+        run: |
+          set -euo pipefail
+          install -m 0755 scripts/ci_autofix.sh "${RUNNER_TEMP}/ci_autofix.sh"
+
+      - name: Write the decision and run documents
+        env:
+          DECISION: ${{ needs.triage.outputs.decision }}
+          RUN: ${{ needs.triage.outputs.run }}
+        run: |
+          set -euo pipefail
+          printf '%s' "${DECISION}" > /tmp/decision.json
+          printf '%s' "${RUN}" > /tmp/run.json
+          jq -e '.fixers | length > 0' /tmp/decision.json > /dev/null
+
+      - name: Install the Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # ratchet:dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: clippy,rustfmt
+
+      - name: Cache cargo for the repair
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-triage-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-triage-
+
+      - name: Repair mechanically (no credentials in scope)
+        # Runs the fixers over branch code, so this step gets no token at all:
+        # the checkout above persisted none and GH_TOKEN is not in the job env.
+        id: repair
+        run: |
+          set +e
+          bash "${RUNNER_TEMP}/ci_autofix.sh" prepare /tmp/decision.json /tmp/run.json /tmp/repair.patch
+          code=$?
+          set -e
+          case "${code}" in
+            0) echo "prepared=true" >> "$GITHUB_OUTPUT" ;;
+            2) echo "no_change=true" >> "$GITHUB_OUTPUT"
+               echo "::notice::the mechanical repair produced no change; escalating to a human" ;;
+            3) echo "superseded=true" >> "$GITHUB_OUTPUT"
+               echo "::notice::the branch moved since the failed run; the newer head gets its own triage" ;;
+            *) echo "::error::the mechanical repair failed (exit ${code}); escalating to a human"
+               echo "no_change=true" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+      - name: Upload the prepared patch
+        # The patch is untrusted (a branch build script could have produced it);
+        # the publish job validates every path it touches before pushing.
+        if: steps.repair.outputs.prepared == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-repair-patch
+          path: /tmp/repair.patch
+          retention-days: 1
+          if-no-files-found: error
+    outputs:
+      prepared: ${{ steps.repair.outputs.prepared }}
+      no_change: ${{ steps.repair.outputs.no_change }}
+      superseded: ${{ steps.repair.outputs.superseded }}
+
+  publish:
+    name: Publish the repair (credential only, no branch code)
+    needs: [triage, repair]
+    if: always() && needs.triage.outputs.action == 'autofix' && needs.triage.outputs.run_is_current == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: write # dispatch the gate for the repaired head
+      contents: write # the repair push
+      issues: write
+      pull-requests: write
+    env:
+      GITHUB_REPOSITORY: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      PR_NUMBER: ${{ needs.triage.outputs.pr_number }}
+      SAME_REPO: ${{ needs.triage.outputs.same_repo }}
+      NO_CHANGE: ${{ needs.repair.outputs.no_change }}
+    steps:
+      - name: Checkout the default branch (the trusted publish script)
+        uses: actions/checkout@v7 # NOSONAR
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Stage the trusted repair script outside the repository
+        run: |
+          set -euo pipefail
+          install -m 0755 scripts/ci_autofix.sh "${RUNNER_TEMP}/ci_autofix.sh"
+
+      - name: Derive the dispatch list from the trusted checkout
+        # `publish` checks the failed commit out in the workspace, so a later step
+        # that ran `tests/ci_outcomes.py` from there would execute branch code with
+        # this job's write token. The list is derived HERE, from the default-branch
+        # checkout, and read from outside the repository afterwards.
+        run: |
+          set -euo pipefail
+          install -m 0755 tests/ci_outcomes.py "${RUNNER_TEMP}/ci_outcomes.py"
+          python3 "${RUNNER_TEMP}/ci_outcomes.py" --dispatch-workflows > "${RUNNER_TEMP}/dispatch.txt"
+          if [[ ! -s "${RUNNER_TEMP}/dispatch.txt" ]]; then
+            echo "::error::the required-workflow list is empty; a repaired head would be unvalidated"
+            exit 1
+          fi
+
+      - name: Write the run document
+        env:
+          RUN: ${{ needs.triage.outputs.run }}
+        run: |
+          set -euo pipefail
+          printf '%s' "${RUN}" > /tmp/run.json
+
+      - name: Download the prepared patch
+        if: needs.repair.outputs.prepared == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: ci-repair-patch
+          path: /tmp/repair
+
+      - name: Publish the repair (token only, no branch code runs here)
+        # `publish` fetches the authorized commit, applies the validated patch with
+        # git plumbing (no build script runs), compare-and-swaps the destination and
+        # pushes. It runs no branch code, so it is the only step that gets the token.
+        id: publish
+        if: needs.repair.outputs.prepared == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          bash "${RUNNER_TEMP}/ci_autofix.sh" publish /tmp/run.json /tmp/repair/repair.patch
+          code=$?
+          set -e
+          case "${code}" in
+            0) echo "published=true" >> "$GITHUB_OUTPUT" ;;
+            3) echo "::notice::the branch moved or was deleted; the newer head gets its own triage" ;;
+            *) echo "::error::the repair could not be published (exit ${code})"; exit 1 ;;
+          esac
+
+      - name: Start every required gate for the repaired head
+        # A push made with the workflow token does not trigger workflows, so the
+        # repaired head would otherwise never run the gate it was repaired for -
+        # and the push invalidated EVERY required check, not only the one that
+        # failed. The list is derived from REQUIRED_CHECKS (tests/ci_outcomes.py),
+        # so a check that moves to another workflow cannot be left undispached.
+        if: steps.publish.outputs.published == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          branch="$(jq -r '.branch' /tmp/run.json)"
+          mapfile -t workflows < "${RUNNER_TEMP}/dispatch.txt"
+          if [[ "${#workflows[@]}" -eq 0 ]]; then
+            echo "::error::the required-workflow list is empty; the repaired head would be unvalidated"
+            exit 1
+          fi
+          for path in "${workflows[@]}"; do
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/workflows/$(basename "${path}")/dispatches" \
+              -f ref="${branch}"
+            echo "dispatched $(basename "${path}") on ${branch}"
+          done
+
+      - name: Render the failure body
+        if: env.NO_CHANGE == 'true' || needs.repair.result != 'success'
+        run: |
+          set -euo pipefail
+          python3 tests/ci_outcomes.py --render /tmp/run.json > /tmp/body.md
+          if [[ "${NO_CHANGE}" == "true" ]]; then
+            printf '\nThe mechanical repair produced no change, so this failure needs a human.\n' >> /tmp/body.md
+          else
+            printf '\nThe mechanical repair did not complete (the preparation job failed); see the triage run log.\n' >> /tmp/body.md
+          fi
+          cat /tmp/body.md
+
+      - name: File or update the tracked issue (branch run)
+        if: (env.NO_CHANGE == 'true' || needs.repair.result != 'success') && env.SAME_REPO == 'true' && env.PR_NUMBER == ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          key="$(python3 tests/ci_outcomes.py --decide /tmp/run.json | jq -r .key)"
+          gh label create ci-failure --color B60205 --description "A gate failed and needs a human" 2>/dev/null || true
+          existing="$(gh issue list --state open --limit 200 --json number,body \
+            | jq -r --arg k "${key}" '.[] | select(.body | contains($k)) | .number' | head -n 1)"
+          title="CI failure: $(jq -r .workflow /tmp/run.json) on $(jq -r '.branch // "default"' /tmp/run.json)"
+          if [[ -n "${existing}" ]]; then
+            gh issue comment "${existing}" --body-file /tmp/body.md
+            echo "updated issue #${existing}"
+          else
+            if ! gh issue create --title "${title}" --body-file /tmp/body.md --label ci-failure; then
+              gh issue create --title "${title}" --body-file /tmp/body.md
+            fi
+          fi
+
+      - name: Post or update the sticky PR comment (PR run)
+        if: (env.NO_CHANGE == 'true' || needs.repair.result != 'success') && env.PR_NUMBER != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          key="$(python3 tests/ci_outcomes.py --decide /tmp/run.json | jq -r .key)"
+          # `--slurp` makes --paginate one JSON array of pages, so the jq below sees
+          # every comment on a long PR (a plain --paginate concatenates pages).
+          existing="$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments?per_page=100" \
+            | jq -r --arg k "${key}" '.[][] | select(.body | contains($k)) | .id' | head -n 1)"
+          if [[ -n "${existing}" ]]; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing}" -F body=@/tmp/body.md > /dev/null
+            echo "updated comment ${existing}"
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -F body=@/tmp/body.md > /dev/null
+            echo "posted a new comment on #${PR_NUMBER}"
+          fi
+
+      - name: Mark the escalation as reported
+        id: reported
+        if: env.NO_CHANGE == 'true' || needs.repair.result != 'success'
+        run: echo "reported=true" >> "$GITHUB_OUTPUT"
+
+      - name: Fail this run after a failed or empty repair
+        # The issue/comment above is now the human's record; this keeps the run red
+        # too, so the disposition is visible in the Actions list, not only in a body.
+        if: steps.reported.outputs.reported == 'true'
+        run: |
+          echo "::error::the mechanical repair did not produce a pushable commit; a human must act"
+          exit 1
+
+      - name: Report an automation failure
+        if: failure() && steps.reported.outputs.reported != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          body="The CI triage automation failed while handling run ${RUN_ID}: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          if [[ -n "${PR_NUMBER:-}" ]]; then
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -f body="${body}" > /dev/null || true
+          else
+            gh issue create --title "CI triage automation failed" --body "${body}" || true
+          fi

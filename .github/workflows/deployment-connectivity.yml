@@ -32,5 +32,18 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
+      - name: Run the cloudflared ingress gate unit tests
+        # The gate must FAIL on an ingress rule it cannot parse (a `>-` block
+        # scalar, a flow mapping, an anchor) instead of skipping it, and must
+        # require exactly the expected hostname pair with no path restriction.
+        run: python3 -m unittest discover -s tests -p 'cloudflared_ingress_gate_tests.py' -v
+
+      - name: Run the external probe's transport-failure self-test
+        # The probe itself needs the real DNS/tunnel (operator-run), but its
+        # classification is pinned here against a local HTTP server and a
+        # reserved `.invalid` name: a refused connection or an absent DNS record
+        # must never be read as "not routed".
+        run: bash tests/deployment_external_probe.sh --self-test
+
       - name: Run deployment connectivity gate
         run: bash tests/deployment_connectivity.sh
