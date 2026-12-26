@@ -557,11 +557,6 @@ fn take_require_extensions(script: &str) -> (String, Vec<String>) {
     (kept.join("\n"), exts)
 }
 
-/// Render the full script: existing non-rule content + the freshly generated
-/// rules section. `resolve_folder` maps a MAPI folder id (the 64-bit hash
-/// derived from the backend mailbox id) back to the JMAP mailbox id used by
-/// Sieve `fileinto`. The returned rule list carries the re-derived `ST_ERROR`
-/// bits so the caller can persist them.
 /// Ceiling on the rendered Sieve script (bytes).
 ///
 /// Stalwart v1.2.2+ enforces a size limit on an uploaded `SieveScript` blob and
@@ -596,6 +591,11 @@ pub fn truncate_script_to_headers(script: &str, max_bytes: usize) -> String {
     out
 }
 
+/// Render the full script: existing non-rule content + the freshly generated
+/// rules section. `resolve_folder` maps a MAPI folder id (the 64-bit hash
+/// derived from the backend mailbox id) back to the JMAP mailbox id used by
+/// Sieve `fileinto`. The returned rule list carries the re-derived `ST_ERROR`
+/// bits so the caller can persist them.
 pub fn render_script(
     existing_script: &str,
     rules: &[StoredRule],
