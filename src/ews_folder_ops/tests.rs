@@ -1,7 +1,7 @@
 use super::{
     AuthContext, SecretString, StatusCode, all_attrs, config_folder_key, first_attr, folder_id_el,
-    handle_copy_folder, handle_delete_folder, handle_move_folder, handle_update_folder,
-    raw_inner_xml,
+    handle_copy_folder, handle_create_folder, handle_delete_folder, handle_move_folder,
+    handle_update_folder, raw_inner_xml,
 };
 
 #[test]
@@ -46,6 +46,41 @@ fn folder_id_element_is_wellformed() {
     let el = folder_id_el("id<>");
     assert!(el.contains("Id=\"id&lt;&gt;\""));
     assert!(el.contains("ChangeKey=\"1\""));
+}
+
+// ---- CreateFolder input validation -----------------------------------
+
+#[tokio::test]
+async fn create_folder_rejects_control_characters_in_display_name() {
+    // The refusal happens BEFORE Mailbox/set: Stalwart v1.2.2+ refuses a
+    // mailbox name holding a control character. `&#x7f;` (DEL) is legal XML
+    // 1.0 and `char::is_control()`, so this is a reachable request.
+    let (base, calls) = spawn_delete_stub(vec![json!({"id": "mb-1", "parentId": null})]).await;
+    let state = state_with_mapped_folder(base).await;
+    let auth = AuthContext {
+        username: "u@example.com".to_string(),
+        password: SecretString::from("pw"),
+    };
+    let body = r#"<?xml version="1.0"?><m:CreateFolder xmlns:m="m" xmlns:t="t"><m:ParentFolderId><t:FolderId Id="mb-1"/></m:ParentFolderId><m:Folders><t:Folder><t:DisplayName>Pro&#x7f;jects</t:DisplayName></t:Folder></m:Folders></m:CreateFolder>"#;
+    let text = body_text(handle_create_folder(&state, &auth, body).await).await;
+    assert!(
+        text.contains("ErrorInvalidProperty"),
+        "a control character must be an invalid property: {text}"
+    );
+    let recorded = calls.lock().await.clone();
+    let mailbox_set = recorded.iter().any(|call| {
+        call.get("methodCalls")
+            .and_then(|c| c.as_array())
+            .is_some_and(|calls| {
+                calls
+                    .iter()
+                    .any(|c| c.get(0).and_then(|v| v.as_str()) == Some("Mailbox/set"))
+            })
+    });
+    assert!(
+        !mailbox_set,
+        "a malformed DisplayName must never reach Mailbox/set"
+    );
 }
 
 // ---- DeleteFolder hard-delete mirror tests ---------------------------
