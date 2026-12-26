@@ -5712,3 +5712,32 @@ fn availability_method_error_classifies_backend_conditions() {
     assert!(other.downcast_ref::<AvailabilityUnsupported>().is_none());
     assert!(other.to_string().contains("serverFail"));
 }
+
+#[test]
+fn header_section_bound_is_exact_at_the_ceiling() {
+    // The guard is `>`, so a header section of exactly `limit` bytes is
+    // ACCEPTED and one byte more is refused; a `>=` mutation must fail this.
+    // 60 bytes of header + the 4-byte blank line = 64.
+    let mut at = b"X-Pad: ".to_vec();
+    at.extend(std::iter::repeat_n(b'a', 60 - at.len()));
+    at.extend_from_slice(b"\r\n\r\nbody");
+    assert_eq!(header_section_len(&at), 64);
+    assert!(check_header_section(&at, 64).is_ok(), "exactly at the cap");
+
+    let mut past = b"X-Pad: ".to_vec();
+    past.extend(std::iter::repeat_n(b'a', 61 - past.len()));
+    past.extend_from_slice(b"\r\n\r\nbody");
+    assert_eq!(header_section_len(&past), 65);
+    assert!(check_header_section(&past, 64).is_err(), "one byte past");
+}
+
+#[test]
+fn header_section_bound_measures_the_header_only() {
+    // A huge BODY is not the header section: only the bytes up to the first
+    // blank line count, so a 1 MiB body never trips the header cap.
+    let mut raw = b"From: a@b\r\nTo: c@d\r\n\r\n".to_vec();
+    raw.extend(std::iter::repeat_n(b'x', 2 * 1024 * 1024));
+    assert_eq!(header_section_len(&raw), 22);
+    assert!(check_header_section(&raw, 22).is_ok());
+    assert!(check_header_section(&raw, 21).is_err());
+}

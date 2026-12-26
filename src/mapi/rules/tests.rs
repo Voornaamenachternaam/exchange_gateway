@@ -554,3 +554,17 @@ fn max_sieve_script_bytes_is_far_above_a_realistic_rule_set() {
         realistic.0.len()
     );
 }
+
+#[test]
+fn truncate_script_bound_is_exact_at_the_ceiling() {
+    // `<= max_bytes` keeps the script untouched: exactly at the cap is NOT a
+    // truncation (a `>=` mutation would silently drop every rule here).
+    let script = "require [\"fileinto\"];\nkeep;\n";
+    let exact = script.len();
+    assert_eq!(truncate_script_to_headers(script, exact), script);
+    assert_ne!(
+        truncate_script_to_headers(script, exact - 1),
+        script,
+        "one byte below the cap must truncate"
+    );
+}
