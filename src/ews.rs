@@ -9365,8 +9365,7 @@ async fn handle_create_item(state: &Arc<AppState>, auth: &AuthContext, body: &st
 fn ews_email_set_error(e: &anyhow::Error) -> (&'static str, &'static str) {
     if let Some(err) = e
         .chain()
-        .filter_map(|c| c.downcast_ref::<crate::jmap::JmapSetError>())
-        .next()
+        .find_map(|c| c.downcast_ref::<crate::jmap::JmapSetError>())
     {
         if err.is_permission() {
             return ("ErrorAccessDenied", "Access is denied");

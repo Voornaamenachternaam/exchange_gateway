@@ -2831,9 +2831,7 @@ impl JmapClient {
     /// Conforming batch size for an `Email/set` call: the advertised
     /// `maxObjectsInSet`, capped by `COPY_BATCH` and floored at 1.
     fn set_batch_limit(&self, session: &JmapSession) -> usize {
-        Self::COPY_BATCH
-            .min(session_max_objects_in_set(session))
-            .max(1)
+        Self::COPY_BATCH.min(session_max_objects_in_set(session).max(1))
     }
 
     /// Download a raw blob by `blobId` (RFC 8621 §4.1.3 `downloadUrl`).
