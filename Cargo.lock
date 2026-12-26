@@ -1015,9 +1015,9 @@ checksum = "34aa73646ffb006b8f5147f3dc182bd4bcb190227ce861fc4a4844bf8e3cb2c0"
 
 [[package]]
 name = "encodify"
-version = "1.0.2"
+version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e95d6e27686e1d6991a3077f4dbec9d33d18903466d234165ad86cd08c3ebc79"
+checksum = "f92334f4c594236f80f4f6a59d60d5c800fcac843a74c773602d862fa35d5390"
 dependencies = [
  "memchr",
  "simdutf8",
@@ -1110,7 +1110,7 @@ dependencies = [
  "lettre",
  "loom",
  "lru",
- "mail-parser 1.0.6",
+ "mail-parser 1.1.1",
  "memchr",
  "mime",
  "moka",
@@ -1502,9 +1502,9 @@ dependencies = [
 
 [[package]]
 name = "hashify"
-version = "0.3.2"
+version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04a037b1848eada162d6534c206770180e6bfc0eaa97292250c3e7179d8b1f73"
+checksum = "f1966622962302c79db357eb51f3ef711f31f484722dabda3fb1874d5edd82eb"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2169,12 +2169,12 @@ dependencies = [
 
 [[package]]
 name = "mail-parser"
-version = "1.0.6"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6379255df2007202a5aa9999f2fccbff6d74607e04a5692d708eda01c366a1c7"
+checksum = "77017f93a46574a425c8d34ebbc751adee3f879dd0d9b02c92b6b3172765b701"
 dependencies = [
  "encodify",
- "hashify 0.3.2",
+ "hashify 0.3.3",
  "memchr",
  "simdutf8",
 ]
