@@ -115,29 +115,7 @@ which is *stricter* than the gateway's current never-crash lint gate (that gate
 covers `unwrap`/`expect`/`panic`/`unreachable`/`todo`/`unimplemented` but not
 indexing, arithmetic or casts).
 
-### 2.1 Licence boundary (a real blocker for literal "copy")
-
-Stalwart is **AGPL-3.0-only** (dual-licensed with the Stalwart Enterprise
-License). The `exchange-proto` crate is explicitly `license = "AGPL-3.0-only"`.
-`exchange_gateway` currently declares **no licence** (`Cargo.toml` has no
-`license` field and there is no `LICENSE` file).
-
-Consequences for the *Action* column in §4–§6:
-
-* **`Port`** (lift code/tables) is only acceptable if the project adopts
-  `AGPL-3.0-only` (a distribution decision the maintainer must make). Until
-  then, treat `Port` entries as *"re-derive from the in-tree MS specs"*.
-* **`Mimic` / `Adapt` / `Extend` / `Verify`** are always acceptable: the
-  gateway already ships the authoritative specifications under
-  `exchange_protocols/` (the `[MS-*]` PDFs as `.txt`), so behaviour can be
-  re-derived clean-room from those documents.
-* The one library both projects already share, **`calcard`**, is Stalwart's own
-  iCalendar/vCard/JSCalendar crate and is the cleanest way to inherit
-  conversion fixes without copying app code — but note the *published* crate is
-  `0.3.14` (what the gateway pins) while v1.3.2's in-tree `calcard` is an
-  internal, **unpublished** `1.3.2` (§5, row G0).
-
-### 2.2 Backend-capability boundary (a real blocker for some rows)
+### 2.1 Backend-capability boundary (a real blocker for some rows)
 
 These v1.3.2 behaviours need a backend the gateway does not have on v1.1.0, so
 they are **gateway-side re-implementations at most**, never copies:
