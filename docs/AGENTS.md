@@ -60,7 +60,7 @@ check is a defect, not a win.
 - **Hot paths do not allocate per iteration.** Per-request middleware, per-item render (`sync_delta_application_data`), per-element WBXML codec and per-attendee normalisation are hot. Name the reused buffer, or state the upper bound on allocations. Safe in-place tools: `write!`/`writeln!` into an existing `String` with `let _ =` (never `.expect()` — never-crash lint), `String::into_bytes`, `str::from_utf8(bytes)?.to_owned()` (one copy, not `String::from_utf8(bytes.to_vec())`), `Vec::retain`/`drain`/`extract_if`, `Cow<'_, str>` to borrow when nothing changes, `SmallVec` for small bounded working sets, `Bytes`/`BytesMut` to slice without copying, and `Arc<T>` returns instead of cloning session/config structs. `as_mut_vec`, `from_utf8_unchecked` and `set_len` are `unsafe` → forbidden.
 - **Zero-cost abstractions, not boxed ones.** Return `impl Iterator`/`&[T]`, take `&str`/`&[u8]` in internal signatures, do not `Box<dyn Iterator>` or `.clone()` inside closures, do not use `sort_by_key` where the key allocates (`sort_by` comparing borrowed fields), and hoist constants out of loops into `const`/`LazyLock`/`phf` instead of rebuilding `Vec`/`String`/`format!` per call.
 - **SIMD/SWAR within the safety policy.** Hand-written SIMD is out of scope: `unsafe_code = "forbid"` blocks `core::arch` and `#[target_feature]`, and `std::simd` is not stable. What is expected: (a) byte/substring scans go through `memchr` (`memmem`, `memchr_iter`), which dispatches to SIMD at runtime — the EAS body walk (`src/eas.rs:733`) and restrict matcher (`src/mapi/restrict.rs:1135`) already do; (b) write scans as loops over slices/`chunks_exact(8)` that LLVM can auto-vectorise, with no per-byte `String`/`Vec` growth; (c) when `memchr` cannot express the scan (ASCII class testing, case folding, newline counting), use SWAR on `u64`/`u128` — safe arithmetic, portable, and often already vectorised. Never add `-C target-cpu=native`: the release image must run on any x86-64/arm64 host (runtime dispatch gives the same win portably).
-- **Measure before claiming.** Every speedup lands with a `benches/hot_paths.rs` case (or an extension of one) and a retained table (baseline vs after, same machine, same profile, `black_box`-guarded) in the PR and, for anything structural, in `docs/Performance.md`. No timing claim from an unretained run — that is the standard `Performance.md` already sets.
+- **Measure before claiming.** Every speedup lands with a `benches/hot_paths.rs` case (or an extension of one) and a retained table (baseline vs after, same machine, same profile, `black_box`-guarded) in the PR and, for anything structural, in `docs/Performance.md`. No timing claim from an unretained run — that is the standard `Performance.md` already sets. **Two hosted runners are not the same machine.** A regression budget that compares an artifact recorded by a *different* run is measuring the hardware lottery: the same commit failed the A5 bench budget at +118.9% and passed at -9.1% on the next attempt. The baseline revision must be measured on the same runner, in the same job, next to the candidate (two `--save-baseline` names in one Criterion directory, `bench_budget.py --current-name/--baseline-name`), and a baseline that cannot be measured must FAIL the gate, not pass unmeasured.
 - **Do not fight the build profile.** `lto = "thin"`, `codegen-units = 1`, `opt-level = 3`, `overflow-checks = false` are chosen values. A change to any of them needs a measurement and a portability check; a local `#[inline]` sweep needs one too (binary bloat costs instruction cache).
 - **A new dependency is an audit.** Record the verified-latest version, why the existing crates fail, and audit it on untrusted paths per "Untrusted input & resource bounds"; conversely, do not keep a direct dependency nothing calls (Hygiene). A dev-dependency that exists only to toggle a feature (`tokio-test` enabling `tokio/test-util`) is declared as that feature on the real crate, not kept as a dead crate.
 - **Perf changes keep both gates green.** The never-crash lint set, the bound boundary tests and the bench smoke run must still pass; a micro-optimisation that deletes a boundary test or a `MAX_*` check is rejected.
@@ -68,6 +68,8 @@ check is a defect, not a win.
 ## General review checklist (recurring review findings)
 Run these against every changed function before submitting; they are the classes of defect reviews keep finding:
 - **Fail closed.** A backend/storage error must become a typed error, never a partial success or an empty/`Ok(empty)` value. Do not swallow errors with `.ok()`, `unwrap_or_default()` or `if let Ok` on a path whose failure would lose or corrupt data.
+- **A validator must model the reader, not just the writer's happy shape.** The A6 ingress gate accepted three files cloudflared itself refuses, because it parsed a *subset* of YAML rather than what `yaml.v3`/`net/url` accept: `hostname:calendar.test` (no space after the colon — ONE plain scalar to YAML, so no mapping), `originRequest: false` (a scalar where the connector decodes a struct, and the allowlist only ran when the key had no inline value), and `http://local\thost:8134` (Python's `urlsplit` deletes the tab, Go's `net/url` rejects it). A gate that validates a file another program will read must mirror that program's parser on the rejection side too, and a size limit stated in bytes must be enforced on bytes BEFORE decoding.
+- **A check must be able to say "I don't know".** A validator that matches a few spellings silently approves everything it did not recognise, and a probe that keeps an empty body after a TLS/timeout error reports "not exposed". Lesson: `tests/deployment_connectivity.sh` parsed the cloudflared ingress with line regexes, so a rule written as a `service: >-` block scalar was SKIPPED and the wildcard hostname/catch-all it carried passed; and `tests/deployment_external_probe.sh` swallowed curl's exit status, so an unresolvable/TLS-failing host "proved" it was unrouted. A gate or probe must parse strictly and FAIL on any shape it does not model, and must treat "the measurement did not complete" as a failure — never as a pass. Cover it with a test that feeds the unparsable shape (and a refused connection) and asserts the refusal.
 - **Idempotency & atomicity.** Multi-step writes are one transaction or explicitly ordered so a retry completes (never duplicates, never leaves a half-applied state). Replays of the same client operation must be safe.
 - **Boundaries.** Empty/`None`/zero/duplicate/oversized inputs, first and last element, exactly-at-limit and one-past.
 - **Concurrency & lifecycle.** Lock/ordering/reentrancy; a concurrent request must not corrupt shared state or starve a writer. Ask: can an older read overwrite a newer result; can a task be inserted after its owner was removed; is every await cancellable; does an early return remove the registry entry so a later acquire restarts?
@@ -79,6 +81,8 @@ Run these against every changed function before submitting; they are the classes
 - **Spec fidelity.** Wire shapes, status codes and field types cite the exact `[MS-*]` section; do not guess. Every MUST clause the code deviates from is a risk-register row.
 - **Hygiene.** No dead code, no unused dependencies/params, no stale comments or commented-out code; new deps are the highest-quality available and documented in the PR.
 - **Hot-path cost.** Does the changed hot path allocate per iteration, rebuild a constant, clone a shared struct, or scan bytes without `memchr`? If a speedup is claimed, where is the measured before/after table?
+- **A gate result must be enforced, not printed.** A test that runs and is never read is a log. Every gate needs (a) a required status check on `main` (`REQUIRED_CHECKS` in `tests/ci_outcomes.py` + `scripts/apply-branch-protection.sh`, applied by `repo-hardening.yml`), (b) a disposition when it fails (`.github/workflows/ci-triage.yml` + `ci_outcomes.classify`), and (c) a test that fails when the wiring rots (a renamed job, a new gate workflow missing from the triage list, a fixer step name that no longer exists). Lesson: `main` had `required_status_checks.enforcement_level: off`, no ruleset and no `CODEOWNERS`, so a red SonarCloud check decorated the PR and blocked nothing; the fuzz job only ran `cargo check`, so no fuzz target ever executed in CI; the benchmark artifact was uploaded and never compared; and CI pushed the regenerated `fuzz/Cargo.lock` with `[skip ci]`, so the fix landed on a head no workflow tested. Automation may repair only mechanical classes (rustfmt, the fuzz lockfile, `clippy --fix`) on a branch it owns, must refuse an empty repair, and must escalate everything else — never edit tested code, close a PR or merge. Only the checks that run for EVERY pull request may be required: `Fuzz` (nightly/label), `Mutation testing` (label) and `Live Stalwart qualification` (weekly) are deliberately NOT in `REQUIRED_CHECKS`, because requiring a label-gated check would leave an ordinary PR with no result to merge on. **A repair runs on THREE runners so the token and branch code never meet**: `repair` checks the failing branch out (`git checkout -B` REPLACES the whole tree, including the repair script itself) and runs the fixers with `persist-credentials: false`, `contents: read` and no `GH_TOKEN` in scope; it uploads a PATCH of the diff; `publish` (a fresh runner) fetches the authorized failed commit, applies that patch with git plumbing (no build script runs), refuses any change that is not a modification of an existing `*.rs` file or `fuzz/Cargo.lock`, compare-and-swaps the destination (it must still be at the failed commit; a deleted ref is NOT recreated) and only then pushes with the token. A branch build script can rewrite anything on its own runner, so step-level scoping is not isolation — a separate runner is. **And the step AFTER the branch checkout is still on that runner**: `publish` leaves the workspace holding the failed commit's tree, so any later step that runs something from the workspace (the dispatch list came from `tests/ci_outcomes.py`) executes branch code with the job's write token. Everything a post-publish step needs is staged in `$RUNNER_TEMP` before the checkout. A list read through `done < <(cmd)` also hides a failure of `cmd` (the loop simply runs zero times and the step passes), so read it with `mapfile` and fail on an empty result. The push is made with the workflow token, which triggers no workflow, so the triage job explicitly DISPATCHES **every required workflow** for the repaired head — the push invalidated all of them, not only the one that failed, and the list is derived from `REQUIRED_CHECKS` (`ci_outcomes.py --dispatch-workflows`) so a check that moves to another workflow cannot be left undispached; the same dispatch follows the lockfile commit `ci.yml` pushes. A head created by a token push has no check results until someone dispatches them, and "the PR stays blocked until a human notices" is exactly the failure mode this automation exists to remove. A run whose `pull_requests` list is empty (notably fork-origin `pull_request` runs) must have its PR resolved from the head commit (`GET /commits/{sha}/pulls`), or the failure gets no record at all. Exit 3 ("superseded, nothing to do") is only allowed when a lookup SUCCEEDED and proved the branch moved or is gone — a fetch/auth/network failure exits 1 and escalates — and the repair push carries an explicit `--force-with-lease=<ref>:<failed sha>` so a deletion between the check and the push is not undone. And the default branch is never a repair destination (a protected branch rejects a new commit without passing required checks, GH006). A write scope is declared on the JOB that uses it, never at workflow level: a workflow-level `permissions: {…: write}` is inherited by every job in the file (including one added later), and SonarCloud flags it — `ci.yml` now defaults to `permissions: {}` and its `test` job names the two writes it needs. Pinned by `ci_outcomes_tests.py::{test_the_token_is_scoped_to_the_steps_that_need_it, test_the_repair_runs_in_a_credential_free_job, test_the_publish_job_runs_no_branch_code, test_the_repair_script_is_staged_outside_the_repository, test_the_repair_script_holds_no_token_while_it_runs_branch_code, test_the_repair_only_touches_rust_sources_and_the_fuzz_lockfile, test_the_repair_push_is_a_compare_and_swap, test_the_repair_push_carries_an_expected_sha_lease, test_the_publish_job_dispatches_every_required_workflow, test_the_lockfile_push_dispatches_the_required_workflows, test_a_fork_run_with_no_pull_requests_resolves_the_pr_from_the_commit, test_the_repair_only_reports_supersession_after_a_successful_lookup, test_the_protection_snapshot_name_does_not_grow_with_the_branch, test_the_triage_workflow_has_no_concurrency_group, test_every_record_change_is_gated_on_the_newest_run, test_the_admin_token_job_checks_out_the_default_branch}`. **Do not put a `concurrency:` group on the triage workflow**: GitHub keeps ONE pending member per group, so a branch-wide group REPLACES a pending run and that completion never gets a disposition; exclusivity must be logical (only the newest run of a workflow on a branch+event changes a record) and the repair a compare-and-swap. See `docs/CI_OUTCOMES.md`.
+- **Evidence is a pasted log, never a re-typed summary.** The compliance body's §10 once carried a mutation table that was transcribed from an earlier session instead of captured: it had ellipses, a line number from a scratch file that no longer existed, fabricated prompt lines (`$ autodiscover`), and a "Full transcript" with 53 lines filtered out — under a preamble promising verbatim output. Capture to a file (`... > /tmp/x.log 2>&1`), paste the file, and mark every truncation; if the file is gone, re-run the command instead of paraphrasing it.
 
 ## Definition of Done (self-review gate)
 Do not declare a task done, commit, push, or open/update a PR until all of the following exist. Put the answers in the PR description (or a `REVIEW.md` on the branch).
@@ -89,7 +93,7 @@ Do not declare a task done, commit, push, or open/update a PR until all of the f
 5. **No "exhaustive"/"complete"/"perfect"/"verified"** unless the covered matrix and the command/test evidence are listed right there. If a dimension is untested, say "untested".
 6. **Concurrency/lifecycle evidence.** For every shared cache/registry/background task changed: an ordering rule, a cancellation path, an early-exit cleanup/restart path, and a deterministic interleaving test (a stress loop does not satisfy this).
 7. **Wire-format evidence.** For every binary/wire format changed: a field-by-field table with exact spec sections, an independent spec-based parse test (not the builder's inverse), and every MUST-clause deviation in the risk register.
-8. **CI & coverage evidence.** Head-commit CI is green (link) and new-code coverage is reported (tool + %), not only local gates.
+8. **CI & coverage evidence.** Head-commit CI is green (link) and new-code coverage is reported (tool + %), not only local gates. Check the *check runs* of the exact head (a passing workflow does not cover a failing check that is not required), and confirm no new `SonarCloud Code Analysis` annotation appeared — code-scanning threads auto-close, so enumerating review threads is the only way to see one.
 9. **Review triage.** Every review finding is deduplicated by root cause and triaged as fixed / refuted with evidence / duplicate; each thread is resolved only after a reply. A bot summary that only says a human reviewer is needed is not itself a finding. Do not merge with unresolved findings.
 
 Then re-read the **entire `git diff`** and, for each changed function, answer the questions in "Untrusted input & resource bounds", "Concurrency, lifecycle & multi-request invariants" and "General review checklist" above. Passing the test suite alone is not the bar: the adversarial self-review — externalising every "it's fine because …" and computing output-from-input for each transform — is the step that catches resource and correctness gaps.
@@ -2537,8 +2541,27 @@ boundary). ROADMAP item 12 documents the Find round-3/round-4 behavior.
   then records the `hot_paths` Criterion benches).
 - A6: `.github/workflows/deployment-connectivity.yml` +
   `tests/deployment_connectivity.sh` (compose publishes `127.0.0.1:8134:8134`
-  only, Dockerfile `EXPOSE 8134`, cloudflared targets `localhost:8134`, built
-  image reachable on loopback and refused on the host's non-loopback IP).
+  only, Dockerfile `EXPOSE 8134`, cloudflared targets `localhost:8134` with no
+  path restriction for exactly the expected hostname pair, built image reachable
+  on loopback and refused on the host's non-loopback IP). The ingress rules are
+  validated by `tests/cloudflared_ingress_gate.py`, a strict YAML-subset parser:
+  a rule it cannot model (`>-` block scalar, flow mapping, quoted escapes,
+  anchor, tag, tab indentation) or that is outside the exact shape (an extra
+  `tcp://`/`unix:`/`HTTP://` service, a pathless status rule for a forwarded
+  hostname, a terminal catch-all that is missing or not last) FAILS the gate,
+  never silently passes. Order is part of the shape: cloudflared uses the FIRST
+  matching rule, so a hostname-wide `http_status:404` above the forward makes
+  that hostname unreachable even though both rules are individually valid. The operator-run
+  `tests/deployment_external_probe.sh` covers the public HTTPS half and has a
+  `--self-test` (local HTTP server + a reserved `.invalid` name) that CI runs.
+  The container half binds the deployment's own `127.0.0.1:8134`, so run it on
+  an isolated host, never on the deployment host; against a live deployment run
+  the static half plus the public probe.
+  Both tools speak plain HTTP to our own listener on purpose (TLS terminates at
+  Cloudflare), so each `http://` literal carries
+  `# NOSONAR intentional clear-text probe` with that reason: a clear-text
+  hotspot on a loopback/host-interface probe is answered in place, not by
+  changing the protocol.
   `A6_SKIP_IMAGE_BUILD=1` runs the static checks only.
 - A7: new junk-test modules `src/autodiscover/junk_tests.rs`,
   `src/ecp/junk_tests.rs`, `src/oab/junk_tests.rs`,
@@ -2839,3 +2862,96 @@ Gate: 2,523 green (2,342 lib + 78 bin + 3 + 1 + 14 + 6 + 5 + 4 + 10 + 15 + 11 +
 16 + 8 + 1 + 8 + 1 doc), `cargo clippy --all-targets -D warnings` 0, never-crash
 lints 0, rustfmt clean on every touched file, release build warning-free, CI
 run `50653748139` green.
+
+## Session notes — PR #2152 review triage after `f0f7791` (2026-12-25)
+- Scope: every thread created after `f0f7791cb8e76687a4771c8eeb13a2bba704e20c`
+  (2026-12-24T13:28:54Z), enumerated from BOTH `/pulls/2152/comments`
+  (inline, incl. `in_reply_to_id`) and `/pulls/2152/reviews` (CodeRabbit's
+  architecture rows live only in the review body). Result: 24 top-level
+  threads (10 CodeRabbit inline, 7 code-scanning, 7 CodeAnt) + 5 review-body
+  rows = 29 findings, 28 distinct. All concurred with; none refuted.
+- Ingress gate (A6) now judges EVERY rule, not just HTTP(S) ones: an extra
+  pathless service (`tcp://`, `unix:`, `HTTP://`) is rejected by a trailing
+  `else`, a hostname-wide `http_status:404` is rejected because cloudflared
+  uses the FIRST match, the hostname-less terminal `http_status:404` must
+  exist exactly once and be LAST, and quoted escapes (`"\x68ttp://…"`) are
+  refused by the parser instead of read literally. 40 cases.
+- `deployment_connectivity.sh` takes `TUNNEL_PORT` from the origin the
+  validator already proved; do NOT re-parse the service with a case-sensitive
+  regex (it rejected `http://LOCALHOST:8134`, which `urlsplit` normalizes).
+- Probe: `route_verdict` returns its own status (a command substitution
+  discarded `FETCH_STATUS`, so a diagnostic printed another request's code);
+  `expect_verdict` passes `--noproxy '*'` for every self-test request.
+- The mutation harness (`/tmp/ingress_mutations.py`) must strip the trailing
+  newline when deleting the terminal catch-all: `cloudflared/config.yml` has
+  NO final newline, so `replace("  - service: http_status:404\n", "")` is a
+  silent no-op and looks like a passing mutation.
+- A9: `missing_required_checks` counts only a `name:` under a job id inside
+  `jobs:`; the repair's fixers are allowlisted before execution; a no-change
+  repair escalates (exit 2) instead of failing the step with nothing filed;
+  the push phase runs the `$RUNNER_TEMP` copy of `scripts/ci_autofix.sh`.
+- Gate on `84558a3`: `CI` 51733867708, `Coverage` 51733867901, `Deployment
+  connectivity` 51733867734, `Performance` 51733867710 all green; 2,563 Rust
+  tests, 90 Python cases (40 ingress + 33 A9 + 17 budget), clippy 0, rustfmt
+  clean, SonarCloud 0 new issues; PR body rewritten to the §0–§16 compliance
+  template with pasted output and both chat follow-ups evidenced (§10.11 and
+  §4A.4).
+
+## Session notes — PR #2152 review triage after `8cfd555` (2026-12-25)
+- Scope: every thread created after `8cfd555b0171e492a7a2b36dd16e6ffcebf0b901`,
+  inline AND outside-diff-range (CodeRabbit's architecture rows live only in the
+  review body, so `/pulls/2152/comments` alone is not the enumeration). All
+  concurred with; none refuted.
+- **A repair is three runners, not two steps.** Step-level scoping is not
+  isolation: a branch build script can rewrite anything a later step on the same
+  runner executes, including the `$RUNNER_TEMP` copy of the repair script. The
+  fixers now run in a `contents: read` job with no `GH_TOKEN` and upload a PATCH;
+  a fresh `publish` job applies that patch to the authorized commit with git
+  plumbing (no build script runs), validates it (modification-only, `*.rs` or
+  `fuzz/Cargo.lock`), compare-and-swaps the destination (`git ls-remote`; a
+  deleted ref is NOT recreated) and only then pushes.
+- **A push made with the workflow token triggers no workflow**, so the repaired
+  head would never be validated (and could not satisfy required checks): the
+  triage explicitly dispatches the failed workflow for the branch.
+- **Never put `concurrency:` on the triage workflow.** GitHub keeps one running
+  and one pending member per group and REPLACES the pending one, so a
+  branch-wide group drops a completion that never gets a disposition. Gate the
+  record steps on "this is the newest run of this workflow on this branch+event"
+  (and, for a PR, still the PR head) instead.
+- **A protected default branch cannot receive an automated commit** (GH006: the
+  new head has no passing required checks, and the token's push triggers no run
+  that could produce them). The lockfile commit is PR-head-only; on the default
+  branch a stale lockfile FAILS and escalates. The autofix path refuses the
+  default branch as well.
+- **cloudflared rejects ANY non-empty origin path**, including a bare `/`
+  (`u.Path != ""` in `ingress/ingress.go` `validateIngress`), so the gate now
+  refuses `http://localhost:8134/` too; and `originRequest.bastionMode` replaces
+  the service with the bastion proxy (`else if r.Service == ServiceBastion ||
+  cfg.BastionMode`), so `originRequest` is an allowlist of options that cannot
+  change where the request goes.
+- **Python's bare `strip()` is not YAML's whitespace.** It also removes U+00A0,
+  which YAML keeps in a plain scalar: `path: ^/metrics$` + NBSP passed the gate
+  as the exact deny and would never match in cloudflared, leaving the path-less
+  forward below it to serve `/metrics`. Every trim in the gate is now
+  space/tab-only (`test_a_no_break_space_does_not_make_a_deny_exact`).
+- **`curl --max-filesize` only aborts an unknown-length transfer from 8.4.0**
+  (its own docs). The probe now refuses an older curl at startup and pins the
+  bound (1 MiB + 1 byte → exit 63) plus the integer version comparison
+  (8.10 accepted, 8.3 refused) in `--self-test`.
+- **A classic branch-protection `PUT` replaces the WHOLE policy.** `--apply` now
+  snapshots `/branches/{b}/protection` first and refuses unless
+  `BRANCH_PROTECTION_REPLACE=1`; the branch is percent-encoded (`release#1` is a
+  valid branch name, an unencoded `#` becomes a fragment); the read-back also
+  asserts force pushes/deletions blocked and conversation resolution required.
+- **Benchmarks:** clear `target/criterion` after the cache restore (Criterion
+  does not delete the output of a benchmark that no longer runs, so a removed
+  benchmark looked present); the baseline may only come from a `push` or an
+  explicit `workflow_dispatch` on `main`, and `reset_baseline: true` records a
+  new baseline without comparing (an accepted slowdown cannot be "fixed" by
+  re-running).
+- Verification: `scripts/ci_autofix.sh prepare|publish` were exercised against a
+  scratch bare repository (valid patch pushed; workflow/add patches refused;
+  moved/deleted branch exit 3; default branch and missing token refused; a
+  no-change prepare exits 2). Gate: 112 Python cases (50 A9 + 45 ingress + 17
+  budget), `bash -n` clean, YAML parses. Rust gates not re-run in this session
+  (no toolchain in the sandbox): CI is the evidence.
