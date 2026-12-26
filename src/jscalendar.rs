@@ -130,7 +130,12 @@ const CLEARABLE_ON_UPDATE_PROPERTIES: &[&str] = &[
     "alerts",
     "useDefaultAlerts",
     "relatedTo",
-    "links",
+    // `links` is deliberately NOT cleared: Stalwart v1.3.2 stores calendar
+    // attachments as `links` with a `blobId`, and the gateway's ICS rendering
+    // cannot express a blob-only link. Nulling the property on every update
+    // would silently destroy attachments the user can see. Attachments the
+    // gateway *can* express (`href`, relayed as `ATTACH` in both directions by
+    // calcard) are still replaced when the new event carries them.
     "virtualLocations",
     "color",
     "showWithoutTime",
@@ -155,7 +160,12 @@ pub fn jscalendar_write_payload(entry: &Value, for_update: bool) -> Value {
             obj.entry((*key).to_string()).or_insert(Value::Null);
         }
     }
-    Value::Object(obj)
+    let mut out = Value::Object(obj);
+    // Client-supplied text (SUMMARY/DESCRIPTION/LOCATION/…) reaches this payload
+    // through the ICS parser; strip control characters the backend's stricter
+    // v1.3.2 calendar parser refuses.
+    crate::util::strip_control_chars_json(&mut out);
+    out
 }
 
 /// Content-bearing JSCalendar properties whose written value must survive the

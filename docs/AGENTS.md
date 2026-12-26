@@ -488,6 +488,40 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   request path unchanged. `cloudflared/config.yml` denies `^/metrics$` for every
   public hostname before its forward rule (a dashboard-managed tunnel needs the
   equivalent path/WAF rule), and `tests/deployment_connectivity.sh` asserts it.
+- **A raw message's HEADER SECTION is capped before upload, and the refusal is
+  permanent.** `jmap::check_header_section(raw, MAX_EMAIL_HEADER_BYTES)` (1 MiB,
+  the documented backend ceiling) measures only the bytes up to the first blank
+  line — a huge body never trips it — and the `>` guard accepts exactly-at-cap.
+  `HeaderSectionTooLarge` is classified permanent everywhere it can surface
+  (EAS status 6, EWS `ErrorInvalidMessage`, no SMTP fallback), because a retry
+  cannot shrink the headers. Thus the store then reverts to the last stored
+  value. Pinned by
+  `header_section_bound_is_exact_at_the_ceiling`,
+  `header_section_bound_measures_the_header_only`,
+  `check_header_section_refuses_only_an_oversized_header`.
+- **A gateway-rendered calendar update never clears `links`.** JSCalendar
+  attachments live in `links`; `ATTACH` round-trips through calcard because
+  `rel=enclosure` is the enclosure relation, but a `blobId`-only link has no
+  `href` and therefore no iCalendar expression. Listing `links` in
+  `CLEARABLE_ON_UPDATE_PROPERTIES` would delete attachments the user can see on
+  every edit. Pinned by `update_payload_does_not_clear_server_stored_links` and
+  `link_attachments_round_trip_as_attach`.
+- **A cancelled occurrence is RENDERED, never dropped.** `render_ics` emits an
+  override with `STATUS:CANCELLED`, its own `DTSTART`/`DTEND` and its
+  participants (RFC 5545 §3.8.1.3, §3.8.4.4); filtering it out resurrected the
+  occurrence on the next read. An instance already excluded by `EXDATE` is not
+  duplicated. Pinned by `deleted_exception_renders_as_cancelled_override`.
+- **`RDATE` is a first-class occurrence source.** `CalendarItem.rdates` is
+  parsed (`TZID`, `VALUE=DATE`), re-emitted by `render_ics`, fed to the RSVP
+  instance check and to the EWS reminder walk. Pinned by
+  `rdate_round_trips_through_parse_and_render`,
+  `all_day_rdate_renders_value_date`, `instance_exists_accepts_an_rdate_occurrence`.
+- **The rendered Sieve script is capped; the `require` block is kept whole.**
+  `MAX_SIEVE_SCRIPT_BYTES` (64 KiB) bounds the write because an oversized
+  `SieveScript/set` is refused outright by Stalwart v1.2.2+, which would leave
+  the whole rule table unapplied. The cap only drops rules; it never emits an
+  invalid script (a script without its `require` is not parseable). Pinned by
+  `truncate_script_to_headers_*` and `truncate_script_bound_is_exact_at_the_ceiling`.
 
 ## Sticky Sync options (§10 work, delivered)
 - Per-collection `<Options>` ([MS-ASCMD] §2.2.3.125.6) resolve sticky and

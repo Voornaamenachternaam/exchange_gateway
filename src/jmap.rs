@@ -173,10 +173,49 @@ pub fn session_max_method_calls(session: &JmapSession) -> usize {
     session_core_u64(session, "maxMethodCalls", DEFAULT_MAX_METHOD_CALLS)
 }
 
+/// The server-advertised `maxObjectsInSet` (RFC 8620 §2).
+///
+/// Unlike a `get`, an oversized set is refused atomically *before* its creation
+/// references are resolved (Stalwart v1.3.2), so every create/update/destroy
+/// batch must be clamped to this value. `500` is the RFC minimum and the value
+/// the gateway hard-coded before; a server advertising `0` is treated as `1`.
+pub fn session_max_objects_in_set(session: &JmapSession) -> usize {
+    session_core_u64(session, "maxObjectsInSet", 500)
+}
+
+/// The `using` entries actually declared for a request: everything the session
+/// advertises, plus the always-required core capability.
+///
+/// Stalwart v1.2.2 answers `unknownCapability` for a `using` entry the server
+/// does not support, which fails the whole method call; earlier versions
+/// tolerated it. Filtering here keeps a feature-disabled deployment working for
+/// every *other* method in the same request and logs the omission.
+pub fn session_filter_using<'a>(session: &JmapSession, requested: &[&'a str]) -> Vec<&'a str> {
+    let mut out: Vec<&'a str> = Vec::with_capacity(requested.len());
+    for &urn in requested {
+        if urn == JMAP_CORE_CAPABILITY || session.capabilities.contains_key(urn) {
+            if !out.contains(&urn) {
+                out.push(urn);
+            }
+        } else {
+            debug!(
+                target: "jmap",
+                capability = %urn,
+                "Omitting `using` entry the backend session does not advertise"
+            );
+        }
+    }
+    if !out.contains(&JMAP_CORE_CAPABILITY) {
+        out.insert(0, JMAP_CORE_CAPABILITY);
+    }
+    out
+}
+
 /// The request limits that matter to bulk/binary uploads.
 #[derive(Clone, Copy, Debug)]
 pub struct SessionLimits {
     pub max_objects_in_get: usize,
+    pub max_objects_in_set: usize,
     pub max_size_upload: usize,
     pub max_size_request: usize,
     pub max_concurrent_requests: usize,
@@ -188,6 +227,7 @@ impl SessionLimits {
     pub fn from_session(session: &JmapSession) -> Self {
         Self {
             max_objects_in_get: session_max_objects_in_get(session),
+            max_objects_in_set: session_max_objects_in_set(session),
             max_size_upload: session_max_size_upload(session),
             max_size_request: session_max_size_request(session),
             max_concurrent_requests: session_core_u64(session, "maxConcurrentRequests", 4),
@@ -1921,12 +1961,233 @@ impl EmailDestroyOutcome {
     }
 }
 
+/// The identity of a freshly created mailbox: the server-assigned id and the
+/// name the server actually stored (`None` when it did not echo one).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedMailbox {
+    pub id: String,
+    pub name: Option<String>,
+}
+
 /// A stored Sieve script's identity, as returned by `SieveScript/get`.
 #[derive(Clone, Debug)]
 pub struct SieveScriptRef {
     id: String,
+    name: Option<String>,
     blob_id: Option<String>,
     is_active: bool,
+}
+
+impl SieveScriptRef {
+    /// The gateway's own rule script (matched by `name`, then by `id` because
+    /// some servers use the name as the id).
+    fn is_gateway_script(&self) -> bool {
+        self.name.as_deref() == Some(JmapClient::SIEVE_SCRIPT_NAME)
+            || self.id == JmapClient::SIEVE_SCRIPT_NAME
+    }
+
+    /// Stalwart v1.2.0+ compiles `x:MailRule` rules and the vacation response
+    /// into a single read-only script named `managed`.
+    fn is_server_managed(&self) -> bool {
+        fn managed(v: &str) -> bool {
+            v.trim().eq_ignore_ascii_case("managed")
+        }
+        self.name.as_deref().is_some_and(managed) || managed(&self.id)
+    }
+}
+
+/// The script that carries the gateway's MAPI rule table: the gateway-owned
+/// script, else a pre-existing active script that the server does not own
+/// (v1.1.0 adoption path). Never `managed`.
+fn rule_script(scripts: &[SieveScriptRef]) -> Option<&SieveScriptRef> {
+    scripts.iter().find(|s| s.is_gateway_script()).or_else(|| {
+        scripts
+            .iter()
+            .find(|s| s.is_active && !s.is_server_managed())
+    })
+}
+
+/// The backend manages rule evaluation itself (`x:MailRule`, compiled into the
+/// read-only `managed` Sieve script), so the gateway cannot store or read the
+/// MAPI rule table without either editing a server-owned document or
+/// deactivating the user's server-side rules and vacation response.
+#[derive(Debug)]
+pub struct RulesManagedByServer;
+
+impl std::fmt::Display for RulesManagedByServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the backend manages mail rules server-side (Sieve script `managed`); \
+             the gateway cannot store MAPI rules without disabling them"
+        )
+    }
+}
+
+impl std::error::Error for RulesManagedByServer {}
+
+/// A per-object rejection from a JMAP `/set` response (`notCreated`,
+/// `notUpdated`, `notDestroyed`; RFC 8620 §5.3).
+///
+/// The `type` decides whether a retry can help: a `forbidden` send cannot be
+/// rescued by falling back to SMTP (the same permission is enforced there), a
+/// `notFound` draft is gone, and an `invalidPatch` will be rejected identically
+/// on every attempt. Callers match on this instead of a flattened string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JmapSetError {
+    pub error_type: String,
+    pub description: String,
+}
+
+impl JmapSetError {
+    /// Build from a `notCreated`/`notUpdated`/`notDestroyed` entry.
+    fn from_entry(entry: &Value, context: &str) -> Self {
+        let error_type = entry
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let description = entry
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        Self {
+            error_type,
+            description: if description.is_empty() {
+                context.to_string()
+            } else {
+                format!("{context}: {description}")
+            },
+        }
+    }
+
+    /// The caller lacks the permission for the requested operation
+    /// (Stalwart v1.2.2+ requires `emailSend` for a submission; v1.2.3
+    /// enforces create/update/destroy permissions on app passwords and roles).
+    pub fn is_permission(&self) -> bool {
+        matches!(self.error_type.as_str(), "forbidden" | "accountReadOnly")
+    }
+
+    /// The referenced object does not exist (or is not visible).
+    pub fn is_not_found(&self) -> bool {
+        self.error_type == "notFound"
+    }
+
+    /// The request itself was malformed for this object (`invalidPatch` is
+    /// refused for mixed or over-deep `keywords`/`mailboxIds` pointers in
+    /// Stalwart v1.2.1+).
+    pub fn is_invalid(&self) -> bool {
+        matches!(
+            self.error_type.as_str(),
+            "invalidPatch" | "invalidProperties" | "invalidArguments"
+        )
+    }
+
+    /// A rejection that repeating over another transport (SMTP) cannot fix.
+    pub fn is_permanent_rejection(&self) -> bool {
+        self.is_permission()
+            || self.is_not_found()
+            || self.is_invalid()
+            || matches!(
+                self.error_type.as_str(),
+                "cannotUnsend" | "tooLarge" | "overQuota" | "stateMismatch"
+            )
+    }
+}
+
+impl std::fmt::Display for JmapSetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "JMAP set rejected ({}): {}",
+            self.error_type, self.description
+        )
+    }
+}
+
+impl std::error::Error for JmapSetError {}
+
+/// Map a JMAP method-level `error` from `Principal/getAvailability` onto the
+/// gateway's typed conditions.
+fn availability_method_error(data: &Value) -> anyhow::Error {
+    let error_type = data
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    // Stalwart v1.2.x can answer `unknownMethod`/`unknownCapability` when the
+    // availability extension is not compiled in. Report it as its own condition
+    // so the caller can fall back deliberately instead of treating a dead
+    // method as "no busy periods".
+    if matches!(
+        error_type.as_str(),
+        "unknownMethod" | "unknownCapability" | "notFound"
+    ) {
+        return anyhow::Error::new(AvailabilityUnsupported(error_type));
+    }
+    if error_type == "forbidden" {
+        return anyhow::Error::new(AvailabilityForbidden(data.to_string()));
+    }
+    anyhow!("Principal/getAvailability failed: {data}")
+}
+
+/// `Principal/getAvailability` is not available on this backend
+/// (`unknownMethod`/`unknownCapability`), or the resolved Principal is gone
+/// (`notFound`). Distinct from a transport failure so a caller falls back to the
+/// event-query path deliberately rather than treating it as retryable.
+#[derive(Debug)]
+pub struct AvailabilityUnsupported(pub String);
+
+impl std::fmt::Display for AvailabilityUnsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Principal/getAvailability unsupported: {}", self.0)
+    }
+}
+
+impl std::error::Error for AvailabilityUnsupported {}
+
+/// The caller may not read this principal's free/busy (`forbidden`, Stalwart
+/// v1.3.2). Never treat it as "no busy periods": falling back to an event query
+/// would answer a refusal with a fabricated all-free view.
+#[derive(Debug)]
+pub struct AvailabilityForbidden(pub String);
+
+impl std::fmt::Display for AvailabilityForbidden {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Principal/getAvailability forbidden: {}", self.0)
+    }
+}
+
+impl std::error::Error for AvailabilityForbidden {}
+
+/// A per-object `SetError` for `key` (`notCreated`/`notUpdated`/
+/// `notDestroyed`). An empty object means success (RFC 8621 §5.3).
+pub fn set_error_in(data: &Value, key: &str) -> Option<JmapSetError> {
+    let entry = data
+        .get(key)
+        .and_then(|v| v.as_object())?
+        .values()
+        .find(|v| !v.is_null())?;
+    Some(JmapSetError::from_entry(entry, key))
+}
+
+/// True when a failed send was rejected in a way that an SMTP retry cannot
+/// fix (A5): a permission/read-only refusal, a missing draft, or an invalid
+/// submission argument.
+pub fn is_permanent_submission_rejection(e: &anyhow::Error) -> bool {
+    e.chain()
+        .filter_map(|c| c.downcast_ref::<JmapSetError>())
+        .any(JmapSetError::is_permanent_rejection)
+}
+
+/// True when the backend refused the send for lack of permission (Stalwart
+/// v1.2.2+ requires `emailSend`). SMTP is refused for the same reason, so the
+/// caller must report the authorization failure instead of retrying.
+pub fn is_permission_submission_rejection(e: &anyhow::Error) -> bool {
+    e.chain()
+        .filter_map(|c| c.downcast_ref::<JmapSetError>())
+        .any(JmapSetError::is_permission)
 }
 
 /// Interpreted outcome of a batch that carries an `EmailSubmission/set`.
@@ -1942,7 +2203,7 @@ struct SubmissionAck {
     /// The positive `created.s0.id` submission acknowledgment.
     submission_id: Option<String>,
     /// A definite per-id rejection (`notCreated`) from either method.
-    rejected: Option<String>,
+    rejected: Option<JmapSetError>,
     /// A method-level `error` entry (call id, arguments).
     method_error: Option<(String, Value)>,
     /// Whether an `EmailSubmission/set` response entry was present.
@@ -1962,8 +2223,8 @@ impl SubmissionAck {
                 continue;
             }
             if method == "Email/set" {
-                if let Some(not_created) = non_empty_not_created(data) {
-                    ack.rejected = Some(format!("Email/set failed: {not_created}"));
+                if let Some(err) = set_error_in(data, "notCreated") {
+                    ack.rejected = Some(err);
                 }
                 // Only a real create result sets the id. The implicit Sent
                 // filing shares the call id and reports `updated`, not
@@ -1981,8 +2242,8 @@ impl SubmissionAck {
             }
             if method == "EmailSubmission/set" {
                 ack.saw_submission = true;
-                if let Some(not_created) = non_empty_not_created(data) {
-                    ack.rejected = Some(format!("EmailSubmission/set failed: {not_created}"));
+                if let Some(err) = set_error_in(data, "notCreated") {
+                    ack.rejected = Some(err);
                 }
                 ack.submission_id = data
                     .get("created")
@@ -2024,7 +2285,7 @@ impl SubmissionAck {
             return Ok(self.email_id);
         }
         if let Some(rejected) = self.rejected {
-            return Err(anyhow!(rejected));
+            return Err(anyhow::Error::new(rejected));
         }
         if self.method_error.is_some() {
             return Err(
@@ -2057,7 +2318,7 @@ impl SubmissionAck {
             return Ok(());
         }
         if let Some(rejected) = self.rejected {
-            return Err(anyhow!(rejected));
+            return Err(anyhow::Error::new(rejected));
         }
         Err(self.unconfirmed_error("JMAP EmailSubmission/set did not confirm the submission"))
     }
@@ -2069,10 +2330,30 @@ impl SubmissionAck {
         if let Some((call_id, data)) = self.method_error {
             // RFC 8620 §3.6.6 `serverPartialFail`: the server failed
             // partway through, so the submission may have been accepted.
-            if data.get("type").and_then(|v| v.as_str()) == Some("serverPartialFail") {
+            let error_type = data.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if error_type == "serverPartialFail" {
                 return anyhow::Error::new(SubmissionUnconfirmed(format!(
                     "JMAP invocation {call_id} failed partway through: {data}"
                 )));
+            }
+            // A method-level rejection with a type SMTP cannot fix (a missing
+            // `emailSend` permission, an unsupported method, a malformed
+            // argument) is permanent: report it as a SetError so the send path
+            // does not fall back to a transport that is refused identically.
+            if matches!(
+                error_type,
+                "forbidden"
+                    | "accountReadOnly"
+                    | "unknownCapability"
+                    | "unknownMethod"
+                    | "invalidArguments"
+                    | "invalidResultReference"
+                    | "requestTooLarge"
+            ) {
+                return anyhow::Error::new(JmapSetError {
+                    error_type: error_type.to_string(),
+                    description: format!("JMAP invocation {call_id} failed: {data}"),
+                });
             }
             return anyhow!("JMAP invocation {call_id} failed: {data}");
         }
@@ -2083,14 +2364,6 @@ impl SubmissionAck {
         }
         anyhow::Error::new(SubmissionUnconfirmed(no_confirmation.to_string()))
     }
-}
-
-/// `notCreated` counts as a rejection only when it is non-empty: RFC 8621
-/// §5.3 allows an empty object on success.
-fn non_empty_not_created(data: &Value) -> Option<&Value> {
-    data.get("notCreated")
-        .filter(|v| !v.is_null())
-        .filter(|v| v.as_object().is_none_or(|o| !o.is_empty()))
 }
 
 /// A JMAP API response body that crossed [`MAX_API_RESPONSE_BYTES`]. Distinct
@@ -2129,6 +2402,54 @@ impl std::fmt::Display for CalendarEventMissing {
 }
 
 impl std::error::Error for CalendarEventMissing {}
+
+/// Backend cap on an `Email`'s header section (RFC 8621 §4.1.1
+/// `maxHeaderSize`). Stalwart v1.3.2 caps it at 1 MiB; a message over it is
+/// refused by the backend, so the gateway refuses it first with a typed error.
+pub const MAX_EMAIL_HEADER_BYTES: usize = 1024 * 1024;
+
+/// A message whose header section (bytes up to the first empty line) exceeds
+/// the backend cap. Permanent for the message, so it must not be retried over
+/// SMTP or reported as a transient failure.
+#[derive(Debug)]
+pub struct HeaderSectionTooLarge {
+    pub size: usize,
+    pub limit: usize,
+}
+
+impl std::fmt::Display for HeaderSectionTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "message header section of {} bytes exceeds the {}-byte limit",
+            self.size, self.limit
+        )
+    }
+}
+
+impl std::error::Error for HeaderSectionTooLarge {}
+
+/// Length of a raw message's header section: everything up to and including
+/// the first blank line (CRLFCRLF or LFLF), or the whole input when there is
+/// none.
+pub fn header_section_len(raw: &[u8]) -> usize {
+    if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        return i + 4;
+    }
+    if let Some(i) = raw.windows(2).position(|w| w == b"\n\n") {
+        return i + 2;
+    }
+    raw.len()
+}
+
+/// Refuse a raw message whose header section exceeds `limit` bytes.
+pub fn check_header_section(raw: &[u8], limit: usize) -> Result<()> {
+    let size = header_section_len(raw);
+    if size > limit {
+        return Err(anyhow::Error::new(HeaderSectionTooLarge { size, limit }));
+    }
+    Ok(())
+}
 
 /// Ceiling on one JMAP API response body. A `Mailbox/query` walk or an
 /// `Email/get` page is bounded by the request, but the RESPONSE is authored by
@@ -2507,6 +2828,12 @@ impl JmapClient {
             .replace("{blobId}", blob_id))
     }
 
+    /// Conforming batch size for an `Email/set` call: the advertised
+    /// `maxObjectsInSet`, capped by `COPY_BATCH` and floored at 1.
+    fn set_batch_limit(&self, session: &JmapSession) -> usize {
+        Self::COPY_BATCH.min(session_max_objects_in_set(session).max(1))
+    }
+
     /// Download a raw blob by `blobId` (RFC 8621 §4.1.3 `downloadUrl`).
     ///
     /// The session `downloadUrl` template contains `{accountId}` and
@@ -2689,13 +3016,36 @@ impl JmapClient {
 
         trace!(target: "jmap", url = %url, blob_id = %blob_id, ?range, max_bytes, "Downloading JMAP blob (windowed)");
 
-        let resp = self
-            .client
-            .get(&url)
-            .header(AUTHORIZATION, &auth)
+        let mut request = self.client.get(&url).header(AUTHORIZATION, &auth);
+        if let Some(r) = &range {
+            // Stalwart v1.2.2+ honours a single byte range on a blob download
+            // and answers 206 with `Content-Range`; v1.1.0 ignores the header
+            // and streams the whole blob (handled by the 200 path below).
+            request = request.header(
+                reqwest::header::RANGE,
+                format!("bytes={}-{}", r.start, r.end - 1),
+            );
+        }
+        let resp = request
             .send()
             .await
             .map_err(|e| BlobFetchError::Server(anyhow!("JMAP blob download failed: {}", e)))?;
+
+        if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            // [MS-ASCMD] §2.2.3.177.8 status 8: the window starts at or past
+            // the end of the item; `Content-Range: bytes */N` names the total.
+            return match resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(Self::parse_content_range_total)
+            {
+                Some(total) => Err(BlobFetchError::RangeStartsPastEof { total }),
+                None => Err(BlobFetchError::Server(anyhow!(
+                    "JMAP blob download answered 416 without a usable Content-Range"
+                ))),
+            };
+        }
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -2723,6 +3073,35 @@ impl JmapClient {
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned)
             .unwrap_or_else(|| "application/octet-stream".to_string());
+
+        if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+            && let Some(want) = &range
+        {
+            let total = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(Self::parse_content_range_total);
+            let limit = usize::try_from(window_len).unwrap_or(usize::MAX).max(1);
+            let data = read_body_bounded(resp, limit, false).await.map_err(|e| {
+                BlobFetchError::Server(anyhow!("JMAP partial blob download failed: {e}"))
+            })?;
+            let served = data.len() as u64;
+            if served > window_len {
+                return Err(BlobFetchError::Server(anyhow!(
+                    "JMAP 206 body of {served} bytes exceeds the {window_len}-byte window"
+                )));
+            }
+            return Ok(BlobRangeFetch {
+                data,
+                content_type,
+                // A short 206 means the server truncated the range at EOF; the
+                // total from Content-Range is still authoritative.
+                total_size: total,
+                window: (want.start, want.start + served),
+                complete: served == window_len,
+            });
+        }
 
         let content_length = resp.content_length();
         if let (Some(len), None) = (content_length, &range)
@@ -2832,6 +3211,12 @@ impl JmapClient {
             window,
             complete,
         })
+    }
+
+    /// Parse the total size out of an HTTP `Content-Range` value: `bytes 0-99/1234`,
+    /// `bytes */1234`. Returns `None` for `*` or an unparsable value.
+    fn parse_content_range_total(value: &str) -> Option<u64> {
+        value.rsplit_once('/')?.1.trim().parse::<u64>().ok()
     }
 
     /// Upload a raw blob to JMAP (RFC 8621 §4.1.2 `uploadUrl`).
@@ -3130,6 +3515,11 @@ impl JmapClient {
     ) -> Result<JmapResponse> {
         let auth = Self::basic_auth_header(username, password);
 
+        // Stalwart v1.2.2 answers `unknownCapability` for a `using` entry the
+        // session does not advertise; declare only what the backend supports.
+        let session = self.get_session(username, password).await?;
+        let using = session_filter_using(&session, using);
+
         let calls: Vec<JmapMethodCall> = method_calls
             .into_iter()
             .map(|(name, arguments, id)| JmapMethodCall {
@@ -3152,7 +3542,6 @@ impl JmapClient {
         // server with an opaque error; answering a typed `MessageTooLarge`
         // keeps the failure diagnosable (EAS maps it to "message too large",
         // EWS to ErrorItemTooLarge).
-        let session = self.get_session(username, password).await?;
         let max_calls = session_max_method_calls(&session);
         if request.method_calls.len() > max_calls {
             return Err(anyhow!(
@@ -4779,6 +5168,7 @@ impl JmapClient {
         username: &str,
         password: &SecretString,
     ) -> Result<()> {
+        validate_email_update_patch(update)?;
         let session = self.get_session(username, password).await?;
         let api_url = &session.api_url;
 
@@ -4791,7 +5181,7 @@ impl JmapClient {
             "es0",
         )];
 
-        let _resp = self
+        let resp = self
             .api_call(
                 api_url,
                 &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
@@ -4800,7 +5190,33 @@ impl JmapClient {
                 password,
             )
             .await?;
-
+        // A rejected update must not read as success: `notUpdated` (and a
+        // method-level error) otherwise vanished here, so the EWS/MAPI callers
+        // reported a change the server never applied.
+        let mut saw_set = false;
+        for (method, data, _) in &resp.method_responses {
+            if method == "error" {
+                return Err(anyhow::Error::new(JmapSetError {
+                    error_type: data
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
+                        .to_string(),
+                    description: format!("Email/set invocation failed: {data}"),
+                }));
+            }
+            if method == "Email/set" {
+                saw_set = true;
+                if let Some(err) = set_error_in(data, "notUpdated") {
+                    return Err(anyhow::Error::new(err));
+                }
+            }
+        }
+        if !saw_set {
+            return Err(anyhow!(
+                "Email/set returned no method response for the update"
+            ));
+        }
         Ok(())
     }
 
@@ -4956,8 +5372,29 @@ impl JmapClient {
         username: &str,
         password: &SecretString,
     ) -> Result<EmailSetOutcome> {
+        validate_email_update_patch(update)?;
         let session = self.get_session(username, password).await?;
         let api_url = &session.api_url;
+        let set_limit = self.set_batch_limit(&session);
+        if let Some(map) = update.as_object()
+            && map.len() > set_limit
+        {
+            let mut merged = EmailSetOutcome::default();
+            let entries: Vec<(String, Value)> = map.clone().into_iter().collect();
+            for chunk in entries.chunks(set_limit) {
+                let part = Value::Object(chunk.iter().cloned().collect());
+                let out =
+                    Box::pin(self.update_email_checked(account_id, &part, username, password))
+                        .await?;
+                merged.updated.extend(out.updated);
+                merged.not_updated.extend(out.not_updated);
+                merged.not_updated_types.extend(out.not_updated_types);
+                if merged.method_error.is_none() {
+                    merged.method_error = out.method_error;
+                }
+            }
+            return Ok(merged);
+        }
 
         let method_calls = vec![(
             "Email/set",
@@ -5091,6 +5528,19 @@ impl JmapClient {
     ) -> Result<usize> {
         let session = self.get_session(username, password).await?;
         let api_url = &session.api_url;
+        // RFC 8620 §2: a `/set` call is bounded by the session's
+        // `maxObjectsInSet`; an over-cap `destroy` list is refused whole with
+        // `requestTooLarge`, which would make "empty folder" / a large delete
+        // fail entirely on a server advertising a small cap.
+        let set_limit = session_max_objects_in_set(&session).max(1);
+        if destroy.len() > set_limit {
+            let mut total = 0usize;
+            for chunk in destroy.chunks(set_limit) {
+                total +=
+                    Box::pin(self.destroy_emails(account_id, chunk, username, password)).await?;
+            }
+            return Ok(total);
+        }
 
         let method_calls = vec![(
             "Email/set",
@@ -5147,6 +5597,21 @@ impl JmapClient {
     ) -> Result<EmailDestroyOutcome> {
         let session = self.get_session(username, password).await?;
         let api_url = &session.api_url;
+        let set_limit = self.set_batch_limit(&session);
+        if destroy.len() > set_limit {
+            let mut merged = EmailDestroyOutcome::default();
+            for chunk in destroy.chunks(set_limit) {
+                let part =
+                    Box::pin(self.destroy_emails_checked(account_id, chunk, username, password))
+                        .await?;
+                merged.destroyed.extend(part.destroyed);
+                merged.not_destroyed.extend(part.not_destroyed);
+                if merged.method_error.is_none() {
+                    merged.method_error = part.method_error;
+                }
+            }
+            return Ok(merged);
+        }
 
         let method_calls = vec![(
             "Email/set",
@@ -5584,6 +6049,7 @@ impl JmapClient {
             return Ok(0);
         }
         let patched: std::collections::HashSet<String> = update.keys().cloned().collect();
+        validate_email_update_patch(&Value::Object(update.clone()))?;
         let set_calls = vec![(
             "Email/set",
             json!({
@@ -5689,7 +6155,9 @@ impl JmapClient {
         // server's advertised `maxObjectsInGet`/`maxObjectsInSet` (RFC 8620
         // §2); a server advertising a lower cap than `COPY_BATCH` would reject
         // the whole explicit-id lookup.
-        let batch = Self::COPY_BATCH.min(session_max_objects_in_get(&session).max(1));
+        let batch = Self::COPY_BATCH
+            .min(session_max_objects_in_get(&session).max(1))
+            .min(session_max_objects_in_set(&session).max(1));
         let mut import_sent = false;
         for chunk in email_ids.chunks(batch) {
             match self
@@ -5943,6 +6411,26 @@ impl JmapClient {
         username: &str,
         password: &SecretString,
     ) -> Result<String> {
+        Ok(self
+            .create_mailbox_named(account_id, name, parent_id, username, password)
+            .await?
+            .id)
+    }
+
+    /// [`Self::create_mailbox`] that also reports the name the server stored.
+    ///
+    /// Stalwart v1.2.3 trims mailbox names and returns the stored value; the
+    /// gateway must persist that name (not the requested one) or its folder map
+    /// diverges from the backend — the next rename/duplicate check would then
+    /// compare against a name that does not exist.
+    pub async fn create_mailbox_named(
+        &self,
+        account_id: &str,
+        name: &str,
+        parent_id: Option<&str>,
+        username: &str,
+        password: &SecretString,
+    ) -> Result<CreatedMailbox> {
         let mut create_args = serde_json::Map::new();
         create_args.insert("name".to_string(), json!(name));
         if let Some(p) = parent_id {
@@ -5956,6 +6444,7 @@ impl JmapClient {
             json!({
                 "accountId": account_id,
                 "create": { "c0": Value::Object(create_args) },
+                "properties": ["name"],
             }),
             "ms0",
         )];
@@ -5994,13 +6483,20 @@ impl JmapClient {
                 return Err(anyhow!("Mailbox/set create failed: {desc}"));
             }
             if let Some(created) = data.get("created").and_then(|v| v.as_object())
-                && let Some(id) = created
-                    .get("c0")
-                    .and_then(|v| v.get("id"))
+                && let Some(entry) = created.get("c0")
+                && let Some(id) = entry
+                    .get("id")
                     .and_then(|v| v.as_str())
-                && !id.is_empty()
+                    .filter(|id| !id.is_empty())
             {
-                return Ok(id.to_string());
+                return Ok(CreatedMailbox {
+                    id: id.to_string(),
+                    name: entry
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .filter(|n| !n.is_empty())
+                        .map(str::to_string),
+                });
             }
         }
         Err(anyhow!("Mailbox/set response missing created mailbox id"))
@@ -6292,6 +6788,11 @@ impl JmapClient {
                 let id = entry.get("id").and_then(|v| v.as_str())?.to_string();
                 Some(SieveScriptRef {
                     id,
+                    name: entry
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
                     blob_id: entry
                         .get("blobId")
                         .and_then(|v| v.as_str())
@@ -6380,17 +6881,14 @@ impl JmapClient {
         let scripts = self
             .list_sieve_scripts(&account_id, username, password)
             .await?;
-        if scripts.is_empty() {
-            return Ok(None);
-        }
-        // Prefer the active script (Stalwart evaluates exactly one); fall back
-        // to the gateway-owned script, then the first.
-        let Some(chosen) = scripts
-            .iter()
-            .find(|s| s.is_active)
-            .or_else(|| scripts.iter().find(|s| s.id == Self::SIEVE_SCRIPT_NAME))
-            .or_else(|| scripts.first())
-        else {
+        let Some(chosen) = rule_script(&scripts) else {
+            if scripts.iter().any(|s| s.is_server_managed()) {
+                // Only Stalwart's read-only `managed` script exists: it carries
+                // the user's `x:MailRule` rules and vacation response, so
+                // reporting "no rules" here would invite the client to
+                // overwrite a rule set the gateway cannot see.
+                return Err(anyhow::Error::new(RulesManagedByServer));
+            }
             return Ok(None);
         };
         match &chosen.blob_id {
@@ -6404,11 +6902,21 @@ impl JmapClient {
         }
     }
 
-    /// Write the user's active Sieve script (`SieveScript/set`, RFC 9661).
+    /// Write the MAPI rule table into the gateway-owned Sieve script
+    /// (`SieveScript/set`, RFC 9661).
     ///
-    /// The content is uploaded as a blob and the script's `blobId` is set. A
-    /// script is created on first use (and activated); an existing script is
-    /// updated in place and re-activated so Stalwart evaluates it.
+    /// The target is chosen by NAME ([`Self::SIEVE_SCRIPT_NAME`]), never by
+    /// `isActive`: Stalwart v1.2.0+ compiles `x:MailRule` rules and the vacation
+    /// response into a read-only script named `managed`, which can be the active
+    /// one. Updating the active script would edit a server-owned document, and
+    /// activating the gateway script would silently stop the user's server-side
+    /// rules and vacation replies — so a rule write is refused with
+    /// [`RulesManagedByServer`] while `managed` is active and the gateway script
+    /// does not exist yet.
+    ///
+    /// On a backend without `managed` (v1.1.0) the historical behaviour is kept:
+    /// adopt a pre-existing active script, otherwise create and activate the
+    /// gateway script.
     pub async fn set_sieve_script(
         &self,
         script: &str,
@@ -6416,6 +6924,14 @@ impl JmapClient {
         password: &SecretString,
     ) -> Result<()> {
         let account_id = self.get_account_id(username, password).await?;
+        let scripts = self
+            .list_sieve_scripts(&account_id, username, password)
+            .await?;
+        let managed_active = scripts.iter().any(|s| s.is_server_managed() && s.is_active);
+        let target = rule_script(&scripts);
+        if managed_active && target.is_none() {
+            return Err(anyhow::Error::new(RulesManagedByServer));
+        }
         let blob_id = self
             .upload_blob(
                 &account_id,
@@ -6425,20 +6941,16 @@ impl JmapClient {
                 password,
             )
             .await?;
-        let scripts = self
-            .list_sieve_scripts(&account_id, username, password)
-            .await?;
-        // Prefer updating the active script; else the gateway-owned one.
-        let target = scripts
-            .iter()
-            .find(|s| s.is_active)
-            .or_else(|| scripts.iter().find(|s| s.id == Self::SIEVE_SCRIPT_NAME));
-        let mut args = json!({
-            "accountId": account_id,
-            "onSuccessActivateScript": target
-                .map(|s| s.id.clone())
-                .unwrap_or_else(|| "#s0".to_string()),
-        });
+        let mut args = json!({ "accountId": account_id });
+        // While Stalwart's `managed` script is active it must stay active: the
+        // gateway script is updated in place only.
+        if !managed_active {
+            args["onSuccessActivateScript"] = json!(
+                target
+                    .map(|s| s.id.clone())
+                    .unwrap_or_else(|| "#s0".to_string())
+            );
+        }
         if let Some(existing) = target {
             args["update"] = json!({ existing.id.clone(): { "blobId": blob_id } });
         } else {
@@ -6718,6 +7230,10 @@ impl JmapClient {
         password: &SecretString,
     ) -> Result<String> {
         let limits = self.session_limits(username, password).await?;
+        // Stalwart v1.3.2 caps the header section at 1 MiB (`maxHeaderSize`);
+        // refusing it here keeps the failure typed instead of an opaque import
+        // rejection.
+        check_header_section(raw, MAX_EMAIL_HEADER_BYTES)?;
         if raw.len() > limits.max_size_upload {
             return Err(anyhow::Error::new(MessageTooLarge {
                 size: raw.len(),
@@ -10473,6 +10989,9 @@ impl JmapClient {
         password: &SecretString,
     ) -> String {
         let Ok(session) = self.get_session(username, password).await else {
+            tracing::warn!(
+                "Principal/query skipped: JMAP session unavailable; using the account id as the principal id"
+            );
             return account_id.to_string();
         };
         let api_url = &session.api_url;
@@ -10488,7 +11007,7 @@ impl JmapClient {
             "pq0",
         )];
 
-        let Ok(response) = self
+        let response = match self
             .api_call(
                 api_url,
                 &[
@@ -10501,8 +11020,12 @@ impl JmapClient {
                 password,
             )
             .await
-        else {
-            return account_id.to_string();
+        {
+            Ok(response) => response,
+            Err(e) => {
+                tracing::warn!(error = %e, "Principal/query failed; using the account id as the principal id");
+                return account_id.to_string();
+            }
         };
 
         for (method, data, _) in response.method_responses {
@@ -10517,6 +11040,9 @@ impl JmapClient {
                 return id.to_string();
             }
         }
+        tracing::warn!(
+            "Principal/query returned no principal for the account; using the account id as the principal id"
+        );
         account_id.to_string()
     }
 
@@ -10568,6 +11094,9 @@ impl JmapClient {
             .await?;
 
         for (method, data, _) in response.method_responses {
+            if method == "error" {
+                return Err(availability_method_error(&data));
+            }
             if method == "Principal/getAvailability" {
                 return Ok(data);
             }
@@ -10829,6 +11358,45 @@ pub fn parse_email_destroy_outcome(
         }
     }
     out
+}
+
+/// Reject an `Email/set` `update` object that Stalwart v1.2.1+ refuses with
+/// `invalidPatch` (RFC 8620 §5.3): the same property given both whole and as a
+/// pointer (`{"keywords": {...}, "keywords/$seen": true}`), or a pointer deeper
+/// than one level (`keywords/$seen/x`, `mailboxIds/<id>/x`).
+///
+/// Validating here turns a silent server-side rejection into a typed, diagnosable
+/// error before the request is sent (EAS status 6 / EWS `ErrorInvalidUpdate`).
+pub fn validate_email_update_patch(update: &Value) -> Result<()> {
+    let Some(objects) = update.as_object() else {
+        return Err(anyhow!(
+            "Email/set update must be a JSON object keyed by email id"
+        ));
+    };
+    for (id, patch) in objects {
+        let Some(patch) = patch.as_object() else {
+            return Err(anyhow!("Email/set update for {id} must be an object"));
+        };
+        for (whole, prefix) in [("keywords", "keywords/"), ("mailboxIds", "mailboxIds/")] {
+            let has_whole = patch.contains_key(whole);
+            for key in patch.keys() {
+                let Some(rest) = key.strip_prefix(prefix) else {
+                    continue;
+                };
+                if has_whole {
+                    return Err(anyhow!(
+                        "Email/set update for {id} mixes `{whole}` with the pointer `{key}`"
+                    ));
+                }
+                if rest.is_empty() || rest.contains('/') {
+                    return Err(anyhow!(
+                        "Email/set update for {id} has an invalid pointer `{key}`"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Build the JMAP `Email/set` `update` patch for a mailbox *move*, keyed by

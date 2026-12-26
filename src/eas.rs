@@ -8889,11 +8889,11 @@ async fn handle_send_mail(
         // [MS-ASCMD] §2.2.3.177.5: a message the backend is configured not to
         // accept because of its size is Status 5 ("the message is too large"),
         // not a generic 4. A permanent From rejection is Status 4.
-        let status = if e.downcast_ref::<crate::jmap::MessageTooLarge>().is_some() {
-            5
-        } else {
-            4
-        };
+        // A permission refusal is Status 6 ([MS-ASCMD] §2.2.3.177.5 "the
+        // message could not be sent"): the backend will refuse an SMTP retry for
+        // the same reason, so reporting it as a generic 4 (retryable) would loop
+        // the client.
+        let status = send_mail_failure_status(&e);
         return xml_or_wbxml_response(
             wbxml,
             as_wbxml,
@@ -8911,6 +8911,23 @@ async fn handle_send_mail(
         r#"<?xml version="1.0" encoding="utf-8"?><Status xmlns="ComposeMail:">1</Status>"#,
         request_id,
     )
+}
+
+/// [MS-ASCMD] §2.2.3.177.5 SendMail failure status: 5 when the backend refuses
+/// the message for its size, 6 when the send is refused for a reason an SMTP
+/// retry cannot fix (a permission refusal or an oversized header section), and
+/// 4 (retryable) otherwise.
+fn send_mail_failure_status(e: &anyhow::Error) -> i32 {
+    if e.downcast_ref::<crate::jmap::MessageTooLarge>().is_some() {
+        5
+    } else if crate::jmap::is_permission_submission_rejection(e)
+        || e.downcast_ref::<crate::jmap::HeaderSectionTooLarge>()
+            .is_some()
+    {
+        6
+    } else {
+        4
+    }
 }
 
 /// Request-scoped context for one EAS Sync command. Bundled into a struct so

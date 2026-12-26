@@ -543,3 +543,56 @@ fn verify_write_round_trip_tolerates_a_server_added_participant() {
     let err = verify_write_round_trip(&missing, &entry).unwrap_err();
     assert_eq!(err.kind(), WriteVerificationFailure::Mismatch);
 }
+
+#[test]
+fn link_attachments_round_trip_as_attach() {
+    // Stalwart v1.3.2 stores calendar attachments as JSCalendar `links`
+    // (rel=enclosure). The gateway converts both directions with calcard, so an
+    // ATTACH the client sends must come back out as an ATTACH, and a `links`
+    // entry must render as one.
+    let event = json!({
+        "@type": "Event",
+        "uid": "att-1",
+        "title": "with attachment",
+        "start": "2026-01-05T09:00:00",
+        "timeZone": "UTC",
+        "duration": "PT1H",
+        "links": {
+            "l1": {
+                "@type": "Link",
+                "href": "https://files.example.com/report.pdf",
+                "type": "application/pdf",
+                "title": "report.pdf",
+                "rel": "enclosure"
+            }
+        }
+    });
+    let ics = jscalendar_event_to_ics(&event).expect("ics");
+    assert!(ics.contains("ATTACH"), "links must render as ATTACH: {ics}");
+    assert!(ics.contains("files.example.com/report.pdf"), "{ics}");
+    let back = ics_to_jscalendar_event(&ics).expect("jscalendar");
+    let links = back.get("links").expect("links preserved");
+    assert!(
+        links.to_string().contains("files.example.com/report.pdf"),
+        "ATTACH must convert back into links: {links}"
+    );
+}
+
+#[test]
+fn update_payload_does_not_clear_server_stored_links() {
+    // A gateway-rendered update cannot express a blob-only attachment; nulling
+    // `links` would destroy attachments Stalwart v1.3.2 stored on the event.
+    let entry = json!({
+        "@type": "Event",
+        "uid": "att-2",
+        "title": "no attachment in this render",
+        "start": "2026-01-05T09:00:00",
+        "timeZone": "UTC",
+        "duration": "PT1H"
+    });
+    let payload = jscalendar_write_payload(&entry, true);
+    assert!(
+        payload.get("links").is_none(),
+        "an update must leave links untouched: {payload}"
+    );
+}

@@ -795,6 +795,22 @@ async fn create_rejects_default_type_with_status_10() {
 }
 
 #[tokio::test]
+async fn create_rejects_control_characters_with_status_10() {
+    let (state, calls, _) = spawn_backend_stub().await;
+    for name in ["Pro\u{1}jects", "a\u{0}b", "tab\tname", "line\nname"] {
+        let r = create_folder(&state, "u@example.com", &pw(), "0", name, 12).await;
+        assert_eq!(
+            r.status, 10,
+            "{name:?} must be rejected as a malformed property"
+        );
+    }
+    assert!(
+        jmap_methods(&calls).await.is_empty(),
+        "a malformed name must never reach Mailbox/set"
+    );
+}
+
+#[tokio::test]
 async fn create_rejects_system_folder_name_with_status_2() {
     let (state, calls, _) = spawn_backend_stub().await;
     let r = create_folder(&state, "u@example.com", &pw(), "0", "inbox", 12).await;

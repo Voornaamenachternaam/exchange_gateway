@@ -1,13 +1,17 @@
 use super::{
-    CalendarCapabilityReport, CalendarEventMissing, CannotCalculateChanges,
-    ContactCardDestroyOutcome, CredentialCheck, DEFAULT_MAX_OBJECTS_IN_GET, Deserialize, HashMap,
-    JMAP_CAL_AVAILABILITY_CAPABILITY, JMAP_CAL_CAPABILITY, JMAP_CONTACTS_CAPABILITY,
-    JMAP_CORE_CAPABILITY, JmapCalendar, JmapCalendarEvent, JmapClient, JmapEmail, JmapEmailAddress,
-    JmapMethodCall, JmapRequest, JmapSession, MailboxDestroyOutcome, MailboxListResult,
+    AvailabilityForbidden, AvailabilityUnsupported, CalendarCapabilityReport, CalendarEventMissing,
+    CannotCalculateChanges, ContactCardDestroyOutcome, CredentialCheck, DEFAULT_MAX_OBJECTS_IN_GET,
+    Deserialize, HashMap, HeaderSectionTooLarge, JMAP_CAL_AVAILABILITY_CAPABILITY,
+    JMAP_CAL_CAPABILITY, JMAP_CONTACTS_CAPABILITY, JMAP_CORE_CAPABILITY, JmapCalendar,
+    JmapCalendarEvent, JmapClient, JmapEmail, JmapEmailAddress, JmapMethodCall, JmapRequest,
+    JmapSession, MAX_EMAIL_HEADER_BYTES, MailboxDestroyOutcome, MailboxListResult,
     QueryCalendarEventsParams, QueryEmailsParams, Result, SENT_CANDIDATE_MAX_PAGES,
-    SENT_CANDIDATE_PAGE, SecretString, SentCopyMatch, SetCalendarEventParams, SubmissionAck,
-    SubmitEmailParams, VacationResponse, Value, calendar_event_etag, chunk_ids, json,
-    parse_calendar_event_list, session_max_objects_in_get,
+    SENT_CANDIDATE_PAGE, SecretString, SentCopyMatch, SetCalendarEventParams, SieveScriptRef,
+    SubmissionAck, SubmitEmailParams, VacationResponse, Value, availability_method_error,
+    calendar_event_etag, check_header_section, chunk_ids, header_section_len,
+    is_permanent_submission_rejection, is_permission_submission_rejection, json,
+    parse_calendar_event_list, rule_script, session_filter_using, session_max_objects_in_get,
+    session_max_objects_in_set, set_error_in, validate_email_update_patch,
 };
 use base64::Engine;
 
@@ -4270,10 +4274,8 @@ async fn submit_existing_email_requires_created_s0() {
         .await
         .expect_err("notCreated must fail");
     assert!(!is_submission_unconfirmed(&err), "unexpected: {err}");
-    assert!(
-        err.to_string().contains("EmailSubmission/set failed"),
-        "unexpected: {err}"
-    );
+    // A5: a definite `notCreated` surfaces as a typed permanent rejection.
+    assert!(err.to_string().contains("notCreated"), "unexpected: {err}");
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     // A method-level rejection (nothing was created) is definite too.
@@ -5613,5 +5615,495 @@ async fn get_session_error_preview_is_bounded_but_keeps_the_prefix() {
         text.len() < 8 * 1024,
         "the error message must stay small, got {} bytes",
         text.len()
+    );
+}
+
+#[test]
+fn session_max_objects_in_set_reads_advertised_cap() {
+    let mut session: JmapSession =
+        serde_json::from_value(session_json("http://x")).expect("session");
+    assert_eq!(
+        session_max_objects_in_set(&session),
+        DEFAULT_MAX_OBJECTS_IN_GET,
+        "absent core capability falls back to the default"
+    );
+    session.capabilities.insert(
+        JMAP_CORE_CAPABILITY.to_string(),
+        json!({ "maxObjectsInSet": 100 }),
+    );
+    assert_eq!(session_max_objects_in_set(&session), 100);
+    session.capabilities.insert(
+        JMAP_CORE_CAPABILITY.to_string(),
+        json!({ "maxObjectsInSet": 0 }),
+    );
+    assert_eq!(session_max_objects_in_set(&session), 1);
+}
+
+#[test]
+fn set_batch_limit_is_capped_by_the_advertised_set_cap() {
+    let client = JmapClient::new("http://x").expect("client");
+    let mut session: JmapSession =
+        serde_json::from_value(session_json("http://x")).expect("session");
+    session.capabilities.insert(
+        JMAP_CORE_CAPABILITY.to_string(),
+        json!({ "maxObjectsInSet": 100 }),
+    );
+    assert_eq!(client.set_batch_limit(&session), 100);
+    session.capabilities.insert(
+        JMAP_CORE_CAPABILITY.to_string(),
+        json!({ "maxObjectsInSet": 100_000 }),
+    );
+    assert_eq!(
+        client.set_batch_limit(&session),
+        JmapClient::COPY_BATCH,
+        "the hard cap wins over a larger advertised value"
+    );
+}
+
+#[test]
+fn header_section_len_stops_at_the_first_blank_line() {
+    assert_eq!(header_section_len(b"a: b\r\n\r\nbody"), 8);
+    assert_eq!(header_section_len(b"a: b\n\nbody"), 6);
+    assert_eq!(
+        header_section_len(b"a: b\nbody"),
+        9,
+        "no blank line: the whole input is the header section"
+    );
+}
+
+#[test]
+fn check_header_section_refuses_only_an_oversized_header() {
+    let small = b"From: a@b\r\nTo: c@d\r\n\r\nbody";
+    assert!(check_header_section(small, 64).is_ok());
+    let mut huge = Vec::new();
+    huge.extend_from_slice(b"X-Pad: ");
+    huge.extend(std::iter::repeat_n(b'a', 128));
+    huge.extend_from_slice(b"\r\n\r\nbody");
+    let err = check_header_section(&huge, 64).expect_err("must refuse");
+    let typed = err
+        .downcast_ref::<HeaderSectionTooLarge>()
+        .expect("typed error");
+    assert_eq!(typed.limit, 64);
+    assert!(typed.size > 64);
+    // The documented backend cap is 1 MiB; a normal message fits.
+    assert!(check_header_section(b"From: a@b\r\n\r\nbody", MAX_EMAIL_HEADER_BYTES).is_ok());
+}
+
+#[test]
+fn availability_method_error_classifies_backend_conditions() {
+    let unsupported = availability_method_error(&json!({"type": "unknownMethod"}));
+    assert!(
+        unsupported
+            .downcast_ref::<AvailabilityUnsupported>()
+            .is_some()
+    );
+    let not_found = availability_method_error(&json!({"type": "notFound"}));
+    assert!(
+        not_found
+            .downcast_ref::<AvailabilityUnsupported>()
+            .is_some()
+    );
+    let forbidden =
+        availability_method_error(&json!({"type": "forbidden", "description": "denied"}));
+    let forbidden = forbidden
+        .downcast_ref::<AvailabilityForbidden>()
+        .expect("forbidden is typed so a refusal never becomes an all-free view");
+    assert!(forbidden.0.contains("denied"));
+    let other = availability_method_error(&json!({"type": "serverFail"}));
+    assert!(other.downcast_ref::<AvailabilityForbidden>().is_none());
+    assert!(other.downcast_ref::<AvailabilityUnsupported>().is_none());
+    assert!(other.to_string().contains("serverFail"));
+}
+
+#[test]
+fn header_section_bound_is_exact_at_the_ceiling() {
+    // The guard is `>`, so a header section of exactly `limit` bytes is
+    // ACCEPTED and one byte more is refused; a `>=` mutation must fail this.
+    // 60 bytes of header + the 4-byte blank line = 64.
+    let mut at = b"X-Pad: ".to_vec();
+    at.extend(std::iter::repeat_n(b'a', 60 - at.len()));
+    at.extend_from_slice(b"\r\n\r\nbody");
+    assert_eq!(header_section_len(&at), 64);
+    assert!(check_header_section(&at, 64).is_ok(), "exactly at the cap");
+
+    let mut past = b"X-Pad: ".to_vec();
+    past.extend(std::iter::repeat_n(b'a', 61 - past.len()));
+    past.extend_from_slice(b"\r\n\r\nbody");
+    assert_eq!(header_section_len(&past), 65);
+    assert!(check_header_section(&past, 64).is_err(), "one byte past");
+}
+
+#[test]
+fn header_section_bound_measures_the_header_only() {
+    // A huge BODY is not the header section: only the bytes up to the first
+    // blank line count, so a 1 MiB body never trips the header cap.
+    let mut raw = b"From: a@b\r\nTo: c@d\r\n\r\n".to_vec();
+    raw.extend(std::iter::repeat_n(b'x', 2 * 1024 * 1024));
+    assert_eq!(header_section_len(&raw), 22);
+    assert!(check_header_section(&raw, 22).is_ok());
+    assert!(check_header_section(&raw, 21).is_err());
+}
+
+// ---------------------------------------------------------------- A1 rules
+fn sieve_ref(id: &str, name: Option<&str>, active: bool) -> SieveScriptRef {
+    SieveScriptRef {
+        id: id.to_string(),
+        name: name.map(str::to_string),
+        blob_id: None,
+        is_active: active,
+    }
+}
+
+#[test]
+fn rule_script_prefers_the_gateway_script() {
+    let scripts = vec![
+        // v1.3.2 answers with the server-owned script first.
+        sieve_ref("managed", Some("managed"), true),
+        sieve_ref("s1", Some(JmapClient::SIEVE_SCRIPT_NAME), false),
+        sieve_ref("s2", Some("other"), true),
+    ];
+    let picked = rule_script(&scripts).expect("the gateway script must be selected");
+    assert_eq!(picked.id, "s1");
+    assert!(picked.is_gateway_script());
+}
+
+#[test]
+fn rule_script_never_selects_the_managed_script() {
+    // Only the server-managed script exists: there is nothing the gateway may
+    // write, so the caller must report RulesManagedByServer instead of
+    // adopting it.
+    let scripts = vec![sieve_ref("managed", Some("managed"), true)];
+    assert!(
+        rule_script(&scripts).is_none(),
+        "the read-only `managed` script must never be the rule script"
+    );
+    // An id-only match is also the server's document.
+    let by_id = vec![sieve_ref("managed", None, true)];
+    assert!(rule_script(&by_id).is_none());
+}
+
+#[test]
+fn rule_script_adopts_a_pre_existing_active_script() {
+    // The v1.1.0 path: no gateway-named script, one active user script.
+    let scripts = vec![
+        sieve_ref("a", Some("vacation"), false),
+        sieve_ref("b", Some("mine"), true),
+    ];
+    let picked = rule_script(&scripts).expect("an active user script is adopted");
+    assert_eq!(picked.id, "b");
+    assert!(!picked.is_server_managed());
+}
+
+// ---------------------------------------------------------- A2 using filter
+#[test]
+fn session_filter_using_intersects_and_preserves_order() {
+    let mut session: JmapSession =
+        serde_json::from_value(session_json("http://x")).expect("session");
+    session
+        .capabilities
+        .insert("urn:ietf:params:jmap:mail".to_string(), json!({}));
+    session
+        .capabilities
+        .insert("urn:ietf:params:jmap:submission".to_string(), json!({}));
+    let requested = [
+        "urn:ietf:params:jmap:mail",
+        "urn:ietf:params:jmap:submission",
+        "urn:ietf:params:jmap:vacationresponse",
+    ];
+    let filtered = session_filter_using(&session, &requested);
+    assert_eq!(
+        filtered,
+        vec![
+            JMAP_CORE_CAPABILITY,
+            "urn:ietf:params:jmap:mail",
+            "urn:ietf:params:jmap:submission"
+        ],
+        "advertised capabilities are kept in the requested order, the unadvertised one is dropped, \
+         and the core capability is always first"
+    );
+    assert!(
+        !filtered.contains(&"urn:ietf:params:jmap:vacationresponse"),
+        "a capability the session does not advertise must not be requested"
+    );
+    assert_eq!(
+        session_filter_using(&session, &[]),
+        vec![JMAP_CORE_CAPABILITY],
+        "core is mandatory even with an empty request"
+    );
+}
+
+// ------------------------------------------------- A3 patch-shape validation
+#[test]
+fn validate_email_update_patch_accepts_a_single_level_pointer() {
+    let ok = json!({ "e1": { "keywords/$seen": true, "mailboxIds/mb2": true } });
+    assert!(validate_email_update_patch(&ok).is_ok());
+    let whole = json!({ "e1": { "keywords": { "seen": true } } });
+    assert!(validate_email_update_patch(&whole).is_ok());
+}
+
+#[test]
+fn validate_email_update_patch_refuses_a_whole_and_pointer_mix() {
+    let mixed = json!({ "e1": { "keywords": {}, "keywords/$seen": true } });
+    let err = validate_email_update_patch(&mixed).expect_err("a mixed patch is invalidPatch");
+    assert!(err.to_string().contains("mixes"), "{err}");
+}
+
+#[test]
+fn validate_email_update_patch_refuses_a_deep_or_empty_pointer() {
+    let deep = json!({ "e1": { "keywords/$seen/x": true } });
+    assert!(validate_email_update_patch(&deep).is_err());
+    let empty = json!({ "e1": { "mailboxIds/": true } });
+    assert!(validate_email_update_patch(&empty).is_err());
+    let not_object = json!({ "e1": 7 });
+    assert!(validate_email_update_patch(&not_object).is_err());
+    assert!(validate_email_update_patch(&json!([])).is_err());
+}
+
+// ------------------------------------------- A5 permanent vs permission send
+fn set_error(err_type: &str) -> anyhow::Error {
+    let data = json!({
+        "notCreated": { "s0": { "type": err_type, "description": "d" } }
+    });
+    let err = set_error_in(&data, "notCreated").expect("a per-object error");
+    anyhow::Error::new(err)
+}
+
+#[test]
+fn permission_submission_rejection_is_permanent() {
+    for err_type in ["forbidden", "accountReadOnly"] {
+        let err = set_error(err_type);
+        assert!(
+            is_permission_submission_rejection(&err),
+            "{err_type} is a permission refusal"
+        );
+        assert!(
+            is_permanent_submission_rejection(&err),
+            "{err_type} must never fall back to SMTP"
+        );
+    }
+}
+
+#[test]
+fn not_found_submission_rejection_is_permanent_but_not_permission() {
+    let err = set_error("notFound");
+    assert!(is_permanent_submission_rejection(&err));
+    assert!(!is_permission_submission_rejection(&err));
+}
+
+#[test]
+fn cannot_unsend_is_permanent_and_server_fail_is_retryable() {
+    assert!(is_permanent_submission_rejection(&set_error(
+        "cannotUnsend"
+    )));
+    let transient = set_error("serverFail");
+    assert!(!is_permanent_submission_rejection(&transient));
+    assert!(!is_permission_submission_rejection(&transient));
+}
+
+// ---------------------------------------------- A4 control-character policy
+#[test]
+fn strip_control_chars_keeps_tab_cr_lf_and_borrows_clean_text() {
+    let clean = "plain text\twith\r\nwhitespace";
+    assert!(
+        matches!(
+            crate::util::strip_control_chars(clean),
+            std::borrow::Cow::Borrowed(_)
+        ),
+        "clean text must not be reallocated"
+    );
+    assert_eq!(
+        crate::util::strip_control_chars("a\u{0}b\u{1}c\u{7f}d"),
+        "abcd"
+    );
+    assert_eq!(
+        crate::util::strip_control_chars("keep\tcr\rlf\n"),
+        "keep\tcr\rlf\n",
+        "TAB/CR/LF are legitimate in a text value"
+    );
+}
+
+#[test]
+fn strip_control_chars_json_walks_nested_documents() {
+    let mut doc = json!({
+        "title": "ok\u{1}",
+        "nested": { "note": ["a\u{2}b", 3, null] },
+    });
+    crate::util::strip_control_chars_json(&mut doc);
+    assert_eq!(doc["title"], "ok");
+    assert_eq!(doc["nested"]["note"][0], "ab");
+    assert_eq!(doc["nested"]["note"][1], 3);
+    assert!(doc["nested"]["note"][2].is_null());
+}
+
+// ----------------------------------- A8 chunked destroy/update wiring (wire)
+/// A JMAP stub that refuses an over-cap `Email/set` whole with
+/// `requestTooLarge` (RFC 8620 §5.3), so a caller that does not chunk fails.
+async fn spawn_set_cap_stub(
+    max_objects_in_set: usize,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+    use axum::routing::{get, post};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct SetCapState {
+        base: String,
+        max: usize,
+        recorded: Arc<Mutex<Vec<Value>>>,
+    }
+
+    async fn session(axum::Extension(state): axum::Extension<SetCapState>) -> axum::Json<Value> {
+        let mut s = session_json(&state.base);
+        s["capabilities"] = json!({
+            JMAP_CORE_CAPABILITY: { "maxObjectsInSet": state.max },
+            "urn:ietf:params:jmap:mail": {},
+        });
+        axum::Json(s)
+    }
+
+    async fn api(
+        axum::Extension(state): axum::Extension<SetCapState>,
+        axum::Json(body): axum::Json<Value>,
+    ) -> axum::Json<Value> {
+        state.recorded.lock().unwrap().push(body.clone());
+        let calls = body
+            .get("methodCalls")
+            .and_then(|c| c.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut responses = Vec::new();
+        for call in calls {
+            let args = call.get(1).cloned().unwrap_or(Value::Null);
+            let id = call.get(2).and_then(|v| v.as_str()).unwrap_or("x");
+            let destroy: Vec<String> = args
+                .get("destroy")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let update = args
+                .get("update")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default();
+            let size = destroy.len().max(update.len());
+            if size > state.max {
+                responses.push(json!([
+                    "error",
+                    { "type": "requestTooLarge", "description": "over maxObjectsInSet" },
+                    id
+                ]));
+                continue;
+            }
+            if !destroy.is_empty() {
+                responses.push(json!([
+                    "Email/set",
+                    { "accountId": "acct", "destroyed": destroy, "notDestroyed": {} },
+                    id
+                ]));
+            } else {
+                let updated: serde_json::Map<String, Value> =
+                    update.keys().map(|k| (k.clone(), Value::Null)).collect();
+                responses.push(json!([
+                    "Email/set",
+                    { "accountId": "acct", "updated": updated, "notUpdated": {} },
+                    id
+                ]));
+            }
+        }
+        axum::Json(json!({ "methodResponses": responses }))
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("addr"));
+    let state = SetCapState {
+        base: base.clone(),
+        max: max_objects_in_set,
+        recorded: Arc::new(Mutex::new(Vec::new())),
+    };
+    let app = axum::Router::new()
+        .route("/session", get(session))
+        .route("/", post(api))
+        .layer(axum::Extension(state.clone()));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (base, state.recorded)
+}
+
+fn destroy_ids(n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("m{i}")).collect()
+}
+
+#[tokio::test]
+async fn destroy_emails_chunks_over_the_advertised_set_cap() {
+    let (base, recorded) = spawn_set_cap_stub(2).await;
+    let client = JmapClient::new(&base).expect("client");
+    let pw = SecretString::from("pw");
+    let total = client
+        .destroy_emails("acct", &destroy_ids(5), "u", &pw)
+        .await
+        .expect("a chunked destroy must succeed where one request would be refused");
+    assert_eq!(total, 5, "every id must be reported destroyed");
+    let rec = recorded.lock().unwrap().clone();
+    let destroys: Vec<usize> = rec
+        .iter()
+        .filter_map(|b| b.get("methodCalls"))
+        .filter_map(|c| c.as_array())
+        .flatten()
+        .filter_map(|c| c.get(1))
+        .filter_map(|args| args.get("destroy"))
+        .filter_map(|d| d.as_array())
+        .map(|d| d.len())
+        .collect();
+    assert_eq!(
+        destroys,
+        vec![2, 2, 1],
+        "the batch must respect maxObjectsInSet (2) and keep the tail"
+    );
+}
+
+#[tokio::test]
+async fn destroy_emails_checked_merges_chunk_outcomes() {
+    let (base, recorded) = spawn_set_cap_stub(2).await;
+    let client = JmapClient::new(&base).expect("client");
+    let pw = SecretString::from("pw");
+    let outcome = client
+        .destroy_emails_checked("acct", &destroy_ids(5), "u", &pw)
+        .await
+        .expect("chunked checked destroy");
+    assert_eq!(outcome.destroyed.len(), 5, "outcomes are merged");
+    assert!(outcome.not_destroyed.is_empty());
+    assert!(outcome.method_error.is_none());
+    assert_eq!(
+        recorded.lock().unwrap().len(),
+        3,
+        "3 chunks for 5 ids at cap 2"
+    );
+}
+
+#[tokio::test]
+async fn update_email_chunks_over_the_advertised_set_cap() {
+    let (base, recorded) = spawn_set_cap_stub(2).await;
+    let client = JmapClient::new(&base).expect("client");
+    let pw = SecretString::from("pw");
+    let mut update = serde_json::Map::new();
+    for id in destroy_ids(5) {
+        update.insert(id, json!({ "keywords/$seen": true }));
+    }
+    let value = Value::Object(update);
+    let outcome = client
+        .update_email_checked("acct", &value, "u", &pw)
+        .await
+        .expect("a chunked update must succeed");
+    assert_eq!(outcome.updated.len(), 5, "every id must be updated");
+    assert_eq!(
+        recorded.lock().unwrap().len(),
+        3,
+        "3 chunks for 5 ids at cap 2"
     );
 }

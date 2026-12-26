@@ -38,7 +38,14 @@ fn session_body(base: &str) -> Value {
             "urn:ietf:params:jmap:sieve": "a",
             "urn:ietf:params:jmap:vacationresponse": "a"
         },
-        "capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInGet": 500}}
+        "capabilities": {
+            "urn:ietf:params:jmap:core": {"maxObjectsInGet": 500},
+            "urn:ietf:params:jmap:mail": {},
+            "urn:ietf:params:jmap:submission": {},
+            "urn:ietf:params:jmap:sieve": {},
+            "urn:ietf:params:jmap:vacationresponse": {},
+            "urn:ietf:params:jmap:blob": {}
+        }
     })
 }
 

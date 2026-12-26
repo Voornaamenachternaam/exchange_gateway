@@ -434,3 +434,25 @@ fn decision_codes_roundtrip_with_partstat() {
         assert_eq!(decision_code(decision), code);
     }
 }
+
+/// RFC 5545 §3.8.5.2: an RDATE adds an occurrence the RRULE never generates, so
+/// a response scoped to that instant must be accepted even though the rule
+/// expansion does not produce it.
+#[test]
+fn instance_exists_accepts_an_rdate_occurrence() {
+    use chrono::TimeZone;
+    let start = Utc.with_ymd_and_hms(2026, 1, 5, 10, 0, 0).unwrap();
+    let extra = Utc.with_ymd_and_hms(2026, 1, 20, 10, 0, 0).unwrap();
+    let item = CalendarItem {
+        uid: "u-rdate".into(),
+        start,
+        rrule: Some("FREQ=WEEKLY;COUNT=2".into()),
+        rdates: vec![extra],
+        ..Default::default()
+    };
+    assert!(instance_exists(&item, extra));
+    assert!(!instance_exists(
+        &item,
+        Utc.with_ymd_and_hms(2026, 1, 21, 10, 0, 0).unwrap()
+    ));
+}

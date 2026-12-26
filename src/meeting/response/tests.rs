@@ -63,6 +63,7 @@ fn reply_ics_has_method_reply_and_attendee_is_responder() {
         "bob@example.com",
         Some("Bob"),
         None,
+        None,
     );
     assert!(ics.contains("METHOD:REPLY"), "missing METHOD:REPLY: {ics}");
     assert!(ics.contains("UID:event-123@example.com"), "{}", ics);
@@ -95,6 +96,7 @@ fn reply_ics_for_instance_carries_recurrence_id() {
         "bob@example.com",
         None,
         Some(recurrence_id),
+        None,
     );
     assert!(ics.contains("METHOD:REPLY"), "{ics}");
     // RFC 5546 §3.6.2: instance-scoped REPLY names the original instance
@@ -104,12 +106,64 @@ fn reply_ics_for_instance_carries_recurrence_id() {
 }
 
 #[test]
+fn reply_ics_carries_the_client_comment_as_comment_property() {
+    let inv = parse_meeting_request(&sample_request()).unwrap();
+    // RFC 5546 §3.6.2: a REPLY may carry COMMENT; RFC 5545 §3.1 escapes the
+    // TEXT separators, so a comma/semicolon/newline in the note stays inside
+    // one property value.
+    let note = "Running late; see you, then\nthanks";
+    let ics = build_reply_ics(
+        &inv,
+        ResponseDecision::Tentative,
+        "bob@example.com",
+        None,
+        None,
+        Some(note),
+    );
+    assert!(
+        ics.contains("COMMENT:Running late\\; see you\\, then\\nthanks"),
+        "the note must be an escaped COMMENT: {ics}"
+    );
+    assert_eq!(
+        ics.matches("COMMENT").count(),
+        1,
+        "exactly one COMMENT line: {ics}"
+    );
+    assert_eq!(
+        ics.matches("BEGIN:VEVENT").count(),
+        1,
+        "the COMMENT is spliced into the single VEVENT: {ics}"
+    );
+    assert!(ics.ends_with("END:VCALENDAR\r\n"), "{ics}");
+}
+
+#[test]
+fn reply_ics_omits_comment_for_a_blank_note() {
+    let inv = parse_meeting_request(&sample_request()).unwrap();
+    for note in [None, Some(""), Some("   ")] {
+        let ics = build_reply_ics(
+            &inv,
+            ResponseDecision::Accept,
+            "bob@example.com",
+            None,
+            None,
+            note,
+        );
+        assert!(
+            !ics.contains("COMMENT"),
+            "a blank note must not emit COMMENT: {ics}"
+        );
+    }
+}
+
+#[test]
 fn reply_ics_decline_uses_declined_partstat() {
     let inv = parse_meeting_request(&sample_request()).unwrap();
     let ics = build_reply_ics(
         &inv,
         ResponseDecision::Decline,
         "bob@example.com",
+        None,
         None,
         None,
     );

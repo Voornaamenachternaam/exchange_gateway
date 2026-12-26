@@ -9358,6 +9358,31 @@ async fn handle_create_item(state: &Arc<AppState>, auth: &AuthContext, body: &st
     )
 }
 
+/// Map a failed `Email/set` update to an EWS `ResponseCode`
+/// ([MS-OXWSCDATA] §2.2.3.28). A permission refusal, a vanished item and a
+/// patch the server considers invalid are all permanent for this request, so
+/// they must not be reported as a retryable server error.
+fn ews_email_set_error(e: &anyhow::Error) -> (&'static str, &'static str) {
+    if let Some(err) = e
+        .chain()
+        .find_map(|c| c.downcast_ref::<crate::jmap::JmapSetError>())
+    {
+        if err.is_permission() {
+            return ("ErrorAccessDenied", "Access is denied");
+        }
+        if err.is_not_found() {
+            return ("ErrorItemNotFound", "The item was not found");
+        }
+        if err.is_invalid() {
+            return ("ErrorInvalidUpdate", "The update was rejected as invalid");
+        }
+        return ("ErrorInternalServerError", "The update was rejected");
+    }
+    (
+        "ErrorServerBusy",
+        "The update could not be applied; retry later",
+    )
+}
 /// Handle EWS UpdateItem for email messages via JMAP Email/set.
 ///
 /// Supports common email updates: IsRead ($seen keyword), Importance ($important keyword).
@@ -9439,6 +9464,10 @@ async fn handle_update_email_item(
             .await
         {
             tracing::warn!(error = %e, item_id = %item_id, "JMAP Email/set update failed");
+            // A rejected update must not be acknowledged as applied: report the
+            // typed failure so the client can reconcile (A3/A5).
+            let (code, message) = ews_email_set_error(&e);
+            return operation_error_response(&EwsAction::UpdateItem, code, message, StatusCode::OK);
         }
     }
 
@@ -13562,6 +13591,12 @@ fn next_occurrence_start(
     for ex in &item.exdates {
         block.push_str("\nEXDATE:");
         let _ = write!(block, "{}", ex.format("%Y%m%dT%H%M%SZ"));
+    }
+    // RFC 5545 §3.8.5.2: RDATE instants are extra occurrences the RRULE never
+    // generates; without them a reminder on an added occurrence never fires.
+    for rd in &item.rdates {
+        block.push_str("\nRDATE:");
+        let _ = write!(block, "{}", rd.format("%Y%m%dT%H%M%SZ"));
     }
 
     let parsed: Option<rrule::RRuleSet> = block.parse().ok();

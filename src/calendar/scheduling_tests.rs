@@ -1,9 +1,10 @@
 use super::{
-    Attendee, CalendarItem, Document, EasRecurrence, EwsRequestZone, NaiveDateTime,
-    ScheduleDisposition, TimeZone, Tz, ensure_organizer_for_scheduling, ews_update_request_zone,
-    extract_ews_field, extract_ews_field_doc, extract_ews_fields, extract_ews_item_field,
-    localize_gap_tolerant, mark_scheduling_client_side, parse_datetime, parse_ews_calendar_item,
-    parse_ews_recurrence, parse_ics_event, render_ics, resolve_ical_tzid, scheduling_needed,
+    Attendee, CalendarException, CalendarItem, Document, EasRecurrence, EwsRequestZone,
+    NaiveDateTime, ScheduleDisposition, TimeZone, Tz, ensure_organizer_for_scheduling,
+    ews_update_request_zone, extract_ews_field, extract_ews_field_doc, extract_ews_fields,
+    extract_ews_item_field, localize_gap_tolerant, mark_scheduling_client_side, parse_datetime,
+    parse_ews_calendar_item, parse_ews_recurrence, parse_ics_event, render_ics, resolve_ical_tzid,
+    scheduling_needed,
 };
 use chrono::Utc;
 
@@ -1541,4 +1542,116 @@ fn rrule_round_trips_through_ews_recurrence_xml() {
             _ => {}
         }
     }
+}
+
+/// Stalwart v1.3.2 keeps a cancelled occurrence's duration/participants on the
+/// attendee copy. The gateway's own renderer must not drop the override: a
+/// cancelled instance is written as `STATUS:CANCELLED` with its window, which
+/// is what survives the JSCalendar round-trip.
+#[test]
+fn deleted_exception_renders_as_cancelled_override() {
+    use chrono::TimeZone;
+    let start = Utc.with_ymd_and_hms(2026, 1, 5, 10, 0, 0).unwrap();
+    let iid = Utc.with_ymd_and_hms(2026, 1, 12, 10, 0, 0).unwrap();
+    let item = CalendarItem {
+        uid: "cancel-1".into(),
+        subject: "Weekly".into(),
+        start,
+        end: start + chrono::Duration::hours(1),
+        rrule: Some("FREQ=WEEKLY;COUNT=5".into()),
+        attendees: vec![Attendee {
+            name: None,
+            email: "bob@example.com".into(),
+            attendee_type: Some(1),
+            attendee_status: Some(4),
+            partstat: Some("DECLINED".into()),
+            schedule_agent: Some("CLIENT".into()),
+        }],
+        exceptions: vec![CalendarException {
+            deleted: true,
+            exception_start: iid,
+            start: Some(iid),
+            end: Some(iid + chrono::Duration::hours(1)),
+            attendees: Some(vec![Attendee {
+                name: None,
+                email: "bob@example.com".into(),
+                attendee_type: Some(1),
+                attendee_status: Some(4),
+                partstat: Some("DECLINED".into()),
+                schedule_agent: Some("CLIENT".into()),
+            }]),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let ics = render_ics(&item);
+    assert!(ics.contains("STATUS:CANCELLED"), "{ics}");
+    assert!(ics.contains("RECURRENCE-ID:20260112T100000Z"), "{ics}");
+    assert!(ics.contains("bob@example.com"), "{ics}");
+    // The window is kept (not a zero-length override).
+    assert!(ics.contains("DTSTART:20260112T100000Z"), "{ics}");
+    assert!(ics.contains("DTEND:20260112T110000Z"), "{ics}");
+
+    // Round-trip: the cancellation is still a deleted exception after parsing.
+    let reparsed = parse_ics_event(&ics).expect("reparse");
+    assert!(
+        reparsed
+            .exceptions
+            .iter()
+            .any(|e| e.deleted && e.exception_start == iid),
+        "cancellation must survive the round-trip: {:?}",
+        reparsed.exceptions
+    );
+}
+
+/// RDATE (RFC 5545 §3.8.5.2) must be parsed, kept and re-emitted: Stalwart
+/// v1.3.2 stores RDATE occurrences and a write that dropped them would delete
+/// occurrences the user can see.
+#[test]
+fn rdate_round_trips_through_parse_and_render() {
+    use chrono::TimeZone;
+    let start = Utc.with_ymd_and_hms(2026, 1, 5, 10, 0, 0).unwrap();
+    let extra = Utc.with_ymd_and_hms(2026, 1, 15, 10, 0, 0).unwrap();
+    let ics = concat!(
+        "BEGIN:VCALENDAR\r\n",
+        "VERSION:2.0\r\n",
+        "BEGIN:VEVENT\r\n",
+        "UID:rdate-1\r\n",
+        "DTSTAMP:20260101T000000Z\r\n",
+        "DTSTART:20260105T100000Z\r\n",
+        "DTEND:20260105T110000Z\r\n",
+        "RRULE:FREQ=WEEKLY;COUNT=3\r\n",
+        "RDATE:20260115T100000Z\r\n",
+        "SUMMARY:Series\r\n",
+        "END:VEVENT\r\n",
+        "END:VCALENDAR\r\n"
+    );
+    let item = parse_ics_event(ics).expect("parse");
+    assert_eq!(item.start, start);
+    assert_eq!(item.rdates, vec![extra]);
+
+    let rendered = render_ics(&item);
+    assert!(rendered.contains("RDATE:20260115T100000Z"), "{rendered}");
+}
+
+/// A `VALUE=DATE` RDATE must render in the DATE form alongside an all-day
+/// series.
+#[test]
+fn all_day_rdate_renders_value_date() {
+    use chrono::TimeZone;
+    let start = Utc.with_ymd_and_hms(2026, 1, 5, 0, 0, 0).unwrap();
+    let item = CalendarItem {
+        uid: "rdate-2".into(),
+        subject: "All day".into(),
+        start,
+        end: start + chrono::Duration::days(1),
+        all_day: true,
+        rrule: Some("FREQ=WEEKLY;COUNT=3".into()),
+        rdates: vec![start + chrono::Duration::days(10)],
+        ..Default::default()
+    };
+    let ics = render_ics(&item);
+    assert!(ics.contains("RDATE;VALUE=DATE:"), "{ics}");
+    let reparsed = parse_ics_event(&ics).expect("reparse");
+    assert_eq!(reparsed.rdates.len(), 1);
 }

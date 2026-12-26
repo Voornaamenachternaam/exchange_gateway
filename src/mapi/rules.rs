@@ -557,6 +557,40 @@ fn take_require_extensions(script: &str) -> (String, Vec<String>) {
     (kept.join("\n"), exts)
 }
 
+/// Ceiling on the rendered Sieve script (bytes).
+///
+/// Stalwart v1.2.2+ enforces a size limit on an uploaded `SieveScript` blob and
+/// refuses the whole `SieveScript/set` past it, which would leave the user's
+/// ENTIRE rule table unapplied. The gateway's own `exchange-gateway` script is
+/// a rendering of the client's rules, so it is capped here and only the leading
+/// `require` block is kept when the cap is exceeded — an inert-but-valid script
+/// instead of a rejected write.
+pub const MAX_SIEVE_SCRIPT_BYTES: usize = 64 * 1024;
+
+/// Keep `script` within `max_bytes`, preserving only the leading `require`
+/// block when it does not fit. A script that already fits is returned as-is.
+#[must_use]
+pub fn truncate_script_to_headers(script: &str, max_bytes: usize) -> String {
+    if script.len() <= max_bytes {
+        return script.to_string();
+    }
+    let mut out = String::with_capacity(max_bytes.min(script.len()));
+    let mut require_open = false;
+    for line in script.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let is_require = require_open || trimmed.starts_with("require");
+        if !is_require {
+            break;
+        }
+        // The `require` block is mandatory for a valid script, so it is kept
+        // whole even when it alone exceeds the cap; only the rules that follow
+        // are dropped.
+        out.push_str(line);
+        require_open = !trimmed.contains("];");
+    }
+    out
+}
+
 /// Render the full script: existing non-rule content + the freshly generated
 /// rules section. `resolve_folder` maps a MAPI folder id (the 64-bit hash
 /// derived from the backend mailbox id) back to the JMAP mailbox id used by

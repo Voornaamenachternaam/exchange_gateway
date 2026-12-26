@@ -276,3 +276,32 @@ pub fn redact_email(email: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+
+/// Remove C0/C1 control characters from a text value, keeping tab, CR and LF
+/// (a message/description body legitimately contains them and they are escaped
+/// by the iCalendar/vCard writers).
+///
+/// Stalwart v1.2.2+ refuses mailbox names with control characters and v1.3.2's
+/// calendar/contact parser is stricter about them, so client-supplied text must
+/// be cleaned before it is written.
+pub fn strip_control_chars(s: &str) -> Cow<'_, str> {
+    let is_bad = |c: char| c.is_control() && !matches!(c, '\t' | '\n' | '\r');
+    if !s.chars().any(is_bad) {
+        return Cow::Borrowed(s);
+    }
+    Cow::Owned(s.matches(|c: char| !is_bad(c)).collect())
+}
+
+/// Apply [`strip_control_chars`] to every string in a JSON document.
+pub fn strip_control_chars_json(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) => {
+            if let Cow::Owned(clean) = strip_control_chars(s) {
+                *s = clean;
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(strip_control_chars_json),
+        serde_json::Value::Object(map) => map.values_mut().for_each(strip_control_chars_json),
+        _ => {}
+    }
+}

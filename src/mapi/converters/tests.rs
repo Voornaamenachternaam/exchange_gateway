@@ -101,6 +101,7 @@ fn default_cal() -> CalendarItem {
         rrule: None,
         duration: None,
         exdates: Vec::new(),
+        rdates: Vec::new(),
         organizer_name: None,
         organizer_email: None,
         attendees: Vec::new(),

@@ -668,6 +668,7 @@ async fn send_itip_reply(
         responder_email,
         None,
         req.instance_id,
+        req.reply_body_text.as_deref(),
     );
 
     let text = req.reply_body_text.clone().unwrap_or_else(|| {
@@ -1246,6 +1247,11 @@ fn instance_exists(item: &CalendarItem, instance_id: DateTime<Utc>) -> bool {
     }
     if item.exdates.contains(&instance_id) {
         return false;
+    }
+    // RFC 5545 §3.8.5.2: an RDATE adds an occurrence the RRULE never
+    // generates, so it exists even when the rule expansion says otherwise.
+    if item.rdates.contains(&instance_id) {
+        return true;
     }
     if let Some(ex) = find_matching_exception(item, instance_id) {
         // A live exception replaces the generated occurrence; a deleted one
