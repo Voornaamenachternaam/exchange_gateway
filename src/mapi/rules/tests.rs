@@ -1,8 +1,8 @@
 use super::{
-    PropertyTag, PropertyType, PropertyValue, RIGHTS_CREATE, RIGHTS_FOLDER_OWNER,
-    RIGHTS_FOLDER_VISIBLE, RIGHTS_READ_ANY, RuleAction, ST_ENABLED, ST_ERROR, ST_EXIT_LEVEL,
-    StoredRule, decode_rule_actions, jmap_rights_to_mapi, mapi_rights_to_jmap, parse_rules,
-    render_script, rules_to_block, strip_rules_block,
+    MAX_SIEVE_SCRIPT_BYTES, PropertyTag, PropertyType, PropertyValue, RIGHTS_CREATE,
+    RIGHTS_FOLDER_OWNER, RIGHTS_FOLDER_VISIBLE, RIGHTS_READ_ANY, RuleAction, ST_ENABLED, ST_ERROR,
+    ST_EXIT_LEVEL, StoredRule, decode_rule_actions, jmap_rights_to_mapi, mapi_rights_to_jmap,
+    parse_rules, render_script, rules_to_block, strip_rules_block, truncate_script_to_headers,
 };
 use crate::mapi::restrict::FuzzyLevel;
 
@@ -501,4 +501,56 @@ fn non_ascii_ignore_case_is_refused() {
         "ASCII ignore-case translates:\n{script}"
     );
     assert!(script.contains("header :is"));
+}
+
+#[test]
+fn truncate_script_to_headers_keeps_a_fitting_script_verbatim() {
+    let script = "require [\"fileinto\"];\nkeep;\n";
+    assert_eq!(truncate_script_to_headers(script, 1024), script);
+}
+
+#[test]
+fn truncate_script_to_headers_keeps_only_the_require_block() {
+    // Stalwart v1.2.2+ refuses an oversized SieveScript blob outright; the
+    // gateway must still write a valid script (its `require` header).
+    let script = concat!(
+        "require [\"fileinto\",\"imap4flags\"];\n",
+        "if header :contains \"subject\" \"a\" { fileinto \"A\"; }\n",
+        "if header :contains \"subject\" \"b\" { fileinto \"B\"; }\n"
+    );
+    let capped = truncate_script_to_headers(script, 40);
+    assert!(capped.len() <= 40, "capped script too large: {capped:?}");
+    assert!(capped.starts_with("require ["));
+    assert!(!capped.contains("fileinto \"A\";"));
+    assert!(capped.ends_with('\n'));
+}
+
+#[test]
+fn truncate_script_to_headers_handles_a_multi_line_require() {
+    let script = concat!(
+        "require [\n",
+        "  \"fileinto\",\n",
+        "  \"imap4flags\"\n",
+        "];\n",
+        "keep;\n"
+    );
+    let capped = truncate_script_to_headers(script, 40);
+    assert_eq!(
+        capped, "require [\n  \"fileinto\",\n  \"imap4flags\"\n];\n",
+        "the require block is kept whole even past the cap"
+    );
+    assert!(!capped.contains("keep;"));
+}
+
+#[test]
+fn max_sieve_script_bytes_is_far_above_a_realistic_rule_set() {
+    // A realistic Outlook rule set renders to a few KiB; the cap only has to
+    // catch a pathological one, so it must not be tight.
+    let realistic = render_script("", &[sample_rule()], &|_| Some("Archive".to_string()));
+    assert!(
+        realistic.0.len() * 8 < MAX_SIEVE_SCRIPT_BYTES,
+        "cap {} is too tight for a {} byte script",
+        MAX_SIEVE_SCRIPT_BYTES,
+        realistic.0.len()
+    );
 }

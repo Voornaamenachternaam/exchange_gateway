@@ -1471,7 +1471,10 @@ pub async fn send_email(
             Err(e)
                 if e.downcast_ref::<crate::jmap::FromAddressNotPermitted>()
                     .is_some()
-                    || e.downcast_ref::<crate::jmap::MessageTooLarge>().is_some() =>
+                    || e.downcast_ref::<crate::jmap::MessageTooLarge>().is_some()
+                    || e.downcast_ref::<crate::jmap::HeaderSectionTooLarge>()
+                        .is_some()
+                    || crate::jmap::is_permanent_submission_rejection(&e) =>
             {
                 // A `From` that is not the account's identity is rejected by
                 // the submission SERVER and by SMTP alike; a message over the
@@ -1520,6 +1523,19 @@ pub fn ews_send_error(e: &anyhow::Error) -> (&'static str, &'static str) {
         (
             "ErrorServerBusy",
             "The message may already have been sent; retry later",
+        )
+    } else if e
+        .downcast_ref::<crate::jmap::HeaderSectionTooLarge>()
+        .is_some()
+    {
+        (
+            "ErrorInvalidMessage",
+            "The message header section exceeds the maximum permitted size",
+        )
+    } else if crate::jmap::is_permission_submission_rejection(e) {
+        (
+            "ErrorAccessDenied",
+            "The account is not permitted to send this message",
         )
     } else {
         ("ErrorInternalServerError", "Failed to send email message")
@@ -3493,8 +3509,11 @@ pub async fn send_eas_mime_message(
                         if e.downcast_ref::<crate::jmap::SubmissionUnconfirmed>()
                             .is_some()
                             || e.downcast_ref::<crate::jmap::MessageTooLarge>().is_some()
+                            || e.downcast_ref::<crate::jmap::HeaderSectionTooLarge>()
+                                .is_some()
                             || e.downcast_ref::<crate::jmap::FromAddressNotPermitted>()
-                                .is_some() =>
+                                .is_some()
+                            || crate::jmap::is_permanent_submission_rejection(&e) =>
                     {
                         // Never retry a message that may already be on its way,
                         // a permanently oversized message, or a rejected From.

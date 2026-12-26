@@ -116,6 +116,7 @@ pub fn build_reply_ics(
     responder_email: &str,
     responder_name: Option<&str>,
     recurrence_id: Option<chrono::DateTime<chrono::Utc>>,
+    comment: Option<&str>,
 ) -> String {
     let msg = MeetingMessage::new_response(&crate::meeting::message::ResponseParams {
         uid: &inv.uid,
@@ -130,7 +131,38 @@ pub fn build_reply_ics(
         recurrence_id,
     });
     let generator = MeetingMessageGenerator::new();
-    generator.generate_ical(&msg)
+    let ics = generator.generate_ical(&msg);
+    match comment.map(str::trim).filter(|c| !c.is_empty()) {
+        // RFC 5546 §3.6.2: a REPLY may carry a COMMENT, which is how the
+        // client's AcceptItem/DeclineItem note reaches the organizer (Stalwart
+        // v1.3.2 surfaces it).
+        Some(comment) => insert_vevent_comment(&ics, comment),
+        None => ics,
+    }
+}
+
+/// Insert a `COMMENT` line into the first `VEVENT` block of `ics`.
+///
+/// The `icalendar` crate's builder does not expose a COMMENT setter for the
+/// generated REPLY, so the property is spliced in before the block's `END`
+/// line with RFC 5545 §3.1 escaping applied.
+fn insert_vevent_comment(ics: &str, comment: &str) -> String {
+    let escaped = crate::util::escape_ical_text(comment);
+    let mut out = String::with_capacity(ics.len() + escaped.len() + 16);
+    let mut inserted = false;
+    for line in ics.split_inclusive('\n') {
+        if !inserted && line.trim_end().eq_ignore_ascii_case("END:VEVENT") {
+            out.push_str("COMMENT:");
+            out.push_str(&escaped);
+            out.push_str("\r\n");
+            inserted = true;
+        }
+        out.push_str(line);
+    }
+    if !inserted {
+        return ics.to_string();
+    }
+    out
 }
 
 /// Build a human-readable text/plain alt body summarising the response.
@@ -172,7 +204,7 @@ pub async fn submit_meeting_response(
             owner_username.to_string()
         });
 
-    let ics = build_reply_ics(inv, decision, &responder_email, None, None);
+    let ics = build_reply_ics(inv, decision, &responder_email, None, None, None);
     let text = build_reply_text(inv, decision, None);
     let subject = format!(
         "{}: {}",

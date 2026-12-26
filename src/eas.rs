@@ -8889,8 +8889,17 @@ async fn handle_send_mail(
         // [MS-ASCMD] §2.2.3.177.5: a message the backend is configured not to
         // accept because of its size is Status 5 ("the message is too large"),
         // not a generic 4. A permanent From rejection is Status 4.
+        // A permission refusal is Status 6 ([MS-ASCMD] §2.2.3.177.5 "the
+        // message could not be sent"): the backend will refuse an SMTP retry for
+        // the same reason, so reporting it as a generic 4 (retryable) would loop
+        // the client.
         let status = if e.downcast_ref::<crate::jmap::MessageTooLarge>().is_some() {
             5
+        } else if crate::jmap::is_permission_submission_rejection(&e)
+            || e.downcast_ref::<crate::jmap::HeaderSectionTooLarge>()
+                .is_some()
+        {
+            6
         } else {
             4
         };

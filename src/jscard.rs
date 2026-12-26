@@ -357,7 +357,11 @@ pub fn vcard_to_jscard(v: &Vcard, uid: &str, photo_blob_id: Option<&str>) -> Val
         card.insert("personalInfo".into(), Value::Object(personal_info));
     }
 
-    Value::Object(card)
+    let mut out = Value::Object(card);
+    // Stalwart's v1.3.2 contact parser is stricter about control characters;
+    // strip them from every client-supplied text value before the write.
+    crate::util::strip_control_chars_json(&mut out);
+    out
 }
 
 /// Convert a JSCard object (RFC 9553) returned by Stalwart into the gateway

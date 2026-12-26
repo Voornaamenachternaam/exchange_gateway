@@ -285,6 +285,13 @@ pub async fn create_folder(
     if display_name.is_empty() || parent_id.is_empty() {
         return FolderMutationResult::status(10);
     }
+    // Stalwart v1.2.2+ refuses a mailbox name containing control characters
+    // (and, before it, such a name would corrupt the EAS/EWS wire). Reject it
+    // here with the protocol's "malformed property" status instead of letting
+    // the backend answer an opaque Mailbox/set error.
+    if display_name.chars().any(char::is_control) {
+        return FolderMutationResult::status(10);
+    }
     // [MS-ASCMD] §2.2.1.3: creating a *default* folder (types 2–11, 19) is a
     // semantic error (Status 10). The default folders already exist.
     if is_default_folder_type(folder_type) {
@@ -473,7 +480,7 @@ async fn create_mail_folder(
     };
 
     match jmap
-        .create_mailbox(
+        .create_mailbox_named(
             &account_id,
             display_name,
             jmap_parent.as_deref(),
@@ -482,7 +489,11 @@ async fn create_mail_folder(
         )
         .await
     {
-        Ok(mailbox_id) => {
+        Ok(created) => {
+            let mailbox_id = created.id;
+            // Stalwart v1.2.3 trims the name and reports the stored value; keep
+            // the folder map in sync with what the backend actually holds.
+            let display_name = created.name.as_deref().unwrap_or(display_name);
             // The JMAP mailbox id is the EAS ServerId (stable and usable
             // directly in Email/query). The mapping and its folder-hierarchy
             // journal row are written in ONE transaction, so success is

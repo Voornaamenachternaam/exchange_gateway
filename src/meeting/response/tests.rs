@@ -63,6 +63,7 @@ fn reply_ics_has_method_reply_and_attendee_is_responder() {
         "bob@example.com",
         Some("Bob"),
         None,
+        None,
     );
     assert!(ics.contains("METHOD:REPLY"), "missing METHOD:REPLY: {ics}");
     assert!(ics.contains("UID:event-123@example.com"), "{}", ics);
@@ -95,6 +96,7 @@ fn reply_ics_for_instance_carries_recurrence_id() {
         "bob@example.com",
         None,
         Some(recurrence_id),
+        None,
     );
     assert!(ics.contains("METHOD:REPLY"), "{ics}");
     // RFC 5546 §3.6.2: instance-scoped REPLY names the original instance
@@ -110,6 +112,7 @@ fn reply_ics_decline_uses_declined_partstat() {
         &inv,
         ResponseDecision::Decline,
         "bob@example.com",
+        None,
         None,
         None,
     );

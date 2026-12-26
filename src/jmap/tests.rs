@@ -1,13 +1,15 @@
 use super::{
-    CalendarCapabilityReport, CalendarEventMissing, CannotCalculateChanges,
-    ContactCardDestroyOutcome, CredentialCheck, DEFAULT_MAX_OBJECTS_IN_GET, Deserialize, HashMap,
-    JMAP_CAL_AVAILABILITY_CAPABILITY, JMAP_CAL_CAPABILITY, JMAP_CONTACTS_CAPABILITY,
-    JMAP_CORE_CAPABILITY, JmapCalendar, JmapCalendarEvent, JmapClient, JmapEmail, JmapEmailAddress,
-    JmapMethodCall, JmapRequest, JmapSession, MailboxDestroyOutcome, MailboxListResult,
+    AvailabilityForbidden, AvailabilityUnsupported, CalendarCapabilityReport, CalendarEventMissing,
+    CannotCalculateChanges, ContactCardDestroyOutcome, CredentialCheck, DEFAULT_MAX_OBJECTS_IN_GET,
+    Deserialize, HashMap, HeaderSectionTooLarge, JMAP_CAL_AVAILABILITY_CAPABILITY,
+    JMAP_CAL_CAPABILITY, JMAP_CONTACTS_CAPABILITY, JMAP_CORE_CAPABILITY, JmapCalendar,
+    JmapCalendarEvent, JmapClient, JmapEmail, JmapEmailAddress, JmapMethodCall, JmapRequest,
+    JmapSession, MAX_EMAIL_HEADER_BYTES, MailboxDestroyOutcome, MailboxListResult,
     QueryCalendarEventsParams, QueryEmailsParams, Result, SENT_CANDIDATE_MAX_PAGES,
     SENT_CANDIDATE_PAGE, SecretString, SentCopyMatch, SetCalendarEventParams, SubmissionAck,
-    SubmitEmailParams, VacationResponse, Value, calendar_event_etag, chunk_ids, json,
-    parse_calendar_event_list, session_max_objects_in_get,
+    SubmitEmailParams, VacationResponse, Value, availability_method_error, calendar_event_etag,
+    check_header_section, chunk_ids, header_section_len, json, parse_calendar_event_list,
+    session_max_objects_in_get, session_max_objects_in_set,
 };
 use base64::Engine;
 
@@ -4270,10 +4272,8 @@ async fn submit_existing_email_requires_created_s0() {
         .await
         .expect_err("notCreated must fail");
     assert!(!is_submission_unconfirmed(&err), "unexpected: {err}");
-    assert!(
-        err.to_string().contains("EmailSubmission/set failed"),
-        "unexpected: {err}"
-    );
+    // A5: a definite `notCreated` surfaces as a typed permanent rejection.
+    assert!(err.to_string().contains("notCreated"), "unexpected: {err}");
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     // A method-level rejection (nothing was created) is definite too.
@@ -5614,4 +5614,101 @@ async fn get_session_error_preview_is_bounded_but_keeps_the_prefix() {
         "the error message must stay small, got {} bytes",
         text.len()
     );
+}
+
+#[test]
+fn session_max_objects_in_set_reads_advertised_cap() {
+    let mut session: JmapSession =
+        serde_json::from_value(session_json("http://x")).expect("session");
+    assert_eq!(
+        session_max_objects_in_set(&session),
+        DEFAULT_MAX_OBJECTS_IN_GET,
+        "absent core capability falls back to the default"
+    );
+    session.capabilities.insert(
+        JMAP_CORE_CAPABILITY.to_string(),
+        json!({ "maxObjectsInSet": 100 }),
+    );
+    assert_eq!(session_max_objects_in_set(&session), 100);
+    session.capabilities.insert(
+        JMAP_CORE_CAPABILITY.to_string(),
+        json!({ "maxObjectsInSet": 0 }),
+    );
+    assert_eq!(session_max_objects_in_set(&session), 1);
+}
+
+#[test]
+fn set_batch_limit_is_capped_by_the_advertised_set_cap() {
+    let client = JmapClient::new("http://x").expect("client");
+    let mut session: JmapSession =
+        serde_json::from_value(session_json("http://x")).expect("session");
+    session.capabilities.insert(
+        JMAP_CORE_CAPABILITY.to_string(),
+        json!({ "maxObjectsInSet": 100 }),
+    );
+    assert_eq!(client.set_batch_limit(&session), 100);
+    session.capabilities.insert(
+        JMAP_CORE_CAPABILITY.to_string(),
+        json!({ "maxObjectsInSet": 100_000 }),
+    );
+    assert_eq!(
+        client.set_batch_limit(&session),
+        JmapClient::COPY_BATCH,
+        "the hard cap wins over a larger advertised value"
+    );
+}
+
+#[test]
+fn header_section_len_stops_at_the_first_blank_line() {
+    assert_eq!(header_section_len(b"a: b\r\n\r\nbody"), 8);
+    assert_eq!(header_section_len(b"a: b\n\nbody"), 6);
+    assert_eq!(
+        header_section_len(b"a: b\nbody"),
+        9,
+        "no blank line: the whole input is the header section"
+    );
+}
+
+#[test]
+fn check_header_section_refuses_only_an_oversized_header() {
+    let small = b"From: a@b\r\nTo: c@d\r\n\r\nbody";
+    assert!(check_header_section(small, 64).is_ok());
+    let mut huge = Vec::new();
+    huge.extend_from_slice(b"X-Pad: ");
+    huge.extend(std::iter::repeat_n(b'a', 128));
+    huge.extend_from_slice(b"\r\n\r\nbody");
+    let err = check_header_section(&huge, 64).expect_err("must refuse");
+    let typed = err
+        .downcast_ref::<HeaderSectionTooLarge>()
+        .expect("typed error");
+    assert_eq!(typed.limit, 64);
+    assert!(typed.size > 64);
+    // The documented backend cap is 1 MiB; a normal message fits.
+    assert!(check_header_section(b"From: a@b\r\n\r\nbody", MAX_EMAIL_HEADER_BYTES).is_ok());
+}
+
+#[test]
+fn availability_method_error_classifies_backend_conditions() {
+    let unsupported = availability_method_error(&json!({"type": "unknownMethod"}));
+    assert!(
+        unsupported
+            .downcast_ref::<AvailabilityUnsupported>()
+            .is_some()
+    );
+    let not_found = availability_method_error(&json!({"type": "notFound"}));
+    assert!(
+        not_found
+            .downcast_ref::<AvailabilityUnsupported>()
+            .is_some()
+    );
+    let forbidden =
+        availability_method_error(&json!({"type": "forbidden", "description": "denied"}));
+    let forbidden = forbidden
+        .downcast_ref::<AvailabilityForbidden>()
+        .expect("forbidden is typed so a refusal never becomes an all-free view");
+    assert!(forbidden.0.contains("denied"));
+    let other = availability_method_error(&json!({"type": "serverFail"}));
+    assert!(other.downcast_ref::<AvailabilityForbidden>().is_none());
+    assert!(other.downcast_ref::<AvailabilityUnsupported>().is_none());
+    assert!(other.to_string().contains("serverFail"));
 }

@@ -39,6 +39,11 @@ pub struct CalendarItem {
     /// event (re-verified against `start`/`end` by `render_ics`).
     pub duration: Option<String>,
     pub exdates: Vec<chrono::DateTime<Utc>>,
+    /// `RDATE` instants (RFC 5545 §3.8.5.2) — extra occurrences a recurring
+    /// event adds on top of its `RRULE`. Stalwart v1.3.2 stores and shows
+    /// them; the gateway must expand and re-emit them or they vanish on the
+    /// next write.
+    pub rdates: Vec<chrono::DateTime<Utc>>,
     pub organizer_name: Option<String>,
     pub organizer_email: Option<String>,
     pub attendees: Vec<Attendee>,
@@ -169,6 +174,7 @@ struct EasBuilder {
     client_uid: Option<String>,
     recurrence: EasRecurrence,
     exdates: Vec<chrono::DateTime<Utc>>,
+    rdates: Vec<chrono::DateTime<Utc>>,
     organizer_name: Option<String>,
     organizer_email: Option<String>,
     attendees: Vec<Attendee>,
@@ -304,6 +310,7 @@ impl EasBuilder {
             timezone_blob: self.timezone_blob,
             rrule: self.recurrence.to_rrule(),
             exdates: self.exdates,
+            rdates: self.rdates,
             organizer_name: self.organizer_name,
             organizer_email: self.organizer_email,
             attendees: self.attendees,
@@ -935,6 +942,18 @@ fn parse_event_lines(
                 }
             }
             k if k.starts_with("RRULE") => fields.rrule = Some(value.to_string()),
+            k if key_names(k, "RDATE") => {
+                let tzid = parse_tzid_from_key(k);
+                let supplied = tzid.is_some();
+                let zone = resolve_property_zone(tzid, tz_resolver);
+                for rd in value.split(',') {
+                    if let Some(dt) =
+                        parse_datetime_with_tzid_failing_unresolved(rd, supplied, zone.clone())
+                    {
+                        fields.rdates.push(dt);
+                    }
+                }
+            }
             k if key_names(k, "EXDATE") => {
                 let tzid = parse_tzid_from_key(k);
                 let supplied = tzid.is_some();
@@ -1059,6 +1078,7 @@ struct CalendarEventFields {
     recurrence_id: Option<chrono::DateTime<Utc>>,
     rrule: Option<String>,
     exdates: Vec<chrono::DateTime<Utc>>,
+    rdates: Vec<chrono::DateTime<Utc>>,
     organizer_name: Option<String>,
     organizer_email: Option<String>,
     attendees: Vec<Attendee>,
@@ -1230,6 +1250,7 @@ pub fn parse_ics_event(ics: &str) -> Option<CalendarItem> {
             rrule: fields.rrule,
             duration: fields.duration_text,
             exdates: fields.exdates.clone(),
+            rdates: fields.rdates.clone(),
             organizer_name: fields.organizer_name,
             organizer_email: fields.organizer_email,
             attendees: fields.attendees,
@@ -1515,6 +1536,49 @@ pub fn render_ics(item: &CalendarItem) -> String {
         event.add_property("RRULE", rrule);
     }
 
+    // RDATE instants must survive the round-trip: Stalwart v1.3.2 stores them
+    // and shows every occurrence, so a write that dropped them would delete
+    // occurrences the user can see.
+    if !item.rdates.is_empty() {
+        let has_tzid = item
+            .timezone
+            .as_ref()
+            .is_some_and(|t| t.parse::<Tz>().is_ok());
+        let rdate_str: Vec<String> = item
+            .rdates
+            .iter()
+            .map(|v| {
+                if item.all_day {
+                    v.format("%Y%m%d").to_string()
+                } else if has_tzid {
+                    v.format("%Y%m%dT%H%M%S").to_string()
+                } else {
+                    v.format("%Y%m%dT%H%M%SZ").to_string()
+                }
+            })
+            .sorted()
+            .dedup()
+            .collect();
+        if !rdate_str.is_empty() {
+            let joined = rdate_str.join(",");
+            if item.all_day {
+                event.append_property(
+                    Property::new("RDATE", &joined)
+                        .add_parameter("VALUE", "DATE")
+                        .done(),
+                );
+            } else if let Some(tzid) = item.timezone.as_ref().filter(|t| t.parse::<Tz>().is_ok()) {
+                event.append_property(
+                    Property::new("RDATE", &joined)
+                        .add_parameter("TZID", tzid)
+                        .done(),
+                );
+            } else {
+                event.append_property(Property::new("RDATE", &joined));
+            }
+        }
+    }
+
     let has_tzid = item
         .timezone
         .as_ref()
@@ -1709,7 +1773,11 @@ pub fn render_ics(item: &CalendarItem) -> String {
 
     calendar.push(event.done());
 
-    for exception in item.exceptions.iter().filter(|v| !v.deleted) {
+    // A cancelled occurrence is rendered too: an override with STATUS:CANCELLED
+    // and its own DTSTART/DTEND is the RFC 5545 §3.8.1.3 representation that
+    // survives the JSCalendar round-trip, and dropping it (the previous
+    // behaviour) silently resurrected the instance on the next read.
+    for exception in &item.exceptions {
         let base_duration = item.end - item.start;
         let effective_all_day = exception.all_day.unwrap_or(item.all_day);
         let effective_start = exception.start.unwrap_or(exception.exception_start);
@@ -1854,6 +1922,13 @@ pub fn render_ics(item: &CalendarItem) -> String {
         }
         if let Some(v) = exception.response_type {
             ex_event.append_property(Property::new("X-MS-RESPONSE-TYPE", v.to_string()));
+        }
+        if exception.deleted {
+            // Keep the instance's times and attendee roster alongside the
+            // cancellation: a cancelled override without a duration (or with no
+            // participants) is dropped or mis-rendered by clients that expect
+            // the occurrence's own window.
+            ex_event.append_property(Property::new("STATUS", "CANCELLED"));
         }
 
         calendar.push(ex_event.done());
@@ -3095,6 +3170,7 @@ pub fn parse_ews_calendar_item(xml: &str) -> Result<CalendarItem> {
         rrule,
         duration: None,
         exdates: Vec::new(),
+        rdates: Vec::new(),
         organizer_name,
         organizer_email,
         attendees,

@@ -4156,7 +4156,11 @@ async fn rop_arm_rop_set_message_read_flag(
                     };
                     match jc.update_email(&account_id, &update, username, pw).await {
                         Ok(()) => RopErrorCode::Success,
-                        Err(_) => RopErrorCode::DiskError,
+                        Err(e) => match e.downcast_ref::<crate::jmap::JmapSetError>() {
+                            Some(err) if err.is_permission() => RopErrorCode::AccessDenied,
+                            Some(err) if err.is_not_found() => RopErrorCode::NotFound,
+                            _ => RopErrorCode::DiskError,
+                        },
                     }
                 }
             }
@@ -11422,14 +11426,25 @@ async fn rop_arm_rop_get_rules_table(
                 Err(anyhow::anyhow!("no credentials for rules table"))
             }
         };
-        let Ok(script) = fetch else {
-            RopErrorResponse {
-                rop_id,
-                output_handle_index: req.output_handle_index,
-                return_value: RopErrorCode::DiskError,
+        let script = match fetch {
+            Ok(script) => script,
+            Err(e) => {
+                let code = if e
+                    .downcast_ref::<crate::jmap::RulesManagedByServer>()
+                    .is_some()
+                {
+                    RopErrorCode::NoSupport
+                } else {
+                    RopErrorCode::DiskError
+                };
+                RopErrorResponse {
+                    rop_id,
+                    output_handle_index: req.output_handle_index,
+                    return_value: code,
+                }
+                .encode(out);
+                return Ok(());
             }
-            .encode(out);
-            return Ok(());
         };
         let mut rules = crate::mapi::rules::parse_rules(&script);
         rules.sort_by_key(|r| r.sequence);
@@ -11705,6 +11720,13 @@ async fn modify_rules_apply(
     // destroying data.
     let fetched = match jc.get_sieve_script(username, pw).await {
         Ok(s) => s.unwrap_or_default(),
+        Err(e)
+            if e.downcast_ref::<crate::jmap::RulesManagedByServer>()
+                .is_some() =>
+        {
+            tracing::warn!(error = %e, "modify-rules: backend owns the rule script");
+            return RopErrorCode::NoSupport;
+        }
         Err(e) => {
             tracing::warn!(error = %e, "SieveScript/get for modify-rules failed");
             return RopErrorCode::DiskError;
@@ -11727,12 +11749,32 @@ async fn modify_rules_apply(
             .cloned()
     };
     let (new_script, rendered) = mrules::render_script(&fetched, &rule_set, &resolve);
+    // Stalwart v1.2.2+ refuses an oversized SieveScript blob outright, which
+    // would leave every rule unapplied; keep the script writable by trimming it
+    // to its `require` block and report the truncation.
+    let new_script = if new_script.len() > mrules::MAX_SIEVE_SCRIPT_BYTES {
+        tracing::warn!(
+            bytes = new_script.len(),
+            limit = mrules::MAX_SIEVE_SCRIPT_BYTES,
+            "modify-rules: rendered Sieve script exceeds the backend limit; keeping only the require block"
+        );
+        mrules::truncate_script_to_headers(&new_script, mrules::MAX_SIEVE_SCRIPT_BYTES)
+    } else {
+        new_script
+    };
     let _ = rendered; // ST_ERROR bits persisted in the block itself
     if remove_failed || modify_of_unknown_rule {
         RopErrorCode::InvalidParameter
     } else {
         match jc.set_sieve_script(&new_script, username, pw).await {
             Ok(()) => RopErrorCode::Success,
+            Err(e)
+                if e.downcast_ref::<crate::jmap::RulesManagedByServer>()
+                    .is_some() =>
+            {
+                tracing::warn!(error = %e, "modify-rules: backend owns the rule script");
+                RopErrorCode::NoSupport
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "SieveScript/set for modify-rules failed");
                 RopErrorCode::DiskError
@@ -14949,7 +14991,11 @@ async fn submit_draft_and_record(
             } else {
                 tracing::warn!(error = %e, "MAPI send rejected");
                 record_mapi_send_state(ctx, ledger_key, "rejected").await;
-                RopErrorCode::DiskError
+                if crate::jmap::is_permission_submission_rejection(&e) {
+                    RopErrorCode::AccessDenied
+                } else {
+                    RopErrorCode::DiskError
+                }
             }
         }
     }

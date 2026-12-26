@@ -418,6 +418,17 @@ pub(crate) async fn handle_create_folder(
                 StatusCode::OK,
             );
         }
+        // Stalwart v1.2.2+ refuses mailbox names with control characters; answer
+        // the protocol's invalid-property error instead of an opaque backend
+        // rejection.
+        if name.trim().chars().any(char::is_control) {
+            return operation_error_response(
+                &action,
+                "ErrorInvalidProperty",
+                "DisplayName contains control characters",
+                StatusCode::OK,
+            );
+        }
         match jmap
             .create_mailbox(
                 &account_id,
@@ -657,6 +668,14 @@ async fn validate_eas_visible_rename(
             &EwsAction::UpdateFolder,
             "ErrorInvalidProperty",
             "The folder name exceeds the maximum length",
+            StatusCode::OK,
+        ));
+    }
+    if new_name.chars().any(char::is_control) {
+        return Some(operation_error_response(
+            &EwsAction::UpdateFolder,
+            "ErrorInvalidProperty",
+            "The folder name contains control characters",
             StatusCode::OK,
         ));
     }
