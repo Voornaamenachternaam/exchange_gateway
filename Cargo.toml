@@ -67,7 +67,7 @@ sqlx = { version = "^0.8.6", features = ["runtime-tokio-rustls", "sqlite", "chro
 lettre = { version = "^0.11.26", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
 prometheus = "^0.14.0"
 governor = "^0.10.4"
-mail-parser = "^1.0.6"
+mail-parser = "^1.1.1"
 cms = { version = "^0.3.0-rc.2", default-features = false }
 x509-cert = "^0.3.2"
 der = "^0.8.3"
