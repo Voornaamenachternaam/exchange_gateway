@@ -5,10 +5,10 @@ use super::{
     changekey_for_item, const_hex, decode_contact_sync_state, decode_delta_sync_state,
     decode_prime_continuation_token, decode_watermark, detect_action,
     detect_subscription_request_kind, encode_contact_sync_state, encode_prime_continuation_token,
-    encode_sync_state_cursor, encode_watermark, extract_conflict_resolution, extract_first_attr,
-    extract_first_attrs, extract_first_tag_block, extract_first_tag_text, folder_id_for,
-    folder_id_for_owner, get_server_time_zones_wants_names_only, handle, handle_create_item,
-    handle_delete_item, handle_find_item, handle_get_folder, handle_get_item,
+    encode_sync_state_cursor, encode_watermark, ews_email_set_error, extract_conflict_resolution,
+    extract_first_attr, extract_first_attrs, extract_first_tag_block, extract_first_tag_text,
+    folder_id_for, folder_id_for_owner, get_server_time_zones_wants_names_only, handle,
+    handle_create_item, handle_delete_item, handle_find_item, handle_get_folder, handle_get_item,
     handle_get_server_time_zones, handle_get_user_configuration, handle_get_user_photo,
     handle_mark_as_junk, handle_meeting_response_object, handle_resolve_names,
     handle_set_user_oof_settings, handle_set_user_photo, handle_sync_folder_hierarchy,
@@ -9326,4 +9326,41 @@ async fn sync_contacts_folder_items_refuses_an_oversized_cursor_without_persisti
         None,
         "a refused contacts page must NOT persist a cursor the client never received"
     );
+}
+
+// ---- A5/A3: EWS Email/set error mapping ------------------------------
+
+fn ews_set_error(err_type: &str) -> anyhow::Error {
+    let data = serde_json::json!({
+        "notUpdated": { "e1": { "type": err_type, "description": "d" } }
+    });
+    let err = crate::jmap::set_error_in(&data, "notUpdated").expect("per-object error");
+    anyhow::Error::new(err)
+}
+
+#[test]
+fn ews_email_set_error_maps_a_permission_refusal_to_access_denied() {
+    for err_type in ["forbidden", "accountReadOnly"] {
+        let (code, _) = ews_email_set_error(&ews_set_error(err_type));
+        assert_eq!(code, "ErrorAccessDenied", "{err_type}");
+    }
+}
+
+#[test]
+fn ews_email_set_error_maps_object_faults_and_keeps_others_retryable() {
+    assert_eq!(
+        ews_email_set_error(&ews_set_error("notFound")).0,
+        "ErrorItemNotFound"
+    );
+    assert_eq!(
+        ews_email_set_error(&ews_set_error("invalidProperties")).0,
+        "ErrorInvalidUpdate"
+    );
+    assert_eq!(
+        ews_email_set_error(&ews_set_error("serverFail")).0,
+        "ErrorInternalServerError"
+    );
+    // A transport failure (no JMAP SetError in the chain) stays retryable.
+    let transport = anyhow::anyhow!("connection reset");
+    assert_eq!(ews_email_set_error(&transport).0, "ErrorServerBusy");
 }

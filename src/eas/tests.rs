@@ -22,7 +22,8 @@ use super::{
     parse_item_operations_moves, parse_request, parse_search_request, parse_sync_collections,
     ping_cache_lookup, ping_cache_store, ping_device_key_part, policy_key_accepted, push_base64,
     render_attachment_properties, route_email_sync, scan_email_keyword_changes,
-    scoped_collection_id, search_response_envelope, timeout, unauth_response, xml_escape,
+    scoped_collection_id, search_response_envelope, send_mail_failure_status, timeout,
+    unauth_response, xml_escape,
 };
 use axum::http::header::WWW_AUTHENTICATE;
 
@@ -14578,5 +14579,46 @@ async fn a_collection_that_cannot_fit_the_reply_is_skipped_before_it_is_processe
             .and_then(|o| o.filter_type),
         Some(3),
         "the admitted control must have processed collection 9 (its options were persisted)"
+    );
+}
+
+// ---- A5: SendMail failure status ([MS-ASCMD] §2.2.3.177.5) -----------
+
+fn jmap_set_error(err_type: &str) -> anyhow::Error {
+    let data = serde_json::json!({
+        "notCreated": { "e1": { "type": err_type, "description": "d" } }
+    });
+    let err = crate::jmap::set_error_in(&data, "notCreated").expect("per-object error");
+    anyhow::Error::new(err)
+}
+
+#[test]
+fn send_failure_status_is_six_for_a_permission_refusal() {
+    for err_type in ["forbidden", "accountReadOnly"] {
+        assert_eq!(send_mail_failure_status(&jmap_set_error(err_type)), 6);
+    }
+}
+
+#[test]
+fn send_failure_status_is_five_for_size_and_four_when_retryable() {
+    let too_large = anyhow::Error::new(crate::jmap::MessageTooLarge {
+        size: 40 * 1024 * 1024,
+        limit: 25 * 1024 * 1024,
+    });
+    assert_eq!(send_mail_failure_status(&too_large), 5, "size refusal");
+    let big_header = anyhow::Error::new(crate::jmap::HeaderSectionTooLarge {
+        size: 2 * 1024 * 1024,
+        limit: crate::jmap::MAX_EMAIL_HEADER_BYTES,
+    });
+    assert_eq!(
+        send_mail_failure_status(&big_header),
+        6,
+        "an oversized header section is not retryable"
+    );
+    assert_eq!(send_mail_failure_status(&jmap_set_error("serverFail")), 4);
+    assert_eq!(
+        send_mail_failure_status(&anyhow::anyhow!("connection reset")),
+        4,
+        "a transport failure stays retryable"
     );
 }
