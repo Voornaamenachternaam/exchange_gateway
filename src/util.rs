@@ -289,7 +289,7 @@ pub fn strip_control_chars(s: &str) -> Cow<'_, str> {
     if !s.chars().any(is_bad) {
         return Cow::Borrowed(s);
     }
-    Cow::Owned(s.chars().filter(|c| !is_bad(*c)).collect())
+    Cow::Owned(s.matches(|c: char| !is_bad(c)).collect())
 }
 
 /// Apply [`strip_control_chars`] to every string in a JSON document.

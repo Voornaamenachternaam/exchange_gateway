@@ -574,7 +574,7 @@ pub fn truncate_script_to_headers(script: &str, max_bytes: usize) -> String {
     if script.len() <= max_bytes {
         return script.to_string();
     }
-    let mut out = String::new();
+    let mut out = String::with_capacity(max_bytes.min(script.len()));
     let mut require_open = false;
     for line in script.split_inclusive('\n') {
         let trimmed = line.trim_start();
