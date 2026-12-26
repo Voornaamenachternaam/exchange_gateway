@@ -5,17 +5,45 @@
 # that the Cloudflare tunnel target matches the container port:
 #   * docker-compose.yml publishes the gateway on 127.0.0.1 only,
 #   * the Dockerfile exposes/health-checks the same port (8134),
-#   * the documented cloudflared ingress targets localhost:8134,
-#   * a real container built from the Dockerfile is reachable on loopback and
-#     REFUSED on the host's non-loopback address,
+#   * every cloudflared FORWARD rule targets exactly http://localhost:8134 (the
+#     address the container is published on) for BOTH expected public
+#     hostnames, exposes EVERY path of its hostname (no `path:` restriction); no
+#     rule uses a wildcard/all-interfaces origin, a catch-all forward (no
+#     hostname), or a wildcard hostname, and each hostname's ^/metrics$ deny
+#     (http_status:403/404) precedes its forward rule,
+#   * a real container built from the Dockerfile is reachable at that EXACT
+#     host address and REFUSED on the host's non-loopback address,
 #   * `docker compose config` accepts the compose file.
 #
+# The ingress rules are validated by tests/cloudflared_ingress_gate.py, which
+# FAILS on any YAML construct it does not model (`>-` block scalars, flow
+# mappings, anchors, ...) and on any rule outside the exact shape (an extra
+# `tcp://`/`HTTP://` service, a hostname-wide status rule that shadows a
+# forward, a missing or misplaced terminal catch-all): a rule it cannot model
+# can never silently pass.
+#
+# The container half binds the deployment's OWN origin address (127.0.0.1:8134),
+# so run it on an isolated host: on the deployment host it either collides with
+# the running gateway or, if the gateway is down, answers tunnel traffic that
+# was meant for it. Against a live deployment, run the static half plus
+# tests/deployment_external_probe.sh instead.
+#
+# Expected hostnames: with GATEWAY_HOST and GATEWAY_MAIL_DOMAIN unset this
+# validates the repo TEMPLATE against its shipped placeholders. Set BOTH to
+# validate a substituted copy (e.g. an operator's ~/.cloudflared/config.yml).
+#
+# The public (HTTPS) side of item 15 — both Cloudflare hostnames and the /metrics
+# deny at the edge — is the operator-run tests/deployment_external_probe.sh,
+# which needs the real DNS/tunnel.
+#
+# Env: COMPOSE_FILE, CLOUDFLARED_CONFIG, GATEWAY_HOST, GATEWAY_MAIL_DOMAIN.
 # Set A6_SKIP_IMAGE_BUILD=1 to run only the static checks (fast, no network).
 set -euo pipefail
 
 read -r -a DOCKER <<< "${DOCKER:-docker}"
 A6_SKIP_IMAGE_BUILD="${A6_SKIP_IMAGE_BUILD:-0}"
 COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.yml}"
+CLOUDFLARED_CONFIG="${CLOUDFLARED_CONFIG:-cloudflared/config.yml}"
 IMAGE_TAG="${IMAGE_TAG:-exchange-gateway:connectivity-ci}"
 CONTAINER="${CONTAINER:-exchange-gateway-connectivity}"
 
@@ -30,39 +58,28 @@ grep -Eq '^[[:space:]]*-[[:space:]]*"?127\.0\.0\.1:8134:8134"?[[:space:]]*$' "${
   || fail "compose must publish exactly 127.0.0.1:8134:8134"
 non_loopback="$(grep -E '^[[:space:]]*-[[:space:]]*"?([0-9.]+:)?8134:8134"?[[:space:]]*$' "${COMPOSE_FILE}" \
   | grep -v '127.0.0.1:8134:8134' || true)"
-[[ -z "${non_loopback}" ]] || fail "compose publishes 8134 on a non-loopback interface: ${non_loopback}"
+[[ -z "${non_loopback}" ]] || fail "compose must publish container port 8134 ONLY as 127.0.0.1:8134:8134, saw: ${non_loopback}"
 
 log "static: Dockerfile exposes and health-checks 8134"
 grep -q '^EXPOSE 8134$' Dockerfile || fail "Dockerfile must EXPOSE 8134"
 grep -q 'localhost:8134/health/ready' Dockerfile || fail "Dockerfile healthcheck must use :8134/health/ready"
 
-log "static: cloudflared ingress targets localhost:8134"
-grep -q 'localhost:8134' docs/CLOUDFLARED_SETUP.md || fail "docs/CLOUDFLARED_SETUP.md must target localhost:8134"
+log "static: cloudflared forwards both hostnames to exactly http://localhost:8134 and denies /metrics"
+[[ -f "${CLOUDFLARED_CONFIG}" ]] || fail "missing ${CLOUDFLARED_CONFIG}"
+if [[ -n "${GATEWAY_HOST:-}" || -n "${GATEWAY_MAIL_DOMAIN:-}" ]]; then
+  [[ -n "${GATEWAY_HOST:-}" && -n "${GATEWAY_MAIL_DOMAIN:-}" ]] \
+    || fail "set BOTH GATEWAY_HOST and GATEWAY_MAIL_DOMAIN to validate a substituted cloudflared config"
+  expect_hosts=(--expect-host "${GATEWAY_HOST}" --expect-host "autodiscover.${GATEWAY_MAIL_DOMAIN}")
+else
+  expect_hosts=()
+fi
+python3 tests/cloudflared_ingress_gate.py ${expect_hosts[@]+"${expect_hosts[@]}"} "${CLOUDFLARED_CONFIG}" \
+  || fail "${CLOUDFLARED_CONFIG} must forward exactly the expected public hostnames to http://localhost:8134 with no path restriction and deny ^/metrics$ first (tests/cloudflared_ingress_gate.py)"
 
-log "static: public ingress denies the unauthenticated /metrics surface"
-[[ -f cloudflared/config.yml ]] || fail "missing cloudflared/config.yml"
-python3 - <<'PY' || fail "every public cloudflared hostname must deny ^/metrics$ before its forward rule"
-import re
-import sys
 
-hosts = []
-denied = set()
-for line in open("cloudflared/config.yml"):
-    host = re.match(r"\s*-\s*hostname:\s*(\S+)", line)
-    if host:
-        hosts.append(host.group(1))
-        continue
-    if re.match(r"\s*path:\s*\^/metrics\$", line) and hosts:
-        denied.add(hosts[-1])
-missing = [h for h in hosts if h not in denied]
-if missing:
-    print(
-        "::error::cloudflared hostname(s) forward /metrics publicly: "
-        + ", ".join(sorted(set(missing))),
-        file=sys.stderr,
-    )
-    sys.exit(1)
-PY
+for doc in docs/CLOUDFLARED_SETUP.md docs/DEPLOY_RUNBOOK.md; do
+  grep -q 'http://localhost:8134' "${doc}" || fail "${doc} must document http://localhost:8134"
+done
 
 log "validate compose file"
 "${DOCKER[@]}" compose -f "${COMPOSE_FILE}" config -q || fail "docker compose config rejected ${COMPOSE_FILE}"
@@ -109,7 +126,13 @@ if [[ "${A6_SKIP_IMAGE_BUILD}" == "1" ]]; then
   exit 0
 fi
 
-PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+# The tunnel connects to `http://localhost:<port>`. Bind that EXACT address so
+# the gate proves the published mapping is reachable where cloudflared dials it,
+# not merely on some arbitrary loopback port. The port is the one the validator
+# above already proved (`exact_origin` accepts only `http://localhost:8134`), so
+# it is reused here instead of being re-parsed from the file: a second, stricter
+# reader would reject spellings the validator normalises (`http://LOCALHOST:8134`).
+TUNNEL_PORT=8134
 cleanup() { "${DOCKER[@]}" rm -f "${CONTAINER}" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
@@ -123,44 +146,61 @@ for attempt in 1 2 3; do
     build_ok=1
     break
   fi
-  log "docker build failed (attempt ${attempt}/3); retrying in $((attempt * 15))s"
-  sleep $((attempt * 15))
+  if [[ "${attempt}" -lt 3 ]]; then
+    log "docker build failed (attempt ${attempt}/3); retrying in $((attempt * 15))s"
+    sleep $((attempt * 15))
+  fi
 done
 [[ "${build_ok}" == "1" ]] || fail "docker build failed after 3 attempts"
 
-log "running container with the compose mapping 127.0.0.1:${PORT}:8134"
+log "running container with the EXACT compose/tunnel mapping 127.0.0.1:${TUNNEL_PORT}:8134"
 "${DOCKER[@]}" rm -f "${CONTAINER}" >/dev/null 2>&1 || true
 "${DOCKER[@]}" run -d --name "${CONTAINER}" \
-  -p "127.0.0.1:${PORT}:8134" \
+  -p "127.0.0.1:${TUNNEL_PORT}:8134" \
   -e GATEWAY_BIND=0.0.0.0:8134 \
   -e GATEWAY_MAIL_DOMAIN=example.com \
   -e GATEWAY_HOST=calendar.example.com \
   -e GATEWAY_DATABASE_PATH=/var/lib/exchange-gateway/gateway.db \
   -e "GATEWAY_HMAC_SECRET=$(python3 -c 'import secrets; print(secrets.token_hex(32))')" \
   -e GATEWAY_JMAP_BASE=http://127.0.0.1:1/jmap \
-  "${IMAGE_TAG}" >/dev/null
+  "${IMAGE_TAG}" >/dev/null \
+  || fail "docker run failed to bind 127.0.0.1:${TUNNEL_PORT} (is the tunnel port already in use?)"
 
+# `--noproxy '*'` on every probe of OUR OWN listener: with `http_proxy` set in
+# the environment curl would send the request to the proxy, whose answer (e.g.
+# a 403) would be mistaken for the container's.
 for _ in $(seq 1 60); do
-  if curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:${PORT}/health/live"; then break; fi
+  if curl --noproxy '*' -fsS -o /dev/null --max-time 2 "http://localhost:${TUNNEL_PORT}/health/live"; then break; fi
   sleep 1
 done
-curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:${PORT}/health/live" \
-  || { "${DOCKER[@]}" logs "${CONTAINER}" >&2 || true; fail "container not live on loopback"; }
-log "container is live on loopback"
+# Positive check at the EXACT host address cloudflared dials.
+curl --noproxy '*' -fsS -o /dev/null --max-time 2 "http://localhost:${TUNNEL_PORT}/health/live" \
+  || { "${DOCKER[@]}" logs "${CONTAINER}" >&2 || true; fail "container not live at http://localhost:${TUNNEL_PORT}"; }
+log "container is live at the tunnel address http://localhost:${TUNNEL_PORT}"
 
 log "assert the container's published host IP is 127.0.0.1"
+# The single quotes are deliberate: `{{...}}` is docker's Go template, not shell.
+# shellcheck disable=SC2016
 HOST_IP="$("${DOCKER[@]}" inspect "${CONTAINER}" \
   --format '{{range $p, $conf := .HostConfig.PortBindings}}{{range $conf}}{{.HostIp}}{{end}}{{end}}')"
 [[ "${HOST_IP}" == "127.0.0.1" ]] || fail "container published on ${HOST_IP:-<unset>}, expected 127.0.0.1"
 
 EXT_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 if [[ -n "${EXT_IP}" && "${EXT_IP}" != "127.0.0.1" ]]; then
-  log "assert the container is NOT reachable on ${EXT_IP}:${PORT}"
+  log "assert the container is NOT reachable on ${EXT_IP}:${TUNNEL_PORT}"
   # Negative check: prove the gateway is NOT served on the public interface.
   # Clear-text HTTP is intentional here - it is a probe of our own container.
-  probe_url="http://${EXT_IP}:${PORT}/health/live" # NOSONAR intentional clear-text probe
-  if curl -fsS -o /dev/null --max-time 2 "${probe_url}"; then # NOSONAR intentional clear-text probe
-    fail "gateway is reachable on the public interface ${EXT_IP}:${PORT}"
+  probe_url="http://${EXT_IP}:${TUNNEL_PORT}/health/live" # NOSONAR intentional clear-text probe
+  # 000 = the connection was refused (not published here). ANY HTTP status
+  # means the port IS reachable on the public interface, even a 4xx/5xx, so
+  # `curl -f` (which treats 4xx/5xx as failure) would miss the exposure.
+  # `--noproxy '*'`: the check must measure THIS host's listener, never an HTTP
+  # proxy's answer for the address (a proxy 403 would look like an exposure).
+  probe_code="$(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' --max-time 2 "${probe_url}" 2>/dev/null || true)" # NOSONAR intentional clear-text probe
+  if [[ "${probe_code}" != "000" ]]; then
+    # Names the endpoint as host:port on purpose: reusing ${probe_url} here is a
+    # second clear-text sink for the scanner (the probe itself is line 196).
+    fail "gateway is reachable on the public interface ${EXT_IP}:${TUNNEL_PORT} (status ${probe_code})" # NOSONAR intentional clear-text probe
   fi
   log "public interface refused the connection (expected)"
 else

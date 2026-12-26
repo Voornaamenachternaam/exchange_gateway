@@ -395,6 +395,44 @@ async fn ews_delta_locks_are_reclaimed_after_release() {
     );
 }
 
+/// CONCURRENT high-cardinality churn: many tasks acquire distinct
+/// `(owner, folder)` keys in parallel and release them. Every entry must be
+/// reclaimed once the last holder for that key drops, so the map returns to
+/// zero even though hundreds of keys were live at different instants.
+/// Mutation caught: a prune that only runs on the single-threaded path (or a
+/// prune skipped when another shard is busy) leaves residual entries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_high_cardinality_delta_lock_churn_reclaims_every_entry() {
+    const TASKS: usize = 16;
+    const PER_TASK: usize = 50;
+
+    let state = state_for(Config::default()).await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(TASKS));
+    let mut tasks = Vec::new();
+    for task in 0..TASKS {
+        let state = state.clone();
+        let barrier = barrier.clone();
+        tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            for i in 0..PER_TASK {
+                let owner = format!("user-{task}-{i}@example.com");
+                let folder = format!("mb-{task}-{i}");
+                let guard = state.lock_ews_delta(&owner, &folder).await;
+                assert!(guard.mutex_ptr().is_some());
+                tokio::task::yield_now().await;
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.expect("task");
+    }
+    assert_eq!(
+        state.ews_delta_locks.len(),
+        0,
+        "every distinct churned key must be reclaimed after its guard drops"
+    );
+}
+
 /// Concurrent requests on the SAME live folder share ONE mutex and are
 /// serialized. Mutation caught: a non-atomic get-or-insert (two mutexes for one
 /// key) lets the overlap counter exceed 1.

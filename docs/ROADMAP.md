@@ -1,7 +1,7 @@
 # Exchange Gateway Full Roadmap
 
-**Roadmap revision:** `b06fe688aaa1b4124a6a930e738e174c7e9789b5`<br>
-**Roadmap date:** 2026-12-05<br>
+**Roadmap revision:** `093234dfabae218e1e206b9ba50421749ba55d5b`<br>
+**Roadmap date:** 2026-12-23<br>
 **Backend target:** Stalwart Mailserver v1.1.0<br>
 **Rust target:** 1.100.1
 
@@ -24,10 +24,12 @@ People trust a mail server with years of correspondence; a crash loses their wor
 
 Classic Outlook for Windows Version 2408 Build 16.0.17932.21056 (64-bit) is the
 only supported Windows client; New Outlook is explicitly unsupported for this
-Stalwart/on-premises Exchange account. The gateway still carries open
-synchronization, resource-lifecycle, deployment, and production-acceptance
-work (below). A green suite establishes internal consistency, not production
-compatibility.
+Stalwart/on-premises Exchange account. Per-user synchronization state and the
+loopback/tunnel deployment binding are now reclaimed/aligned (see
+[`ARCHIVE.md`](ARCHIVE.md) items 14 and 15); the gateway still carries open
+production backend qualification, deployment-default, settings, metrics and
+performance-gate work (below). A green suite establishes internal consistency,
+not production compatibility.
 
 Findings are ordered by priority and grouped by root cause where several
 symptoms share one repair. Optional Exchange features that are not required by
@@ -58,8 +60,6 @@ acknowledge a different outcome from the primary path.
 
 | # | Priority | Outstanding gap and evidence | Required resolution | Tests to add |
 | ---: | --- | --- | --- | --- |
-| **14** | **P1 — synchronization scalability** | **Per-user state is not consistently reclaimed.** `ews_delta_locks` entries are intentionally left forever (`src/models.rs:80-87`; insertion at `src/ews.rs:5717-5722`). JMAP `session_cache` and `identity_cache` check TTL but retain stale `DashMap` entries indefinitely (`src/jmap.rs:1649-1689`, `:5706-5744`). | Reuse the same safe lock-guard cleanup pattern as `folder_locks`, or use bounded Moka caches with expiry/capacity (**E**). | High-cardinality user/folder churn tests; inspect entry counts after expiry; concurrent lock-identity and cancellation tests to ensure cleanup never creates a second mutex. |
-| **15** | **P1 — deployment connectivity** | **The Compose binding conflicts with the stated cloudflared targets.** Compose publishes only `127.0.0.1:8134:8134` (`docker-compose.yml:319-324`), while the stated routes target port 8134 on the Ubuntu server's **LAN IP**. The runbook instead assumes `http://localhost:8134` (`DEPLOY_RUNBOOK.md:100-110`). | Preferred: change both existing Cloudflare service URLs to `http://localhost:8134`. Alternative: publish to the **specific host LAN IP**, not `0.0.0.0`, and keep the routes on that address. No new hostname or root-domain route is needed. | Docker-level connectivity test through the exact host address cloudflared uses; external HTTPS test for both hosts; assert no wildcard host exposure. |
 | **16** | **P1 — production backend qualification** | **Stalwart v1.1.0 is not qualified by the default suite.** The live tests skip without `STALWART_*` credentials, so backend acceptance, version drift, permissions, and real MIME/JSCalendar behavior are unproven in a plain `cargo test`. The supplied Stalwart Compose uses `:latest`. A digest-pinned isolated deployment exists (`.github/workflows/live-stalwart.yml` + `tests/stalwart/bootstrap.sh`), and its restart/outage/recovery phase steps have not yet run on the scheduled job. | Pin Stalwart to the **v1.1.0 digest**, run the isolated live-backend suite with credentials on the target deployment, and gate production approval on it. Test JMAP first; CalDAV/CardDAV only for Tasks/Notes and measured fallback cases. | Live mail/calendar/contact CRUD, recurrence exceptions, attachments, identities, submission, ETag/state changes, >500 objects, permissions, restarts, and fault recovery. |
 | **17** | **P1 — deployment defaults do not meet full behavior** | Compose leaves `GATEWAY_ADMIN_USERNAME/PASSWORD` empty (`docker-compose.yml:301-311`), intentionally degrading GAL/NSPI/OAB. `GATEWAY_CALENDAR_CAPABILITY_CHECK=warn` can skip startup verification without those credentials. | Provision a least-privilege Stalwart admin identity for directory JMAP calls, set both values, and require capability verification in preproduction. Use Docker secrets if Portainer supports them in the deployment; inline Compose remains supported where required. | Readiness must fail or clearly block acceptance when required GAL/calendar capabilities are absent; verify only intended directory permissions are granted. |
 | **19** | **P1 — settings correctness (open part)** | The default `WorkHours` served when no object is stored is a FIXED, documented value — Monday-Friday 08:00-17:00 with a zero-bias (UTC) time zone and no daylight rule — because the gateway has no user-owned working-hours store to seed a different default from. A client-CONFIGURED block IS persisted (`SetUserConfiguration`/`UpdateUserConfiguration` → `user_config`, served back verbatim), so only the default is fixed. Separately, the master category list is a bounded sample: JMAP exposes no distinct-keyword aggregate, so a category used only by older mail is not listed. | Make the DEFAULT mailbox-owned (a server-side per-user working-hours record). | A test that a stored per-user default is served instead of the fixed block; a documented, tested statement of the category sample window. |
@@ -83,12 +83,24 @@ regression; each needs the listed follow-up before it can be called solved.
 
 ## 5. Required Cloudflare changes
 
-1. Change the two existing service URLs to:
+1. Point the two existing service URLs at the Compose loopback publication:
    - `calendar.example.com/*` → `http://localhost:8134`
    - `autodiscover.example.com/*` → `http://localhost:8134`
 
-   This matches the Compose loopback publication. Alternatively, retain the
-   LAN-IP routes but change the Compose publication to that **specific LAN IP**.
+   The shipped `docker-compose.yml` publishes `127.0.0.1:8134:8134` and the
+   shipped `cloudflared/config.yml` already forwards both hostnames to
+   `http://localhost:8134`; keep them identical in the operator copy.
+   `tests/deployment_connectivity.sh` (via `tests/cloudflared_ingress_gate.py`)
+   fails closed if any forward rule targets anything but that exact address (a
+   LAN IP, `0.0.0.0`, a wildcard, or a catch-all rule with no hostname), if the
+   forwarded hostnames are not exactly the expected pair, if a forward carries a
+   `path:` restriction (the protocol paths would go unserved; cloudflared itself
+   rejects any non-empty origin path, including a bare `/`), if an
+   `originRequest` option could change the origin service (`bastionMode`,
+   `proxy*`) or is not modelled, or if a rule uses a YAML construct the
+   validator does not parse.
+   Alternatively, retain the LAN-IP routes but change the Compose publication
+   to that **specific LAN IP** and update the gate accordingly.
 
 2. No additional route is required for EWS, MAPI, OAB, or ECP; all are served
    on the canonical `calendar` host.
@@ -97,7 +109,14 @@ regression; each needs the listed follow-up before it can be called solved.
 
 4. Ensure `calendar` and `autodiscover` resolve through the tunnel and are
    proxied. Do not place browser-oriented Cloudflare Access authentication in
-   front of native Exchange clients.
+   front of native Exchange clients. Verify both public hostnames, the
+   Exchange protocol paths through the canonical route, the advertised
+   Autodiscover endpoints, the `/metrics` deny, and the absence of a
+   root/wildcard route with `tests/deployment_external_probe.sh` after
+   deployment. Set `GATEWAY_USER` for that run: without it the probe skips the
+   advertised-endpoint (`<ASUrl>`/`<EwsUrl>`) check and can still report success,
+   so the endpoint claim would be unverified. The probe samples paths, so confirm
+   route scope/absence in the Zero Trust dashboard as well.
 
 5. Keep HTTP on the gateway and TLS termination at Cloudflare, as requested.
 
@@ -149,7 +168,20 @@ Do not treat the gateway as production-ready until:
 - the exact Stalwart v1.1.0 container and Cloudflare route shape pass live
   tests;
 - repeated restarts, abandoned sessions, backend outages, and large-mailbox
-  tests show no lost changes or unbounded resource growth.
+  tests show no lost changes or unbounded resource growth;
+- **the gate is enforced, not merely printed:** the required checks of
+  `tests/ci_outcomes.py` are required status checks on `main`
+  (`scripts/apply-branch-protection.sh --apply`, which snapshots an existing
+  policy instead of replacing it blind), every finished gate run gets exactly
+  one disposition (`.github/workflows/ci-triage.yml`: resolve / ignore / retry /
+  autofix / escalate, with only the newest run on a branch allowed to change a
+  record), a mechanical repair runs its fixers on a credential-free runner and
+  pushes a validated patch from a separate runner that runs no branch code, the
+  repaired head is explicitly dispatched for validation, the fuzz targets
+  actually run (`fuzz.yml`), and the benchmark numbers are compared against the
+  `main` baseline with a deliberate reset path (`tests/bench_budget.py`,
+  `performance.yml` `reset_baseline`) — see `docs/CI_OUTCOMES.md`. A release
+  claim that rests on a gate nobody enforced is not evidence.
 
 ## 8. External compatibility references
 
@@ -164,5 +196,6 @@ Do not treat the gateway as production-ready until:
 - [Stalwart: Upgrade guidance](https://stalw.art/docs/install/upgrade)
 
 **Bottom line:** the green suite establishes internal consistency, not
-production compatibility. The synchronization, robustness, deployment, and
-production-acceptance work above remains before deployment.
+production compatibility. The production backend qualification, deployment
+defaults, settings, metrics and performance-gate work above remains before
+deployment.

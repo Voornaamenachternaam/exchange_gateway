@@ -477,6 +477,31 @@ curl -v https://calendar.example.com/EWS/Exchange.asmx
 curl -v https://calendar.example.com/autodiscover/autodiscover.xml
 ```
 
+### Both public hostnames, `/metrics` deny, and no wildcard (operator)
+```bash
+GATEWAY_HOST=calendar.<your domain> \
+GATEWAY_MAIL_DOMAIN=<your domain> \
+GATEWAY_USER=user@<your domain> \
+  bash tests/deployment_external_probe.sh
+```
+This asserts `https://$GATEWAY_HOST/health/live`, that the canonical host
+forwards the Exchange PROTOCOL paths (an EAS `OPTIONS` answers 200 and an
+unauthenticated EWS request answers the gateway's 401 — a route limited to
+`/health*` answers 404 for both), that the autodiscover host returns the
+Autodiscover document over TLS and (with `GATEWAY_USER`) advertises exactly
+`https://$GATEWAY_HOST/Microsoft-Server-ActiveSync` and
+`https://$GATEWAY_HOST/EWS/Exchange.asmx`, a 403/404 for `/metrics` on BOTH
+hostnames, no root-domain route, and no wildcard subdomain route. A DNS, TLS or
+timeout failure on a negative check FAILS the probe: only a completed exchange
+(or an absent DNS record) proves a hostname is unrouted.
+
+The probe samples; it cannot enumerate every path. Confirm in the Zero Trust
+dashboard (or the active local ingress file) that the `calendar` hostname's
+route has NO path restriction and that no root/wildcard route exists. The
+loopback/tunnel-target half is the CI gate `tests/deployment_connectivity.sh`,
+whose `tests/cloudflared_ingress_gate.py` validator rejects a path-limited
+forward, an unexpected hostname pair, and any YAML construct it cannot parse.
+
 ---
 
 ## Environment Variables Reference
