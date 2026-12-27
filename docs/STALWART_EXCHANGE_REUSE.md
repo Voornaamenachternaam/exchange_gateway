@@ -23,13 +23,10 @@ v1.1.0/v1.1.1** (they were introduced in **v1.2.0**):
 - `crates/exchange` (~117k LOC) — business logic bound to Stalwart internals
   (`common`/`store`/`email`/`groupware`/`registry`) → **mimic only, don't copy**.
 
-Two constraints shape everything: **(a)** the backend must stay Stalwart
-v1.1.0, so behaviour needing a v1.2.0+ backend (registry-stored working hours,
-JMAP `Mdn`, managed Sieve sender lists, group mailboxes) can only be
-re-implemented gateway-side; **(b)** Stalwart is **AGPL-3.0-only** and the
-gateway declares **no licence**, so literal "copy" requires a licensing
-decision — the safe default is to mimic from the in-tree `exchange_protocols/`
-`[MS-*]` specs.
+One constraint shapes everything: the backend must stay Stalwart v1.1.0, so
+behaviour needing a v1.2.0+ backend (registry-stored working hours, JMAP
+`Mdn`, managed Sieve sender lists, group mailboxes) can only be re-implemented
+gateway-side.
 
 ### Proposed changes (condensed)
 
@@ -133,7 +130,7 @@ they are **gateway-side re-implementations at most**, never copies:
 
 | Tag | Meaning |
 | --- | --- |
-| **Port** | Lift a data table / codec / algorithm into the gateway and adapt types. No backend dependency. *(AGPL caveat §2.1.)* |
+| **Port** | Lift a data table / codec / algorithm into the gateway and adapt types. No backend dependency. |
 | **Mimic** | Re-implement the behaviour from the `[MS-*]` spec (already in `exchange_protocols/`); no verbatim code. |
 | **Adapt** | Get the behaviour by using a library the gateway already depends on (`calcard`, `quick-xml`, `mail-parser`); any new library (e.g. `ammonia` for A4) is introduced under that row's audit per `docs/AGENTS.md`. |
 | **Extend** | Add a feature the gateway lacks, modelled on Stalwart's design. |
@@ -274,5 +271,3 @@ them as regression tests rather than treating them as gaps:
   v1.2.0–v1.3.2 (Exchange Added/Changed/Fixed).
 * Gateway state verified by `grep`/source reads at `HEAD = e2c2f3e` against the
   listed `src/…` files.
-* Stalwart is **AGPL-3.0-only**; `exchange_gateway` declares no licence — see
-  §2.1 before any `Port` row.
