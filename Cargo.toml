@@ -8,7 +8,7 @@ rust-version = "1.101.0"
 [dependencies]
 jsonwebtoken = "^12.0.0"
 reqwest = { version = "^0.13.5", default-features = false, features = ["json", "rustls", "cookies", "blocking", "stream"] }
-async-trait = "^0.1.92"
+async-trait = "^0.1.95"
 tokio = { version = "^1.55.0", features = ["rt-multi-thread", "net", "time", "sync", "signal", "tracing", "macros", "io-util", "fs"] }
 axum = { version = "^0.8.9", features = ["macros", "tracing", "json", "query", "matched-path", "original-uri"] }
 quick-xml = { version = "^0.43.0", features = ["serialize", "async-tokio", "encoding"] }
@@ -64,10 +64,10 @@ itertools = "^0.16.0"
 hex = "^0.4.3"
 derive_more = { version = "^2.1.1", features = ["full"] }
 sqlx = { version = "^0.8.6", features = ["runtime-tokio-rustls", "sqlite", "chrono", "uuid"] }
-lettre = { version = "^0.11.26", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
+lettre = { version = "^0.11.27", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
 prometheus = "^0.14.0"
 governor = "^0.10.4"
-mail-parser = "^1.1.1"
+mail-parser = "^1.1.2"
 cms = { version = "^0.3.0-rc.2", default-features = false }
 x509-cert = "^0.3.2"
 der = "^0.8.3"
