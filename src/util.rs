@@ -1,5 +1,11 @@
 // src/util.rs
 
+#![deny(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+
 use axum::http::HeaderMap;
 use chrono::Utc;
 use std::borrow::Cow;
@@ -130,9 +136,9 @@ pub fn truncate_string(s: &str, max_len: usize) -> String {
             .char_indices()
             .take_while(|(idx, _)| *idx < target_len)
             .last()
-            .map(|(idx, c)| idx + c.len_utf8())
+            .map(|(idx, c)| idx.saturating_add(c.len_utf8()))
             .unwrap_or(0);
-        format!("{}...", &s[..end])
+        format!("{}...", s.get(..end).unwrap_or(s))
     }
 }
 
@@ -184,7 +190,7 @@ pub fn user_primary_email(username: &str, mail_domain: &str) -> Option<String> {
 }
 
 pub fn escape_ical_text(s: &str) -> String {
-    let mut result = String::with_capacity(s.len() + s.len() / 10);
+    let mut result = String::with_capacity(s.len().saturating_add(s.len().saturating_div(10)));
     for c in s.chars() {
         match c {
             '\\' => result.push_str("\\\\"),
@@ -202,11 +208,13 @@ pub fn escape_ical_text(s: &str) -> String {
 /// If backslash is at the end (e.g., "user\"), strip it instead of returning empty string.
 pub fn normalize_username(username: &str) -> &str {
     if let Some(backslash) = username.rfind('\\') {
-        if backslash + 1 < username.len() {
-            &username[backslash + 1..]
+        if backslash.saturating_add(1) < username.len() {
+            username
+                .get(backslash.saturating_add(1)..)
+                .unwrap_or_default()
         } else {
             // Backslash at the end: strip it
-            &username[..backslash]
+            username.get(..backslash).unwrap_or_default()
         }
     } else {
         username
@@ -275,4 +283,9 @@ pub fn redact_email(email: &str) -> String {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
 mod tests;

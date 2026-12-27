@@ -6,16 +6,26 @@
 // are length‑checked and return a Result with a descriptive error type that
 // can be mapped to a `ResponseCode`.
 
+#![deny(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+
 use std::convert::TryFrom;
 use thiserror::Error;
 
 /// Errors that can occur while decoding a binary MAPI payload.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DecodeError {
-    #[error("unexpected end of buffer while reading {0}")] UnexpectedEof(&'static str),
-    #[error("invalid UTF‑16 string length {0}")] InvalidUtf16Len(usize),
-    #[error("invalid UTF‑8 data")] InvalidUtf8,
-    #[error("integer overflow while converting {0}")] IntegerOverflow(&'static str),
+    #[error("unexpected end of buffer while reading {0}")]
+    UnexpectedEof(&'static str),
+    #[error("invalid UTF‑16 string length {0}")]
+    InvalidUtf16Len(usize),
+    #[error("invalid UTF‑8 data")]
+    InvalidUtf8,
+    #[error("integer overflow while converting {0}")]
+    IntegerOverflow(&'static str),
 }
 
 /// Reads a u16 from `buf` at `offset` in little‑endian order.
@@ -65,7 +75,8 @@ pub fn read_utf16_string(buf: &[u8], offset: &mut usize) -> Result<String, Decod
         .iter()
         .map(|&c| u16::from_le_bytes(c))
         .collect();
-    let string = String::from_utf16(&u16_vec).map_err(|_| DecodeError::InvalidUtf16Len(u16_vec.len()))?;
+    let string =
+        String::from_utf16(&u16_vec).map_err(|_| DecodeError::InvalidUtf16Len(u16_vec.len()))?;
     // Advance past the null terminator.
     *offset = pos + 2;
     Ok(string)
@@ -93,4 +104,9 @@ pub fn write_utf16_string(buf: &mut Vec<u8>, s: &str) {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
 mod tests;

@@ -14,6 +14,12 @@
 // degrade to `PropertyType::Unknown(n)` so the transport can still emit a
 // deterministic error envelope.
 
+#![deny(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+
 use crate::mapi::rops::{Buf, DecodeError};
 
 /// Every PropertyType value from MS-OXCDATA §2.11.1, byte-exact. Unknown
@@ -190,18 +196,22 @@ impl PropertyValue {
                 // negative values, so a SetProperties carrying a negative
                 // PtypInteger16 failed to decode (cubic/code review).
                 let raw = cur.take_bytes(2)?;
-                Self::Integer16(i16::from_le_bytes([raw[0], raw[1]]))
+                Self::Integer16(i16::from_le_bytes(
+                    raw.try_into().map_err(|_| DecodeError::Insufficient)?,
+                ))
             }
             T::PTYP_INTEGER32 => {
                 let raw = cur.take_bytes(4)?;
-                Self::Integer32(i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+                Self::Integer32(i32::from_le_bytes(
+                    raw.try_into().map_err(|_| DecodeError::Insufficient)?,
+                ))
             }
             T::PTYP_ERROR_CODE => Self::ErrorCode(cur.take_u32_le()?),
             T::PTYP_INTEGER64 => {
                 let raw = cur.take_bytes(8)?;
-                Self::Integer64(i64::from_le_bytes([
-                    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-                ]))
+                Self::Integer64(i64::from_le_bytes(
+                    raw.try_into().map_err(|_| DecodeError::Insufficient)?,
+                ))
             }
             T::PTYP_FLOATING64 => {
                 let raw = cur.take_u64_le()?;
@@ -213,9 +223,9 @@ impl PropertyValue {
             }
             T::PTYP_CURRENCY => {
                 let raw = cur.take_bytes(8)?;
-                Self::Currency(i64::from_le_bytes([
-                    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-                ]))
+                Self::Currency(i64::from_le_bytes(
+                    raw.try_into().map_err(|_| DecodeError::Insufficient)?,
+                ))
             }
             T::PTYP_TIME | T::PTYP_FLOATING_TIME => {
                 // Both PtypTime (0x0040) and PtypFloatingTime (0x0007) are
@@ -417,7 +427,7 @@ impl PropertyValue {
                 let max = u16::MAX as usize;
                 let bytes = s.as_bytes();
                 let take = bytes.len().min(max);
-                out.extend_from_slice(&bytes[..take]);
+                out.extend_from_slice(bytes.get(..take).unwrap_or_default());
                 out.push(0); // terminating NUL
             }
             // PtypBinary is a 16-bit byte-count (§2.11.1.1) followed by the
@@ -427,7 +437,7 @@ impl PropertyValue {
                 let max = u16::MAX as usize;
                 let take = b.len().min(max);
                 out.extend_from_slice(&u16::try_from(take).unwrap_or(u16::MAX).to_le_bytes());
-                out.extend_from_slice(&b[..take]);
+                out.extend_from_slice(b.get(..take).unwrap_or_default());
             }
             Self::Opaque { bytes, .. } => {
                 out.extend_from_slice(bytes);
@@ -449,10 +459,14 @@ impl PropertyValue {
             Self::Guid(_) => 16,
             Self::String(s) => {
                 let max_units = u16::MAX as usize / 2;
-                s.encode_utf16().take(max_units).count() * 2 + 2
+                s.encode_utf16()
+                    .take(max_units)
+                    .count()
+                    .saturating_mul(2)
+                    .saturating_add(2)
             }
-            Self::String8(s) => s.len().min(u16::MAX as usize) + 1,
-            Self::Binary(b) => 2 + b.len().min(u16::MAX as usize),
+            Self::String8(s) => s.len().min(u16::MAX as usize).saturating_add(1),
+            Self::Binary(b) => 2usize.saturating_add(b.len().min(u16::MAX as usize)),
             Self::Opaque { bytes, .. } => bytes.len(),
         }
     }
@@ -482,26 +496,30 @@ impl PropertyValue {
             T::PTYP_BOOLEAN => Self::Boolean(cur.take_u8()? != 0),
             T::PTYP_INTEGER16 => {
                 let raw = cur.take_bytes(2)?;
-                Self::Integer16(i16::from_le_bytes([raw[0], raw[1]]))
+                Self::Integer16(i16::from_le_bytes(
+                    raw.try_into().map_err(|_| DecodeError::Insufficient)?,
+                ))
             }
             T::PTYP_INTEGER32 => {
                 let raw = cur.take_bytes(4)?;
-                Self::Integer32(i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+                Self::Integer32(i32::from_le_bytes(
+                    raw.try_into().map_err(|_| DecodeError::Insufficient)?,
+                ))
             }
             T::PTYP_ERROR_CODE => Self::ErrorCode(cur.take_u32_le()?),
             T::PTYP_INTEGER64 => {
                 let raw = cur.take_bytes(8)?;
-                Self::Integer64(i64::from_le_bytes([
-                    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-                ]))
+                Self::Integer64(i64::from_le_bytes(
+                    raw.try_into().map_err(|_| DecodeError::Insufficient)?,
+                ))
             }
             T::PTYP_FLOATING64 => Self::Floating64(f64::from_bits(cur.take_u64_le()?)),
             T::PTYP_FLOATING32 => Self::Floating32(f32::from_bits(cur.take_u32_le()?)),
             T::PTYP_CURRENCY => {
                 let raw = cur.take_bytes(8)?;
-                Self::Currency(i64::from_le_bytes([
-                    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-                ]))
+                Self::Currency(i64::from_le_bytes(
+                    raw.try_into().map_err(|_| DecodeError::Insufficient)?,
+                ))
             }
             T::PTYP_TIME | T::PTYP_FLOATING_TIME => Self::Time(cur.take_u64_le()?),
             T::PTYP_GUID => {
@@ -592,14 +610,14 @@ impl PropertyValue {
                 let take = bytes.len().min(max);
                 let count = u16::try_from(take).unwrap_or(u16::MAX);
                 out.extend_from_slice(&count.to_le_bytes());
-                out.extend_from_slice(&bytes[..take]);
+                out.extend_from_slice(bytes.get(..take).unwrap_or_default());
                 out.push(0); // terminating NUL
             }
             Self::Binary(b) => {
                 let max = u16::MAX as usize;
                 let take = b.len().min(max);
                 out.extend_from_slice(&u16::try_from(take).unwrap_or(u16::MAX).to_le_bytes());
-                out.extend_from_slice(&b[..take]);
+                out.extend_from_slice(b.get(..take).unwrap_or_default());
             }
             Self::Opaque { bytes, .. } => {
                 out.extend_from_slice(bytes);
@@ -708,4 +726,9 @@ impl PropertyProblem {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
 mod tests;

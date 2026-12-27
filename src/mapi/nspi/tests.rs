@@ -1,8 +1,8 @@
 use super::{
     Buf, CELL_FLAG_VALUE, GalEntry, MAPI_MAILUSER, NspiDecodeError, PR_DISPLAY_NAME_ABOOK,
-    PR_ENTRYID_ABOOK, PR_OBJECT_TYPE, PR_SMTP_ADDRESS, PropertyValue, Stat, decode_pstring,
-    decode_tag_array, dn_local_part, encode_rowset, encode_scalar, encode_tag_array,
-    entry_property, handle_address_book, materialise_row, pack_tag, synth_dn,
+    PR_ENTRYID_ABOOK, PR_OBJECT_TYPE, PR_SMTP_ADDRESS, PropertyValue, Stat, decode_name_blob,
+    decode_pstring, decode_tag_array, dn_local_part, encode_rowset, encode_scalar,
+    encode_tag_array, entry_property, handle_address_book, materialise_row, pack_tag, synth_dn,
 };
 use crate::auth::AuthVerifier;
 use crate::config::Config;
@@ -219,4 +219,13 @@ async fn address_book_rejects_anonymous_request() {
     };
     let resp = handle_address_book(AddressBookRpc::Bind, req, &state).await;
     assert_eq!(resp.code, ResponseCode::NoPrivilege);
+}
+
+proptest::proptest! {
+    #[test]
+    fn name_blob_decode_never_panics(
+        bytes in proptest::collection::vec(0u8..=255, 0..256)
+    ) {
+        let _ = decode_name_blob(&bytes);
+    }
 }

@@ -1173,3 +1173,10 @@ async fn serve_manifest_revalidates_with_the_version_aware_etag() {
         "the current validator must answer 304"
     );
 }
+
+proptest::proptest! {
+    #[test]
+    fn range_parser_never_panics(header in "[ -~]{0,48}", total in 0u64..=u32::MAX as u64) {
+        let _ = parse_single_range(&header, total);
+    }
+}

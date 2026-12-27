@@ -15,6 +15,12 @@
 // path. Integer conversions on header-supplied values use `try_from`
 // (no `as` casts on untrusted data).
 
+#![deny(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+
 use std::collections::HashMap;
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
@@ -584,7 +590,7 @@ impl MapiResponse {
         let framed_body = if code.is_success() {
             // <META-TAGS>\r\n<ADDITIONAL HEADERS>\r\n<RESPONSE BODY>
             // Both lists empty in Phase 0; emit the two empty lines then the payload.
-            let mut out = Vec::with_capacity(body.len() + 4);
+            let mut out = Vec::with_capacity(body.len().saturating_add(4));
             out.extend_from_slice(CRLF.as_bytes());
             out.extend_from_slice(CRLF.as_bytes());
             out.extend_from_slice(&body);
@@ -592,7 +598,7 @@ impl MapiResponse {
         } else {
             // Diagnostic only: a single labelled line; no parsed payload.
             let label = code.label();
-            let mut out = Vec::with_capacity(label.len() + 2);
+            let mut out = Vec::with_capacity(label.len().saturating_add(2));
             out.extend_from_slice(CRLF.as_bytes());
             out.extend_from_slice(CRLF.as_bytes());
             out.extend_from_slice(label.as_bytes());
@@ -633,4 +639,9 @@ pub fn response_code_table() -> HashMap<u8, &'static str> {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
 mod tests;

@@ -1,6 +1,6 @@
 use super::{
     BitMaskRelOp, Buf, CellForMatcher, DecodeError, FuzzyLevel, MAX_RESTRICTION_DEPTH, PropertyTag,
-    PropertyValue, RelOp, RestrictionType, SRestriction, SizeRelOp,
+    PropertyValue, RelOp, RestrictionType, SRestriction, SizeRelOp, bitmask_match,
 };
 
 fn tag(id: u16, ty: u16) -> PropertyTag {
@@ -816,4 +816,19 @@ fn property_restriction_rejects_mv_instance_tag() {
         ),
         "an MV_INSTANCE (0x2000) tag must be a decode error"
     );
+}
+
+#[test]
+fn bitmask_match_sign_extends_integer16() {
+    // `-1i16 as u32` is 0xFFFF_FFFF, so a high mask bit must match.
+    assert!(bitmask_match(
+        BitMaskRelOp::NonZero,
+        &PropertyValue::Integer16(-1),
+        0x0001_0000
+    ));
+    assert!(!bitmask_match(
+        BitMaskRelOp::NonZero,
+        &PropertyValue::Integer16(0x00FF),
+        0x0001_0000
+    ));
 }

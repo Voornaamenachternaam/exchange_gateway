@@ -1,8 +1,8 @@
 use super::{
     PropertyTag, PropertyType, PropertyValue, RIGHTS_CREATE, RIGHTS_FOLDER_OWNER,
     RIGHTS_FOLDER_VISIBLE, RIGHTS_READ_ANY, RuleAction, ST_ENABLED, ST_ERROR, ST_EXIT_LEVEL,
-    StoredRule, decode_rule_actions, jmap_rights_to_mapi, mapi_rights_to_jmap, parse_rules,
-    render_script, rules_to_block, strip_rules_block,
+    StoredRule, decode_rule_actions, hex_decode, jmap_rights_to_mapi, mapi_rights_to_jmap,
+    parse_rules, render_script, rules_to_block, strip_rules_block,
 };
 use crate::mapi::restrict::FuzzyLevel;
 
@@ -501,4 +501,11 @@ fn non_ascii_ignore_case_is_refused() {
         "ASCII ignore-case translates:\n{script}"
     );
     assert!(script.contains("header :is"));
+}
+
+proptest::proptest! {
+    #[test]
+    fn hex_decode_never_panics(s in "[0-9a-fA-F]{0,64}") {
+        let _ = hex_decode(&s);
+    }
 }

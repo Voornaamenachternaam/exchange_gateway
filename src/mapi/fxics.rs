@@ -18,6 +18,12 @@
 // All decoding is bounds-checked; marker codes that do not match a table
 // entry degrade to `Marker::Unknown(u32)` so the tokenizer stays total.
 
+#![deny(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+
 use crate::mapi::rops::DecodeError;
 
 /// A Fast Transfer Stream marker (MS-OXCFXICS §2.2.4.1.4). Numeric value is a
@@ -176,6 +182,16 @@ impl<'a> Tokenizer<'a> {
         self.buf.len().saturating_sub(self.pos)
     }
 
+    fn take(&mut self, n: usize) -> Result<&[u8], DecodeError> {
+        let end = self.pos.checked_add(n).ok_or(DecodeError::Insufficient)?;
+        let out = self
+            .buf
+            .get(self.pos..end)
+            .ok_or(DecodeError::Insufficient)?;
+        self.pos = end;
+        Ok(out)
+    }
+
     /// Read the next 4-byte LE word as a marker, or treat any other 4-byte
     /// word as a property. The MAPI/HTTP Fast Transfer Stream frames each
     /// item as a property tag (4 bytes); markers are a reserved subset of
@@ -184,14 +200,10 @@ impl<'a> Tokenizer<'a> {
         if self.remaining() < 4 {
             return Err(DecodeError::Insufficient);
         }
-        let v = u32::from_le_bytes([
-            self.buf[self.pos],
-            self.buf[self.pos + 1],
-            self.buf[self.pos + 2],
-            self.buf[self.pos + 3],
-        ]);
-        self.pos += 4;
-        Ok(v)
+        let raw = self.take(4)?;
+        Ok(u32::from_le_bytes(
+            raw.try_into().map_err(|_| DecodeError::Insufficient)?,
+        ))
     }
 
     /// Yield the next event, or `None` at end of stream.
@@ -236,20 +248,10 @@ impl<'a> Tokenizer<'a> {
         // PtypBoolean is 2 bytes in FastTransfer per §2.2.4.1.3, not the 1
         // byte MS-OXCDATA fixed_size() returns for the property-row path.
         if property_type == Pt::PTYP_BOOLEAN {
-            let bytes = self
-                .buf
-                .get(self.pos..self.pos + 2)
-                .ok_or(DecodeError::Insufficient)?;
-            self.pos += 2;
-            return Ok(bytes.to_vec());
+            return Ok(self.take(2)?.to_vec());
         }
         if let Some(n) = property_type.fixed_size() {
-            let bytes = self
-                .buf
-                .get(self.pos..self.pos + n)
-                .ok_or(DecodeError::Insufficient)?;
-            self.pos += n;
-            return Ok(bytes.to_vec());
+            return Ok(self.take(n)?.to_vec());
         }
         // PtypBinary/PtypServerId carry NO outer length lexeme — they use the
         // MS-OXCDATA 2-byte count followed by the bytes.
@@ -259,13 +261,7 @@ impl<'a> Tokenizer<'a> {
             if count > self.remaining() {
                 return Err(DecodeError::ExcessLength);
             }
-            let bytes = self
-                .buf
-                .get(self.pos..self.pos + count)
-                .ok_or(DecodeError::Insufficient)?
-                .to_vec();
-            self.pos += count;
-            return Ok(bytes);
+            return Ok(self.take(count)?.to_vec());
         }
         // PtypString/PtypString8/PtypObject and code-page string variants:
         // 4-byte LE outer `length` lexeme then that many bytes.
@@ -274,36 +270,27 @@ impl<'a> Tokenizer<'a> {
         if count > self.remaining() {
             return Err(DecodeError::ExcessLength);
         }
-        let bytes = self
-            .buf
-            .get(self.pos..self.pos + count)
-            .ok_or(DecodeError::Insufficient)?
-            .to_vec();
-        self.pos += count;
-        Ok(bytes)
+        Ok(self.take(count)?.to_vec())
     }
 
     fn read_u32_le(&mut self) -> Result<u32, DecodeError> {
         if self.remaining() < 4 {
             return Err(DecodeError::Insufficient);
         }
-        let v = u32::from_le_bytes([
-            self.buf[self.pos],
-            self.buf[self.pos + 1],
-            self.buf[self.pos + 2],
-            self.buf[self.pos + 3],
-        ]);
-        self.pos += 4;
-        Ok(v)
+        let raw = self.take(4)?;
+        Ok(u32::from_le_bytes(
+            raw.try_into().map_err(|_| DecodeError::Insufficient)?,
+        ))
     }
 
     fn read_u16_le(&mut self) -> Result<u16, DecodeError> {
         if self.remaining() < 2 {
             return Err(DecodeError::Insufficient);
         }
-        let v = u16::from_le_bytes([self.buf[self.pos], self.buf[self.pos + 1]]);
-        self.pos += 2;
-        Ok(v)
+        let raw = self.take(2)?;
+        Ok(u16::from_le_bytes(
+            raw.try_into().map_err(|_| DecodeError::Insufficient)?,
+        ))
     }
 
     /// After exhausting the stream (`next_event` returning `Ok(None)`), call
@@ -422,7 +409,7 @@ impl IcsStreamBuilder {
         let start = self.out.len();
         self.out.extend_from_slice(&m.value().to_le_bytes());
         if self.record_forbidden {
-            self.forbidden.push((start, start + 4));
+            self.forbidden.push((start, start.saturating_add(4)));
         }
     }
     /// Push a `propValue` element whose wire format (MS-OXCFXICS §2.2.4.1)
@@ -455,7 +442,8 @@ impl IcsStreamBuilder {
         let tag_start = self.out.len();
         self.out.extend_from_slice(&tag.to_le_bytes());
         if self.record_forbidden {
-            self.forbidden.push((tag_start, tag_start + 4));
+            self.forbidden
+                .push((tag_start, tag_start.saturating_add(4)));
         }
         // MetaTagIdsetGiven (0x40170003) is declared PtypInteger32 but its
         // value MUST be handled as PtypBinary ([MS-OXCFXICS] §2.2.1.1.1,
@@ -469,7 +457,8 @@ impl IcsStreamBuilder {
             let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
             self.out.extend_from_slice(&len.to_le_bytes());
             if self.record_forbidden {
-                self.forbidden.push((len_start, len_start + 4));
+                self.forbidden
+                    .push((len_start, len_start.saturating_add(4)));
             }
         } else {
             // A fixedSizeValue is indivisible ([MS-OXCFXICS] §2.2.4.1: a split
@@ -479,7 +468,7 @@ impl IcsStreamBuilder {
             let value_start = self.out.len();
             if self.record_forbidden {
                 self.forbidden
-                    .push((value_start, value_start + bytes.len()));
+                    .push((value_start, value_start.saturating_add(bytes.len())));
             }
         }
         self.out.extend_from_slice(bytes);
@@ -508,4 +497,9 @@ impl IcsStreamBuilder {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
 mod tests;

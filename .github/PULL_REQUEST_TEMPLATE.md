@@ -33,6 +33,7 @@ is NOT reviewable and must be returned or closed.
 - [ ] §6A has one row per shared cache/registry/background task (or a justified NOT APPLICABLE).
 - [ ] §6B has one row per client flow spanning more than one request (or a justified NOT APPLICABLE).
 - [ ] §6C has a baseline-vs-after row for every claimed speedup / allocation reduction (or a justified NOT APPLICABLE).
+- [ ] §7 codec-lint attestation (A1) is ticked when any file in the codec set changed (or a justified NOT APPLICABLE).
 - [ ] §7 and §10 contain PASTED output, not assertions.
 - [ ] §11 lists every accepted risk (or "none" + justification) with a reviewer sign-off.
 - [ ] §12 is explicit and non-empty.
@@ -132,6 +133,11 @@ is NOT reviewable and must be returned or closed.
       | Crate | Version | Audited code (file:line) | Panic/alloc findings | Wrapper / mitigation |
       |---|---|---|---|---|
 - [ ] All external bytes handled with checked/saturating arithmetic, `get()` not `[i]`, char-boundary slicing, bounded loops/recursion.
+- [ ] **Codec lint policy (A1)** — every changed codec module (`AGENTS.md` → "Codec modules — strict lint policy") still starts with
+      `#![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]`,
+      is at 0 under it, and has no production `#[allow]` (the only accepted opt-out is on a child `#[cfg(test)] mod tests;`).
+      Paste: `grep -nE 'clippy::(indexing_slicing|arithmetic_side_effects|cast_possible_truncation)' <changed codec files>` → (output; every hit is the file's `#![deny(...)]` or a `cfg(test)` module allow)
+      Paste: `cargo clippy --lib --bins -- -D warnings` → (output; this compiles out `cfg(test)`, so it is the production gate)
 - [ ] Test validity: for each new guard/cancel/teardown test, state the mutation that must make it fail and the mechanism asserted (handler path / resolver path / live count), not just the end state.
       | Test | Mutation that must make it fail | Asserted mechanism |
       |---|---|---|
@@ -162,6 +168,10 @@ is NOT reviewable and must be returned or closed.
 <output>
 
 # never-crash lints (see §7)
+<output>
+
+# codec lint attributes (A1) — required when a codec file is in the diff
+grep -n 'clippy::indexing_slicing' <changed codec files>
 <output>
 
 # cargo build --release
@@ -209,6 +219,7 @@ is NOT reviewable and must be returned or closed.
 - [ ] Reviewer confirms §4 and §6 match the diff.
 - [ ] Reviewer confirms §6A/§6B interleavings and multi-request pins are correct.
 - [ ] Reviewer confirms §7 tests can fail (the named mutation would break them).
+- [ ] Reviewer confirms any changed codec module still carries the A1 `#![deny(...)]` set and has no production `#[allow]`.
 - [ ] Reviewer confirms §9 derived fields and MUST clauses.
 - [ ] Reviewer confirms §11 risks and sign-offs.
 - [ ] Reviewer confirms §6C numbers are real (command reproducible, same profile) and the case drives the changed path; and that §2 records the E→N→R→C dependency decision.

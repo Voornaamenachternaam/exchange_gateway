@@ -1,4 +1,10 @@
 // src/wbxml.rs
+#![deny(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+
 use crate::util::{resolve_xml_reference_strict, xml_escape_text};
 use anyhow::{Result, anyhow};
 use base64::Engine;
@@ -1333,11 +1339,7 @@ fn find_encode_tag(qualified_or_local: &str, override_cp: Option<u8>) -> Option<
     }
 
     for (&pair, &name) in TAG_TO_NAME.entries() {
-        let local = if let Some(p) = name.rfind(':') {
-            &name[p + 1..]
-        } else {
-            name
-        };
+        let local = name.rsplit_once(':').map_or(name, |(_, local)| local);
         if local == qualified_or_local {
             if let Some(ocp) = override_cp {
                 if pair[0] == ocp {
@@ -1373,15 +1375,17 @@ impl Wbxml {
     /// payload per byte, high bit set on every byte but the last.
     fn read_mb_uint(bytes: &[u8], pos: &mut usize) -> Result<u32> {
         let mut result: u32 = 0;
-        let mut count = 0;
+        let mut count = 0usize;
         loop {
-            if *pos >= bytes.len() {
-                return Err(anyhow!("Truncated WBXML mb_u_int32"));
-            }
-            let b = bytes[*pos];
-            *pos += 1;
-            result = (result << 7) | u32::from(b & 0x7F);
-            count += 1;
+            let b = *bytes
+                .get(*pos)
+                .ok_or_else(|| anyhow!("Truncated WBXML mb_u_int32"))?;
+            *pos = pos.saturating_add(1);
+            result = result
+                .checked_mul(128)
+                .and_then(|v| v.checked_add(u32::from(b & 0x7F)))
+                .ok_or_else(|| anyhow!("WBXML mb_u_int32 overflow"))?;
+            count = count.saturating_add(1);
             if (b & 0x80) == 0 {
                 break;
             }
@@ -1399,14 +1403,18 @@ impl Wbxml {
     /// allocated per string token.
     fn read_inline_str<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<&'a str> {
         let start = *pos;
-        while *pos < bytes.len() && bytes[*pos] != 0 {
-            *pos += 1;
+        while let Some(&b) = bytes.get(*pos) {
+            if b == 0 {
+                break;
+            }
+            *pos = pos.saturating_add(1);
         }
         if *pos >= bytes.len() {
             return Err(anyhow!("Unterminated STR_I string"));
         }
-        let s = std::str::from_utf8(&bytes[start..*pos])?;
-        *pos += 1;
+        let end = *pos;
+        let s = std::str::from_utf8(bytes.get(start..end).unwrap_or_default())?;
+        *pos = pos.saturating_add(1);
         Ok(s)
     }
 
@@ -1429,7 +1437,7 @@ impl Wbxml {
         if bytes.is_empty() {
             return Err(anyhow!("Empty WBXML payload"));
         }
-        if bytes[0] == b'<' {
+        if bytes.first() == Some(&b'<') {
             return Ok(std::str::from_utf8(bytes)?.to_owned());
         }
 
@@ -1437,16 +1445,18 @@ impl Wbxml {
         let _version = *bytes
             .get(pos)
             .ok_or_else(|| anyhow!("Missing WBXML version"))?;
-        pos += 1;
+        pos = pos.saturating_add(1);
         let _public_id = Self::read_mb_uint(bytes, &mut pos)?;
         let _charset = Self::read_mb_uint(bytes, &mut pos)?;
         let str_table_len = usize::try_from(Self::read_mb_uint(bytes, &mut pos)?)
             .map_err(|_| anyhow!("Invalid WBXML string table length"))?;
-        if pos + str_table_len > bytes.len() {
-            return Err(anyhow!("WBXML string table exceeds payload"));
-        }
-        let string_table = &bytes[pos..pos + str_table_len];
-        pos += str_table_len;
+        let str_table_end = pos
+            .checked_add(str_table_len)
+            .ok_or_else(|| anyhow!("WBXML string table length overflows"))?;
+        let string_table = bytes
+            .get(pos..str_table_end)
+            .ok_or_else(|| anyhow!("WBXML string table exceeds payload"))?;
+        pos = str_table_end;
 
         let mut current_code_page = 0u8;
         // The code page the root element was decoded on: the document's
@@ -1461,7 +1471,8 @@ impl Wbxml {
         // WBXML expands to XML at roughly 2–4x, so reserve the expansion up
         // front (the declaration is already accounted for) instead of growing
         // through a dozen reallocations for a large Sync response.
-        let mut output = String::with_capacity(XML_DECL.len() + bytes.len().saturating_mul(2));
+        let mut output =
+            String::with_capacity(XML_DECL.len().saturating_add(bytes.len().saturating_mul(2)));
         output.push_str(XML_DECL);
 
         while pos < bytes.len() {
@@ -1471,8 +1482,10 @@ impl Wbxml {
             if seen_root && xml_stack.is_empty() {
                 return Err(anyhow!("WBXML data after root element"));
             }
-            let token = bytes[pos];
-            pos += 1;
+            let token = *bytes
+                .get(pos)
+                .ok_or_else(|| anyhow!("Truncated WBXML token"))?;
+            pos = pos.saturating_add(1);
             if !seen_root && matches!(token, STR_I | STR_T | ENTITY | OPAQUE) {
                 return Err(anyhow!("WBXML data before root element"));
             }
@@ -1482,8 +1495,10 @@ impl Wbxml {
                     if pos >= bytes.len() {
                         return Err(anyhow!("WBXML SWITCH_PAGE missing code page"));
                     }
-                    current_code_page = bytes[pos];
-                    pos += 1;
+                    current_code_page = *bytes
+                        .get(pos)
+                        .ok_or_else(|| anyhow!("WBXML SWITCH_PAGE missing code page"))?;
+                    pos = pos.saturating_add(1);
                 }
                 END => {
                     let Some(tag) = xml_stack.pop() else {
@@ -1504,10 +1519,17 @@ impl Wbxml {
                         return Err(anyhow!("STR_T offset outside string table"));
                     }
                     let mut end = offset;
-                    while end < string_table.len() && string_table[end] != 0 {
-                        end += 1;
+                    while let Some(&b) = string_table.get(end) {
+                        if b == 0 {
+                            break;
+                        }
+                        end = end.saturating_add(1);
                     }
-                    let content = std::str::from_utf8(&string_table[offset..end])?;
+                    let content = std::str::from_utf8(
+                        string_table
+                            .get(offset..end)
+                            .ok_or_else(|| anyhow!("STR_T slice outside string table"))?,
+                    )?;
                     output.push_str(&xml_escape_text(content));
                 }
                 ENTITY => {
@@ -1517,11 +1539,13 @@ impl Wbxml {
                 OPAQUE => {
                     let len = usize::try_from(Self::read_mb_uint(bytes, &mut pos)?)
                         .map_err(|_| anyhow!("Invalid OPAQUE length"))?;
-                    if pos + len > bytes.len() {
-                        return Err(anyhow!("OPAQUE data exceeds payload"));
-                    }
-                    let opaque = &bytes[pos..pos + len];
-                    pos += len;
+                    let end = pos
+                        .checked_add(len)
+                        .ok_or_else(|| anyhow!("OPAQUE length overflows"))?;
+                    let opaque = bytes
+                        .get(pos..end)
+                        .ok_or_else(|| anyhow!("OPAQUE data exceeds payload"))?;
+                    pos = end;
                     output.push_str(&base64::engine::general_purpose::STANDARD.encode(opaque));
                 }
                 LITERAL => {
@@ -1671,9 +1695,9 @@ impl Wbxml {
 
                     let qname = e.name();
                     let full_name = qname.as_ref();
-                    let (local_name, effective_cp) = if let Some(pos) = full_name.find(':') {
-                        let prefix = &full_name[..pos];
-                        let local = &full_name[pos + 1..];
+                    let (local_name, effective_cp) = if let Some((prefix, local)) =
+                        full_name.split_once(':')
+                    {
                         let prefix_cp = match resolve_prefix_binding(prefix, &prefix_ns_stack)? {
                             Some(cp) => Some(cp),
                             // An undeclared prefix that names a [MS-ASWBXML]
@@ -1723,9 +1747,9 @@ impl Wbxml {
 
                     let qname = e.name();
                     let full_name = qname.as_ref();
-                    let (local_name, effective_cp) = if let Some(pos) = full_name.find(':') {
-                        let prefix = &full_name[..pos];
-                        let local = &full_name[pos + 1..];
+                    let (local_name, effective_cp) = if let Some((prefix, local)) =
+                        full_name.split_once(':')
+                    {
                         let prefix_cp = match resolve_prefix_binding(prefix, &prefix_ns_stack)? {
                             Some(cp) => Some(cp),
                             // Undeclared canonical prefixes resolve to their
@@ -2044,24 +2068,23 @@ fn write_element_content(buf: &mut Vec<u8>, byte_array_stack: &[bool], text: &st
 /// Write a multi-byte unsigned integer ([WBXML1.2] §8.1.2.1): 7 bits per
 /// byte, high bit set on all but the final byte, big-endian.
 fn write_mb_uint(buf: &mut Vec<u8>, mut value: u64) {
-    let mut octets = [0u8; 10];
-    let mut count = 0;
+    let mut octets: smallvec::SmallVec<[u8; 10]> = smallvec::SmallVec::new();
     loop {
-        octets[count] = (value & 0x7F) as u8;
-        count += 1;
+        octets.push(u8::try_from(value & 0x7F).unwrap_or_default());
         value >>= 7;
         if value == 0 {
             break;
         }
     }
-    for i in (0..count).rev() {
-        let mut b = octets[i];
-        if i != 0 {
-            b |= 0x80;
-        }
-        buf.push(b);
+    for (i, b) in octets.iter().enumerate().rev() {
+        buf.push(if i == 0 { *b } else { *b | 0x80 });
     }
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
 mod tests;

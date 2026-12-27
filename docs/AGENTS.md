@@ -17,6 +17,7 @@ EAS specs v20250520 (16.1); older EAS compat NOT needed.
 - `cargo test` — lib + integration suites (`main.rs` bin tests, `protocol_fixtures`, `snapshots`, `jmap_calendar_deploy`, doc). All must pass. (Run it for the current count; exact numbers are not pinned here.)
 - `cargo clippy --all-targets` — must be 0 warnings. `#[allow(clippy::too_many_arguments)]` is the accepted escape for irreducible request params (email.rs, jmap.rs, eas.rs handle_email_sync).
 - `cargo clippy --lib --bins -- -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::unreachable -D clippy::todo -D clippy::unimplemented` — the never-crash lint gate; must be 0 with no `#[allow]`.
+- Codec modules carry a stricter per-file lint set — `#![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]` — enforced by the normal `cargo clippy --all-targets -- -D warnings` step; see "Codec modules — strict lint policy (A1)".
 - `cargo build --release` — ~5min, must be warning-free.
 - Precedence for gaps: existing deps → new high-quality deps → pinned-toolchain
   std / zero-cost idioms → custom code (canonical text: `ROADMAP.md` §2;
@@ -38,6 +39,57 @@ These are cross-cutting invariants, not owned by any single roadmap item: they a
 - **Verify a guard runs before the expensive work.** When relying on an existing check (yours or a dependency's), trace the call order and confirm it executes before the allocation/slice/loop it protects. A check that exists is not evidence that it protects anything.
 - **Audit dependencies on untrusted paths.** For any third-party crate that processes untrusted input, read the actual code path and enumerate its panics (indexing/slicing/`unwrap`/arithmetic), unbounded allocations and loops; if it cannot be proven safe within our bounds, wrap it, and cite the specific file/line/behaviour. Lesson: `compressed-rtf`'s UNCOMPRESSED branch slices `data[16..RAWSIZE+16]` unchecked — the wrapper must reject that before calling the codec.
 - **Every bound gets a boundary test.** Every `MAX_*`/cap/limit has tests at the limit and one past, asserting the observable (typed error / `None` / documented truncation). Every allocation bound has a test that drives the worst-case input and asserts the produced size stays within the bound (assert `.len()`/peak), not merely that it does not crash.
+
+## Codec modules — strict lint policy (A1)
+
+The byte/text codecs that parse attacker-authored wire data carry a stricter
+lint set than the rest of the crate, mirroring Stalwart v1.3.2
+`exchange-proto` (`docs/STALWART_EXCHANGE_REUSE.md`, row A1). A codec module
+file starts with:
+
+```rust
+#![deny(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+```
+
+- **Scope is per file.** Codec files today: `src/wbxml.rs`,
+  `src/mapi/{encoding,data,converters,namedprops,transport,restrict,fxics,fxics_apply,rtf,tnef,nspi,rules,store,logon}.rs`,
+  `src/oab.rs`, and the shared escaping/string helpers in `src/util.rs`. Add a
+  new byte/text codec here when it lands. Do NOT put the set in
+  `Cargo.toml [lints.clippy]`: `src/ews.rs`, `src/eas.rs`,
+  `src/mapi/handler.rs` and `src/mapi/rops.rs` are dispatch/business logic with
+  thousands of hits and are not codecs. The source-invariant test
+  `src/codec_lint_tests.rs` fails if a listed file loses the attribute or gains
+  a production `#[allow]`.
+- **Zero in production, no `#[allow]`.** Use `deny`, never `forbid`, so a child
+  `#[cfg(test)]` module can lower the level. Tests stay in their own files
+  ("Never crash"): when the codec file declares `mod tests;`, the only accepted
+  opt-out is
+  `#[cfg(test)] #[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects, clippy::cast_possible_truncation)] mod tests;`.
+  A test module declared in `src/mapi/mod.rs` is a sibling and needs no allow.
+  `cargo clippy --lib --bins` does not compile `cfg(test)`, so the production
+  gate still shows zero with no allow.
+- **Refactor, do not suppress.** Index/slice → `get`, `split_at_checked`,
+  `split_first_chunk`, `as_chunks`, or a slice-consuming reader. Arithmetic →
+  `checked_*`/`saturating_*` with the failure mapped to the codec's typed
+  error, iterators instead of index counters. Casts → `TryFrom`/`From`; for a
+  spec-defined two's-complement reinterpretation use `u16::cast_signed()`; use
+  `wrapping_*` only where the protocol defines modulo arithmetic (hash, CRC,
+  sequence number), never to silence a length/offset bound.
+- **Overflow is a typed error.** Replacing `pos + len > buf.len()` with a
+  checked `get` must keep the same error for in-range input and turn overflow
+  into that error — never clamp or wrap.
+- **Boundary tests survive the rewrite.** Each codec keeps tests at the limit
+  and one past, with the mutation they catch named (`checked_add` →
+  `wrapping_add` must fail the test). Every byte-entering decoder keeps an
+  arbitrary-byte `proptest` or libFuzzer target; add one when a new decoder is
+  introduced (`cargo test` runs the proptests, `fuzz/` holds the fuzzers).
+- **Gate.** `cargo clippy --all-targets -- -D warnings` enforces the
+  attributes. Do not append the three lints to the never-crash command: `-D`
+  on the command line is crate-wide and would fail on non-codec modules.
 
 ## Concurrency, lifecycle & multi-request invariants (apply to every changed line)
 These are cross-cutting, not owned by any single roadmap item: they are checked against the whole diff, regardless of which item nominally owns the code.

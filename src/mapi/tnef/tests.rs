@@ -1,7 +1,8 @@
 use super::{
     Cur, Dtr, NamedPropSpec, TNEF_SIGNATURE, TNEF_VERSION_DATA, TnefAddress, TnefAttachment,
     TnefError, TnefMessage, TnefProperty, TnefPropertyValue, build, checksum,
-    meeting_property_guid, parse, read_one_mv_element, tnef_correlation_property,
+    meeting_property_guid, parse, read_attr_body_after_id, read_one_mv_element,
+    tnef_correlation_property,
 };
 
 fn sample_message() -> TnefMessage {
@@ -327,4 +328,28 @@ fn mv_element_with_unsupported_type_is_rejected() {
     let mut cur = Cur::new(&[0u8; 4]);
     let err = read_one_mv_element(&mut cur, 0x00FB).unwrap_err();
     assert!(matches!(err, TnefError::BadPropType(0x00FB)));
+}
+
+#[test]
+fn cursor_take_rejects_overflowing_length_without_panic() {
+    let mut cur = Cur::new(&[]);
+    let err = cur.take(usize::MAX).expect_err("overflowing length");
+    assert!(matches!(err, TnefError::Truncated(_)), "{err:?}");
+}
+
+#[test]
+fn attribute_length_cap_rejects_u32_max_before_allocating() {
+    let raw = u32::MAX.to_le_bytes();
+    let mut cur = Cur::new(&raw);
+    let err = read_attr_body_after_id(&mut cur).expect_err("length cap");
+    assert!(matches!(err, TnefError::ExcessLength { .. }), "{err:?}");
+}
+
+proptest::proptest! {
+    #[test]
+    fn parse_never_panics_on_arbitrary_bytes(
+        bytes in proptest::collection::vec(0u8..=255, 0..512)
+    ) {
+        let _ = parse(&bytes);
+    }
 }

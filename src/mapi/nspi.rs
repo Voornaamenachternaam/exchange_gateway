@@ -54,6 +54,12 @@
 //     `DnToMinId` → `QueryRows` round-trip within one Bind session is stable
 //     and never cross-resolves two distinct directory entries.
 
+#![deny(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+
 use crate::directory::{Contact, SearchResult};
 use crate::mapi::data::{PropertyType, PropertyValue};
 use crate::mapi::rops::Buf;
@@ -254,9 +260,9 @@ impl Stat {
         let cursor_row = if self.current_rec == 0 {
             0
         } else {
-            (self.current_rec as i64) + self.delta as i64
+            i64::from(self.current_rec).saturating_add(i64::from(self.delta))
         };
-        let cursor = cursor_row.max(0) as usize;
+        let cursor = usize::try_from(cursor_row.max(0)).unwrap_or(usize::MAX);
         if count < 0 {
             // `unsigned_abs()` avoids the i32::MIN overflow `-count` would
             // trigger; clamp the window so a backward read never underflows 0.
@@ -335,6 +341,11 @@ fn encode_tag_array(out: &mut Vec<u8>, tags: &[u32]) {
 /// path beyond what `handle_resolve_names` needs (which reads name blobs via
 /// `decode_name_blob` instead).
 #[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
 fn decode_pstring(bytes: Vec<u8>) -> Option<PropertyValue> {
     let mut trimmed = bytes;
     if trimmed.len() >= 2 && trimmed[trimmed.len() - 2] == 0 && trimmed[trimmed.len() - 1] == 0 {
@@ -368,22 +379,22 @@ fn encode_scalar(out: &mut Vec<u8>, value: &PropertyValue) {
         PropertyValue::Floating64(f) => out.extend_from_slice(&f.to_le_bytes()),
         PropertyValue::Currency(c) => out.extend_from_slice(&c.to_le_bytes()),
         PropertyValue::String(s) => {
-            let mut buf = Vec::with_capacity(s.len() * 2 + 2);
+            let mut buf = Vec::with_capacity(s.len().saturating_mul(2).saturating_add(2));
             for u in s.encode_utf16() {
                 buf.extend_from_slice(&u.to_le_bytes());
             }
             buf.extend_from_slice(&0u16.to_le_bytes()); // trailing NUL
-            out.extend_from_slice(&(buf.len() as u32).to_le_bytes());
+            out.extend_from_slice(&u32::try_from(buf.len()).unwrap_or(u32::MAX).to_le_bytes());
             out.extend_from_slice(&buf);
         }
         PropertyValue::String8(s) => {
             let mut buf = s.as_bytes().to_vec();
             buf.push(0); // trailing NUL
-            out.extend_from_slice(&(buf.len() as u32).to_le_bytes());
+            out.extend_from_slice(&u32::try_from(buf.len()).unwrap_or(u32::MAX).to_le_bytes());
             out.extend_from_slice(&buf);
         }
         PropertyValue::Binary(b) => {
-            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            out.extend_from_slice(&u32::try_from(b.len()).unwrap_or(u32::MAX).to_le_bytes());
             out.extend_from_slice(b);
         }
         PropertyValue::Null => {}
@@ -498,7 +509,9 @@ fn take_u32(cur: &mut Buf<'_>) -> Result<u32, NspiDecodeError> {
     let raw = cur
         .take_bytes(4)
         .map_err(|_| NspiDecodeError::Insufficient)?;
-    Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+    Ok(u32::from_le_bytes(
+        raw.try_into().map_err(|_| NspiDecodeError::Insufficient)?,
+    ))
 }
 
 /// Read a 4-byte little-endian signed `i32` off the cursor.
@@ -570,7 +583,9 @@ fn synth_dn(email: &str) -> String {
 fn dn_local_part(dn: &str) -> Option<String> {
     let marker = "/cn=Recipients/cn=";
     let idx = dn.find(marker)?;
-    let tail = &dn[idx + marker.len()..];
+    let tail = dn
+        .get(idx.saturating_add(marker.len())..)
+        .unwrap_or_default();
     if tail.is_empty() {
         return None;
     }
@@ -810,7 +825,7 @@ async fn assemble_gal(state: &MapiState, principal_email: &str) -> Vec<GalEntry>
     // BTreeMap iteration is already sorted by key; re-sort defensively.
     out.sort_by_key(|a| a.email.to_ascii_lowercase());
     for (i, entry) in out.iter_mut().enumerate() {
-        entry.mid = u32::try_from(i + 1).unwrap_or(u32::MAX);
+        entry.mid = u32::try_from(i.saturating_add(1)).unwrap_or(u32::MAX);
     }
     out
 }
@@ -904,7 +919,14 @@ fn abook_entry_id(entry: &GalEntry) -> Vec<u8> {
         0x00, 0x04, 0x00, 0x00, 0x12, 0xB6, 0xD0, 0x44, 0xB8, 0x5C, 0x4B, 0x49, 0x07, 0x00, 0x00,
         0x00,
     ];
-    let mut out = Vec::with_capacity(4 + 16 + 1 + 1 + entry.dn.len() + 1);
+    let mut out = Vec::with_capacity(
+        4usize
+            .saturating_add(16)
+            .saturating_add(1)
+            .saturating_add(1)
+            .saturating_add(entry.dn.len())
+            .saturating_add(1),
+    );
     out.extend_from_slice(&0u32.to_le_bytes()); // Flags = 0 (no MAPI one-off bits).
     out.extend_from_slice(&AB_PROVIDER_UID);
     out.push(0); // Version.
@@ -978,13 +1000,15 @@ fn materialise_rows(
         (lo, hi)
     } else {
         let lo = start;
-        let hi = (start + n).min(container.len());
+        let hi = start.saturating_add(n).min(container.len());
         (lo, hi)
     };
     if lo >= hi || hi > container.len() {
         return Vec::new();
     }
-    container[lo..hi]
+    container
+        .get(lo..hi)
+        .unwrap_or_default()
         .iter()
         .map(|entry| materialise_row(entry, tags))
         .collect()
@@ -1180,7 +1204,8 @@ fn handle_query_rows(req: &MapiRequest, container: &[GalEntry]) -> MapiResponse 
         } else if backward {
             // Served `[start-n .. start)` ⇒ the new cursor is the first served
             // row's MId so a subsequent forward read resumes there.
-            let first_mid = u32::try_from(start.saturating_sub(n) + 1).unwrap_or(u32::MAX);
+            let first_mid =
+                u32::try_from(start.saturating_sub(n).saturating_add(1)).unwrap_or(u32::MAX);
             echoed.current_rec = first_mid;
             echoed.delta = 0;
             echoed.num_pos = first_mid;
@@ -1189,10 +1214,11 @@ fn handle_query_rows(req: &MapiRequest, container: &[GalEntry]) -> MapiResponse 
             // row just past the window (start+served+1 as a 1-based MId), so the
             // NEXT forward QueryRows reads the row after the last served one —
             // no duplicate. Clamp at total+1 (EOF sentinel stays readable).
-            let next_mid = u32::try_from(start + served + 1).unwrap_or(u32::MAX);
+            let next_mid =
+                u32::try_from(start.saturating_add(served).saturating_add(1)).unwrap_or(u32::MAX);
             echoed.current_rec = next_mid;
             echoed.delta = 0;
-            echoed.num_pos = u32::try_from(start + served).unwrap_or(u32::MAX);
+            echoed.num_pos = u32::try_from(start.saturating_add(served)).unwrap_or(u32::MAX);
         }
         echoed.total_recs = u32::try_from(total).unwrap_or(u32::MAX);
         echoed.encode(out);
@@ -1263,7 +1289,7 @@ fn handle_dn_to_min_id(req: &MapiRequest, container: &[GalEntry]) -> MapiRespons
                     .unwrap_or(0)
             })
             .collect();
-        out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+        out.extend_from_slice(&u32::try_from(ids.len()).unwrap_or(u32::MAX).to_le_bytes());
         for id in &ids {
             out.extend_from_slice(&id.to_le_bytes());
         }
@@ -1586,7 +1612,7 @@ fn handle_get_special_table(req: &MapiRequest, container: &[GalEntry]) -> MapiRe
         // We emit the GAL (container MId 0) plus a "Global Address List" row.
         out.extend_from_slice(&NSPI_SUCCESS.to_le_bytes());
         let rows = special_table_rows(total);
-        out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+        out.extend_from_slice(&u32::try_from(rows.len()).unwrap_or(u32::MAX).to_le_bytes());
         for row in &rows {
             out.extend_from_slice(&row.flags.to_le_bytes());
             out.extend_from_slice(&row.mid.to_le_bytes());
@@ -1639,7 +1665,7 @@ fn special_table_rows(gal_total: u32) -> Vec<SpecialRow> {
 fn encode_pstring_inline(out: &mut Vec<u8>, s: &str) {
     let mut buf: Vec<u8> = s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
     buf.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&(buf.len() as u32).to_le_bytes());
+    out.extend_from_slice(&u32::try_from(buf.len()).unwrap_or(u32::MAX).to_le_bytes());
     out.extend_from_slice(&buf);
 }
 
@@ -1737,13 +1763,15 @@ fn handle_compare_mids(req: &MapiRequest, container: &[GalEntry]) -> MapiRespons
 /// Decode the name blob Outlook sends in `ResolveNames` (a UTF-16LE,
 /// NUL-terminated string). `&[u8]` is the raw byte span (count incl. NUL).
 fn decode_name_blob(bytes: &[u8]) -> String {
-    let mut trimmed = bytes;
-    if trimmed.len() >= 2 && trimmed[trimmed.len() - 2] == 0 && trimmed[trimmed.len() - 1] == 0 {
-        trimmed = &trimmed[..trimmed.len() - 2];
-    }
-    if !trimmed.len().is_multiple_of(2) {
-        trimmed = &trimmed[..trimmed.len() - 1];
-    }
+    let trimmed = match bytes {
+        [rest @ .., 0, 0] => rest,
+        _ => bytes,
+    };
+    let trimmed = if trimmed.len().is_multiple_of(2) {
+        trimmed
+    } else {
+        trimmed.split_last().map_or(trimmed, |(_, rest)| rest)
+    };
     let units: Vec<u16> = trimmed
         .as_chunks::<2>()
         .0
@@ -1756,7 +1784,7 @@ fn decode_name_blob(bytes: &[u8]) -> String {
 /// Clamp a STAT against the container bounds (CurrentRec / NumPos within
 /// [0, total]); SortType / ContainerID / CodePage / Locale are NOT mutated.
 fn clamp_stat(stat: Stat, total: usize) -> Stat {
-    let total = total as u32;
+    let total = u32::try_from(total).unwrap_or(u32::MAX);
     let mut s = stat;
     s.total_recs = total;
     if s.current_rec > total {
@@ -1851,7 +1879,17 @@ pub async fn handle_address_book(
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
 mod tests;
 
 #[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
 mod junk_tests;

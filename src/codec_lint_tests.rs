@@ -1,0 +1,157 @@
+// src/codec_lint_tests.rs
+
+const DENY_ATTR: &str = "#![deny(\n    clippy::indexing_slicing,\n    clippy::arithmetic_side_effects,\n    clippy::cast_possible_truncation\n)]";
+
+const CODECS: [(&str, &str); 17] = [
+    ("src/wbxml.rs", include_str!("wbxml.rs")),
+    ("src/oab.rs", include_str!("oab.rs")),
+    ("src/util.rs", include_str!("util.rs")),
+    ("src/mapi/encoding.rs", include_str!("mapi/encoding.rs")),
+    ("src/mapi/namedprops.rs", include_str!("mapi/namedprops.rs")),
+    ("src/mapi/transport.rs", include_str!("mapi/transport.rs")),
+    ("src/mapi/restrict.rs", include_str!("mapi/restrict.rs")),
+    ("src/mapi/data.rs", include_str!("mapi/data.rs")),
+    ("src/mapi/converters.rs", include_str!("mapi/converters.rs")),
+    ("src/mapi/fxics.rs", include_str!("mapi/fxics.rs")),
+    (
+        "src/mapi/fxics_apply.rs",
+        include_str!("mapi/fxics_apply.rs"),
+    ),
+    ("src/mapi/nspi.rs", include_str!("mapi/nspi.rs")),
+    ("src/mapi/rules.rs", include_str!("mapi/rules.rs")),
+    ("src/mapi/store.rs", include_str!("mapi/store.rs")),
+    ("src/mapi/rtf.rs", include_str!("mapi/rtf.rs")),
+    ("src/mapi/tnef.rs", include_str!("mapi/tnef.rs")),
+    ("src/mapi/logon.rs", include_str!("mapi/logon.rs")),
+];
+
+const LINT_NAMES: [&str; 3] = [
+    "clippy::indexing_slicing",
+    "clippy::arithmetic_side_effects",
+    "clippy::cast_possible_truncation",
+];
+
+#[test]
+fn codec_modules_carry_the_strict_lint_deny() {
+    for (path, source) in CODECS {
+        let first_code = source
+            .lines()
+            .find(|line| {
+                let trimmed = line.trim();
+                !trimmed.is_empty() && !trimmed.starts_with("//")
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            first_code, "#![deny(",
+            "{path}: first code line must be the A1 #![deny(...)]"
+        );
+        assert!(
+            source.contains(DENY_ATTR),
+            "{path}: A1 deny set must name all three lints in the canonical form"
+        );
+        assert!(
+            !source.contains("#![forbid("),
+            "{path}: use #![deny(...)], not #![forbid(...)], so a child cfg(test) module can opt out"
+        );
+        assert!(
+            !source.contains("#![allow(clippy::"),
+            "{path}: crate-level clippy allow defeats the A1 deny set"
+        );
+    }
+}
+
+/// Every `allow` naming one of the A1 lints must be a whole attribute
+/// (`#[allow(...)]` possibly spanning lines) attached to a `#[cfg(test)]`
+/// item. Scanning line-by-line misses multi-line attributes, which is the
+/// form the codec files use.
+#[test]
+fn codec_lint_allows_are_test_scoped_only() {
+    for (path, source) in CODECS {
+        let lines: Vec<&str> = source.lines().collect();
+        for (start, attribute) in allow_attributes(&lines) {
+            let names_a1 = ["clippy::pedantic", "clippy::restriction"]
+                .iter()
+                .chain(LINT_NAMES.iter())
+                .any(|name| attribute.contains(name));
+            if !names_a1 {
+                continue;
+            }
+            assert!(
+                !attribute.starts_with("#![allow("),
+                "{path}:{}: crate-level allow defeats the A1 deny set",
+                start + 1
+            );
+            let previous = (0..start)
+                .rev()
+                .map(|idx| lines[idx].trim())
+                .find(|line| !line.is_empty());
+            assert_eq!(
+                previous,
+                Some("#[cfg(test)]"),
+                "{path}:{}: allow naming an A1 lint must be scoped to a #[cfg(test)] item",
+                start + 1
+            );
+        }
+    }
+}
+
+/// Return `(line_index, joined_attribute_text)` for each `#[allow(...)]` or
+/// `#![allow(...)]`, joining continuation lines until the closing `)]`.
+fn allow_attributes(lines: &[&str]) -> Vec<(usize, String)> {
+    let mut found = Vec::new();
+    let mut idx = 0;
+    while idx < lines.len() {
+        let trimmed = lines[idx].trim();
+        if !(trimmed.starts_with("#[allow(") || trimmed.starts_with("#![allow(")) {
+            idx += 1;
+            continue;
+        }
+        let start = idx;
+        let mut attribute = String::new();
+        loop {
+            let current = lines.get(idx).copied().map(str::trim).unwrap_or_default();
+            attribute.push_str(current);
+            if current.ends_with(")]") {
+                break;
+            }
+            idx = idx.saturating_add(1);
+            if idx >= lines.len() {
+                break;
+            }
+        }
+        found.push((start, attribute));
+        idx = idx.saturating_add(1);
+    }
+    found
+}
+
+const AGENTS_DOC: &str = include_str!("../docs/AGENTS.md");
+const PR_TEMPLATE: &str = include_str!("../.github/PULL_REQUEST_TEMPLATE.md");
+
+/// The policy is only durable if the two reviewer-facing documents keep it.
+#[test]
+fn policy_is_documented_for_reviewers() {
+    for needle in [
+        "Codec modules — strict lint policy (A1)",
+        "clippy::indexing_slicing",
+        "clippy::arithmetic_side_effects",
+        "clippy::cast_possible_truncation",
+        "cargo clippy --all-targets -- -D warnings",
+    ] {
+        assert!(
+            AGENTS_DOC.contains(needle),
+            "docs/AGENTS.md lost the A1 policy text: {needle}"
+        );
+    }
+    for needle in [
+        "Codec lint policy (A1)",
+        "clippy::indexing_slicing",
+        "clippy::arithmetic_side_effects",
+        "clippy::cast_possible_truncation",
+    ] {
+        assert!(
+            PR_TEMPLATE.contains(needle),
+            ".github/PULL_REQUEST_TEMPLATE.md lost the A1 checklist text: {needle}"
+        );
+    }
+}

@@ -64,3 +64,6 @@ pub use permission::{
 };
 pub use storage::{SafeDebug, Storage};
 pub use util::xml_escape;
+
+#[cfg(test)]
+mod codec_lint_tests;
