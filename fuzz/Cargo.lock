@@ -89,9 +89,9 @@ dependencies = [
 
 [[package]]
 name = "async-trait"
-version = "0.1.92"
+version = "0.1.95"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82f6aeea286b8eb4dd3431a1be1b59d290ace00f5bfd8e2a159bc2a05e2c1667"
+checksum = "1e479a42d1e9018dfd6bc42c7c719078ec5a9f697a53520cbdf076569af6fcf9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -795,6 +795,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "email_address"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ac312ad587ffc81c0295a636520aff8b16a5f925c2a9f6a6b2f40453c25b1bc"
+
+[[package]]
 name = "encodify"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -883,7 +889,7 @@ dependencies = [
  "dashmap",
  "der 0.8.3",
  "derive_more",
- "email_address",
+ "email_address 0.2.10",
  "futures-util",
  "governor",
  "hex",
@@ -896,7 +902,7 @@ dependencies = [
  "jsonwebtoken",
  "lettre",
  "lru",
- "mail-parser 1.1.1",
+ "mail-parser 1.1.2",
  "memchr",
  "mime",
  "moka",
@@ -1715,17 +1721,17 @@ dependencies = [
 
 [[package]]
 name = "lettre"
-version = "0.11.26"
+version = "0.11.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35263186e88019728d6587ceb8f70b0ce8fd1b9eb53de5b0707fbf9aecff237e"
+checksum = "e02758b223b0a40f9f399e745bd9c63a2b93efd7900bf2724e5d004ed67d1fd7"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
  "email-encoding",
- "email_address",
- "fastrand",
+ "email_address 0.3.1",
  "futures-io",
  "futures-util",
+ "getrandom 0.4.3",
  "hostname",
  "httpdate",
  "idna",
@@ -1854,9 +1860,9 @@ dependencies = [
 
 [[package]]
 name = "mail-parser"
-version = "1.1.1"
+version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77017f93a46574a425c8d34ebbc751adee3f879dd0d9b02c92b6b3172765b701"
+checksum = "4829854403a7f51f98df2a6d82eb772f808bb5e47b00bf3d553b2bbe85d76475"
 dependencies = [
  "encodify",
  "hashify 0.3.3",
