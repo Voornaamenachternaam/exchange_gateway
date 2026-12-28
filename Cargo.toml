@@ -8,8 +8,8 @@ rust-version = "1.101.0"
 [dependencies]
 jsonwebtoken = "^12.0.0"
 reqwest = { version = "^0.13.5", default-features = false, features = ["json", "rustls", "cookies", "blocking", "stream"] }
-async-trait = "^0.1.92"
-tokio = { version = "^1.55.0", features = ["rt-multi-thread", "net", "time", "sync", "signal", "tracing", "macros", "io-util", "fs"] }
+async-trait = "^0.1.95"
+tokio = { version = "^1.55.1", features = ["rt-multi-thread", "net", "time", "sync", "signal", "tracing", "macros", "io-util", "fs"] }
 axum = { version = "^0.8.9", features = ["macros", "tracing", "json", "query", "matched-path", "original-uri"] }
 quick-xml = { version = "^0.43.0", features = ["serialize", "async-tokio", "encoding"] }
 nom = "^8.0.0"
@@ -17,7 +17,7 @@ serde = { version = "^1.0.230", features = ["derive", "rc", "std"] }
 serde_json = "^1.0.157"
 toml = "^1.2.3"
 anyhow = "^1.0.105"
-thiserror = "^2.0.24"
+thiserror = "^2.0.27"
 uuid = { version = "^1.30.0", features = ["v4", "v7", "serde"] }
 chrono = { version = "^0.4.46", features = ["serde", "clock", "std"] }
 chrono-tz = "^0.10.4"
@@ -54,7 +54,7 @@ const-hex = "1.20"
 bitflags = "^2.13.2"
 unicode-normalization = "^0.1.26"
 phf = { version = "^0.14.0", features = ["macros"] }
-icalendar = { version = "^0.17.18", features = ["parser", "chrono-tz"] }
+icalendar = { version = "^0.17.19", features = ["parser", "chrono-tz"] }
 email_address = "0.2.10"
 iso8601-duration = "^0.2.0"
 calcard = "^0.3.14"
@@ -64,10 +64,10 @@ itertools = "^0.16.0"
 hex = "^0.4.3"
 derive_more = { version = "^2.1.1", features = ["full"] }
 sqlx = { version = "^0.8.6", features = ["runtime-tokio-rustls", "sqlite", "chrono", "uuid"] }
-lettre = { version = "^0.11.26", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
+lettre = { version = "^0.11.27", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
 prometheus = "^0.14.0"
 governor = "^0.10.4"
-mail-parser = "^1.1.1"
+mail-parser = "^1.1.2"
 cms = { version = "^0.3.0-rc.2", default-features = false }
 x509-cert = "^0.3.2"
 der = "^0.8.3"
@@ -84,7 +84,7 @@ rustls-pki-types = "^1"
 # `#[tokio::test(start_paused = true)]` (src/mapi/handler/tests.rs) needs
 # `tokio/test-util`; declare the feature here instead of pulling the whole
 # `tokio-test` crate for its feature side effect.
-tokio = { version = "^1.55.0", features = ["test-util"] }
+tokio = { version = "^1.55.1", features = ["test-util"] }
 proptest = "^1.12.0"
 criterion = { version = "^0.8.2", features = ["async_tokio"] }
 insta = "^1.49.0"
