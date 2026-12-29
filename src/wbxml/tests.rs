@@ -1290,3 +1290,70 @@ fn sync_responses_attachment_echo_roundtrips_wbxml() {
     let reencoded = Wbxml::new().encode(&decoded).expect("re-encode");
     assert_eq!(wb, reencoded, "echo must round-trip byte-exactly");
 }
+
+/// [WBXML1.2] §8.1.2.1: an mb_u_int32 is at most 5 bytes (32 payload bits).
+/// The boundary value is accepted; a 35-bit value and a 6-byte encoding are
+/// rejected instead of silently wrapping.
+#[test]
+fn mb_u_int_accepts_u32_max_and_rejects_overflow() {
+    let mut pos = 0;
+    let max = Wbxml::read_mb_uint(&[0x8F, 0xFF, 0xFF, 0xFF, 0x7F], &mut pos)
+        .expect("u32::MAX is representable");
+    assert_eq!(max, u32::MAX);
+    assert_eq!(pos, 5);
+
+    let mut pos = 0;
+    let err = Wbxml::read_mb_uint(&[0xFF, 0xFF, 0xFF, 0xFF, 0x7F], &mut pos)
+        .expect_err("35 payload bits overflow u32");
+    assert!(err.to_string().contains("overflow"), "{err}");
+
+    let mut pos = 0;
+    let err = Wbxml::read_mb_uint(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80], &mut pos)
+        .expect_err("a sixth continuation byte is too long");
+    assert!(err.to_string().contains("too large"), "{err}");
+
+    let mut pos = 0;
+    let err = Wbxml::read_mb_uint(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x00], &mut pos)
+        .expect_err("a sixth terminating byte is also too long");
+    assert!(err.to_string().contains("too large"), "{err}");
+}
+
+/// The OPAQUE length is attacker-chosen; a u32::MAX length must fail closed
+/// (payload bounds), not wrap `pos + len` into an in-bounds slice.
+#[test]
+fn decode_rejects_opaque_length_beyond_payload() {
+    let mut doc = vec![0x03, 0x01, 0x6A, 0x00, 0x45, OPAQUE];
+    doc.extend_from_slice(&[0x8F, 0xFF, 0xFF, 0xFF, 0x7F]);
+    let err = Wbxml::new()
+        .decode(&doc)
+        .expect_err("oversized OPAQUE must be rejected");
+    assert!(err.to_string().contains("OPAQUE"), "{err}");
+}
+
+proptest::proptest! {
+    #[test]
+    fn decode_never_panics_on_arbitrary_bytes(
+        bytes in proptest::collection::vec(0u8..=255, 0..512)
+    ) {
+        let _ = Wbxml::new().decode(&bytes);
+    }
+}
+
+/// [WBXML1.2] §8.1.2.1: every octet but the last carries the continuation
+/// bit. Pin the 127/128 and 0x3FFF/0x4000 byte-count boundaries, where an
+/// inverted continuation bit silently corrupts every length-prefixed token.
+#[test]
+fn write_mb_uint_marks_continuation_bits() {
+    for (value, expected) in [
+        (0u64, &[0x00u8][..]),
+        (127, &[0x7F][..]),
+        (128, &[0x81, 0x00][..]),
+        (0x3FFF, &[0xFF, 0x7F][..]),
+        (0x4000, &[0x81, 0x80, 0x00][..]),
+        (u64::from(u32::MAX), &[0x8F, 0xFF, 0xFF, 0xFF, 0x7F][..]),
+    ] {
+        let mut buf = Vec::new();
+        super::write_mb_uint(&mut buf, value);
+        assert_eq!(buf, expected, "value={value:#x}");
+    }
+}

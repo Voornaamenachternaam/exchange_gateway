@@ -19,6 +19,12 @@
 // both unbounded and wrong — Outlook computes the exceptions itself from the
 // pattern + EXDATE/RECURRENCE-ID list).
 
+#![deny(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+
 use crate::calendar::CalendarItem;
 use crate::mapi::data::{PropertyTag, PropertyType, PropertyValue};
 use crate::mapi::store::{
@@ -300,14 +306,22 @@ fn global_object_id(item: &CalendarItem) -> Vec<u8> {
     ];
     let start = item.start;
     let (year, month, day) = (
-        (start.year() as u16).to_le_bytes(),
-        start.month() as u8,
-        start.day() as u8,
+        u16::try_from(start.year())
+            .unwrap_or_default()
+            .to_le_bytes(),
+        u8::try_from(start.month()).unwrap_or_default(),
+        u8::try_from(start.day()).unwrap_or_default(),
     );
     let creation_time = dt_to_filetime(start).unwrap_or(0).to_le_bytes();
     let data = item.uid.as_bytes();
-    let size = data.len() as u32;
-    let mut out = Vec::with_capacity(BYTE_ARRAY_ID.len() + 2 + 1 + 1 + 8 + 8 + 4 + data.len() + 1);
+    let size = u32::try_from(data.len()).unwrap_or(u32::MAX);
+    let mut out = Vec::with_capacity(
+        BYTE_ARRAY_ID
+            .len()
+            .saturating_add(2 + 1 + 1 + 8 + 8 + 4)
+            .saturating_add(data.len())
+            .saturating_add(1),
+    );
     out.extend_from_slice(&BYTE_ARRAY_ID);
     out.extend_from_slice(&year);
     out.push(month);
@@ -333,7 +347,11 @@ fn change_key(item: &CalendarItem) -> Vec<u8> {
         .and_then(dt_to_filetime)
         .unwrap_or(0)
         .to_le_bytes();
-    let mut out = Vec::with_capacity(16 + dt.len() + item.uid.len());
+    let mut out = Vec::with_capacity(
+        16usize
+            .saturating_add(dt.len())
+            .saturating_add(item.uid.len()),
+    );
     out.extend_from_slice(&[0x01; 16]); // provider GUID placeholder
     out.extend_from_slice(&dt);
     out.extend_from_slice(item.uid.as_bytes());
@@ -413,7 +431,7 @@ fn recurrence_pattern_bytes(item: &CalendarItem, rrule: &str) -> Vec<u8> {
     // bit is set exactly when a real bound is present.
     let end_date_flag: u32 = (until_ft != 0) as u32;
 
-    let mut out = Vec::with_capacity(64 + deleted_dates.len() * 8);
+    let mut out = Vec::with_capacity(64usize.saturating_add(deleted_dates.len().saturating_mul(8)));
     out.extend_from_slice(&freq.as_recurrence_type().to_le_bytes()); // RecurrenceType
     out.extend_from_slice(&pattern_type.to_le_bytes()); // PatternType
     out.extend_from_slice(&0u32.to_le_bytes()); // CalendarType
@@ -427,7 +445,11 @@ fn recurrence_pattern_bytes(item: &CalendarItem, rrule: &str) -> Vec<u8> {
     out.extend_from_slice(&until_ft.to_le_bytes()); // EndTime (until as FT; 0 if none)
     out.extend_from_slice(&count.to_le_bytes()); // OccurrenceCount (RRULE COUNT)
     out.extend_from_slice(&modified.to_le_bytes()); // ModifiedInstanceCount
-    out.extend_from_slice(&(deleted_dates.len() as u32).to_le_bytes()); // DeletedInstanceCount
+    out.extend_from_slice(
+        &u32::try_from(deleted_dates.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    ); // DeletedInstanceCount
     // DeletedInstanceDates — one 8-byte FILETIME per deleted occurrence,
     // required whenever DeletedInstanceCount > 0 (otherwise the blob is
     // structurally inconsistent and Outlook ignores the recurrence).
@@ -644,9 +666,9 @@ fn contact_change_key(uid: &str, vcard: &str) -> Vec<u8> {
         .join("\n");
     use sha2::Digest as _;
     let digest = sha2::Sha256::digest(body.as_bytes());
-    let mut out = Vec::with_capacity(16 + 16 + uid.len());
+    let mut out = Vec::with_capacity(16usize.saturating_add(16).saturating_add(uid.len()));
     out.extend_from_slice(&[0x01; 16]); // provider GUID placeholder
-    out.extend_from_slice(&digest[..16]);
+    out.extend_from_slice(digest.get(..16).unwrap_or_default());
     out.extend_from_slice(uid.as_bytes());
     out
 }
@@ -1148,4 +1170,9 @@ fn split_first_colon(s: &str) -> Option<(&str, &str)> {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
 mod tests;

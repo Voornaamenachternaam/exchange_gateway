@@ -15,6 +15,12 @@
 // deeply-nested `resAnd`/`resOr` tree cannot blow the stack. The encoder is
 // the inverse and round-trips for every variant exercised in the unit tests.
 
+#![deny(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+
 use crate::mapi::data::{PropertyTag, PropertyValue};
 use crate::mapi::rops::{Buf, DecodeError};
 
@@ -384,7 +390,7 @@ impl SRestriction {
                 let count = usize::from(cur.take_u16_le()?);
                 let mut children = Vec::with_capacity(count.min(64));
                 for _ in 0..count {
-                    children.push(Self::decode_depth(cur, depth - 1)?);
+                    children.push(Self::decode_depth(cur, depth.saturating_sub(1))?);
                 }
                 if rt == RestrictionType::And {
                     Self::And(children)
@@ -394,7 +400,7 @@ impl SRestriction {
             }
             RestrictionType::Not => {
                 let _cres = cur.take_u16_le()?;
-                let child = Self::decode_depth(cur, depth - 1)?;
+                let child = Self::decode_depth(cur, depth.saturating_sub(1))?;
                 Self::Not(Box::new(child))
             }
             RestrictionType::Content => {
@@ -484,7 +490,7 @@ impl SRestriction {
                 let sub_object = cur.take_u8()?;
                 let _reserved = cur.take_u8()?;
                 let tag = PropertyTag::decode(cur)?;
-                let child = Self::decode_depth(cur, depth - 1)?;
+                let child = Self::decode_depth(cur, depth.saturating_sub(1))?;
                 Self::SubRestriction {
                     sub_object,
                     tag,
@@ -496,7 +502,7 @@ impl SRestriction {
                 let count = usize::from(cur.take_u16_le()?);
                 let mut children = Vec::with_capacity(count.min(64));
                 for _ in 0..count {
-                    children.push(Self::decode_depth(cur, depth - 1)?);
+                    children.push(Self::decode_depth(cur, depth.saturating_sub(1))?);
                 }
                 Self::Comment { children }
             }
@@ -1137,9 +1143,9 @@ fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
 
 fn bitmask_match(rel_op: BitMaskRelOp, lhs: &PropertyValue, mask: u32) -> bool {
     let v = match lhs {
-        PropertyValue::Integer32(v) => *v as u32,
-        PropertyValue::Integer64(v) => *v as u32,
-        PropertyValue::Integer16(v) => *v as u32,
+        PropertyValue::Integer32(v) => u32::from_ne_bytes(v.to_ne_bytes()),
+        PropertyValue::Integer64(v) => u32::try_from(v & 0xFFFF_FFFF).unwrap_or_default(),
+        PropertyValue::Integer16(v) => u32::from_ne_bytes(i32::from(*v).to_ne_bytes()),
         PropertyValue::Boolean(b) => u32::from(*b),
         _ => return false,
     };
@@ -1168,9 +1174,12 @@ fn property_wire_size(v: &PropertyValue) -> Option<u64> {
         V::Binary(b) => b.len() as u64,
         // PtypString wires as a NUL(0x0000)-terminated UTF-16 stream: the
         // on-wire size is the UTF-16 byte count plus the 2-byte terminator.
-        V::String(s) => (s.encode_utf16().count() as u64) * 2 + 2,
+        V::String(s) => u64::try_from(s.encode_utf16().count())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(2)
+            .saturating_add(2),
         // PtypString8 wires as a NUL-byte-terminated byte stream.
-        V::String8(s) => s.len() as u64 + 1,
+        V::String8(s) => u64::try_from(s.len()).unwrap_or(u64::MAX).saturating_add(1),
         // Opaque payloads and multivalue rows are not size-comparable here.
         _ => return None,
     })
@@ -1197,4 +1206,9 @@ fn size_match(relop: &SizeRelOp, lhs: &PropertyValue, size: u32) -> bool {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
 mod tests;

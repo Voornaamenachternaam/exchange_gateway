@@ -22,6 +22,12 @@
 // resolved lazily and returned as `PropertyValue::Null` until the named-property
 // table is wired in Phase 2.
 
+#![deny(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+
 use crate::jmap::{JmapEmail, JmapMailbox};
 use crate::mapi::data::{PropertyRowEntry, PropertyTag, PropertyType, PropertyValue};
 
@@ -798,7 +804,10 @@ pub fn inline_body_properties(body: &str, is_html: bool) -> serde_json::Value {
         }
     });
     let part = serde_json::json!([{ "partId": part_id, "type": mime }]);
-    value[if is_html { "htmlBody" } else { "textBody" }] = part;
+    let key = if is_html { "htmlBody" } else { "textBody" };
+    if let Some(object) = value.as_object_mut() {
+        object.insert(key.to_string(), part);
+    }
     value
 }
 
@@ -867,7 +876,7 @@ pub fn email_attachment_by_num(
 /// attachment indices a client may pass to `RopOpenAttachment`.
 pub fn email_attach_nums(email: &JmapEmail) -> Vec<u32> {
     match email.attachments.as_ref() {
-        Some(atts) => (0..atts.len() as u32).collect(),
+        Some(atts) => (0..u32::try_from(atts.len()).unwrap_or(u32::MAX)).collect(),
         None => Vec::new(),
     }
 }
@@ -1239,9 +1248,10 @@ fn cell_for_email(
             Some(ft) => PropertyValue::Time(or_null!(ft, T::PTYP_TIME)),
             None => PropertyValue::Null,
         },
-        PR_MESSAGE_SIZE => {
-            PropertyValue::Integer32(or_null!(email.size.unwrap_or(0) as i32, T::PTYP_INTEGER32))
-        }
+        PR_MESSAGE_SIZE => PropertyValue::Integer32(or_null!(
+            i32::try_from(email.size.unwrap_or(0)).unwrap_or(i32::MAX),
+            T::PTYP_INTEGER32
+        )),
         PR_HAS_ATTACHMENTS => PropertyValue::Boolean(or_null!(
             email.has_attachment.unwrap_or(false),
             T::PTYP_BOOLEAN
@@ -1741,7 +1751,7 @@ fn change_key_for(email: &JmapEmail) -> Vec<u8> {
         email.id.as_deref().unwrap_or(""),
         message_revision_digest(email),
     );
-    let mut out = Vec::with_capacity(16 + local_id.len());
+    let mut out = Vec::with_capacity(16usize.saturating_add(local_id.len()));
     out.extend_from_slice(&STORE_CHANGE_KEY_NAMESPACE_GUID);
     out.extend_from_slice(&local_id);
     out
@@ -1761,7 +1771,7 @@ fn predecessor_change_list_for(email: &JmapEmail) -> Vec<u8> {
     // XidSize is a single byte; the namespace GUID (16) + LocalId (≤8) keep
     // the XID within the 1..=255 byte range comfortably.
     let xsz = u8::try_from(ck.len()).unwrap_or(255);
-    let mut out = Vec::with_capacity(1 + ck.len());
+    let mut out = Vec::with_capacity(1usize.saturating_add(ck.len()));
     out.push(xsz);
     out.extend_from_slice(&ck);
     out
@@ -1870,7 +1880,12 @@ const MDB_PROVIDER_UID: [u8; 16] = [
 /// EmailAddress (null-terminated). Fields are null-terminated, NOT length
 /// prefixed.
 pub fn oneoff_entry_id(email_addr: &str, display_name: &str, _kind: u8) -> Vec<u8> {
-    let mut out = Vec::with_capacity(28 + email_addr.len() * 2 + display_name.len() * 2 + 5);
+    let mut out = Vec::with_capacity(
+        28usize
+            .saturating_add(email_addr.len().saturating_mul(2))
+            .saturating_add(display_name.len().saturating_mul(2))
+            .saturating_add(5),
+    );
     out.extend_from_slice(&0x00000000u32.to_le_bytes()); // Flags (long-term)
     out.extend_from_slice(&ONEOFF_PROVIDER_UID); // 16 bytes
     out.extend_from_slice(&0u16.to_le_bytes()); // Version = 0x0000
@@ -1905,7 +1920,7 @@ pub fn message_entry_id(
     mailbox_id: &str,
     kind: crate::mapi::session::FolderKind,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(28 + mailbox_id.len() + 16);
+    let mut out = Vec::with_capacity(28usize.saturating_add(mailbox_id.len()).saturating_add(16));
     out.extend_from_slice(&0x01000000u32.to_le_bytes()); // flags: MAPI message
     out.extend_from_slice(&MDB_PROVIDER_UID);
     out.extend_from_slice(&folder_id_from_backend(mailbox_id).to_le_bytes());
@@ -2246,4 +2261,9 @@ pub fn message_entry_id_for_mid(mid: u64, mailbox_id: &str) -> Vec<u8> {
 // ----------------------------------------------------------------------------
 
 #[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
 mod tests;

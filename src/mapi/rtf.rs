@@ -17,6 +17,12 @@
 // Everything here is pure and synchronous; the caller owns the I/O and the
 // size budget. No `unwrap`/`expect`/indexing on untrusted input.
 
+#![deny(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+
 use thiserror::Error;
 
 /// Upper bound on an RTF stream the gateway will accept or produce. A body is
@@ -107,7 +113,7 @@ pub fn body_to_rtf(html: Option<&str>, text: Option<&str>) -> String {
 /// (bold/italic/underline/strike, paragraphs, line breaks, lists, links as
 /// text). `<style>`/`<script>`/`<head>`/`<title>` content is dropped.
 pub fn html_to_rtf(html: &str) -> String {
-    let mut out = String::with_capacity(html.len() + 64);
+    let mut out = String::with_capacity(html.len().saturating_add(64));
     out.push_str(RTF_HEADER);
     let mut bold = 0i32;
     let mut italic = 0i32;
@@ -115,12 +121,11 @@ pub fn html_to_rtf(html: &str) -> String {
     let mut strike = 0i32;
     let bytes = html.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
+    while let Some(&b) = bytes.get(i) {
         if b == b'<' {
-            if let Some(rel) = html[i..].find('>') {
-                let tag = &html[i + 1..i + rel];
-                let next = i + rel + 1;
+            if let Some(rel) = html.get(i..).and_then(|s| s.find('>')) {
+                let tag = &html[i.saturating_add(1)..i.saturating_add(rel)];
+                let next = i.saturating_add(rel).saturating_add(1);
                 let (name, closing, self_closing) = parse_tag(tag);
                 if !closing
                     && !self_closing
@@ -140,26 +145,26 @@ pub fn html_to_rtf(html: &str) -> String {
                 );
                 i = next;
             } else {
-                push_rtf_text(&mut out, &html[i..]);
+                push_rtf_text(&mut out, html.get(i..).unwrap_or_default());
                 break;
             }
         } else if b == b'&' {
-            if let Some(rel) = html[i..].find(';') {
-                if let Some(ch) = decode_entity(&html[i + 1..i + rel]) {
+            if let Some(rel) = html.get(i..).and_then(|s| s.find(';')) {
+                if let Some(ch) = decode_entity(&html[i.saturating_add(1)..i.saturating_add(rel)]) {
                     push_rtf_char(&mut out, ch);
-                    i += rel + 1;
+                    i = i.saturating_add(rel).saturating_add(1);
                 } else {
                     push_rtf_char(&mut out, '&');
-                    i += 1;
+                    i = i.saturating_add(1);
                 }
             } else {
                 push_rtf_char(&mut out, '&');
-                i += 1;
+                i = i.saturating_add(1);
             }
         } else {
-            let ch = html[i..].chars().next().unwrap_or(' ');
+            let ch = html.get(i..).and_then(|s| s.chars().next()).unwrap_or(' ');
             push_rtf_char(&mut out, ch);
-            i += ch.len_utf8();
+            i = i.saturating_add(ch.len_utf8());
         }
     }
     if bold > 0 {
@@ -180,7 +185,7 @@ pub fn html_to_rtf(html: &str) -> String {
 
 /// Convert plain text into RTF (newlines become `\par`).
 pub fn text_to_rtf(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 64);
+    let mut out = String::with_capacity(text.len().saturating_add(64));
     out.push_str(RTF_HEADER);
     for ch in text.chars() {
         match ch {
@@ -276,7 +281,7 @@ fn toggle(counter: &mut i32, on: bool, out: &mut String, on_word: &str, off_word
         }
         *counter = counter.saturating_add(1);
     } else if *counter > 0 {
-        *counter -= 1;
+        *counter = counter.saturating_sub(1);
         if *counter == 0 {
             out.push_str(off_word);
         }
@@ -294,9 +299,9 @@ fn skip_html_element(html: &str, from: usize, name: &str) -> usize {
     let Some(pos) = lower.find(&close) else {
         return html.len();
     };
-    let after = from + pos;
+    let after = from.saturating_add(pos);
     match html.get(after..).and_then(|s| s.find('>')) {
-        Some(gt) => after + gt + 1,
+        Some(gt) => after.saturating_add(gt).saturating_add(1),
         None => html.len(),
     }
 }
@@ -349,15 +354,17 @@ fn push_rtf_char(out: &mut String, ch: char) {
             if cp <= 0xFFFF {
                 // RTF `\uN` carries a signed 16-bit value.
                 out.push_str("\\u");
-                out.push_str(&(cp as i32 as i16 as i32).to_string());
+                let signed = u16::try_from(cp).unwrap_or_default().cast_signed();
+                out.push_str(&i32::from(signed).to_string());
                 out.push('?');
             } else {
-                let v = cp - 0x10000;
-                let hi = 0xD800 + ((v >> 10) & 0x3FF);
-                let lo = 0xDC00 + (v & 0x3FF);
+                let v = cp.saturating_sub(0x10000);
+                let hi = 0xD800u32.saturating_add((v >> 10) & 0x3FF);
+                let lo = 0xDC00u32.saturating_add(v & 0x3FF);
                 for unit in [hi, lo] {
                     out.push_str("\\u");
-                    out.push_str(&(unit as i32 as i16 as i32).to_string());
+                    let signed = u16::try_from(unit).unwrap_or_default().cast_signed();
+                    out.push_str(&i32::from(signed).to_string());
                     out.push('?');
                 }
             }
@@ -401,43 +408,43 @@ fn parse_rtf(rtf: &str) -> Vec<Piece> {
     let mut stack: Vec<Style> = Vec::new();
     let mut pending_high: Option<u16> = None;
     let mut i = 0usize;
-    while i < len {
-        match chars[i] {
+    while let Some(&c) = chars.get(i) {
+        match c {
             '{' => {
-                if is_destination_group(&chars, i + 1) {
+                if is_destination_group(&chars, i.saturating_add(1)) {
                     i = skip_group(&chars, i);
                 } else {
                     stack.push(style);
-                    i += 1;
+                    i = i.saturating_add(1);
                 }
             }
             '}' => {
                 if let Some(prev) = stack.pop() {
                     style = prev;
                 }
-                i += 1;
+                i = i.saturating_add(1);
             }
             '\\' => {
-                i += 1;
+                i = i.saturating_add(1);
                 let Some(&n) = chars.get(i) else { break };
                 match n {
                     '\\' | '{' | '}' => {
                         push_piece(&mut pieces, style, n);
-                        i += 1;
+                        i = i.saturating_add(1);
                     }
                     '\'' => {
-                        let hi = chars.get(i + 1).and_then(|c| c.to_digit(16));
-                        let lo = chars.get(i + 2).and_then(|c| c.to_digit(16));
+                        let hi = chars.get(i.saturating_add(1)).and_then(|c| c.to_digit(16));
+                        let lo = chars.get(i.saturating_add(2)).and_then(|c| c.to_digit(16));
                         if let (Some(a), Some(b)) = (hi, lo) {
-                            let byte = ((a << 4) | b) as u8;
+                            let byte = u8::try_from((a << 4) | b).unwrap_or_default();
                             push_piece(&mut pieces, style, char::from(byte));
-                            i += 3;
+                            i = i.saturating_add(3);
                         } else {
-                            i += 1;
+                            i = i.saturating_add(1);
                         }
                     }
                     '*' => {
-                        i = skip_after_star(&chars, i + 1);
+                        i = skip_after_star(&chars, i.saturating_add(1));
                     }
                     c if c.is_ascii_alphabetic() => {
                         let (word, param, mut next) = read_control_word(&chars, i);
@@ -448,26 +455,28 @@ fn parse_rtf(rtf: &str) -> Vec<Piece> {
                                     pending_high = Some(unit);
                                 } else if (0xDC00..=0xDFFF).contains(&unit) {
                                     if let Some(hi) = pending_high.take() {
-                                        let cp = 0x1_0000
-                                            + (((hi as u32 - 0xD800) << 10)
-                                                | (unit as u32 - 0xDC00));
+                                        let cp = 0x1_0000u32
+                                            .saturating_add(
+                                                u32::from(hi).saturating_sub(0xD800) << 10,
+                                            )
+                                            .saturating_add(u32::from(unit).saturating_sub(0xDC00));
                                         if let Some(ch) = char::from_u32(cp) {
                                             push_piece(&mut pieces, style, ch);
                                         }
                                     }
-                                } else if let Some(ch) = char::from_u32(unit as u32) {
+                                } else if let Some(ch) = char::from_u32(u32::from(unit)) {
                                     push_piece(&mut pieces, style, ch);
                                 }
                             }
                             // Skip the fallback character that follows `\uN`.
-                            if next < len {
-                                match chars[next] {
+                            if let Some(&next_ch) = chars.get(next) {
+                                match next_ch {
                                     '{' | '}' => {}
-                                    '\\' if chars.get(next + 1) == Some(&'\'') => {
-                                        next = (next + 4).min(len);
+                                    '\\' if chars.get(next.saturating_add(1)) == Some(&'\'') => {
+                                        next = next.saturating_add(4).min(len);
                                     }
                                     '\\' => {}
-                                    _ => next += 1,
+                                    _ => next = next.saturating_add(1),
                                 }
                             }
                         } else {
@@ -475,14 +484,14 @@ fn parse_rtf(rtf: &str) -> Vec<Piece> {
                         }
                         i = next;
                     }
-                    '\r' | '\n' => i += 1,
-                    _ => i += 1,
+                    '\r' | '\n' => i = i.saturating_add(1),
+                    _ => i = i.saturating_add(1),
                 }
             }
-            '\r' | '\n' => i += 1,
+            '\r' | '\n' => i = i.saturating_add(1),
             c => {
                 push_piece(&mut pieces, style, c);
-                i += 1;
+                i = i.saturating_add(1);
             }
         }
     }
@@ -516,59 +525,69 @@ fn apply_control_word(word: &str, param: Option<i32>, style: &mut Style, pieces:
 fn read_control_word(chars: &[char], start: usize) -> (String, Option<i32>, usize) {
     let mut i = start;
     let mut word = String::new();
-    while i < chars.len() && chars[i].is_ascii_alphabetic() {
-        word.push(chars[i].to_ascii_lowercase());
-        i += 1;
+    while let Some(&c) = chars.get(i) {
+        if !c.is_ascii_alphabetic() {
+            break;
+        }
+        word.push(c.to_ascii_lowercase());
+        i = i.saturating_add(1);
     }
     let mut j = i;
     let neg = chars.get(j) == Some(&'-');
     if neg {
-        j += 1;
+        j = j.saturating_add(1);
     }
     let digits_start = j;
     let mut val: i64 = 0;
-    while j < chars.len() && chars[j].is_ascii_digit() {
-        val = val
-            .saturating_mul(10)
-            .saturating_add(i64::from(chars[j].to_digit(10).unwrap_or(0)));
+    while let Some(&c) = chars.get(j) {
+        let Some(digit) = c.to_digit(10) else { break };
+        val = val.saturating_mul(10).saturating_add(i64::from(digit));
         if val > i64::from(i32::MAX) {
             val = i64::from(i32::MAX);
         }
-        j += 1;
+        j = j.saturating_add(1);
     }
     let param = if j > digits_start {
         i = j;
-        let signed = if neg { -val } else { val };
+        let signed = if neg { val.saturating_neg() } else { val };
         Some(i32::try_from(signed).unwrap_or(if neg { i32::MIN } else { i32::MAX }))
     } else {
         None
     };
     // A single trailing space terminates the control word and is not output.
     if chars.get(i) == Some(&' ') {
-        i += 1;
+        i = i.saturating_add(1);
     }
     (word, param, i)
 }
 
 fn is_destination_group(chars: &[char], mut i: usize) -> bool {
-    while i < chars.len() && matches!(chars[i], ' ' | '\t' | '\r' | '\n') {
-        i += 1;
+    while let Some(&c) = chars.get(i) {
+        if !matches!(c, ' ' | '\t' | '\r' | '\n') {
+            break;
+        }
+        i = i.saturating_add(1);
     }
     if chars.get(i) != Some(&'\\') {
         return false;
     }
-    i += 1;
+    i = i.saturating_add(1);
     if chars.get(i) == Some(&'*') {
         return true;
     }
     let start = i;
-    while i < chars.len() && chars[i].is_ascii_alphabetic() {
-        i += 1;
+    while let Some(&c) = chars.get(i) {
+        if !c.is_ascii_alphabetic() {
+            break;
+        }
+        i = i.saturating_add(1);
     }
     if start == i {
         return false;
     }
-    let word: String = chars[start..i]
+    let word: String = chars
+        .get(start..i)
+        .unwrap_or_default()
         .iter()
         .map(|c| c.to_ascii_lowercase())
         .collect();
@@ -616,22 +635,22 @@ fn is_destination_group(chars: &[char], mut i: usize) -> bool {
 fn skip_group(chars: &[char], open_index: usize) -> usize {
     let mut depth = 0i32;
     let mut i = open_index;
-    while i < chars.len() {
-        match chars[i] {
+    while let Some(&c) = chars.get(i) {
+        match c {
             '\\' => {
-                i += 2;
+                i = i.saturating_add(2);
                 continue;
             }
-            '{' => depth += 1,
+            '{' => depth = depth.saturating_add(1),
             '}' => {
-                depth -= 1;
+                depth = depth.saturating_sub(1);
                 if depth <= 0 {
-                    return i + 1;
+                    return i.saturating_add(1);
                 }
             }
             _ => {}
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
     chars.len()
 }
@@ -640,22 +659,22 @@ fn skip_group(chars: &[char], open_index: usize) -> usize {
 fn skip_after_star(chars: &[char], start: usize) -> usize {
     let mut depth = 0i32;
     let mut i = start;
-    while i < chars.len() {
-        match chars[i] {
+    while let Some(&c) = chars.get(i) {
+        match c {
             '\\' => {
-                i += 2;
+                i = i.saturating_add(2);
                 continue;
             }
-            '{' => depth += 1,
+            '{' => depth = depth.saturating_add(1),
             '}' => {
                 if depth == 0 {
-                    return i + 1;
+                    return i.saturating_add(1);
                 }
-                depth -= 1;
+                depth = depth.saturating_sub(1);
             }
             _ => {}
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
     chars.len()
 }

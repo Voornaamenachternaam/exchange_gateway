@@ -35,6 +35,12 @@
 //     bytes — the standard OAB download path Outlook relies on for the
 //     periodic 24h update poll.
 
+#![deny(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+
 use crate::auth::AuthVerifier;
 use crate::models::AppState;
 use crate::util::xml_escape;
@@ -112,7 +118,10 @@ fn parse_basic_auth(headers: &HeaderMap) -> Option<(String, String)> {
     let creds = zeroize::Zeroizing::new(String::from_utf8(decoded.to_vec()).ok()?);
     let idx = creds.find(':')?;
     let user = creds[..idx].to_string();
-    let pass = creds[idx + 1..].to_string();
+    let pass = creds
+        .get(idx.saturating_add(1)..)
+        .unwrap_or_default()
+        .to_string();
     Some((user, pass))
 }
 
@@ -837,17 +846,17 @@ fn parse_single_range(range_header: &str, total: u64) -> Option<(u64, u64)> {
             return None;
         }
         let start = total.saturating_sub(n);
-        Some((start, total - 1))
+        Some((start, total.saturating_sub(1)))
     } else {
         let start: u64 = start_s.parse().ok()?;
         if start >= total {
             return None; // unsatisfiable
         }
         let end = if end_s.is_empty() {
-            total - 1
+            total.saturating_sub(1)
         } else {
             let end: u64 = end_s.parse().ok()?;
-            end.min(total - 1)
+            end.min(total.saturating_sub(1))
         };
         if start > end {
             return None;
@@ -866,7 +875,7 @@ fn range_response(
 ) -> Response {
     // `parse_single_range` guarantees `start <= end < total == payload.len()`,
     // so the window is always in bounds; `get` keeps it panic-free regardless.
-    let len = usize::try_from(end - start + 1).unwrap_or(0);
+    let len = usize::try_from(end.saturating_sub(start).saturating_add(1)).unwrap_or(0);
     let begin = usize::try_from(start).unwrap_or(payload.len());
     let body = payload
         .get(begin..begin.saturating_add(len))
@@ -955,7 +964,7 @@ fn build_oab_from_records_bounded(
     if size > max_bytes {
         return Err(OabError::SnapshotTooLarge);
     }
-    let total = recs.len() as u32;
+    let total = u32::try_from(recs.len()).map_err(|_| OabError::SnapshotTooLarge)?;
     let header = OabHeader {
         ul_version: OAB_VERSION_3,
         ul_serial: OAB_SERIAL,
@@ -1004,16 +1013,32 @@ fn build_oab_from_records_bounded(
         let off_alias = blob.len();
         blob.extend_from_slice(rec.alias.as_bytes());
         blob.push(0);
-        let cb = blob.len() as u32;
+        let cb = u32::try_from(blob.len()).map_err(|_| OabError::SnapshotTooLarge)?;
 
-        out.extend_from_slice(&(off_rdn as u32).to_le_bytes());
+        out.extend_from_slice(
+            &u32::try_from(off_rdn)
+                .map_err(|_| OabError::SnapshotTooLarge)?
+                .to_le_bytes(),
+        );
         out.extend_from_slice(&0u32.to_le_bytes()); // oDetails
         out.extend_from_slice(&cb.to_le_bytes()); // cbDetails
         out.push(0x00); // bDispType: DT_MAIL_USER
         out.push(0x06); // bObjType: MAPI_MAILUSER
-        out.extend_from_slice(&(off_smtp as u32).to_le_bytes());
-        out.extend_from_slice(&(off_disp as u32).to_le_bytes());
-        out.extend_from_slice(&(off_alias as u32).to_le_bytes());
+        out.extend_from_slice(
+            &u32::try_from(off_smtp)
+                .map_err(|_| OabError::SnapshotTooLarge)?
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(
+            &u32::try_from(off_disp)
+                .map_err(|_| OabError::SnapshotTooLarge)?
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(
+            &u32::try_from(off_alias)
+                .map_err(|_| OabError::SnapshotTooLarge)?
+                .to_le_bytes(),
+        );
         out.extend_from_slice(&0u32.to_le_bytes()); // oLocation
         out.extend_from_slice(&0u32.to_le_bytes()); // oSurname
         out.extend_from_slice(&blob);
@@ -1125,14 +1150,24 @@ fn email_local_part(email: &str) -> Option<String> {
 fn synth_dn(email: &str) -> String {
     let local = email_local_part(email).unwrap_or_else(|| email.to_string());
     let lowered = local.to_ascii_lowercase();
-    let mut dn = String::with_capacity(OAB_DN_PREFIX.len() + lowered.len());
+    let mut dn = String::with_capacity(OAB_DN_PREFIX.len().saturating_add(lowered.len()));
     dn.push_str(OAB_DN_PREFIX);
     dn.push_str(&lowered);
     dn
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
 mod tests;
 
 #[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
 mod junk_tests;
