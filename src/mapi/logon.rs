@@ -20,6 +20,12 @@
 // well-known FIDs are resolved from the JMAP mailbox roles when the backend
 // answers, and fall back to 0 (the hierarchy table stays authoritative).
 
+#![deny(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+
 use crate::config::Config;
 use crate::mapi::rops::{RopErrorCode, RopLogonRequest, RopLogonSuccess};
 use crate::mapi::session::{SessionManager, SessionPrincipal};
@@ -77,7 +83,9 @@ pub fn dn_organisation(dn: &str) -> Option<&str> {
 /// dotted form it returns the final, rightmost component.
 pub fn recipient_local_name(dn: &str) -> Option<String> {
     let idx = dn.find(RECIPIENTS_CONTAINER)?;
-    let rest = &dn[idx + RECIPIENTS_CONTAINER.len()..];
+    let rest = dn
+        .get(idx.saturating_add(RECIPIENTS_CONTAINER.len())..)
+        .unwrap_or_default();
     if rest.is_empty() {
         return None;
     }
@@ -256,12 +264,13 @@ fn mailbox_identity(email: &str) -> ([u8; 16], u16, [u8; 16]) {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(email.trim().to_ascii_lowercase().as_bytes());
     let mut mailbox_guid = [0u8; 16];
-    mailbox_guid.copy_from_slice(&digest[..16]);
+    let (mailbox_bytes, repl_bytes) = digest.split_at(16);
+    mailbox_guid.copy_from_slice(mailbox_bytes);
     // RFC 4122 version 4 / variant bits so the value is a well-formed GUID.
     mailbox_guid[6] = (mailbox_guid[6] & 0x0F) | 0x40;
     mailbox_guid[8] = (mailbox_guid[8] & 0x3F) | 0x80;
     let mut repl_guid = [0u8; 16];
-    repl_guid.copy_from_slice(&digest[16..32]);
+    repl_guid.copy_from_slice(repl_bytes);
     repl_guid[6] = (repl_guid[6] & 0x0F) | 0x40;
     repl_guid[8] = (repl_guid[8] & 0x3F) | 0x80;
     // ReplId is the short form of the REPLGUID and MUST be the SAME value the
@@ -336,8 +345,9 @@ pub async fn canonical_folder_ids(
             .iter()
             .find(|m| m.role.as_deref() == Some(role))
             .and_then(|m| m.id.as_deref())
+            && let Some(entry) = ids.get_mut(slot)
         {
-            ids[slot] = store::folder_id_from_backend(id);
+            *entry = store::folder_id_from_backend(id);
         }
     }
     Ok(ids)
@@ -368,4 +378,9 @@ pub fn allowed_ou_segments() -> HashSet<&'static str> {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
 mod tests;

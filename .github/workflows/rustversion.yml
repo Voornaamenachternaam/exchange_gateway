@@ -45,7 +45,7 @@ jobs:
 
           echo "Fetched latest_version: $latest_version and latest_edition: $latest_edition"
 
-      - name: Strictly update ALL Cargo.toml files
+      - name: Strictly update ALL Cargo.toml files and the Dockerfile toolchain
         id: update
         run: |
           set -euo pipefail
@@ -80,12 +80,23 @@ jobs:
             changes_made=true
           done < <(find . -name "Cargo.toml")
 
+          # The shipped image must use the same toolchain as the MSRV: the
+          # deployment-connectivity gate builds this Dockerfile, and cargo
+          # refuses to build when the image's rustc is older than rust-version.
+          if [[ -f Dockerfile ]]; then
+            sed -i -E "s|^FROM rust:[0-9][0-9.]*-bookworm AS builder$|FROM rust:${latest_version}-bookworm AS builder|" Dockerfile
+            if ! grep -q "^FROM rust:${latest_version}-bookworm AS builder$" Dockerfile; then
+              echo "::error::Dockerfile builder image is not the expected rust:<version>-bookworm form"
+              exit 1
+            fi
+          fi
+
           git config --global user.name "github-actions"
           git config --global user.email "github-actions@github.com"
 
           if ! git diff --quiet; then
             git add .
-            git commit -m "Enforce latest Rust version ($latest_version) and edition ($latest_edition) in all Cargo.toml files"
+            git commit -m "Enforce latest Rust version ($latest_version) and edition ($latest_edition)"
             echo "changes_made=true" >> $GITHUB_ENV
           else
             echo "No effective changes detected"
@@ -100,11 +111,14 @@ jobs:
           branch: cargo-rust-auto-update
           base: ${{ github.event.repository.default_branch }}
           delete-branch: true
-          title: "Enforce latest Rust version and edition in Cargo.toml"
+          title: "Enforce latest Rust version and edition in Cargo.toml and the Dockerfile"
           body: |
-            This automated PR strictly enforces the following in ALL Cargo.toml files:
+            This automated PR strictly enforces the following in ALL Cargo.toml files and the Dockerfile:
 
             - rust-version = ${{ env.latest_version }}
             - edition = ${{ env.latest_edition }}
+            - Dockerfile builder image = `rust:${{ env.latest_version }}-bookworm`
 
-            This guarantees consistency across all crates and workspaces.
+            This guarantees consistency across all crates and workspaces, and
+            keeps the shipped image buildable (cargo refuses a rustc older than
+            `rust-version`).

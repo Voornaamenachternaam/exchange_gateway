@@ -1,8 +1,10 @@
 # Dockerfile - Optimized for May 2026
 # Multi-stage build with proper layer caching and BuildKit optimizations
 
-# Build stage with rustup for toolchain management
-FROM rust:1.100.1-bookworm AS builder
+# Build stage with rustup for toolchain management. The image tag MUST match
+# `rust-version` in Cargo.toml: cargo refuses to build when the image's rustc is
+# older than the declared MSRV, which fails the deployment-connectivity gate.
+FROM rust:1.101.0-bookworm AS builder
 
 WORKDIR /app
 

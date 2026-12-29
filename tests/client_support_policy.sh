@@ -32,7 +32,7 @@ require docs/CLOUDFLARED_SETUP.md '**Use Classic Outlook for Windows, not New Ou
 require docs/CLOUDFLARED_SETUP.md 'Classic Outlook uses MAPI `NotificationWait`, not EAS'
 require docs/AGENTS.md 'Classic Outlook for Windows Version 2408 Build 16.0.17932.21056 (64-bit)'
 require docs/AGENTS.md 'Outlook Android 5.2645.1'
-require docs/AGENTS.md 'Toolchain: Rust 1.100.1'
+require docs/AGENTS.md 'Toolchain: Rust 1.101.0'
 require docs/ROADMAP.md '**The requested use-case is not ready for deployment.**'
 require tests/CLASSIC_OUTLOOK_ACCEPTANCE.md 'Version 2408, Build'
 require tests/CLASSIC_OUTLOOK_ACCEPTANCE.md '16.0.17932.21056, 64-bit'

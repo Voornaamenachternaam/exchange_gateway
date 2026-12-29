@@ -16,6 +16,12 @@
 // scalars are little-endian per MS-OXTNEF ┬¦2.1. Untrusted stream lengths use
 // `usize::try_from` (no `as` casts on attacker-controlled values).
 
+#![deny(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+
 use thiserror::Error;
 
 // ---------------------------------------------------------------------------
@@ -54,7 +60,7 @@ const OEM_CODEPAGE_SECONDARY: u32 = 0;
 /// explicit maximum, but Outlook attachment blobs are bounded by the message
 /// size; cap at 64 MiB so a malformed length cannot drive an unbounded
 /// allocation.
-const MAX_ATTR_DATA: usize = 64 * 1024 * 1024;
+const MAX_ATTR_DATA: u32 = 64 * 1024 * 1024;
 /// Hard upper bound on the count of encapsulated properties / recipients /
 /// named-property strings so a malicious count cannot loop the reader.
 const MAX_PROP_COUNT: u32 = 1 << 20;
@@ -263,35 +269,43 @@ impl<'a> Cur<'a> {
         self.buf.len().saturating_sub(self.pos)
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        if n > self.remaining() {
-            return Err(TnefError::Truncated("attribute data"));
-        }
-        let s = &self.buf[self.pos..self.pos + n];
-        self.pos += n;
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or(TnefError::Truncated("attribute data"))?;
+        let s = self
+            .buf
+            .get(self.pos..end)
+            .ok_or(TnefError::Truncated("attribute data"))?;
+        self.pos = end;
         Ok(s)
     }
     fn u8(&mut self) -> Result<u8> {
-        Ok(self.take(1)?[0])
+        Ok(self.take(1)?.first().copied().unwrap_or_default())
     }
     fn u16(&mut self) -> Result<u16> {
         let b = self.take(2)?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
+        Ok(u16::from_le_bytes(
+            b.try_into().map_err(|_| TnefError::Truncated("u16"))?,
+        ))
     }
     fn i16(&mut self) -> Result<i16> {
         Ok(self.u16()? as i16)
     }
     fn u32(&mut self) -> Result<u32> {
         let b = self.take(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        Ok(u32::from_le_bytes(
+            b.try_into().map_err(|_| TnefError::Truncated("u32"))?,
+        ))
     }
     fn i32(&mut self) -> Result<i32> {
         Ok(self.u32()? as i32)
     }
     fn u64(&mut self) -> Result<u64> {
         let b = self.take(8)?;
-        Ok(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+        Ok(u64::from_le_bytes(
+            b.try_into().map_err(|_| TnefError::Truncated("u64"))?,
+        ))
     }
     fn f32(&mut self) -> Result<f32> {
         Ok(f32::from_bits(self.u32()?))
@@ -336,8 +350,18 @@ pub fn parse(bytes: &[u8]) -> Result<TnefMessage> {
     if data.len() < 8 {
         return Err(TnefError::Truncated("OEMCodePage"));
     }
-    let _primary = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let _secondary = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+    let head = data.get(..8).ok_or(TnefError::Truncated("OEMCodePage"))?;
+    let (primary, secondary) = head.split_at(4);
+    let _primary = u32::from_le_bytes(
+        primary
+            .try_into()
+            .map_err(|_| TnefError::Truncated("OEMCodePage"))?,
+    );
+    let _secondary = u32::from_le_bytes(
+        secondary
+            .try_into()
+            .map_err(|_| TnefError::Truncated("OEMCodePage"))?,
+    );
 
     // MessageData = *MessageAttribute [MessageProps], then *AttachData.
     // The stream is a flat sequence of (level, id, data) attributes; a
@@ -386,9 +410,8 @@ pub fn parse(bytes: &[u8]) -> Result<TnefMessage> {
                     // a parsed blob's rendering placement survives a
                     // parse->build round-trip (writing 0 here would shift
                     // attachment placement).
-                    if body.len() >= 6 {
-                        let pos = i32::from_le_bytes([body[2], body[3], body[4], body[5]]);
-                        att.render_position = pos;
+                    if let Some(raw) = body.get(2..6).and_then(|b| <[u8; 4]>::try_from(b).ok()) {
+                        att.render_position = i32::from_le_bytes(raw);
                     }
                     current_attach = Some(att);
                 } else if let Some(att) = current_attach.as_mut() {
@@ -420,15 +443,15 @@ fn read_attr(cur: &mut Cur<'_>) -> Result<(u8, u32, Vec<u8>)> {
 /// consumed). Returns the attribute data and verifies the checksum.
 fn read_attr_body_after_id(cur: &mut Cur<'_>) -> Result<Vec<u8>> {
     let len = cur.u32()?;
-    if len > MAX_ATTR_DATA as u32 {
+    if len > MAX_ATTR_DATA {
         return Err(TnefError::ExcessLength {
             got: len,
-            max: MAX_ATTR_DATA as u32,
+            max: MAX_ATTR_DATA,
         });
     }
     let n = usize::try_from(len).map_err(|_| TnefError::ExcessLength {
         got: len,
-        max: MAX_ATTR_DATA as u32,
+        max: MAX_ATTR_DATA,
     })?;
     let data = cur.take(n)?.to_vec();
     let stored = cur.u16()?;
@@ -450,8 +473,11 @@ fn apply_message_attr(msg: &mut TnefMessage, attr_id: u32, data: &[u8]) -> Resul
         id::BODY => msg.body = Some(decode_cstr_ansi(data)),
         id::MESSAGE_ID => msg.message_id = Some(decode_cstr_ansi(data)),
         id::PRIORITY => {
-            if data.len() >= 2 {
-                msg.priority = Some(u16::from_le_bytes([data[0], data[1]]));
+            if let Some(raw) = data.get(..2) {
+                msg.priority = Some(u16::from_le_bytes(
+                    raw.try_into()
+                        .map_err(|_| TnefError::Truncated("priority"))?,
+                ));
             }
         }
         id::FROM => msg.sender = Some(parse_att_from(data)?),
@@ -481,23 +507,25 @@ fn apply_message_attr(msg: &mut TnefMessage, attr_id: u32, data: &[u8]) -> Resul
 
 /// Parse the `attFrom` "TRP-structure" ([MS-OXTNEF] ┬¦2.1.3.3.3).
 fn parse_att_from(data: &[u8]) -> Result<TnefAddress> {
-    if data.len() < 8 {
-        return Err(TnefError::Truncated("attFrom TRP header"));
-    }
-    let _trpid = u16::from_le_bytes([data[0], data[1]]);
-    let _structure_len = u16::from_le_bytes([data[2], data[3]]);
-    let sender_name_len = usize::from(u16::from_le_bytes([data[4], data[5]]));
-    let sender_email_len = usize::from(u16::from_le_bytes([data[6], data[7]]));
-    let mut pos = 8;
-    if pos + sender_name_len > data.len() {
-        return Err(TnefError::Truncated("attFrom display name"));
-    }
-    let disp = decode_cstr_ansi(&data[pos..pos + sender_name_len]);
-    pos += sender_name_len;
-    if pos + sender_email_len > data.len() {
-        return Err(TnefError::Truncated("attFrom email"));
-    }
-    let email_field = &data[pos..pos + sender_email_len];
+    let header: [u8; 8] = data
+        .get(..8)
+        .ok_or(TnefError::Truncated("attFrom TRP header"))?
+        .try_into()
+        .map_err(|_| TnefError::Truncated("attFrom TRP header"))?;
+    let _trpid = u16::from_le_bytes([header[0], header[1]]);
+    let _structure_len = u16::from_le_bytes([header[2], header[3]]);
+    let sender_name_len = usize::from(u16::from_le_bytes([header[4], header[5]]));
+    let sender_email_len = usize::from(u16::from_le_bytes([header[6], header[7]]));
+    let rest = data
+        .get(8..)
+        .ok_or(TnefError::Truncated("attFrom display name"))?;
+    let (disp_field, rest) = rest
+        .split_at_checked(sender_name_len)
+        .ok_or(TnefError::Truncated("attFrom display name"))?;
+    let disp = decode_cstr_ansi(disp_field);
+    let email_field = rest
+        .get(..sender_email_len)
+        .ok_or(TnefError::Truncated("attFrom email"))?;
     // sender-email = type ":" address %x00
     let email_str = String::from_utf8_lossy(email_field).into_owned();
     let (atype, email) = email_str
@@ -515,15 +543,19 @@ fn parse_dtr(data: &[u8]) -> Result<Dtr> {
     if data.len() < 14 {
         return Err(TnefError::Truncated("DTR"));
     }
-    let u = |i: usize| u16::from_le_bytes([data[i], data[i + 1]]);
+    let d: [u8; 14] = data
+        .get(..14)
+        .ok_or(TnefError::Truncated("DTR"))?
+        .try_into()
+        .map_err(|_| TnefError::Truncated("DTR"))?;
     Ok(Dtr {
-        year: u(0),
-        month: u(2),
-        day: u(4),
-        hour: u(6),
-        minute: u(8),
-        second: u(10),
-        day_of_week: u(12),
+        year: u16::from_le_bytes([d[0], d[1]]),
+        month: u16::from_le_bytes([d[2], d[3]]),
+        day: u16::from_le_bytes([d[4], d[5]]),
+        hour: u16::from_le_bytes([d[6], d[7]]),
+        minute: u16::from_le_bytes([d[8], d[9]]),
+        second: u16::from_le_bytes([d[10], d[11]]),
+        day_of_week: u16::from_le_bytes([d[12], d[13]]),
     })
 }
 
@@ -613,22 +645,24 @@ fn parse_named_spec(cur: &mut Cur<'_>) -> Result<NamedPropSpec> {
             })?;
             let raw = cur.take(byte_len)?;
             let mut code_units: Vec<u16> = Vec::with_capacity(units);
-            for i in 0..units {
-                code_units.push(u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]]));
+            for chunk in raw.as_chunks::<2>().0 {
+                code_units.push(u16::from_le_bytes(*chunk));
             }
             // Drop the trailing NUL.
             if code_units.last() == Some(&0) {
                 code_units.pop();
             }
             // Optional 2-byte pad to a 4-byte boundary (reader permits non-zero).
-            let pad = (4 - (byte_len % 4)) % 4;
+            let pad = byte_len.next_multiple_of(4).saturating_sub(byte_len);
             if pad != 0 {
                 let _ = cur.take(pad)?;
             }
             let name = String::from_utf16_lossy(&code_units);
             Ok(NamedPropSpec::String { guid, name })
         }
-        other => Err(TnefError::BadPropType(other as u16)),
+        other => Err(TnefError::BadPropType(
+            u16::try_from(other).unwrap_or_default(),
+        )),
     }
 }
 
@@ -696,7 +730,7 @@ fn parse_prop_data(cur: &mut Cur<'_>, ptype: u16) -> Result<TnefPropertyValue> {
             })?;
             let raw = cur.take(n)?;
             // Pad to a 4-byte boundary.
-            let pad = (4 - (n % 4)) % 4;
+            let pad = n.next_multiple_of(4).saturating_sub(n);
             if pad != 0 {
                 let _ = cur.take(pad)?;
             }
@@ -716,7 +750,7 @@ fn parse_prop_data(cur: &mut Cur<'_>, ptype: u16) -> Result<TnefPropertyValue> {
                 max: MAX_PROP_VALUE,
             })?;
             let raw = cur.take(n)?.to_vec();
-            let pad = (4 - (n % 4)) % 4;
+            let pad = n.next_multiple_of(4).saturating_sub(n);
             if pad != 0 {
                 let _ = cur.take(pad)?;
             }
@@ -768,7 +802,7 @@ fn parse_prop_data(cur: &mut Cur<'_>, ptype: u16) -> Result<TnefPropertyValue> {
 /// Consume the 0..3 byte `PropertyPad` that brings a scalar whose content is
 /// `content_len` bytes onto a 4-byte boundary (section 2.1.3.4 `PropertyPad`).
 fn consume_scalar_pad(cur: &mut Cur<'_>, content_len: usize) {
-    let pad = (4 - (content_len % 4)) % 4;
+    let pad = content_len.next_multiple_of(4).saturating_sub(content_len);
     if pad != 0 {
         // Ignore the value of pad bytes (spec: writer MUST use zero, reader
         // MUST permit non-zero); only advance the cursor.
@@ -795,7 +829,7 @@ fn read_one_mv_element(cur: &mut Cur<'_>, elem_type: u16) -> Result<Vec<u8>> {
                 max: MAX_PROP_VALUE,
             })?;
             let payload = cur.take(n)?.to_vec();
-            let pad = (4 - (n % 4)) % 4;
+            let pad = n.next_multiple_of(4).saturating_sub(n);
             if pad != 0 {
                 let _ = cur.take(pad)?;
             }
@@ -842,7 +876,9 @@ fn decode_string(t: crate::mapi::data::PropertyType, raw: &[u8]) -> TnefProperty
         }
         T::PTYP_STRING8 => {
             let i = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-            TnefPropertyValue::String8(String::from_utf8_lossy(&raw[..i]).into_owned())
+            TnefPropertyValue::String8(
+                String::from_utf8_lossy(raw.get(..i).unwrap_or_default()).into_owned(),
+            )
         }
         _ => TnefPropertyValue::Binary(raw.to_vec()),
     }
@@ -856,7 +892,11 @@ fn decode_string(t: crate::mapi::data::PropertyType, raw: &[u8]) -> TnefProperty
 /// well-known extensions; 0xA0-0xFF are ISO-8859-1 identity).
 fn decode_cstr_ansi(data: &[u8]) -> String {
     let i = data.iter().position(|&b| b == 0).unwrap_or(data.len());
-    data[..i].iter().map(|&b| decode_cp1252_byte(b)).collect()
+    data.get(..i)
+        .unwrap_or_default()
+        .iter()
+        .map(|&b| decode_cp1252_byte(b))
+        .collect()
 }
 
 /// Map a single Windows-1252 byte to its `char`. Bytes 0x00-0x7F and
@@ -1008,7 +1048,7 @@ pub fn build(msg: &TnefMessage) -> Vec<u8> {
 fn emit_attr(out: &mut Vec<u8>, level: u8, attr_id: u32, data: &[u8]) {
     out.push(level);
     out.extend_from_slice(&attr_id.to_le_bytes());
-    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&u32::try_from(data.len()).unwrap_or(u32::MAX).to_le_bytes());
     out.extend_from_slice(data);
     out.extend_from_slice(&checksum(data).to_le_bytes());
 }
@@ -1046,17 +1086,39 @@ fn build_att_from(addr: &TnefAddress) -> Vec<u8> {
         addr.email
     );
     let email_bytes = email_field.as_bytes();
-    let mut out = Vec::with_capacity(8 + disp_bytes.len() + email_bytes.len() + 8);
+    let mut out = Vec::with_capacity(
+        8usize
+            .saturating_add(disp_bytes.len())
+            .saturating_add(email_bytes.len())
+            .saturating_add(8),
+    );
     let trpid: u16 = 0x0004;
-    let sender_name_len = disp_bytes.len() as u16;
-    let sender_email_len = email_bytes.len() as u16;
-    let structure_len: u16 = 8 + sender_name_len + sender_email_len + 8;
+    // The TRP header stores 16-bit field lengths plus a 16-bit structure
+    // length, so the appended bytes must be truncated to the header's budget;
+    // a clamped header over full-length bytes desynchronises
+    // `parse_att_from` for a field above 65535 bytes. Keep the routable email
+    // field and truncate the display name first.
+    const TRP_HEADER_LEN: usize = 8;
+    const TRP_TRAILER_LEN: usize = 8;
+    let max_fields = usize::from(u16::MAX)
+        .saturating_sub(TRP_HEADER_LEN)
+        .saturating_sub(TRP_TRAILER_LEN);
+    let email_len = email_bytes.len().min(max_fields);
+    let name_len = disp_bytes.len().min(max_fields.saturating_sub(email_len));
+    let disp_field = disp_bytes.get(..name_len).unwrap_or(&disp_bytes);
+    let email_field_bytes = email_bytes.get(..email_len).unwrap_or(email_bytes);
+    let sender_name_len = u16::try_from(name_len).unwrap_or(u16::MAX);
+    let sender_email_len = u16::try_from(email_len).unwrap_or(u16::MAX);
+    let structure_len: u16 = 8u16
+        .saturating_add(sender_name_len)
+        .saturating_add(sender_email_len)
+        .saturating_add(8);
     out.extend_from_slice(&trpid.to_le_bytes());
     out.extend_from_slice(&structure_len.to_le_bytes());
     out.extend_from_slice(&sender_name_len.to_le_bytes());
     out.extend_from_slice(&sender_email_len.to_le_bytes());
-    out.extend_from_slice(&disp_bytes);
-    out.extend_from_slice(email_bytes);
+    out.extend_from_slice(disp_field);
+    out.extend_from_slice(email_field_bytes);
     out.extend_from_slice(&[0u8; 8]);
     out
 }
@@ -1094,7 +1156,7 @@ fn dtr_bytes(dt: Dtr) -> Vec<u8> {
 /// ([MS-OXTNEF] ┬¦2.1.3.4).
 fn build_prop_list(props: &[TnefProperty]) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(&(props.len() as u32).to_le_bytes());
+    out.extend_from_slice(&u32::try_from(props.len()).unwrap_or(u32::MAX).to_le_bytes());
     for p in props {
         out.extend_from_slice(&p.tag.property_type.to_u16().to_le_bytes());
         out.extend_from_slice(&p.tag.property_id.to_le_bytes());
@@ -1117,12 +1179,13 @@ fn emit_named_spec(out: &mut Vec<u8>, named: &NamedPropSpec) {
             out.extend_from_slice(guid);
             out.extend_from_slice(&1u32.to_le_bytes()); // IDTypeString
             let units: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-            let len = units.len() as u32;
+            let len = u32::try_from(units.len()).unwrap_or(u32::MAX);
             out.extend_from_slice(&len.to_le_bytes());
             for u in &units {
                 out.extend_from_slice(&u.to_le_bytes());
             }
-            let pad = (4 - ((units.len() * 2) % 4)) % 4;
+            let byte_len = units.len().saturating_mul(2);
+            let pad = byte_len.next_multiple_of(4).saturating_sub(byte_len);
             for _ in 0..pad {
                 out.push(0);
             }
@@ -1184,14 +1247,20 @@ fn emit_prop_value(out: &mut Vec<u8>, value: &TnefPropertyValue) {
             element_type,
             elements,
         } => {
-            out.extend_from_slice(&(elements.len() as u32).to_le_bytes());
+            out.extend_from_slice(
+                &u32::try_from(elements.len())
+                    .unwrap_or(u32::MAX)
+                    .to_le_bytes(),
+            );
             for e in elements {
                 // Variable-string/binary elements carry their own per-element
                 // size prefix + pad; fixed scalars are written verbatim.
                 if matches!(element_type, 0x001E | 0x001F | 0x0102) {
-                    out.extend_from_slice(&(e.len() as u32).to_le_bytes());
+                    out.extend_from_slice(
+                        &u32::try_from(e.len()).unwrap_or(u32::MAX).to_le_bytes(),
+                    );
                     out.extend_from_slice(e);
-                    let pad = (4 - (e.len() % 4)) % 4;
+                    let pad = e.len().next_multiple_of(4).saturating_sub(e.len());
                     for _ in 0..pad {
                         out.push(0);
                     }
@@ -1212,9 +1281,9 @@ fn emit_prop_value(out: &mut Vec<u8>, value: &TnefPropertyValue) {
 /// terminating NUL/code-unit zero).
 fn emit_variable(out: &mut Vec<u8>, data: &[u8]) {
     out.extend_from_slice(&1u32.to_le_bytes()); // count = 1
-    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&u32::try_from(data.len()).unwrap_or(u32::MAX).to_le_bytes());
     out.extend_from_slice(data);
-    let pad = (4 - (data.len() % 4)) % 4;
+    let pad = data.len().next_multiple_of(4).saturating_sub(data.len());
     for _ in 0..pad {
         out.push(0);
     }
@@ -1235,7 +1304,7 @@ fn pad2(out: &mut Vec<u8>) {
 /// attribute strings; meeting-correlation fields are conventionally ASCII,
 /// so this is a safe fallback).
 fn ansi_cstr(s: &str) -> Vec<u8> {
-    let mut v = Vec::with_capacity(s.len() + 1);
+    let mut v = Vec::with_capacity(s.len().saturating_add(1));
     v.extend(s.chars().map(encode_cp1252));
     v.push(0);
     v
@@ -1247,8 +1316,8 @@ fn ansi_cstr(s: &str) -> Vec<u8> {
 fn encode_cp1252(c: char) -> u8 {
     let u = c as u32;
     match u {
-        0..=0x7F => u as u8,
-        0xA0..=0xFF => u as u8,
+        0..=0x7F => u8::try_from(u).unwrap_or_default(),
+        0xA0..=0xFF => u8::try_from(u).unwrap_or_default(),
         // Windows-1252 extensions in the 0x80-0x9F range.
         0x20AC => 0x80, // EURO SIGN
         0x201A => 0x82, // SINGLE LOW-9 QUOTATION MARK
@@ -1322,4 +1391,9 @@ pub fn meeting_property_guid() -> [u8; 16] {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
 mod tests;

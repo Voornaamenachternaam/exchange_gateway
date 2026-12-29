@@ -23,6 +23,12 @@
 //     synthesised on download (change key, entry id, message size, ...):
 //     echoing it back is not a user mutation.
 
+#![deny(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+
 use std::collections::HashMap;
 
 use secrecy::SecretString;
@@ -1129,22 +1135,20 @@ pub(crate) fn fx_is_mid_cell(tag: u32) -> bool {
 /// Decode a raw 8-byte LE Integer64 payload into a `u64` id.
 pub(crate) fn fx_decode_raw_mid(bytes: &[u8]) -> Option<u64> {
     let raw = bytes.get(..8)?;
-    Some(u64::from_le_bytes([
-        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-    ]))
+    Some(u64::from_le_bytes(raw.try_into().ok()?))
 }
 
 /// Decode an FXICS Integer32 cell (4 bytes LE).
 pub(crate) fn fx_decode_i32(bytes: &[u8]) -> Option<i32> {
     let raw = bytes.get(..4)?;
-    Some(i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+    Some(i32::from_le_bytes(raw.try_into().ok()?))
 }
 
 /// Decode an FXICS boolean cell (2 bytes; nonzero = true, MS-OXCFXICS
 /// §2.2.4.1.3).
 pub(crate) fn fx_decode_bool(bytes: &[u8]) -> Option<bool> {
     let raw = bytes.get(..2)?;
-    Some(raw[0] != 0 || raw[1] != 0)
+    Some(raw.iter().any(|&b| b != 0))
 }
 
 /// Decode an FXICS string cell (`PtypString` UTF-16LE / `PtypString8` raw
@@ -1161,15 +1165,15 @@ pub(crate) fn fx_decode_string(property_type: PropertyType, bytes: &[u8]) -> Opt
                 .iter()
                 .map(|&c| u16::from_le_bytes(c))
                 .collect();
-            let units = match units.last() {
-                Some(0) => &units[..units.len() - 1],
-                _ => &units[..],
+            let units = match units.split_last() {
+                Some((&0, rest)) => rest,
+                _ => units.as_slice(),
             };
             Some(String::from_utf16_lossy(units))
         }
         PropertyType::PTYP_STRING8 => {
-            let bytes = match bytes.last() {
-                Some(0) => &bytes[..bytes.len() - 1],
+            let bytes = match bytes.split_last() {
+                Some((&0, rest)) => rest,
                 _ => bytes,
             };
             Some(String::from_utf8_lossy(bytes).into_owned())

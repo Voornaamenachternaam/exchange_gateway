@@ -1,7 +1,8 @@
 use super::{
     Cur, Dtr, NamedPropSpec, TNEF_SIGNATURE, TNEF_VERSION_DATA, TnefAddress, TnefAttachment,
     TnefError, TnefMessage, TnefProperty, TnefPropertyValue, build, checksum,
-    meeting_property_guid, parse, read_one_mv_element, tnef_correlation_property,
+    meeting_property_guid, parse, read_attr_body_after_id, read_one_mv_element,
+    tnef_correlation_property,
 };
 
 fn sample_message() -> TnefMessage {
@@ -44,6 +45,27 @@ fn round_trip_core_attributes() {
     assert_eq!(parsed.attachments.len(), 1);
     assert_eq!(parsed.attachments[0].filename, "file.bin");
     assert_eq!(parsed.attachments[0].data, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+}
+
+#[test]
+fn oversized_att_from_fields_stay_in_sync() {
+    // The TRP header carries 16-bit field lengths; a display name above
+    // 65535 bytes must be truncated to the header budget so the email field
+    // that follows is not mis-sliced (CodeAnt length-header-desync finding).
+    let email = "alice@example.com".to_string();
+    let mut msg = sample_message();
+    msg.sender = Some(TnefAddress {
+        display_name: "D".repeat(70_000),
+        address_type: "SMTP".to_string(),
+        email: email.clone(),
+    });
+    let bytes = build(&msg);
+    let parsed = parse(&bytes).expect("oversized attFrom still parses");
+    let from = parsed.sender.expect("sender present");
+    assert_eq!(from.email, email, "email field must not be shifted");
+    assert!(from.display_name.chars().count() <= 65_519);
+    assert_eq!(parsed.subject, "Hello");
+    assert_eq!(parsed.body.as_deref(), Some("hello world"));
 }
 
 #[test]
@@ -327,4 +349,28 @@ fn mv_element_with_unsupported_type_is_rejected() {
     let mut cur = Cur::new(&[0u8; 4]);
     let err = read_one_mv_element(&mut cur, 0x00FB).unwrap_err();
     assert!(matches!(err, TnefError::BadPropType(0x00FB)));
+}
+
+#[test]
+fn cursor_take_rejects_overflowing_length_without_panic() {
+    let mut cur = Cur::new(&[]);
+    let err = cur.take(usize::MAX).expect_err("overflowing length");
+    assert!(matches!(err, TnefError::Truncated(_)), "{err:?}");
+}
+
+#[test]
+fn attribute_length_cap_rejects_u32_max_before_allocating() {
+    let raw = u32::MAX.to_le_bytes();
+    let mut cur = Cur::new(&raw);
+    let err = read_attr_body_after_id(&mut cur).expect_err("length cap");
+    assert!(matches!(err, TnefError::ExcessLength { .. }), "{err:?}");
+}
+
+proptest::proptest! {
+    #[test]
+    fn parse_never_panics_on_arbitrary_bytes(
+        bytes in proptest::collection::vec(0u8..=255, 0..512)
+    ) {
+        let _ = parse(&bytes);
+    }
 }

@@ -33,6 +33,12 @@
 //   preserves all non-rule content (notably the OOF `vacation` lines the
 //   OOF manager writes), so the two writers never clobber each other.
 
+#![deny(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+
 use crate::mapi::data::{PropertyTag, PropertyType, PropertyValue, TaggedPropertyValue};
 use crate::mapi::restrict::{FuzzyLevel, SRestriction};
 use crate::mapi::rops::{Buf, DecodeError};
@@ -95,7 +101,7 @@ pub struct StoredRule {
 // ---- hex helpers (script comments are single-line) -------------------------
 
 fn hex_encode(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
+    let mut s = String::with_capacity(bytes.len().saturating_mul(2));
     for b in bytes {
         s.push(char::from_digit(u32::from(b >> 4), 16).unwrap_or('0'));
         s.push(char::from_digit(u32::from(b & 0xF), 16).unwrap_or('0'));
@@ -110,8 +116,8 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(b.len() / 2);
     for pair in b.as_chunks::<2>().0 {
-        let hi = (pair[0] as char).to_digit(16)? as u8;
-        let lo = (pair[1] as char).to_digit(16)? as u8;
+        let hi = u8::try_from((pair[0] as char).to_digit(16)?).ok()?;
+        let lo = u8::try_from((pair[1] as char).to_digit(16)?).ok()?;
         out.push((hi << 4) | lo);
     }
     Some(out)
@@ -328,7 +334,7 @@ pub fn rules_segment(script: &str) -> Option<String> {
         .find(|(_, l)| l.trim_end() == BLOCK_END)
         .map(|(i, _)| i)?;
     let lines: Vec<&str> = script.lines().collect();
-    Some(lines[start..=end].join("\n"))
+    Some(lines.get(start..=end).unwrap_or_default().join("\n"))
 }
 
 /// Remove only this rule's executable `if` body (used to excise a single
@@ -370,13 +376,17 @@ fn line_has_unquoted_semicolon(line: &str) -> bool {
 /// end of line.
 fn is_bare_text_colon(chars: &[char], i: usize) -> bool {
     const TOKEN: &[char] = &['t', 'e', 'x', 't', ':'];
-    if chars.len() < i + TOKEN.len() || &chars[i..i + TOKEN.len()] != TOKEN {
+    let token_end = i.saturating_add(TOKEN.len());
+    if chars.len() < token_end || chars.get(i..token_end) != Some(TOKEN) {
         return false;
     }
-    if i > 0 && (chars[i - 1].is_alphanumeric() || chars[i - 1] == '_') {
+    if i > 0
+        && let Some(prev) = i.checked_sub(1).and_then(|p| chars.get(p))
+        && (*prev == '_' || prev.is_alphanumeric())
+    {
         return false;
     }
-    match chars.get(i + TOKEN.len()) {
+    match chars.get(token_end) {
         None => true,
         Some(c) => c.is_whitespace(),
     }
@@ -409,7 +419,7 @@ fn advance_sieve_lexical_state(
     let mut escaped = false;
     let mut i = 0;
     while i < chars.len() {
-        let c = chars[i];
+        let Some(&c) = chars.get(i) else { break };
         if in_quote {
             if escaped {
                 escaped = false;
@@ -418,25 +428,28 @@ fn advance_sieve_lexical_state(
             } else if c == '"' {
                 in_quote = false;
             }
-            i += 1;
+            i = i.saturating_add(1);
             continue;
         }
         match c {
             '"' => in_quote = true,
             '#' => return,
-            '/' if chars.get(i + 1) == Some(&'*') => {
+            '/' if chars.get(i.saturating_add(1)) == Some(&'*') => {
                 // A block comment may open and close on the same line. Search
                 // the char slice for the closing `*/` (no per-comment String
                 // copy, and char indices stay consistent).
-                let mut j = i + 2;
+                let mut j = i.saturating_add(2);
                 let mut closed = false;
-                while j + 1 < chars.len() {
-                    if chars[j] == '*' && chars[j + 1] == '/' {
-                        j += 2;
+                while let Some(&c0) = chars.get(j) {
+                    if let Some(&c1) = chars.get(j.saturating_add(1))
+                        && c0 == '*'
+                        && c1 == '/'
+                    {
+                        j = j.saturating_add(2);
                         closed = true;
                         break;
                     }
-                    j += 1;
+                    j = j.saturating_add(1);
                 }
                 if closed {
                     i = j;
@@ -453,7 +466,7 @@ fn advance_sieve_lexical_state(
             }
             _ => {}
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
 }
 
@@ -845,7 +858,7 @@ fn sieve_comparator(fl: FuzzyLevel) -> &'static str {
 /// Quote `s` as a Sieve string literal after escaping the `:matches` glob
 /// metacharacters, then append the wildcard for a prefix test.
 fn sieve_glob_literal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 1);
+    let mut out = String::with_capacity(s.len().saturating_add(1));
     for c in s.chars() {
         if matches!(c, '\\' | '*' | '?') {
             out.push('\\');
@@ -893,7 +906,7 @@ pub fn decode_rule_actions(bytes: &[u8]) -> Result<Vec<RuleAction>, DecodeError>
         let op = cur.take_u8()?;
         let _flavor = cur.take_u32_le()?;
         let _flags = cur.take_u32_le()?;
-        let data_len = len - 9;
+        let data_len = len.saturating_sub(9);
         let data = cur.take_bytes(data_len)?;
         let action = match op {
             0x01 | 0x02 => {
@@ -1109,4 +1122,9 @@ pub fn jmap_rights_to_mapi(v: &serde_json::Value) -> u32 {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
 mod tests;

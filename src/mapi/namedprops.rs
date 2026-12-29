@@ -20,6 +20,12 @@
 // then the final 8 bytes verbatim (exactly the bytes Outlook sends in the
 // `Guid` field of a `RopGetPropertyIdsFromNames` request).
 
+#![deny(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+
 /// PS_PUBLIC_STRINGS   `{00020329-0000-0000-C000-000000000046}`
 pub const PS_PUBLIC_STRINGS: [u8; 16] = [
     0x29, 0x03, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
@@ -308,4 +314,9 @@ pub fn all_named_property_ids() -> Vec<u16> {
 pub use crate::mapi::rops::NamedPropertyName;
 
 #[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
 mod tests;
