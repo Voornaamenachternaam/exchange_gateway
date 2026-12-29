@@ -127,6 +127,29 @@ fn allow_attributes_flags_inner_allows() {
     assert!(found[0].2.starts_with("#!["));
 }
 
+#[test]
+fn allow_attributes_accepts_block_comment_before_paren() {
+    let lines = ["#[allow/* why */(clippy::indexing_slicing)]", "mod tests;"];
+    let found = allow_attributes(&lines);
+    assert_eq!(found.len(), 1);
+    assert_eq!((found[0].0, found[0].1), (0, 0));
+}
+
+#[test]
+fn allow_attributes_accepts_nested_block_comment() {
+    let lines = ["#[allow/* a /* b */ c */(clippy::indexing_slicing)]"];
+    let found = allow_attributes(&lines);
+    assert_eq!(found.len(), 1);
+}
+
+#[test]
+fn allow_attributes_accepts_line_comment_before_paren() {
+    let lines = ["#[allow // why", "(clippy::indexing_slicing)]"];
+    let found = allow_attributes(&lines);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].1, 1);
+}
+
 /// Return `(start_line, end_line, joined_attribute_text)` for each
 /// `#[allow(...)]` or `#![allow(...)]`, joining continuation lines until the
 /// closing `)]`.
@@ -158,15 +181,54 @@ fn allow_attributes(lines: &[&str]) -> Vec<(usize, usize, String)> {
     found
 }
 
-/// `#[allow(...)]` / `#![allow(...)]`, allowing whitespace between `allow`
-/// and `(` (both are valid Rust attribute spellings).
+/// `#[allow(...)]` / `#![allow(...)]`, allowing whitespace and comments
+/// between `allow` and `(` (all are valid Rust attribute spellings).
 fn is_allow_attribute(line: &str) -> bool {
-    line.strip_prefix("#![")
-        .or_else(|| line.strip_prefix("#["))
-        .is_some_and(|rest| {
-            rest.strip_prefix("allow")
-                .is_some_and(|tail| tail.trim_start().starts_with('('))
+    let normalized = strip_block_comments(line);
+    let normalized = match normalized.find("//") {
+        Some(comment) => normalized.get(..comment).unwrap_or_default(),
+        None => &normalized,
+    };
+    let normalized = normalized.trim();
+    let rest = normalized
+        .strip_prefix("#![")
+        .or_else(|| normalized.strip_prefix("#["));
+    rest.is_some_and(|rest| {
+        rest.strip_prefix("allow").is_some_and(|tail| {
+            let tail = tail.trim_start();
+            tail.is_empty() || tail.starts_with('(')
         })
+    })
+}
+
+/// Remove `/* ... */` block comments (which nest in Rust) so a comment
+/// between `allow` and `(` does not hide the attribute.
+fn strip_block_comments(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    loop {
+        let Some(start) = rest.find("/*") else {
+            out.push_str(rest);
+            return out;
+        };
+        out.push_str(&rest[..start]);
+        let mut depth = 1usize;
+        let mut tail = &rest[start + 2..];
+        while depth > 0 {
+            match (tail.find("/*"), tail.find("*/")) {
+                (Some(open), Some(close)) if open < close => {
+                    depth = depth.saturating_add(1);
+                    tail = &tail[open + 2..];
+                }
+                (_, Some(close)) => {
+                    depth = depth.saturating_sub(1);
+                    tail = &tail[close + 2..];
+                }
+                _ => return out,
+            }
+        }
+        rest = tail;
+    }
 }
 
 const AGENTS_DOC: &str = include_str!("../docs/AGENTS.md");
