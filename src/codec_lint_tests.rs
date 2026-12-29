@@ -161,6 +161,14 @@ fn allow_attributes_detects_cfg_attr() {
     assert!(names_a1(&found[0].2));
 }
 
+#[test]
+fn allow_attributes_detects_midline_attribute() {
+    let lines = ["fn a() {} #[allow(clippy::indexing_slicing)]"];
+    let found = allow_attributes(&lines);
+    assert_eq!(found.len(), 1);
+    assert!(names_a1(&found[0].2));
+}
+
 /// Return `(start_line, end_line, joined_attribute_text)` for each
 /// `#[allow(...)]`, `#![allow(...)]` or `#[cfg_attr(...)]`, joining
 /// continuation lines until the closing `)]`.
@@ -204,8 +212,9 @@ fn names_a1(attribute: &str) -> bool {
 
 /// `#[allow(...)]`, `#![allow(...)]` or `#[cfg_attr(..., allow(...))]`,
 /// allowing whitespace and comments before the `(` (all valid Rust
-/// spellings). `cfg_attr` is included so a conditionally-applied production
-/// allow is still subject to the test-scoping guard.
+/// spellings), including an attribute placed mid-line after another item.
+/// `cfg_attr` is included so a conditionally-applied production allow is
+/// still subject to the test-scoping guard.
 fn is_allow_or_cfg_attr(line: &str) -> bool {
     let normalized = strip_block_comments(line);
     let normalized = match normalized.find("//") {
@@ -213,20 +222,27 @@ fn is_allow_or_cfg_attr(line: &str) -> bool {
         None => &normalized,
     };
     let normalized = normalized.trim();
-    let rest = normalized
+    if let Some(rest) = normalized
         .strip_prefix("#![")
-        .or_else(|| normalized.strip_prefix("#["));
-    rest.is_some_and(|rest| {
-        let is_allow = rest.strip_prefix("allow").is_some_and(|tail| {
-            let tail = tail.trim_start();
-            tail.is_empty() || tail.starts_with('(')
-        });
-        let is_cfg_attr = rest.strip_prefix("cfg_attr").is_some_and(|tail| {
-            let tail = tail.trim_start();
-            tail.is_empty() || tail.starts_with('(')
-        });
-        is_allow || is_cfg_attr
-    })
+        .or_else(|| normalized.strip_prefix("#["))
+    {
+        return names_allow_or_cfg_attr(rest);
+    }
+    ["#[allow", "#![allow", "#[cfg_attr", "#![cfg_attr"]
+        .iter()
+        .any(|needle| normalized.contains(needle))
+}
+
+fn names_allow_or_cfg_attr(rest: &str) -> bool {
+    let is_allow = rest.strip_prefix("allow").is_some_and(|tail| {
+        let tail = tail.trim_start();
+        tail.is_empty() || tail.starts_with('(')
+    });
+    let is_cfg_attr = rest.strip_prefix("cfg_attr").is_some_and(|tail| {
+        let tail = tail.trim_start();
+        tail.is_empty() || tail.starts_with('(')
+    });
+    is_allow || is_cfg_attr
 }
 
 /// Remove `/* ... */` block comments (which nest in Rust) so a comment
