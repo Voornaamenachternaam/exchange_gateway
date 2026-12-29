@@ -508,4 +508,11 @@ proptest::proptest! {
     fn hex_decode_never_panics(s in "[0-9a-fA-F]{0,64}") {
         let _ = hex_decode(&s);
     }
+
+    #[test]
+    fn decode_rule_actions_never_panics(
+        bytes in proptest::collection::vec(proptest::arbitrary::any::<u8>(), 0..2048)
+    ) {
+        let _ = decode_rule_actions(&bytes);
+    }
 }

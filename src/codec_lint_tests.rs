@@ -79,7 +79,7 @@ fn codec_lint_allows_are_test_scoped_only() {
                 continue;
             }
             assert!(
-                !attribute.starts_with("#![allow("),
+                !attribute.starts_with("#!["),
                 "{path}:{}: crate-level allow defeats the A1 deny set",
                 start + 1
             );
@@ -109,6 +109,24 @@ fn codec_lint_allows_are_test_scoped_only() {
     }
 }
 
+/// `#[allow (clippy::indexing_slicing)]` is a valid spelling; the scanner
+/// must not skip it just because `(` is not adjacent to `allow`.
+#[test]
+fn allow_attributes_accepts_space_before_paren() {
+    let lines = ["#[allow (clippy::indexing_slicing)]", "mod tests;"];
+    let found = allow_attributes(&lines);
+    assert_eq!(found.len(), 1);
+    assert_eq!((found[0].0, found[0].1), (0, 0));
+}
+
+#[test]
+fn allow_attributes_flags_inner_allows() {
+    let lines = ["#![allow (clippy::indexing_slicing)]"];
+    let found = allow_attributes(&lines);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].2.starts_with("#!["));
+}
+
 /// Return `(start_line, end_line, joined_attribute_text)` for each
 /// `#[allow(...)]` or `#![allow(...)]`, joining continuation lines until the
 /// closing `)]`.
@@ -117,7 +135,7 @@ fn allow_attributes(lines: &[&str]) -> Vec<(usize, usize, String)> {
     let mut idx = 0;
     while idx < lines.len() {
         let trimmed = lines[idx].trim();
-        if !(trimmed.starts_with("#[allow(") || trimmed.starts_with("#![allow(")) {
+        if !is_allow_attribute(trimmed) {
             idx += 1;
             continue;
         }
@@ -138,6 +156,17 @@ fn allow_attributes(lines: &[&str]) -> Vec<(usize, usize, String)> {
         idx = idx.saturating_add(1);
     }
     found
+}
+
+/// `#[allow(...)]` / `#![allow(...)]`, allowing whitespace between `allow`
+/// and `(` (both are valid Rust attribute spellings).
+fn is_allow_attribute(line: &str) -> bool {
+    line.strip_prefix("#![")
+        .or_else(|| line.strip_prefix("#["))
+        .is_some_and(|rest| {
+            rest.strip_prefix("allow")
+                .is_some_and(|tail| tail.trim_start().starts_with('('))
+        })
 }
 
 const AGENTS_DOC: &str = include_str!("../docs/AGENTS.md");
