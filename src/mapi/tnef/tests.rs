@@ -48,6 +48,27 @@ fn round_trip_core_attributes() {
 }
 
 #[test]
+fn oversized_att_from_fields_stay_in_sync() {
+    // The TRP header carries 16-bit field lengths; a display name above
+    // 65535 bytes must be truncated to the header budget so the email field
+    // that follows is not mis-sliced (CodeAnt length-header-desync finding).
+    let email = "alice@example.com".to_string();
+    let mut msg = sample_message();
+    msg.sender = Some(TnefAddress {
+        display_name: "D".repeat(70_000),
+        address_type: "SMTP".to_string(),
+        email: email.clone(),
+    });
+    let bytes = build(&msg);
+    let parsed = parse(&bytes).expect("oversized attFrom still parses");
+    let from = parsed.sender.expect("sender present");
+    assert_eq!(from.email, email, "email field must not be shifted");
+    assert!(from.display_name.chars().count() <= 65_519);
+    assert_eq!(parsed.subject, "Hello");
+    assert_eq!(parsed.body.as_deref(), Some("hello world"));
+}
+
+#[test]
 fn rejects_bad_signature() {
     let mut bytes = build(&sample_message());
     bytes[0] = 0x00;

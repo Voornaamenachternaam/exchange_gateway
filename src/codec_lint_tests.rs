@@ -62,13 +62,15 @@ fn codec_modules_carry_the_strict_lint_deny() {
 
 /// Every `allow` naming one of the A1 lints must be a whole attribute
 /// (`#[allow(...)]` possibly spanning lines) attached to a `#[cfg(test)]`
-/// item. Scanning line-by-line misses multi-line attributes, which is the
-/// form the codec files use.
+/// test module declaration. Scanning line-by-line misses multi-line
+/// attributes, which is the form the codec files use; checking only the
+/// preceding line would also accept a test-only function, which the policy
+/// does not exempt.
 #[test]
 fn codec_lint_allows_are_test_scoped_only() {
     for (path, source) in CODECS {
         let lines: Vec<&str> = source.lines().collect();
-        for (start, attribute) in allow_attributes(&lines) {
+        for (start, end, attribute) in allow_attributes(&lines) {
             let names_a1 = ["clippy::pedantic", "clippy::restriction"]
                 .iter()
                 .chain(LINT_NAMES.iter())
@@ -91,13 +93,26 @@ fn codec_lint_allows_are_test_scoped_only() {
                 "{path}:{}: allow naming an A1 lint must be scoped to a #[cfg(test)] item",
                 start + 1
             );
+            let next = lines
+                .iter()
+                .skip(end.saturating_add(1))
+                .map(|line| line.trim())
+                .find(|line| !line.is_empty());
+            assert!(
+                next.is_some_and(|line| {
+                    line.starts_with("mod ") && (line.ends_with(';') || line.ends_with('{'))
+                }),
+                "{path}:{}: allow naming an A1 lint must be attached to a test module declaration (`mod tests;`)",
+                start + 1
+            );
         }
     }
 }
 
-/// Return `(line_index, joined_attribute_text)` for each `#[allow(...)]` or
-/// `#![allow(...)]`, joining continuation lines until the closing `)]`.
-fn allow_attributes(lines: &[&str]) -> Vec<(usize, String)> {
+/// Return `(start_line, end_line, joined_attribute_text)` for each
+/// `#[allow(...)]` or `#![allow(...)]`, joining continuation lines until the
+/// closing `)]`.
+fn allow_attributes(lines: &[&str]) -> Vec<(usize, usize, String)> {
     let mut found = Vec::new();
     let mut idx = 0;
     while idx < lines.len() {
@@ -119,7 +134,7 @@ fn allow_attributes(lines: &[&str]) -> Vec<(usize, String)> {
                 break;
             }
         }
-        found.push((start, attribute));
+        found.push((start, idx, attribute));
         idx = idx.saturating_add(1);
     }
     found

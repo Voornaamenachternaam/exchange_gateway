@@ -1,14 +1,36 @@
 use super::{
     Buf, CELL_FLAG_VALUE, GalEntry, MAPI_MAILUSER, NspiDecodeError, PR_DISPLAY_NAME_ABOOK,
     PR_ENTRYID_ABOOK, PR_OBJECT_TYPE, PR_SMTP_ADDRESS, PropertyValue, Stat, decode_name_blob,
-    decode_pstring, decode_tag_array, dn_local_part, encode_rowset, encode_scalar,
-    encode_tag_array, entry_property, handle_address_book, materialise_row, pack_tag, synth_dn,
+    decode_tag_array, dn_local_part, encode_rowset, encode_scalar, encode_tag_array,
+    entry_property, handle_address_book, materialise_row, pack_tag, synth_dn,
 };
 use crate::auth::AuthVerifier;
 use crate::config::Config;
 use crate::mapi::data::{PropertyTag, PropertyType};
 use crate::mapi::handler::MapiState;
 use crate::mapi::transport::{AddressBookRpc, MapiRequest, ResponseCode, RpcKind};
+
+/// Decode a PtypString blob (UTF-16LE, NUL-terminated) — used by the
+/// codec round-trip unit test to verify the encoder's byte count + NUL
+/// invariant. Test-only: the production build carries no decode path beyond
+/// what `handle_resolve_names` needs (which reads name blobs via
+/// `decode_name_blob` instead).
+fn decode_pstring(bytes: Vec<u8>) -> Option<PropertyValue> {
+    let mut trimmed = bytes;
+    if trimmed.len() >= 2 && trimmed[trimmed.len() - 2] == 0 && trimmed[trimmed.len() - 1] == 0 {
+        trimmed.truncate(trimmed.len() - 2);
+    }
+    if !trimmed.len().is_multiple_of(2) {
+        trimmed.pop();
+    }
+    let units: Vec<u16> = trimmed
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect();
+    Some(PropertyValue::String(String::from_utf16_lossy(&units)))
+}
 
 #[test]
 fn stat_round_trips() {

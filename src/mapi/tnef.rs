@@ -1093,8 +1093,22 @@ fn build_att_from(addr: &TnefAddress) -> Vec<u8> {
             .saturating_add(8),
     );
     let trpid: u16 = 0x0004;
-    let sender_name_len = u16::try_from(disp_bytes.len()).unwrap_or(u16::MAX);
-    let sender_email_len = u16::try_from(email_bytes.len()).unwrap_or(u16::MAX);
+    // The TRP header stores 16-bit field lengths plus a 16-bit structure
+    // length, so the appended bytes must be truncated to the header's budget;
+    // a clamped header over full-length bytes desynchronises
+    // `parse_att_from` for a field above 65535 bytes. Keep the routable email
+    // field and truncate the display name first.
+    const TRP_HEADER_LEN: usize = 8;
+    const TRP_TRAILER_LEN: usize = 8;
+    let max_fields = usize::from(u16::MAX)
+        .saturating_sub(TRP_HEADER_LEN)
+        .saturating_sub(TRP_TRAILER_LEN);
+    let email_len = email_bytes.len().min(max_fields);
+    let name_len = disp_bytes.len().min(max_fields.saturating_sub(email_len));
+    let disp_field = disp_bytes.get(..name_len).unwrap_or(&disp_bytes);
+    let email_field_bytes = email_bytes.get(..email_len).unwrap_or(email_bytes);
+    let sender_name_len = u16::try_from(name_len).unwrap_or(u16::MAX);
+    let sender_email_len = u16::try_from(email_len).unwrap_or(u16::MAX);
     let structure_len: u16 = 8u16
         .saturating_add(sender_name_len)
         .saturating_add(sender_email_len)
@@ -1103,8 +1117,8 @@ fn build_att_from(addr: &TnefAddress) -> Vec<u8> {
     out.extend_from_slice(&structure_len.to_le_bytes());
     out.extend_from_slice(&sender_name_len.to_le_bytes());
     out.extend_from_slice(&sender_email_len.to_le_bytes());
-    out.extend_from_slice(&disp_bytes);
-    out.extend_from_slice(email_bytes);
+    out.extend_from_slice(disp_field);
+    out.extend_from_slice(email_field_bytes);
     out.extend_from_slice(&[0u8; 8]);
     out
 }

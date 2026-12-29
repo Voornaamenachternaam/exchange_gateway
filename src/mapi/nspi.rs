@@ -335,34 +335,6 @@ fn encode_tag_array(out: &mut Vec<u8>, tags: &[u32]) {
 // MS-OXCMAPIHTTP §2.2.1.1).
 // ---------------------------------------------------------------------------
 
-/// Decode a PtypString blob (UTF-16LE, NUL-terminated) — used by the
-/// codec round-trip unit test to verify the encoder's byte count + NUL
-/// invariant. Kept `cfg(test)` so the production build carries no decode
-/// path beyond what `handle_resolve_names` needs (which reads name blobs via
-/// `decode_name_blob` instead).
-#[cfg(test)]
-#[allow(
-    clippy::indexing_slicing,
-    clippy::arithmetic_side_effects,
-    clippy::cast_possible_truncation
-)]
-fn decode_pstring(bytes: Vec<u8>) -> Option<PropertyValue> {
-    let mut trimmed = bytes;
-    if trimmed.len() >= 2 && trimmed[trimmed.len() - 2] == 0 && trimmed[trimmed.len() - 1] == 0 {
-        trimmed.truncate(trimmed.len() - 2);
-    }
-    if !trimmed.len().is_multiple_of(2) {
-        trimmed.pop();
-    }
-    let units: Vec<u16> = trimmed
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| u16::from_le_bytes(c))
-        .collect();
-    Some(PropertyValue::String(String::from_utf16_lossy(&units)))
-}
-
 /// Encode the scalar payload of a present cell (the inner value, WITHOUT the
 /// leading Flag byte). Variable-length values carry the 4-byte byte count
 /// (PtypString/PtypString8 include the trailing NUL in the count).
