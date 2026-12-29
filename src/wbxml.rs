@@ -1386,11 +1386,11 @@ impl Wbxml {
                 .and_then(|v| v.checked_add(u32::from(b & 0x7F)))
                 .ok_or_else(|| anyhow!("WBXML mb_u_int32 overflow"))?;
             count = count.saturating_add(1);
-            if (b & 0x80) == 0 {
-                break;
-            }
             if count > 5 {
                 return Err(anyhow!("WBXML mb_u_int32 too large"));
+            }
+            if (b & 0x80) == 0 {
+                break;
             }
         }
         Ok(result)

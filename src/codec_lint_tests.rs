@@ -107,7 +107,7 @@ fn allow_attributes(lines: &[&str]) -> Vec<(usize, String)> {
             continue;
         }
         let start = idx;
-        let mut attribute = String::new();
+        let mut attribute = String::with_capacity(lines[start].len());
         loop {
             let current = lines.get(idx).copied().map(str::trim).unwrap_or_default();
             attribute.push_str(current);

@@ -10,7 +10,7 @@ Outlook Android 5.2645.1. Classic Outlook uses POX Autodiscover, MAPI/HTTP,
 EWS, NSPI/OAB; it is NOT an EAS Windows client. New Outlook for Windows is NOT
 a supported account path for this Stalwart/on-premises use-case. Keep its name
 only in explicit unsupported-client guidance and historical audit/roadmap records.
-Specs: `exchange_protocols/` (v20250520 .txt docs). Toolchain: Rust 1.100.1.
+Specs: `exchange_protocols/` (v20250520 .txt docs). Toolchain: Rust 1.101.0.
 EAS specs v20250520 (16.1); older EAS compat NOT needed.
 
 ## Present build / test

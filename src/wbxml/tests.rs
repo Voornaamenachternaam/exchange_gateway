@@ -1311,6 +1311,11 @@ fn mb_u_int_accepts_u32_max_and_rejects_overflow() {
     let err = Wbxml::read_mb_uint(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80], &mut pos)
         .expect_err("a sixth continuation byte is too long");
     assert!(err.to_string().contains("too large"), "{err}");
+
+    let mut pos = 0;
+    let err = Wbxml::read_mb_uint(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x00], &mut pos)
+        .expect_err("a sixth terminating byte is also too long");
+    assert!(err.to_string().contains("too large"), "{err}");
 }
 
 /// The OPAQUE length is attacker-chosen; a u32::MAX length must fail closed

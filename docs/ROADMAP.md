@@ -3,7 +3,7 @@
 **Roadmap revision:** `093234dfabae218e1e206b9ba50421749ba55d5b`<br>
 **Roadmap date:** 2026-12-23<br>
 **Backend target:** Stalwart Mailserver v1.1.0<br>
-**Rust target:** 1.100.1
+**Rust target:** 1.101.0
 
 Delivered work is recorded in [`ARCHIVE.md`](ARCHIVE.md). This file lists only
 what is still outstanding.
@@ -42,7 +42,7 @@ Apply the requested implementation order to every gap:
 1. **E — existing dependencies:** reuse code and crates already in the tree.
 2. **N — new high-quality dependencies:** add a maintained, fit-for-purpose
    crate only where existing dependencies do not solve the problem.
-3. **R — Rust 1.100.1 API:** use the standard library and zero-cost idioms.
+3. **R — Rust 1.101.0 API:** use the standard library and zero-cost idioms.
 4. **C — custom code:** reserve bespoke protocol or infrastructure code for
    what the preceding options cannot provide.
 
