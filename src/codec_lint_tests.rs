@@ -71,11 +71,7 @@ fn codec_lint_allows_are_test_scoped_only() {
     for (path, source) in CODECS {
         let lines: Vec<&str> = source.lines().collect();
         for (start, end, attribute) in allow_attributes(&lines) {
-            let names_a1 = ["clippy::pedantic", "clippy::restriction"]
-                .iter()
-                .chain(LINT_NAMES.iter())
-                .any(|name| attribute.contains(name));
-            if !names_a1 {
+            if !names_a1(&attribute) {
                 continue;
             }
             assert!(
@@ -150,15 +146,30 @@ fn allow_attributes_accepts_line_comment_before_paren() {
     assert_eq!(found[0].1, 1);
 }
 
+#[test]
+fn names_a1_ignores_path_whitespace() {
+    assert!(names_a1("#[allow(clippy :: indexing_slicing)]"));
+    assert!(names_a1("#[allow(clippy :: pedantic)]"));
+    assert!(!names_a1("#[allow(clippy::needless_return)]"));
+}
+
+#[test]
+fn allow_attributes_detects_cfg_attr() {
+    let lines = ["#[cfg_attr(not(test), allow(clippy::indexing_slicing))]"];
+    let found = allow_attributes(&lines);
+    assert_eq!(found.len(), 1);
+    assert!(names_a1(&found[0].2));
+}
+
 /// Return `(start_line, end_line, joined_attribute_text)` for each
-/// `#[allow(...)]` or `#![allow(...)]`, joining continuation lines until the
-/// closing `)]`.
+/// `#[allow(...)]`, `#![allow(...)]` or `#[cfg_attr(...)]`, joining
+/// continuation lines until the closing `)]`.
 fn allow_attributes(lines: &[&str]) -> Vec<(usize, usize, String)> {
     let mut found = Vec::new();
     let mut idx = 0;
     while idx < lines.len() {
         let trimmed = lines[idx].trim();
-        if !is_allow_attribute(trimmed) {
+        if !is_allow_or_cfg_attr(trimmed) {
             idx += 1;
             continue;
         }
@@ -181,9 +192,21 @@ fn allow_attributes(lines: &[&str]) -> Vec<(usize, usize, String)> {
     found
 }
 
-/// `#[allow(...)]` / `#![allow(...)]`, allowing whitespace and comments
-/// between `allow` and `(` (all are valid Rust attribute spellings).
-fn is_allow_attribute(line: &str) -> bool {
+/// True when the attribute names an A1 lint (or a whole group that contains
+/// one), ignoring whitespace around `::` (a valid Rust path spelling).
+fn names_a1(attribute: &str) -> bool {
+    let compact: String = attribute.chars().filter(|ch| !ch.is_whitespace()).collect();
+    ["clippy::pedantic", "clippy::restriction"]
+        .iter()
+        .chain(LINT_NAMES.iter())
+        .any(|name| compact.contains(name))
+}
+
+/// `#[allow(...)]`, `#![allow(...)]` or `#[cfg_attr(..., allow(...))]`,
+/// allowing whitespace and comments before the `(` (all valid Rust
+/// spellings). `cfg_attr` is included so a conditionally-applied production
+/// allow is still subject to the test-scoping guard.
+fn is_allow_or_cfg_attr(line: &str) -> bool {
     let normalized = strip_block_comments(line);
     let normalized = match normalized.find("//") {
         Some(comment) => normalized.get(..comment).unwrap_or_default(),
@@ -194,10 +217,15 @@ fn is_allow_attribute(line: &str) -> bool {
         .strip_prefix("#![")
         .or_else(|| normalized.strip_prefix("#["));
     rest.is_some_and(|rest| {
-        rest.strip_prefix("allow").is_some_and(|tail| {
+        let is_allow = rest.strip_prefix("allow").is_some_and(|tail| {
             let tail = tail.trim_start();
             tail.is_empty() || tail.starts_with('(')
-        })
+        });
+        let is_cfg_attr = rest.strip_prefix("cfg_attr").is_some_and(|tail| {
+            let tail = tail.trim_start();
+            tail.is_empty() || tail.starts_with('(')
+        });
+        is_allow || is_cfg_attr
     })
 }
 
