@@ -254,6 +254,9 @@ impl HtmlFilter {
 }
 
 impl Default for HtmlFilter {
+    // Delegating to `new` is the standard Rust idiom here; DeepSource's
+    // RS-A1008 heuristic treats a `Self`-returning call in `default` as risky.
+    // skipcq: RS-A1008
     fn default() -> Self {
         Self::new()
     }

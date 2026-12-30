@@ -96,7 +96,7 @@ fn tokenize<S: TokenSink>(html: &str, sink: S) -> S {
     let tokenizer = Tokenizer::new(sink, TokenizerOpts::default());
     let queue = BufferQueue::default();
     queue.push_back(StrTendril::from_slice(html));
-    while let TokenizerResult::Script(_) = tokenizer.feed(&queue) {}
+    while matches!(tokenizer.feed(&queue), TokenizerResult::Script(_)) {}
     tokenizer.end();
     tokenizer.sink
 }
