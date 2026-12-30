@@ -327,12 +327,32 @@ fn is_ascii_outside_strings(mut rest: &[u8]) -> bool {
     }
 }
 
+fn is_xml_char(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n'
+            | '\r'
+            | (' '..='\u{D7FF}')
+            | ('\u{E000}'..='\u{FFFD}')
+            | ('\u{10000}'..='\u{10FFFF}')
+    )
+}
+
 /// `data:` URLs are only allowed where the caller opts in; the `accept`
 /// predicate sees the URL path (everything after `data:`).
 fn accepts_data_url(value: &str, accept: impl Fn(&str) -> bool) -> bool {
+    // XML cleanup removes characters outside the XML character range. A
+    // character such as U+0001 makes `Url::parse` see `java\x01script:` as a
+    // relative URL, then cleanup turns it into `javascript:`. Reject any
+    // value that cleanup would change.
+    if !value.chars().all(is_xml_char) {
+        return false;
+    }
     match Url::parse(value) {
         Ok(url) if url.scheme() == "data" => accept(url.path()),
-        _ => true,
+        Ok(_) => true,
+        Err(url::ParseError::RelativeUrlWithoutBase) => true,
+        Err(_) => false,
     }
 }
 

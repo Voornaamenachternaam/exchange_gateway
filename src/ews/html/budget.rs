@@ -113,6 +113,35 @@ struct FormattingCost {
     open: [Cell<u32>; FORMATTING_TAGS],
     total: Cell<u64>,
     cost: Cell<u64>,
+    stack: RefCell<Vec<LocalName>>,
+    exhausted: Cell<bool>,
+    raw_text: RefCell<Option<LocalName>>,
+}
+
+const MAX_OPEN_ELEMENTS: usize = 1024;
+
+fn is_void(name: &str) -> bool {
+    matches!(
+        name,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn opens_element(name: &str, self_closing: bool) -> bool {
+    !is_void(name) && !(self_closing && matches!(name, "svg" | "math"))
 }
 
 impl FormattingCost {
@@ -120,12 +149,59 @@ impl FormattingCost {
         self.cost
             .set(self.cost.get().saturating_add(self.total.get()));
     }
+
+    fn charge_depth(&self) {
+        let depth = u64::try_from(self.stack.borrow().len()).unwrap_or(u64::MAX);
+        self.cost.set(self.cost.get().saturating_add(depth));
+    }
+
+    fn push_open(&self, name: LocalName) {
+        if self.exhausted.get() || self.cost.get() == u64::MAX {
+            return;
+        }
+        let mut stack = self.stack.borrow_mut();
+        if stack.len() >= MAX_OPEN_ELEMENTS {
+            self.cost.set(u64::MAX);
+            self.exhausted.set(true);
+            return;
+        }
+        stack.push(name);
+    }
+
+    fn pop_open(&self, name: &LocalName) -> bool {
+        let mut stack = self.stack.borrow_mut();
+        if let Some(index) = stack.iter().rposition(|open| open == name) {
+            stack.truncate(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn in_foreign(&self) -> bool {
+        self.stack
+            .borrow()
+            .iter()
+            .any(|name| matches!(name.as_ref(), "svg" | "math"))
+    }
 }
 
 impl TokenSink for FormattingCost {
     type Handle = ();
 
     fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<()> {
+        let raw_name = self.raw_text.borrow().clone();
+        if let Some(raw) = raw_name {
+            let closes = matches!(
+                &token,
+                Token::TagToken(tag)
+                    if matches!(tag.kind, TagKind::EndTag) && tag.name == raw
+            );
+            if !closes {
+                return TokenSinkResult::Continue;
+            }
+            self.raw_text.replace(None);
+        }
         match token {
             Token::TagToken(tag) => {
                 let open = formatting_index(&tag.name).and_then(|index| self.open.get(index));
@@ -133,19 +209,35 @@ impl TokenSink for FormattingCost {
                     (TagKind::StartTag, Some(open)) => {
                         open.set(open.get().saturating_add(1));
                         self.total.set(self.total.get().saturating_add(1));
+                        if opens_element(&tag.name, tag.self_closing) {
+                            self.push_open(tag.name.clone());
+                        }
                         self.charge();
+                        if is_raw_text(&tag.name) && !self.in_foreign() {
+                            self.raw_text.replace(Some(tag.name));
+                        }
                     }
-                    (TagKind::StartTag, None) => self.charge(),
+                    (TagKind::StartTag, None) => {
+                        if opens_element(&tag.name, tag.self_closing) {
+                            self.push_open(tag.name.clone());
+                        }
+                        self.charge_depth();
+                        if is_raw_text(&tag.name) && !self.in_foreign() {
+                            self.raw_text.replace(Some(tag.name));
+                        }
+                    }
                     (TagKind::EndTag, Some(open)) if open.get() > 0 => {
                         open.set(open.get().saturating_sub(1));
                         self.total.set(self.total.get().saturating_sub(1));
+                        if !self.pop_open(&tag.name) {
+                            self.charge_depth();
+                        }
                     }
-                    // A mismatched end tag still makes the tree builder scan the
-                    // open formatting stack. Charge it so a body cannot keep a
-                    // deep formatting stack alive while flooding the parser with
-                    // non-formatting end tags.
-                    (TagKind::EndTag, _) if self.total.get() > 0 => self.charge(),
-                    (TagKind::EndTag, _) => {}
+                    (TagKind::EndTag, _) => {
+                        if !self.pop_open(&tag.name) && !self.stack.borrow().is_empty() {
+                            self.charge_depth();
+                        }
+                    }
                 }
             }
             Token::CharacterTokens(_) | Token::NullCharacterToken => self.charge(),

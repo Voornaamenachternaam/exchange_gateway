@@ -107,6 +107,17 @@ fn dangerous_url_schemes_are_dropped() {
     let cleaned = sanitize_html(r#"<a href="javascript:alert(1)">x</a>"#);
     assert!(!cleaned.contains("javascript"), "got {cleaned}");
     assert!(!cleaned.contains("href"), "got {cleaned}");
+
+    // The XML cleanup strips U+0001, so a control character must not turn
+    // `java\x01script:` into a relative URL that survives to the client.
+    let cleaned = sanitize_html("<a href=\"java&#1;script:alert(1)\">x</a>");
+    assert!(!cleaned.contains("script:"), "got {cleaned}");
+    assert!(!cleaned.contains("href"), "got {cleaned}");
+
+    // U+FFFE is also outside the XML character range.
+    let cleaned = sanitize_html("<a href=\"java&#xFFFE;script:alert(1)\">x</a>");
+    assert!(!cleaned.contains("script:"), "got {cleaned}");
+    assert!(!cleaned.contains("href"), "got {cleaned}");
 }
 
 #[test]
@@ -176,6 +187,22 @@ fn mismatched_end_tags_charge_the_open_formatting_stack() {
     let cleaned = sanitize_html(&html);
     assert!(!cleaned.contains("<b>"), "budget bypass must fall back");
     assert!(cleaned.contains("hello"));
+}
+
+#[test]
+fn deep_non_formatting_nesting_uses_text_fallback() {
+    let html = "<div>".repeat(2000);
+    assert!(reconstruction_cost(&html) > MAX_RECONSTRUCTION_COST);
+    let cleaned = sanitize_html(&html);
+    assert!(!cleaned.contains("<div>"), "deep nesting must fall back");
+}
+
+#[test]
+fn raw_text_end_tags_do_not_close_formatting_elements() {
+    // `</b>` inside <title> is RCDATA text, not a formatting end tag. The
+    // budget must not let the active formatting list grow for free.
+    let html = "<b><title></b></title>".repeat(1000);
+    assert!(reconstruction_cost(&html) > MAX_RECONSTRUCTION_COST);
 }
 
 #[test]

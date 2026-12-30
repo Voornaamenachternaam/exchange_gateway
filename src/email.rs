@@ -953,14 +953,15 @@ pub(crate) fn render_negotiated_eas_body(
 /// Truncated, Data, Preview.
 pub(crate) fn render_eas_body_part(email: &JmapEmail, pref: &EasBodyPartPreference) -> String {
     let sources = email_body_sources(email);
-    // The message part MUST be HTML ([MS-ASCON] §3.2.5.7). A4: sanitise the
-    // attacker-authored HTML before extracting the unquoted message part.
-    let sanitized_html = sources.html.map(crate::html::sanitize_html);
-    let part_html: String = match sanitized_html.as_deref() {
+    // The message part MUST be HTML ([MS-ASCON] §3.2.5.7). Extract the
+    // unquoted part from the original markup first: sanitisation drops the
+    // Outlook `id="divRplyFwdMsg"` marker, so extracting afterwards would
+    // return the quoted history as well.
+    let raw_html = match sources.html {
         Some(html) => html.to_string(),
         None => sources.plain.map(plain_to_minimal_html).unwrap_or_default(),
     };
-    let message_part = extract_html_message_part(&part_html);
+    let message_part = crate::html::sanitize_html(extract_html_message_part(&raw_html));
     let estimated = message_part.len();
     let withheld = pref.all_or_none == Some(true)
         && pref
@@ -971,9 +972,9 @@ pub(crate) fn render_eas_body_part(email: &JmapEmail, pref: &EasBodyPartPreferen
         // part is too large for the client's all-or-none limit, so the part
         // is not returned truncated — Status 176 announces the failure and
         // Data/Truncated are omitted.
-        (true, _) => (message_part, false),
-        (false, Some(limit)) => truncate_utf8_bytes(message_part, limit),
-        (false, None) => (message_part, false),
+        (true, _) => (message_part.as_str(), false),
+        (false, Some(limit)) => truncate_utf8_bytes(&message_part, limit),
+        (false, None) => (message_part.as_str(), false),
     };
 
     let mut xml = String::with_capacity(512);
@@ -999,7 +1000,7 @@ pub(crate) fn render_eas_body_part(email: &JmapEmail, pref: &EasBodyPartPreferen
         );
     }
     if let Some(chars) = pref.preview {
-        let plain = html_to_plain_text(message_part);
+        let plain = html_to_plain_text(&message_part);
         let _ = write!(
             xml,
             "<AirSyncBase:Preview>{}</AirSyncBase:Preview>",

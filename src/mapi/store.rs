@@ -672,9 +672,8 @@ pub fn email_body_html(email: &JmapEmail) -> Option<String> {
 }
 
 /// HTML body as it may be handed to a client (A4). The stored body is
-/// attacker-authored, so the `PR_BODY_HTML` property/stream path (and the
-/// compose editor seeded from an existing message) uses the allow-list/budget
-/// filter, not the raw value.
+/// attacker-authored, so the `PR_BODY_HTML` property/stream path uses the
+/// allow-list/budget filter, not the raw value.
 pub(crate) fn email_body_html_for_client(email: &JmapEmail) -> Option<String> {
     email_body_html(email).map(|html| crate::html::sanitize_html(&html))
 }
