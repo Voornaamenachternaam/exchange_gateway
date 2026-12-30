@@ -671,6 +671,14 @@ pub fn email_body_html(email: &JmapEmail) -> Option<String> {
         .map(|v| v.value.clone())
 }
 
+/// HTML body as it may be handed to a client (A4). The stored body is
+/// attacker-authored, so the `PR_BODY_HTML` property/stream path (and the
+/// compose editor seeded from an existing message) uses the allow-list/budget
+/// filter, not the raw value.
+pub(crate) fn email_body_html_for_client(email: &JmapEmail) -> Option<String> {
+    email_body_html(email).map(|html| crate::html::sanitize_html(&html))
+}
+
 /// `PidTagNativeBody` value per MS-OXBBODY §2.1.3.1: 3 = HTML, 1 = plain text,
 /// 0 = no usable body. The client uses this fast-path value directly instead
 /// of running the best-body algorithm, so it always names a part the gateway
@@ -736,7 +744,7 @@ pub fn email_body_stream_bytes(
             if !ttype_matches(property_tag.property_type, T::PTYP_STRING) {
                 return None;
             }
-            let html = email_body_html(email).unwrap_or_default();
+            let html = email_body_html_for_client(email).unwrap_or_default();
             Some(utf16_le(&html))
         }
         PR_RTF_COMPRESSED => {
@@ -1165,7 +1173,8 @@ fn cell_for_email(
         }
         PR_BODY_HTML => {
             // Resolve through `htmlBody[0].partId`; null if no HTML part.
-            let html = email_body_html(email).unwrap_or_default();
+            // A4: serve the sanitised body, not the stored attacker-authored bytes.
+            let html = email_body_html_for_client(email).unwrap_or_default();
             PropertyValue::String(or_null!(html, T::PTYP_STRING))
         }
         PR_RTF_COMPRESSED => {

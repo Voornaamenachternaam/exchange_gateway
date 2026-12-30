@@ -155,6 +155,74 @@ fn render_ews_message_places_base64_mime_content_before_item_id() {
     assert!(!plain.contains("MimeContent"));
 }
 
+fn html_only_email(html: &str) -> JmapEmail {
+    let mut values = HashMap::new();
+    values.insert(
+        "html".to_string(),
+        crate::jmap::JmapBodyValue {
+            value: html.to_string(),
+            is_encoding_problem: None,
+            is_truncated: None,
+        },
+    );
+    JmapEmail {
+        subject: Some("html body".to_string()),
+        body_values: Some(values),
+        html_body: Some(vec![crate::jmap::JmapBodyPart {
+            part_id: "html".to_string(),
+            blob_id: None,
+            size: None,
+            content_type: Some("text/html".to_string()),
+            charset: Some("utf-8".to_string()),
+        }]),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn ews_html_body_is_sanitised_before_render() {
+    let email = html_only_email(r#"<p onclick="alert(1)">Hi<script>alert(2)</script></p>"#);
+    let xml = render_jmap_email_as_ews_message(&email, "em-1", "ck-1");
+    // The sanitised body is XML-escaped as character data, so the client sees
+    // "<p>Hi</p>" after XML decoding.
+    assert!(xml.contains("&lt;p&gt;Hi&lt;/p&gt;"), "got {xml}");
+    assert!(!xml.contains("onclick"), "got {xml}");
+    assert!(!xml.contains("script"), "got {xml}");
+    assert!(xml.contains(r#"<t:Body BodyType="HTML">"#), "got {xml}");
+}
+
+#[test]
+fn ews_html_body_upper_bound_covers_the_sanitised_body() {
+    // Attribute quoting grows the sanitised body relative to the stored value,
+    // so the pre-render guard must count the filtered bytes it will emit.
+    let email = html_only_email(r#"<a href=x>link</a>"#);
+    let bound = ews_message_xml_upper_bound(&email, "em-1", "ck-1", 0);
+    let actual = render_jmap_email_as_ews_message(&email, "em-1", "ck-1").len();
+    assert!(bound >= actual, "upper bound {bound} must be >= {actual}");
+}
+
+#[test]
+fn eas_html_body_is_sanitised_before_negotiation() {
+    let email = html_only_email(r#"<p onclick="alert(1)">Hi<script>alert(2)</script></p>"#);
+    let options = crate::eas_sync_options::EasSyncCollectionOptions {
+        body_preferences: vec![crate::eas_sync_options::EasBodyPreference {
+            body_type: 2,
+            truncation_size: None,
+            all_or_none: None,
+            preview: Some(200),
+        }],
+        ..Default::default()
+    };
+    let xml = super::render_negotiated_eas_body(&email, &options, true);
+    assert!(
+        xml.contains("<AirSyncBase:Type>2</AirSyncBase:Type>"),
+        "got {xml}"
+    );
+    assert!(xml.contains("&lt;p&gt;Hi&lt;/p&gt;"), "got {xml}");
+    assert!(!xml.contains("onclick"), "got {xml}");
+    assert!(!xml.contains("script"), "got {xml}");
+}
+
 #[test]
 fn ews_message_xml_upper_bound_accounts_for_per_header_markup() {
     // Many SHORT header fields: the rendered size grows with the header COUNT

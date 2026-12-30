@@ -35,6 +35,7 @@ use quick_xml::events::Event;
 use secrecy::SecretString;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -64,8 +65,10 @@ fn compute_email_date_received(email: &JmapEmail) -> Option<&str> {
 /// 2. If no text body, look up `htmlBody[0].partId` in `bodyValues` → HTML body
 /// 3. Fall back to empty string with Text type
 ///
-/// Returns `(body_content: &str, is_html: bool)`.
-fn extract_jmap_body(email: &JmapEmail) -> (&str, bool) {
+/// Returns `(body_content, is_html)`. An HTML body is sanitised through the
+/// A4 allow-list/budget filter before it leaves the gateway; plain text is
+/// returned borrowed.
+fn extract_jmap_body(email: &JmapEmail) -> (Cow<'_, str>, bool) {
     // Try bodyValues if present (preferred source)
     if let Some(bv) = email.body_values.as_ref() {
         // Try plain text body first — per RFC 8621, textBody[].partId maps into bodyValues
@@ -73,21 +76,24 @@ fn extract_jmap_body(email: &JmapEmail) -> (&str, bool) {
             && let Some(first_part) = text_parts.first()
             && let Some(bv_entry) = bv.get(&first_part.part_id)
         {
-            return (bv_entry.value.as_str(), false);
+            return (Cow::Borrowed(bv_entry.value.as_str()), false);
         }
         // Fall back to HTML body
         if let Some(html_parts) = email.html_body.as_ref()
             && let Some(first_part) = html_parts.first()
             && let Some(bv_entry) = bv.get(&first_part.part_id)
         {
-            return (bv_entry.value.as_str(), true);
+            return (
+                Cow::Owned(crate::html::sanitize_html(&bv_entry.value)),
+                true,
+            );
         }
     }
     // Last resort: use preview (plain text snippet) to avoid empty body
     if let Some(preview) = email.preview.as_ref() {
-        return (preview.as_str(), false);
+        return (Cow::Borrowed(preview.as_str()), false);
     }
-    ("", false)
+    (Cow::Borrowed(""), false)
 }
 
 /// EWS Message Disposition types per MS-OXWSCORE §3.1.4.2
@@ -392,7 +398,7 @@ fn render_jmap_email_as_ews_message_inner(
 
     let body_preview = sanitize_for_xml(email.preview.as_deref().unwrap_or(""));
     let (body_text_raw, is_html) = extract_jmap_body(email);
-    let body_text_sanitized = sanitize_for_xml(body_text_raw);
+    let body_text_sanitized = sanitize_for_xml(body_text_raw.as_ref());
     let body_type = if is_html { "HTML" } else { "Text" };
 
     let received_at_raw = compute_email_date_received(email).unwrap_or("");
@@ -567,7 +573,7 @@ pub fn ews_message_xml_upper_bound(
     }
     add(&mut src, &mut elems, email.preview.as_deref().unwrap_or(""));
     let (body, _) = extract_jmap_body(email);
-    add(&mut src, &mut elems, body);
+    add(&mut src, &mut elems, body.as_ref());
     add(
         &mut src,
         &mut elems,
@@ -814,12 +820,17 @@ pub(crate) fn render_negotiated_eas_body(
     include_data: bool,
 ) -> String {
     let sources = email_body_sources(email);
-    let (native, native_content): (NativeBodyType, String) = if let Some(html) = sources.html {
-        (NativeBodyType::Html, html.to_string())
+    // A4: sanitise the attacker-authored HTML before any rendition, size
+    // negotiation or plain-text conversion sees it. Both the native content
+    // and every HTML-derived branch use this one sanitised value.
+    let sanitized_html = sources.html.map(crate::html::sanitize_html);
+    let html = sanitized_html.as_deref();
+    let (native, native_content): (NativeBodyType, &str) = if let Some(html) = html {
+        (NativeBodyType::Html, html)
     } else if let Some(plain) = sources.plain {
-        (NativeBodyType::PlainText, plain.to_string())
+        (NativeBodyType::PlainText, plain)
     } else {
-        (NativeBodyType::PlainText, String::new())
+        (NativeBodyType::PlainText, "")
     };
     let negotiated = negotiate_body(options, native, native_content.len());
 
@@ -828,22 +839,22 @@ pub(crate) fn render_negotiated_eas_body(
     let full_content: String = match negotiated.body_type {
         1 => match sources.plain {
             Some(plain) => plain.to_string(),
-            None => sources.html.map(html_to_plain_text).unwrap_or_default(),
+            None => html.map(html_to_plain_text).unwrap_or_default(),
         },
-        2 => match sources.html {
+        2 => match html {
             Some(html) => html.to_string(),
             None => sources.plain.map(plain_to_minimal_html).unwrap_or_default(),
         },
         // RTF is only negotiated when the native format is RTF; the JMAP
         // backend stores no RTF, so fall back to the native rendition.
-        3 => native_content.clone(),
+        3 => native_content.to_string(),
         // A Type 4 (MIME) body is never negotiated for conversion from a
         // non-MIME native format (see `is_convertible`): the JMAP backend
         // exposes structured bodyValues, not a raw RFC 5322 message, and
         // labeling that content as MIME would misreport the body format. If
         // a Type 4 preference slipped through, serve the native rendition
         // truthfully instead.
-        _ => native_content.clone(),
+        _ => native_content.to_string(),
     };
     // Conversion can grow the content (e.g. plain text wrapped into the
     // minimal HTML document for a Type 2 body). AllOrNone compares against
@@ -889,7 +900,7 @@ pub(crate) fn render_negotiated_eas_body(
     // ([MS-ASAIRS] §2.2.2.35.1).
     let plain_for_preview: String = match sources.plain {
         Some(plain) => plain.to_string(),
-        None => sources.html.map(html_to_plain_text).unwrap_or_default(),
+        None => html.map(html_to_plain_text).unwrap_or_default(),
     };
 
     let mut xml = String::with_capacity(512);
@@ -942,8 +953,10 @@ pub(crate) fn render_negotiated_eas_body(
 /// Truncated, Data, Preview.
 pub(crate) fn render_eas_body_part(email: &JmapEmail, pref: &EasBodyPartPreference) -> String {
     let sources = email_body_sources(email);
-    // The message part MUST be HTML ([MS-ASCON] §3.2.5.7).
-    let part_html: String = match sources.html {
+    // The message part MUST be HTML ([MS-ASCON] §3.2.5.7). A4: sanitise the
+    // attacker-authored HTML before extracting the unquoted message part.
+    let sanitized_html = sources.html.map(crate::html::sanitize_html);
+    let part_html: String = match sanitized_html.as_deref() {
         Some(html) => html.to_string(),
         None => sources.plain.map(plain_to_minimal_html).unwrap_or_default(),
     };

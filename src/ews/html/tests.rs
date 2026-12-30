@@ -1,0 +1,185 @@
+use super::budget::{MAX_RECONSTRUCTION_COST, reconstruction_cost, text_fallback};
+use super::sanitize_html;
+use proptest::prelude::*;
+
+#[test]
+fn strips_script_content_and_event_handlers() {
+    let cleaned = sanitize_html(r#"<p onclick="alert(1)">Hi<script>alert(2)</script></p>"#);
+    assert_eq!(cleaned, "<p>Hi</p>");
+    assert!(!cleaned.contains("script"));
+    assert!(!cleaned.contains("onclick"));
+}
+
+#[test]
+fn drops_embedded_content_tags_and_their_subtrees() {
+    let cleaned = sanitize_html(
+        "<p>keep</p><iframe>bad</iframe><object>bad2</object><svg><script>x</script></svg><style>p{}</style><textarea>bad3</textarea>",
+    );
+    assert!(cleaned.contains("keep"), "got {cleaned}");
+    for gone in [
+        "bad", "bad2", "bad3", "<svg", "<script", "<style", "<iframe",
+    ] {
+        assert!(!cleaned.contains(gone), "{gone} survived: {cleaned}");
+    }
+}
+
+#[test]
+fn keeps_tables_and_allowed_formatting() {
+    let cleaned = sanitize_html(
+        r#"<table><tr><td style="color:red;background-color:#fff"><b>cell</b></td></tr></table>"#,
+    );
+    assert!(cleaned.contains("<table>"), "got {cleaned}");
+    assert!(cleaned.contains("<b>cell</b>"), "got {cleaned}");
+    assert!(cleaned.contains("color:red"), "got {cleaned}");
+}
+
+#[test]
+fn removes_unsafe_style_declarations_but_keeps_safe_ones() {
+    let cleaned = sanitize_html(
+        r#"<span style="color:red; background-image:url(javascript:alert(1))">x</span>"#,
+    );
+    assert!(cleaned.contains("color:red"), "got {cleaned}");
+    assert!(!cleaned.contains("url("), "got {cleaned}");
+    assert!(!cleaned.contains("background-image"), "got {cleaned}");
+}
+
+#[test]
+fn unsafe_style_keywords_are_case_insensitive() {
+    for value in [
+        "color:red;behavior:url(x)",
+        "color:red;BeHaViOr:url(x)",
+        "color:red;binding:url(x)",
+        "color:red;expression(alert(1))",
+        "color:red;background:uRl(x)",
+    ] {
+        let html = format!(r#"<span style="{value}">x</span>"#);
+        let cleaned = sanitize_html(&html);
+        assert!(cleaned.contains("color:red"), "got {cleaned} for {value}");
+        let lower = cleaned.to_ascii_lowercase();
+        assert!(!lower.contains("behavior"), "got {cleaned} for {value}");
+        assert!(!lower.contains("binding"), "got {cleaned} for {value}");
+        assert!(!lower.contains("expression"), "got {cleaned} for {value}");
+        assert!(!lower.contains("url("), "got {cleaned} for {value}");
+    }
+}
+
+#[test]
+fn style_with_non_ascii_outside_a_string_fails_closed() {
+    let cleaned = sanitize_html(r#"<span style="color:réd">x</span>"#);
+    assert!(!cleaned.contains("style"), "got {cleaned}");
+}
+
+#[test]
+fn style_with_non_ascii_inside_a_string_is_allowed() {
+    let cleaned = sanitize_html(r#"<span style="font-family:'Bücher'">x</span>"#);
+    assert!(cleaned.contains("Bücher"), "got {cleaned}");
+}
+
+#[test]
+fn atomic_style_edge_cases() {
+    // Unterminated quote / comment fails closed when it is the whole value.
+    for value in ["font-family:'x", "/* note"] {
+        let html = format!(r#"<span style="{value}">x</span>"#);
+        let cleaned = sanitize_html(&html);
+        assert!(!cleaned.contains("style"), "got {cleaned} for {value}");
+    }
+
+    // A safe declaration is still kept when a later one is dropped.
+    let cleaned = sanitize_html(r#"<span style="color:red;font-family:'x">x</span>"#);
+    assert!(cleaned.contains("color:red"), "got {cleaned}");
+    assert!(!cleaned.contains("font-family"), "got {cleaned}");
+}
+
+#[test]
+fn allows_inline_raster_data_urls_only() {
+    let png = sanitize_html(r#"<img src="data:image/png;base64,iVBORw0KGgo=">"#);
+    assert!(png.contains("data:image/png"), "got {png}");
+
+    let html = sanitize_html(r#"<img src="data:text/html;base64,PHNjcmlwdD4=">"#);
+    assert!(!html.contains("data:text/html"), "got {html}");
+
+    let link = sanitize_html(r#"<a href="data:text/html,x">x</a>"#);
+    assert!(!link.contains("data:"), "got {link}");
+}
+
+#[test]
+fn dangerous_url_schemes_are_dropped() {
+    let cleaned = sanitize_html(r#"<a href="javascript:alert(1)">x</a>"#);
+    assert!(!cleaned.contains("javascript"), "got {cleaned}");
+    assert!(!cleaned.contains("href"), "got {cleaned}");
+}
+
+#[test]
+fn reconstruction_cost_for_simple_formatting_is_linear() {
+    // One formatting start tag (charge 1) + one text token (charge 1).
+    assert_eq!(reconstruction_cost("<b>hi</b>"), 2);
+}
+
+#[test]
+fn reconstruction_budget_is_inclusive_at_the_limit() {
+    // '<b>' charges 1; each "a<!-- -->" group emits one text token (charge 1)
+    // and a comment (no charge), reaching exactly MAX_RECONSTRUCTION_COST.
+    let token = "a<!---->";
+    let at_limit = format!(
+        "<b>{}</b>",
+        token.repeat(usize::try_from(MAX_RECONSTRUCTION_COST).expect("fits") - 1)
+    );
+    assert_eq!(reconstruction_cost(&at_limit), MAX_RECONSTRUCTION_COST);
+    let cleaned = sanitize_html(&at_limit);
+    assert!(
+        cleaned.contains("<b>"),
+        "exactly at the limit must sanitise"
+    );
+
+    // One more text token pushes the cost to MAX + 1: the fallback strips
+    // every tag (the mutation `>` -> `>=` would strip the at-limit body too).
+    let one_past = format!(
+        "<b>{}</b>",
+        token.repeat(usize::try_from(MAX_RECONSTRUCTION_COST).expect("fits"))
+    );
+    assert!(reconstruction_cost(&one_past) > MAX_RECONSTRUCTION_COST);
+    let cleaned = sanitize_html(&one_past);
+    assert!(
+        !cleaned.contains("<b>"),
+        "over budget must use text fallback"
+    );
+    assert!(cleaned.contains('a'), "text is preserved");
+}
+
+#[test]
+fn nested_formatting_bomb_uses_text_fallback() {
+    let html = format!("{}hello{}", "<b>".repeat(724), "</b>".repeat(724));
+    assert!(reconstruction_cost(&html) > MAX_RECONSTRUCTION_COST);
+    let cleaned = sanitize_html(&html);
+    assert!(
+        !cleaned.contains("<b>"),
+        "formatting bomb not reconstructed"
+    );
+    assert_eq!(cleaned, "hello");
+
+    // 722 nested tags cost 722×723/2 = 261,003, plus 722 for "hello",
+    // just under the budget.
+    let html = format!("{}hello{}", "<b>".repeat(722), "</b>".repeat(722));
+    assert!(reconstruction_cost(&html) <= MAX_RECONSTRUCTION_COST);
+    let cleaned = sanitize_html(&html);
+    assert!(cleaned.contains("<b>"), "under-budget tags are kept");
+    assert!(cleaned.contains("hello"));
+}
+
+#[test]
+fn text_fallback_escapes_and_breaks_blocks() {
+    assert_eq!(
+        text_fallback("<p>a &lt; b</p><script>alert(1)</script>\nnext"),
+        "<br>a &lt; b<br>next"
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn arbitrary_input_is_sanitised_without_panicking(input in ".{0,4096}") {
+        let cleaned = sanitize_html(&input);
+        prop_assert!(!cleaned.to_ascii_lowercase().contains("<script"));
+    }
+}

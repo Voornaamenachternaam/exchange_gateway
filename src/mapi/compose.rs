@@ -338,7 +338,9 @@ impl ComposeMessage {
                 .is_some_and(|k| k.contains_key("$important")),
             recipients: recipients_from_email(email),
             body_text: crate::mapi::store::email_body_text(email),
-            body_html: crate::mapi::store::email_body_html(email),
+            // A4: a message opened for editing was authored by a sender, so
+            // the editor must be seeded with the sanitised HTML.
+            body_html: crate::mapi::store::email_body_html_for_client(email),
             attachments,
             next_attach_num,
             initialized: true,

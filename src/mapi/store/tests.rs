@@ -1363,6 +1363,21 @@ fn email_with_bodies(text: Option<&str>, html: Option<&str>) -> JmapEmail {
 }
 
 #[test]
+fn pr_body_html_stream_is_sanitised() {
+    let e = email_with_bodies(
+        None,
+        Some(r#"<p onclick="alert(1)">Hi<script>alert(2)</script></p>"#),
+    );
+    let tag = PropertyTag::new(PropertyType::PTYP_STRING, super::PR_BODY_HTML);
+    let bytes = super::email_body_stream_bytes(&e, &tag).expect("html bytes");
+    let (pairs, remainder) = bytes.as_chunks::<2>();
+    assert!(remainder.is_empty(), "UTF-16LE stream has an odd byte");
+    let units: Vec<u16> = pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
+    let html = String::from_utf16(&units).expect("UTF-16LE body");
+    assert_eq!(html, "<p>Hi</p>");
+}
+
+#[test]
 fn rtf_compressed_stream_is_a_valid_ms_oxrtfcp_blob() {
     let e = email_with_bodies(Some("Hello world"), Some("<b>Hello</b> world"));
     let tag = PropertyTag::new(PropertyType::PTYP_BINARY, super::PR_RTF_COMPRESSED);
