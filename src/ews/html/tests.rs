@@ -186,6 +186,20 @@ fn self_closing_foreign_dropped_tags_do_not_swallow_following_text() {
 }
 
 #[test]
+fn text_fallback_treats_raw_text_content_as_text() {
+    // The tokenizer alone does not enter raw-text mode, so a tag-shaped string
+    // inside <style> must not increase the skip depth.
+    assert_eq!(
+        text_fallback("<style>/* <style> */</style><p>Important text</p>"),
+        "<br>Important text"
+    );
+    assert_eq!(
+        text_fallback("<script>var x = '<script>';</script><p>after</p>"),
+        "<br>after"
+    );
+}
+
+#[test]
 fn text_fallback_escapes_and_breaks_blocks() {
     assert_eq!(
         text_fallback("<p>a &lt; b</p><script>alert(1)</script>\nnext"),

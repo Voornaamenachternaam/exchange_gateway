@@ -49,6 +49,13 @@ fn formatting_index(name: &str) -> Option<usize> {
     }
 }
 
+fn is_raw_text(name: &str) -> bool {
+    matches!(
+        name,
+        "iframe" | "noembed" | "noframes" | "script" | "style" | "textarea" | "title" | "xmp"
+    )
+}
+
 fn is_line_break(name: &str) -> bool {
     matches!(
         name,
@@ -177,10 +184,18 @@ impl TokenSink for TextContent {
                 } else if let Some((name, depth)) = skipping.as_mut()
                     && *name == tag.name
                 {
-                    match (tag.kind, depth.checked_sub(1)) {
-                        (TagKind::StartTag, _) => *depth = depth.saturating_add(1),
-                        (TagKind::EndTag, Some(left)) => *depth = left,
-                        (TagKind::EndTag, None) => *skipping = None,
+                    if is_raw_text(name) {
+                        // In raw-text/RCDATA content, a same-named start tag is
+                        // text; only the matching end tag leaves the subtree.
+                        if matches!(tag.kind, TagKind::EndTag) {
+                            *skipping = None;
+                        }
+                    } else {
+                        match (tag.kind, depth.checked_sub(1)) {
+                            (TagKind::StartTag, _) => *depth = depth.saturating_add(1),
+                            (TagKind::EndTag, Some(left)) => *depth = left,
+                            (TagKind::EndTag, None) => *skipping = None,
+                        }
                     }
                 }
             }
