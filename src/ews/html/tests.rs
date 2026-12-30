@@ -1,4 +1,4 @@
-use super::budget::{MAX_RECONSTRUCTION_COST, reconstruction_cost, text_fallback};
+use super::budget::{MAX_ELEMENTS, MAX_RECONSTRUCTION_COST, reconstruction_cost, text_fallback};
 use super::sanitize_html;
 use proptest::prelude::*;
 
@@ -121,6 +121,46 @@ fn dangerous_url_schemes_are_dropped() {
 }
 
 #[test]
+fn known_mutation_xss_payloads_are_neutralised() {
+    for payload in [
+        r#"<math><mtext><table><mglyph><style><!--</style><img title="--><img src=1 onerror=alert(1)>">"#,
+        r#"<noscript><p title="</noscript><img src=x onerror=alert(1)>">"#,
+        r#"<svg><p><style><img src=x onerror=alert(1)></style></p></svg>"#,
+        r#"<form><math><mtext></form><form><mglyph><style></math><img src onerror=alert(1)>"#,
+        r#"<svg></p><style><a id="</style><img src=1 onerror=alert(1)>">"#,
+    ] {
+        let cleaned = sanitize_html(payload);
+        let lower = cleaned.to_ascii_lowercase();
+        assert!(!lower.contains("onerror"), "got {cleaned} for {payload}");
+        assert!(
+            !lower.contains("javascript:"),
+            "got {cleaned} for {payload}"
+        );
+    }
+}
+
+#[test]
+fn url_values_with_ignored_characters_are_dropped() {
+    // U+007F is valid XML and survives `sanitize_for_xml`, but URL parsers
+    // may discard it while resolving the scheme. The same applies to
+    // whitespace and format characters that are invisible in the message.
+    for entity in ["&#x7F;", "&#xA0;", "&#x2028;", "&#x2029;"] {
+        let html = format!(r#"<a href="java{entity}script:alert(1)">x</a>"#);
+        let cleaned = sanitize_html(&html);
+        assert!(!cleaned.contains("href"), "got {cleaned} for {entity}");
+    }
+    for ch in ['\u{85}', '\u{200B}', '\u{200D}', '\u{2060}', '\u{FEFF}'] {
+        let html = format!(r#"<a href="java{ch}script:alert(1)">x</a>"#);
+        let cleaned = sanitize_html(&html);
+        assert!(
+            !cleaned.contains("href"),
+            "got {cleaned} for U+{:04X}",
+            ch as u32
+        );
+    }
+}
+
+#[test]
 fn reconstruction_cost_for_simple_formatting_is_linear() {
     // One formatting start tag (charge 1) + one text token (charge 1).
     assert_eq!(reconstruction_cost("<b>hi</b>"), 2);
@@ -178,6 +218,28 @@ fn nested_formatting_bomb_uses_text_fallback() {
 }
 
 #[test]
+fn formatting_end_tags_do_not_erase_block_nesting() {
+    // The tree builder keeps the block open and clones the formatting element
+    // inside it. Popping the whole stack here would let a run of
+    // `<b><div></b>` hide an arbitrarily deep tree from the budget.
+    let html = "<b><div></b>".repeat(2_000);
+    assert!(reconstruction_cost(&html) > MAX_RECONSTRUCTION_COST);
+    let cleaned = sanitize_html(&html);
+    assert!(!cleaned.contains("<b>"), "budget bypass must fall back");
+}
+
+#[test]
+fn block_end_tags_do_not_release_active_formatting() {
+    // `</div>` pops `<b>` from the open-element stack but leaves it in the
+    // active-formatting list, so following text is reconstructed with `<b>`.
+    // Dropping the charge here would hide that work.
+    let html = "<div><b></div>".repeat(2_000);
+    assert!(reconstruction_cost(&html) > MAX_RECONSTRUCTION_COST);
+    let cleaned = sanitize_html(&html);
+    assert!(!cleaned.contains("<b>"), "budget bypass must fall back");
+}
+
+#[test]
 fn mismatched_end_tags_charge_the_open_formatting_stack() {
     // 700 formatting start tags stay under budget, but every non-formatting
     // end tag forces the tree builder to scan that open stack. Charging the
@@ -195,6 +257,34 @@ fn deep_non_formatting_nesting_uses_text_fallback() {
     assert!(reconstruction_cost(&html) > MAX_RECONSTRUCTION_COST);
     let cleaned = sanitize_html(&html);
     assert!(!cleaned.contains("<div>"), "deep nesting must fall back");
+}
+
+#[test]
+fn flat_siblings_do_not_exhaust_the_nesting_cap() {
+    // Sibling elements pop as they close and must not be mistaken for a
+    // 20,000-deep tree.
+    let html = "<div></div>".repeat(20_000);
+    assert!(reconstruction_cost(&html) <= MAX_RECONSTRUCTION_COST);
+    assert!(sanitize_html(&html).contains("<div>"));
+}
+
+#[test]
+fn implied_end_tags_keep_flat_paragraphs_under_the_nesting_cap() {
+    // `<p>` is auto-closed by the next `<p>`; a long, valid-ish message with
+    // omitted end tags must not be converted to escaped text.
+    let html = "<p>x".repeat(2_000);
+    assert!(reconstruction_cost(&html) <= MAX_RECONSTRUCTION_COST);
+    let cleaned = sanitize_html(&html);
+    assert!(cleaned.contains("<p>"), "got {cleaned}");
+    assert!(cleaned.contains('x'), "got {cleaned}");
+}
+
+#[test]
+fn element_count_ceiling_uses_text_fallback() {
+    let at_limit = "<br>".repeat(usize::try_from(MAX_ELEMENTS).expect("fits"));
+    assert!(reconstruction_cost(&at_limit) <= MAX_RECONSTRUCTION_COST);
+    let one_past = "<br>".repeat(usize::try_from(MAX_ELEMENTS).expect("fits") + 1);
+    assert!(reconstruction_cost(&one_past) > MAX_RECONSTRUCTION_COST);
 }
 
 #[test]

@@ -224,6 +224,35 @@ fn eas_html_body_is_sanitised_before_negotiation() {
 }
 
 #[test]
+fn eas_estimated_data_size_uses_the_sanitized_html_length() {
+    let raw = r#"<a href=x>link</a>"#;
+    let mut email = html_only_email(raw);
+    if let Some(parts) = email.html_body.as_mut()
+        && let Some(part) = parts.first_mut()
+    {
+        part.size = Some(raw.len() as u64);
+    }
+    let options = crate::eas_sync_options::EasSyncCollectionOptions {
+        body_preferences: vec![crate::eas_sync_options::EasBodyPreference {
+            body_type: 2,
+            truncation_size: None,
+            all_or_none: None,
+            preview: None,
+        }],
+        ..Default::default()
+    };
+    let xml = super::render_negotiated_eas_body(&email, &options, true);
+    let sanitized_len = crate::html::sanitize_html(raw).len();
+    assert!(
+        xml.contains(&format!(
+            "<AirSyncBase:EstimatedDataSize>{sanitized_len}</AirSyncBase:EstimatedDataSize>"
+        )),
+        "got {xml}"
+    );
+    assert!(sanitized_len > raw.len(), "the test must exercise growth");
+}
+
+#[test]
 fn eas_body_part_extracts_the_quote_marker_before_sanitizing() {
     let email = html_only_email(r#"<p>New</p><div id="divRplyFwdMsg">Old</div>"#);
     let pref = crate::eas_sync_options::EasBodyPartPreference {

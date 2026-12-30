@@ -27,6 +27,11 @@ use std::cell::{Cell, RefCell};
 /// while leaving normal mail bodies untouched.
 pub const MAX_RECONSTRUCTION_COST: u64 = 1 << 18;
 
+/// Upper bound on start tags. The nesting cap below stops deep trees, but a
+/// flat document with millions of sibling elements still costs O(n) parser
+/// work; reject it before ammonia builds the tree.
+pub(super) const MAX_ELEMENTS: u64 = 1 << 16;
+
 const FORMATTING_TAGS: usize = 14;
 
 fn formatting_index(name: &str) -> Option<usize> {
@@ -116,9 +121,63 @@ struct FormattingCost {
     stack: RefCell<Vec<LocalName>>,
     exhausted: Cell<bool>,
     raw_text: RefCell<Option<LocalName>>,
+    elements: Cell<u64>,
 }
 
 const MAX_OPEN_ELEMENTS: usize = 1024;
+
+const BUTTON_SCOPE: &[&str] = &[
+    "applet", "button", "html", "marquee", "object", "table", "td", "th", "template",
+];
+const LIST_SCOPE: &[&str] = &["html", "ol", "template", "ul"];
+const DL_SCOPE: &[&str] = &["dl", "html", "template"];
+const TABLE_SCOPE: &[&str] = &["html", "table", "template"];
+const CELL_SCOPE: &[&str] = &["html", "table", "template", "tr"];
+const HEADINGS: &[&str] = &["h1", "h2", "h3", "h4", "h5", "h6"];
+
+fn closes_paragraph(name: &str) -> bool {
+    matches!(
+        name,
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "center"
+            | "details"
+            | "dialog"
+            | "dir"
+            | "div"
+            | "dl"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "li"
+            | "listing"
+            | "main"
+            | "menu"
+            | "nav"
+            | "ol"
+            | "p"
+            | "plaintext"
+            | "pre"
+            | "section"
+            | "summary"
+            | "table"
+            | "ul"
+            | "xmp"
+    )
+}
 
 fn is_void(name: &str) -> bool {
     matches!(
@@ -155,6 +214,84 @@ impl FormattingCost {
         self.cost.set(self.cost.get().saturating_add(depth));
     }
 
+    fn count_start(&self) {
+        self.elements.set(self.elements.get().saturating_add(1));
+        if self.elements.get() > MAX_ELEMENTS {
+            self.cost.set(u64::MAX);
+            self.exhausted.set(true);
+        }
+    }
+
+    fn close_in_scope(&self, targets: &[&str], markers: &[&str]) -> bool {
+        let mut stack = self.stack.borrow_mut();
+        let mut found = None;
+        for (index, name) in stack.iter().enumerate().rev() {
+            let name = name.as_ref();
+            if targets.contains(&name) {
+                found = Some(index);
+                break;
+            }
+            if markers.contains(&name) {
+                break;
+            }
+        }
+        let Some(index) = found else {
+            return false;
+        };
+        let _ = stack.split_off(index);
+        true
+    }
+
+    fn close_top(&self, targets: &[&str]) -> bool {
+        let mut stack = self.stack.borrow_mut();
+        if stack
+            .last()
+            .is_some_and(|name| targets.contains(&name.as_ref()))
+        {
+            stack.pop();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Apply the tree builder's common implied-end-tag rules so a flat run of
+    /// paragraphs, list items, table rows or options does not accumulate an
+    /// artificial nesting depth.
+    fn auto_close(&self, name: &str) {
+        match name {
+            "li" => {
+                self.close_in_scope(&["li"], LIST_SCOPE);
+                self.close_in_scope(&["p"], BUTTON_SCOPE);
+            }
+            "dd" | "dt" => {
+                self.close_in_scope(&["dd", "dt"], DL_SCOPE);
+                self.close_in_scope(&["p"], BUTTON_SCOPE);
+            }
+            "tr" => {
+                self.close_in_scope(&["tr"], TABLE_SCOPE);
+            }
+            "td" | "th" => {
+                self.close_in_scope(&["td", "th"], CELL_SCOPE);
+            }
+            "option" => {
+                self.close_top(&["option"]);
+            }
+            "optgroup" => {
+                self.close_top(&["option"]);
+                self.close_top(&["optgroup"]);
+            }
+            _ if HEADINGS.contains(&name) => {
+                self.close_top(HEADINGS);
+                self.close_in_scope(&["p"], BUTTON_SCOPE);
+            }
+            _ if closes_paragraph(name) => {
+                self.close_in_scope(&["p"], BUTTON_SCOPE);
+            }
+            _ => {}
+        }
+    }
+
     fn push_open(&self, name: LocalName) {
         if self.exhausted.get() || self.cost.get() == u64::MAX {
             return;
@@ -168,13 +305,26 @@ impl FormattingCost {
         stack.push(name);
     }
 
-    fn pop_open(&self, name: &LocalName) -> bool {
+    fn find_open(&self, name: &LocalName) -> Option<usize> {
+        self.stack.borrow().iter().rposition(|open| open == name)
+    }
+
+    fn remove_at(&self, index: usize) -> Option<LocalName> {
         let mut stack = self.stack.borrow_mut();
-        if let Some(index) = stack.iter().rposition(|open| open == name) {
-            stack.truncate(index);
-            true
-        } else {
-            false
+        (index < stack.len()).then(|| stack.remove(index))
+    }
+
+    fn truncate_from(&self, index: usize) {
+        let mut stack = self.stack.borrow_mut();
+        stack.truncate(index);
+    }
+
+    fn release_formatting(&self, removed: &[LocalName]) {
+        for name in removed {
+            if let Some(open) = formatting_index(name).and_then(|index| self.open.get(index)) {
+                open.set(open.get().saturating_sub(1));
+                self.total.set(self.total.get().saturating_sub(1));
+            }
         }
     }
 
@@ -202,44 +352,63 @@ impl TokenSink for FormattingCost {
             }
             self.raw_text.replace(None);
         }
+        if let Token::TagToken(tag) = &token
+            && matches!(tag.kind, TagKind::StartTag)
+        {
+            self.count_start();
+        }
         match token {
-            Token::TagToken(tag) => {
-                let open = formatting_index(&tag.name).and_then(|index| self.open.get(index));
-                match (tag.kind, open) {
-                    (TagKind::StartTag, Some(open)) => {
+            Token::TagToken(tag) => match tag.kind {
+                TagKind::StartTag => {
+                    if let Some(open) =
+                        formatting_index(&tag.name).and_then(|index| self.open.get(index))
+                    {
                         open.set(open.get().saturating_add(1));
                         self.total.set(self.total.get().saturating_add(1));
                         if opens_element(&tag.name, tag.self_closing) {
                             self.push_open(tag.name.clone());
                         }
                         self.charge();
-                        if is_raw_text(&tag.name) && !self.in_foreign() {
-                            self.raw_text.replace(Some(tag.name));
-                        }
-                    }
-                    (TagKind::StartTag, None) => {
+                    } else {
+                        self.auto_close(&tag.name);
                         if opens_element(&tag.name, tag.self_closing) {
                             self.push_open(tag.name.clone());
                         }
-                        self.charge_depth();
-                        if is_raw_text(&tag.name) && !self.in_foreign() {
-                            self.raw_text.replace(Some(tag.name));
-                        }
                     }
-                    (TagKind::EndTag, Some(open)) if open.get() > 0 => {
-                        open.set(open.get().saturating_sub(1));
-                        self.total.set(self.total.get().saturating_sub(1));
-                        if !self.pop_open(&tag.name) {
-                            self.charge_depth();
-                        }
-                    }
-                    (TagKind::EndTag, _) => {
-                        if !self.pop_open(&tag.name) && !self.stack.borrow().is_empty() {
-                            self.charge_depth();
-                        }
+                    if is_raw_text(&tag.name) && !self.in_foreign() {
+                        self.raw_text.replace(Some(tag.name));
                     }
                 }
-            }
+                TagKind::EndTag => {
+                    let Some(index) = self.find_open(&tag.name) else {
+                        self.charge_depth();
+                        return TokenSinkResult::Continue;
+                    };
+                    if formatting_index(&tag.name).is_some() {
+                        // Adoption agency: when a block element sits above the
+                        // formatting element, the block stays open and the
+                        // formatting element is cloned inside it. Keep the
+                        // block on the stack and leave the formatting charge in
+                        // place; otherwise a run of `<b><div></b>` would erase
+                        // the nesting depth and the active-formatting count.
+                        if index.saturating_add(1) == self.stack.borrow().len() {
+                            if let Some(removed) = self.remove_at(index) {
+                                self.release_formatting(std::slice::from_ref(&removed));
+                            }
+                        } else {
+                            let _ = self.remove_at(index);
+                            self.charge_depth();
+                        }
+                    } else {
+                        // Closing a block pops formatting elements from the
+                        // stack, but they stay in the active-formatting list
+                        // and are reconstructed for following text. Keep the
+                        // charge; only an explicit formatting end tag removes
+                        // it (and only when no block sits above it).
+                        self.truncate_from(index);
+                    }
+                }
+            },
             Token::CharacterTokens(_) | Token::NullCharacterToken => self.charge(),
             _ => {}
         }

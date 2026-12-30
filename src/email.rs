@@ -867,11 +867,15 @@ pub(crate) fn render_negotiated_eas_body(
     };
 
     // EstimatedDataSize is the size of the full content in the returned
-    // format ([MS-ASAIRS] §2.2.2.23.2). Prefer the JMAP part's declared size
-    // — the authoritative full size even when a TruncationSize cut the Data.
+    // format ([MS-ASAIRS] §2.2.2.23.2). When the JMAP part was truncated, its
+    // declared size is the only full-size value available; otherwise measure
+    // the sanitised/converted content actually returned, which can differ from
+    // the stored HTML after A4 filtering.
     let true_size: u64 = match negotiated.body_type {
-        1 => sources.plain_true_size.unwrap_or(full_content.len() as u64),
-        2 => sources.html_true_size.unwrap_or(full_content.len() as u64),
+        1 if sources.plain_truncated => {
+            sources.plain_true_size.unwrap_or(full_content.len() as u64)
+        }
+        2 if sources.html_truncated => sources.html_true_size.unwrap_or(full_content.len() as u64),
         _ => full_content.len() as u64,
     };
     // Truncated reports both an EAS TruncationSize cut and a JMAP-side

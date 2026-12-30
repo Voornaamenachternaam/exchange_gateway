@@ -338,14 +338,31 @@ fn is_xml_char(c: char) -> bool {
     )
 }
 
+/// Characters that browsers may ignore while resolving a URL. Rejecting them
+/// keeps a value such as `java\u{7f}script:` from surviving as a relative URL
+/// that a client later normalises into `javascript:`.
+fn is_url_ignored(c: char) -> bool {
+    c.is_control()
+        || c.is_whitespace()
+        || matches!(
+            c,
+            '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{1D173}'..='\u{1D17A}'
+        )
+}
+
 /// `data:` URLs are only allowed where the caller opts in; the `accept`
 /// predicate sees the URL path (everything after `data:`).
 fn accepts_data_url(value: &str, accept: impl Fn(&str) -> bool) -> bool {
-    // XML cleanup removes characters outside the XML character range. A
-    // character such as U+0001 makes `Url::parse` see `java\x01script:` as a
-    // relative URL, then cleanup turns it into `javascript:`. Reject any
-    // value that cleanup would change.
-    if !value.chars().all(is_xml_char) {
+    // XML cleanup removes characters outside the XML character range, and
+    // URL parsers ignore several valid XML characters. Either transformation
+    // can turn `java\x01script:` / `java\x7fscript:` into `javascript:`, so
+    // reject any value that either step would change.
+    if value.chars().any(is_url_ignored) || !value.chars().all(is_xml_char) {
         return false;
     }
     match Url::parse(value) {
