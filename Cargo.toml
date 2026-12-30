@@ -7,7 +7,7 @@ rust-version = "1.101.0"
 
 [dependencies]
 jsonwebtoken = "^12.0.0"
-reqwest = { version = "^0.13.5", default-features = false, features = ["json", "rustls", "cookies", "blocking", "stream"] }
+reqwest = { version = "^0.13.6", default-features = false, features = ["json", "rustls", "cookies", "blocking", "stream"] }
 async-trait = "^0.1.95"
 tokio = { version = "^1.55.1", features = ["rt-multi-thread", "net", "time", "sync", "signal", "tracing", "macros", "io-util", "fs"] }
 axum = { version = "^0.8.9", features = ["macros", "tracing", "json", "query", "matched-path", "original-uri"] }
