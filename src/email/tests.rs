@@ -273,6 +273,8 @@ fn eas_body_part_ignores_quote_markers_inside_raw_text_and_comments() {
         r#"<script id="divRplyFwdMsg">x</script><p>Real</p>"#,
         r#"<!-- id="divRplyFwdMsg" --><p>Real</p>"#,
         r#"<style>.x{content:"divRplyFwdMsg"}</style><p>Real</p>"#,
+        r#"<svg>id="divRplyFwdMsg"</svg><p>Real</p>"#,
+        r#"<object>id="divRplyFwdMsg"</object><p>Real</p>"#,
     ] {
         let email = html_only_email(body);
         let pref = crate::eas_sync_options::EasBodyPartPreference {
@@ -285,6 +287,21 @@ fn eas_body_part_ignores_quote_markers_inside_raw_text_and_comments() {
         assert!(xml.contains("Real"), "got {xml} for {body}");
         assert!(!xml.contains("divRplyFwdMsg"), "got {xml} for {body}");
     }
+}
+
+#[test]
+fn eas_body_part_keeps_body_after_a_marker_in_a_dropped_subtree() {
+    let email = html_only_email(r#"<p>Real</p><svg>id="divRplyFwdMsg"</svg><p>After</p>"#);
+    let pref = crate::eas_sync_options::EasBodyPartPreference {
+        body_type: 2,
+        truncation_size: None,
+        all_or_none: None,
+        preview: None,
+    };
+    let xml = super::render_eas_body_part(&email, &pref);
+    assert!(xml.contains("Real"), "got {xml}");
+    assert!(xml.contains("After"), "got {xml}");
+    assert!(!xml.contains("divRplyFwdMsg"), "got {xml}");
 }
 
 #[test]

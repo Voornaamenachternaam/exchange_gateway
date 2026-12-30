@@ -966,6 +966,14 @@ pub(crate) fn render_eas_body_part(email: &JmapEmail, pref: &EasBodyPartPreferen
         None => sources.plain.map(plain_to_minimal_html).unwrap_or_default(),
     };
     let message_part = crate::html::sanitize_html(extract_html_message_part(&raw_html));
+    // A false marker inside a dropped subtree can leave only an empty prefix.
+    // In that case fall back to the whole sanitised body rather than returning
+    // an empty message part and losing the real body that follows.
+    let message_part = if message_part.is_empty() && !raw_html.trim().is_empty() {
+        crate::html::sanitize_html(&raw_html)
+    } else {
+        message_part
+    };
     let estimated = message_part.len();
     let withheld = pref.all_or_none == Some(true)
         && pref
@@ -1095,7 +1103,7 @@ pub(crate) fn plain_to_minimal_html(plain: &str) -> String {
 /// not include the quoted text of previous messages").
 pub(crate) fn extract_html_message_part(html: &str) -> &str {
     let lower = html.to_ascii_lowercase();
-    let raw_ranges = raw_text_ranges(&lower);
+    let non_markup_ranges = non_markup_ranges(&lower);
     for marker in [
         "<blockquote",
         "-----original message-----",
@@ -1108,7 +1116,7 @@ pub(crate) fn extract_html_message_part(html: &str) -> &str {
             // A marker inside script/style/title text or a comment is not
             // markup. Ignoring it avoids cutting a body down to a dropped
             // subtree, e.g. `<script>id="divRplyFwdMsg"</script><p>Real</p>`.
-            if raw_ranges
+            if non_markup_ranges
                 .iter()
                 .any(|(start, end)| *start <= pos && pos < *end)
             {
@@ -1127,22 +1135,30 @@ pub(crate) fn extract_html_message_part(html: &str) -> &str {
     html
 }
 
-const RAW_TEXT_ELEMENTS: &[&str] = &[
+const NON_MARKUP_ELEMENTS: &[&str] = &[
+    "applet",
+    "frameset",
     "iframe",
+    "math",
     "noembed",
     "noframes",
     "noscript",
+    "object",
     "plaintext",
     "script",
+    "select",
     "style",
+    "svg",
+    "template",
     "textarea",
     "title",
     "xmp",
 ];
 
-/// Byte ranges whose contents are not markup: comments and the contents of
-/// raw-text/RCDATA elements. `html` must already be ASCII-lowercased.
-fn raw_text_ranges(html: &str) -> Vec<(usize, usize)> {
+/// Byte ranges whose contents are not live markup: comments, raw-text/RCDATA
+/// elements, and subtrees the allow-list drops. `html` must already be
+/// ASCII-lowercased.
+fn non_markup_ranges(html: &str) -> Vec<(usize, usize)> {
     let bytes = html.as_bytes();
     let mut ranges = Vec::new();
     let mut i = 0usize;
@@ -1187,7 +1203,7 @@ fn raw_text_ranges(html: &str) -> Vec<(usize, usize)> {
             continue;
         };
         let content_start = tag_end.saturating_add(1);
-        if !closing && RAW_TEXT_ELEMENTS.contains(&name) {
+        if !closing && NON_MARKUP_ELEMENTS.contains(&name) {
             // Mask the whole element, including its start tag: a marker in a
             // dropped element's attributes is no more real than one in its
             // text.
