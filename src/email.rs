@@ -1095,6 +1095,7 @@ pub(crate) fn plain_to_minimal_html(plain: &str) -> String {
 /// not include the quoted text of previous messages").
 pub(crate) fn extract_html_message_part(html: &str) -> &str {
     let lower = html.to_ascii_lowercase();
+    let raw_ranges = raw_text_ranges(&lower);
     for marker in [
         "<blockquote",
         "-----original message-----",
@@ -1103,17 +1104,164 @@ pub(crate) fn extract_html_message_part(html: &str) -> &str {
         "id=\"appendonsend\"",
         "id=\"divrplyfwdmsg\"",
     ] {
-        if let Some(pos) = lower.find(marker) {
-            let cut = &html[..pos];
+        for (pos, _) in lower.match_indices(marker) {
+            // A marker inside script/style/title text or a comment is not
+            // markup. Ignoring it avoids cutting a body down to a dropped
+            // subtree, e.g. `<script>id="divRplyFwdMsg"</script><p>Real</p>`.
+            if raw_ranges
+                .iter()
+                .any(|(start, end)| *start <= pos && pos < *end)
+            {
+                continue;
+            }
+            let cut = html.get(..pos).unwrap_or(html);
             let trimmed = cut.trim_end();
             // An empty message part means the sender only quoted history;
             // return the whole body rather than an empty part.
             if !trimmed.is_empty() {
                 return trimmed;
             }
+            break;
         }
     }
     html
+}
+
+const RAW_TEXT_ELEMENTS: &[&str] = &[
+    "iframe",
+    "noembed",
+    "noframes",
+    "noscript",
+    "plaintext",
+    "script",
+    "style",
+    "textarea",
+    "title",
+    "xmp",
+];
+
+/// Byte ranges whose contents are not markup: comments and the contents of
+/// raw-text/RCDATA elements. `html` must already be ASCII-lowercased.
+fn raw_text_ranges(html: &str) -> Vec<(usize, usize)> {
+    let bytes = html.as_bytes();
+    let mut ranges = Vec::new();
+    let mut i = 0usize;
+    while let Some(&byte) = bytes.get(i) {
+        if byte != b'<' {
+            i = i.saturating_add(1);
+            continue;
+        }
+        let rest = html.get(i..).unwrap_or_default();
+        if rest.starts_with("<!--") {
+            let content_start = i.saturating_add(4);
+            match html.get(content_start..).and_then(|s| s.find("-->")) {
+                Some(rel) => {
+                    let end = content_start.saturating_add(rel).saturating_add(3);
+                    ranges.push((i, end));
+                    i = end;
+                }
+                None => {
+                    ranges.push((i, html.len()));
+                    break;
+                }
+            }
+            continue;
+        }
+        if rest.starts_with("<![cdata[") {
+            let content_start = i.saturating_add(9);
+            match html.get(content_start..).and_then(|s| s.find("]]>")) {
+                Some(rel) => {
+                    let end = content_start.saturating_add(rel).saturating_add(3);
+                    ranges.push((i, end));
+                    i = end;
+                }
+                None => {
+                    ranges.push((i, html.len()));
+                    break;
+                }
+            }
+            continue;
+        }
+        let Some((name, closing, tag_end)) = tag_name_and_end(html, i) else {
+            i = i.saturating_add(1);
+            continue;
+        };
+        let content_start = tag_end.saturating_add(1);
+        if !closing && RAW_TEXT_ELEMENTS.contains(&name) {
+            // Mask the whole element, including its start tag: a marker in a
+            // dropped element's attributes is no more real than one in its
+            // text.
+            if name == "plaintext" {
+                ranges.push((i, html.len()));
+                break;
+            }
+            match find_raw_close(html, content_start, name) {
+                Some(close_pos) => {
+                    ranges.push((i, close_pos));
+                    i = close_pos;
+                }
+                None => {
+                    ranges.push((i, html.len()));
+                    break;
+                }
+            }
+            continue;
+        }
+        i = content_start;
+    }
+    ranges
+}
+
+fn find_raw_close(html: &str, from: usize, name: &str) -> Option<usize> {
+    let needle = format!("</{name}");
+    let mut search = from;
+    while let Some(rel) = html.get(search..).and_then(|s| s.find(&needle)) {
+        let pos = search.saturating_add(rel);
+        let after = pos.saturating_add(needle.len());
+        match html.as_bytes().get(after) {
+            Some(byte) if byte.is_ascii_whitespace() || *byte == b'/' || *byte == b'>' => {
+                return Some(pos);
+            }
+            _ => search = after,
+        }
+    }
+    None
+}
+
+/// Return `(name, closing, index_of_'>')` for the tag starting at `start`.
+/// `html` must already be ASCII-lowercased.
+fn tag_name_and_end(html: &str, start: usize) -> Option<(&str, bool, usize)> {
+    let bytes = html.as_bytes();
+    let mut i = start.saturating_add(1);
+    let closing = bytes.get(i) == Some(&b'/');
+    if closing {
+        i = i.saturating_add(1);
+    }
+    let name_start = i;
+    while let Some(&byte) = bytes.get(i) {
+        if byte.is_ascii_whitespace() || byte == b'/' || byte == b'>' {
+            break;
+        }
+        i = i.saturating_add(1);
+    }
+    if i == name_start {
+        return None;
+    }
+    let name = html.get(name_start..i)?;
+    let mut quote = 0u8;
+    while let Some(&byte) = bytes.get(i) {
+        if quote != 0 {
+            if byte == quote {
+                quote = 0;
+            }
+        } else if byte == b'\'' || byte == b'"' {
+            quote = byte;
+        } else if byte == b'>' {
+            return Some((name, closing, i));
+        }
+        i = i.saturating_add(1);
+    }
+    None
 }
 
 /// The stable 16-byte conversation GUID for one email's thread

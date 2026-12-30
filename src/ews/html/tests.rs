@@ -252,6 +252,16 @@ fn mismatched_end_tags_charge_the_open_formatting_stack() {
 }
 
 #[test]
+fn non_formatting_start_tags_charge_the_open_stack() {
+    // 700 active formatting elements make every following start tag walk a
+    // 700-deep stack. A wide run of closed spans must not hide that work.
+    let html = format!("{}x{}", "<b>".repeat(700), "<span></span>".repeat(20_000));
+    assert!(reconstruction_cost(&html) > MAX_RECONSTRUCTION_COST);
+    let cleaned = sanitize_html(&html);
+    assert!(!cleaned.contains("<span>"), "budget bypass must fall back");
+}
+
+#[test]
 fn deep_non_formatting_nesting_uses_text_fallback() {
     let html = "<div>".repeat(2000);
     assert!(reconstruction_cost(&html) > MAX_RECONSTRUCTION_COST);

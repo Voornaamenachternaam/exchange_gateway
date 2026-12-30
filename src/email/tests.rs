@@ -267,6 +267,27 @@ fn eas_body_part_extracts_the_quote_marker_before_sanitizing() {
 }
 
 #[test]
+fn eas_body_part_ignores_quote_markers_inside_raw_text_and_comments() {
+    for body in [
+        r#"<script>id="divRplyFwdMsg"</script><p>Real</p>"#,
+        r#"<script id="divRplyFwdMsg">x</script><p>Real</p>"#,
+        r#"<!-- id="divRplyFwdMsg" --><p>Real</p>"#,
+        r#"<style>.x{content:"divRplyFwdMsg"}</style><p>Real</p>"#,
+    ] {
+        let email = html_only_email(body);
+        let pref = crate::eas_sync_options::EasBodyPartPreference {
+            body_type: 2,
+            truncation_size: None,
+            all_or_none: None,
+            preview: None,
+        };
+        let xml = super::render_eas_body_part(&email, &pref);
+        assert!(xml.contains("Real"), "got {xml} for {body}");
+        assert!(!xml.contains("divRplyFwdMsg"), "got {xml} for {body}");
+    }
+}
+
+#[test]
 fn ews_message_xml_upper_bound_accounts_for_per_header_markup() {
     // Many SHORT header fields: the rendered size grows with the header COUNT
     // (~64 bytes of markup each), which `src × 6` cannot see because the markup

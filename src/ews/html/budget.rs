@@ -374,6 +374,10 @@ impl TokenSink for FormattingCost {
                         if opens_element(&tag.name, tag.self_closing) {
                             self.push_open(tag.name.clone());
                         }
+                        // Every start tag makes the tree builder walk the open
+                        // stack; charge it so a shallow but very wide run cannot
+                        // hide repeated reconstruction work.
+                        self.charge_depth();
                     }
                     if is_raw_text(&tag.name) && !self.in_foreign() {
                         self.raw_text.replace(Some(tag.name));
