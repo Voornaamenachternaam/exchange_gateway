@@ -167,6 +167,25 @@ fn nested_formatting_bomb_uses_text_fallback() {
 }
 
 #[test]
+fn mismatched_end_tags_charge_the_open_formatting_stack() {
+    // 700 formatting start tags stay under budget, but every non-formatting
+    // end tag forces the tree builder to scan that open stack. Charging the
+    // scan makes the body fall back before it reaches ammonia.
+    let html = format!("{}hello{}", "<b>".repeat(700), "</div>".repeat(1000));
+    assert!(reconstruction_cost(&html) > MAX_RECONSTRUCTION_COST);
+    let cleaned = sanitize_html(&html);
+    assert!(!cleaned.contains("<b>"), "budget bypass must fall back");
+    assert!(cleaned.contains("hello"));
+}
+
+#[test]
+fn self_closing_foreign_dropped_tags_do_not_swallow_following_text() {
+    assert_eq!(text_fallback("<svg/>hello"), "hello");
+    assert_eq!(text_fallback("<math/>world"), "world");
+    assert_eq!(text_fallback("<svg>bad</svg>good"), "good");
+}
+
+#[test]
 fn text_fallback_escapes_and_breaks_blocks() {
     assert_eq!(
         text_fallback("<p>a &lt; b</p><script>alert(1)</script>\nnext"),

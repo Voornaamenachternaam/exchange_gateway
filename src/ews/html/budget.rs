@@ -133,6 +133,11 @@ impl TokenSink for FormattingCost {
                         open.set(open.get().saturating_sub(1));
                         self.total.set(self.total.get().saturating_sub(1));
                     }
+                    // A mismatched end tag still makes the tree builder scan the
+                    // open formatting stack. Charge it so a body cannot keep a
+                    // deep formatting stack alive while flooding the parser with
+                    // non-formatting end tags.
+                    (TagKind::EndTag, _) if self.total.get() > 0 => self.charge(),
                     (TagKind::EndTag, _) => {}
                 }
             }
@@ -158,7 +163,12 @@ impl TokenSink for TextContent {
             Token::TagToken(tag) => {
                 if skipping.is_none() {
                     if matches!(tag.kind, TagKind::StartTag) {
-                        if is_dropped_with_content(&tag.name) {
+                        // Self-closing foreign elements (`<svg/>`, `<math/>`) do
+                        // not emit an end tag; treating them as an open dropped
+                        // subtree would swallow the rest of the document.
+                        let self_closing_foreign =
+                            tag.self_closing && matches!(tag.name.as_ref(), "svg" | "math");
+                        if is_dropped_with_content(&tag.name) && !self_closing_foreign {
                             *skipping = Some((tag.name, 0));
                         } else if is_line_break(&tag.name) {
                             self.text.borrow_mut().push('\n');
