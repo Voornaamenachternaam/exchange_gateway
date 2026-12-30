@@ -228,6 +228,19 @@ pub struct HtmlFilter(Builder<'static>);
 
 impl HtmlFilter {
     pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn filter(&self, html: &str) -> String {
+        if reconstruction_cost(html) > MAX_RECONSTRUCTION_COST {
+            return text_fallback(html);
+        }
+        self.0.clean(html).to_string()
+    }
+}
+
+impl Default for HtmlFilter {
+    fn default() -> Self {
         let mut builder = Builder::empty();
         builder
             .tags(TAGS.iter().copied().collect())
@@ -243,22 +256,6 @@ impl HtmlFilter {
             .filter_style_properties(STYLE_PROPERTIES.iter().copied().collect())
             .attribute_filter(filter_attribute);
         HtmlFilter(builder)
-    }
-
-    pub fn filter(&self, html: &str) -> String {
-        if reconstruction_cost(html) > MAX_RECONSTRUCTION_COST {
-            return text_fallback(html);
-        }
-        self.0.clean(html).to_string()
-    }
-}
-
-impl Default for HtmlFilter {
-    // Delegating to `new` is the standard Rust idiom here; DeepSource's
-    // RS-A1008 heuristic treats a `Self`-returning call in `default` as risky.
-    // skipcq: RS-A1008
-    fn default() -> Self {
-        Self::new()
     }
 }
 
