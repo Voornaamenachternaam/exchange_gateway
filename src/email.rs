@@ -811,6 +811,89 @@ pub(crate) fn sanitize_for_xml(s: &str) -> String {
         .collect()
 }
 
+/// Produce the negotiated EAS rendition from the already-sanitised sources
+/// ([MS-ASAIRS] §2.2.2.3.2: plain text and HTML are interconvertible).
+fn eas_full_content(
+    body_type: u8,
+    native_content: &str,
+    html: Option<&str>,
+    plain: Option<&str>,
+) -> String {
+    match body_type {
+        1 => plain.map_or_else(
+            || html.map(html_to_plain_text).unwrap_or_default(),
+            str::to_owned,
+        ),
+        2 => html.map_or_else(
+            || plain.map(plain_to_minimal_html).unwrap_or_default(),
+            str::to_owned,
+        ),
+        // RTF is only negotiated when the native format is RTF; the JMAP
+        // backend stores no RTF, so fall back to the native rendition. A Type
+        // 4 (MIME) body is never negotiated for conversion from a non-MIME
+        // native format (see `is_convertible`); serve the native rendition
+        // truthfully if one slipped through.
+        _ => native_content.to_owned(),
+    }
+}
+
+/// EstimatedDataSize is the full size in the returned format
+/// ([MS-ASAIRS] §2.2.2.23.2). A truncated JMAP part reports its declared full
+/// size; otherwise measure the sanitised/converted content actually returned.
+fn eas_true_size(
+    sources: &BodySources<'_>,
+    body_type: u8,
+    full_len: usize,
+    html_present: bool,
+) -> u64 {
+    let measured = full_len as u64;
+    match body_type {
+        1 if sources.plain_truncated => sources.plain_true_size.unwrap_or(measured),
+        2 if sources.html_truncated && html_present => sources.html_true_size.unwrap_or(measured),
+        _ => measured,
+    }
+}
+
+/// Truncated reports both an EAS TruncationSize cut and a JMAP-side
+/// isTruncated cut ([MS-ASAIRS] §2.2.2.38, RFC 8621 §4.1.4).
+fn eas_jmap_truncated(sources: &BodySources<'_>, body_type: u8, html_present: bool) -> bool {
+    match body_type {
+        1 => sources.plain_truncated,
+        2 => sources.html_truncated && html_present,
+        _ => false,
+    }
+}
+
+fn eas_body_data(
+    data_withheld: bool,
+    truncation_size: Option<u32>,
+    full_content: &str,
+    jmap_truncated: bool,
+) -> (String, bool) {
+    if data_withheld {
+        // The client's whole chain was AllOrNone-skipped: it forbade a
+        // truncated response, so no Data is returned — only the size
+        // announcement that lets it ItemOperations-Fetch the full item.
+        return (String::new(), false);
+    }
+    match truncation_size {
+        Some(limit) => {
+            let (slice, cut) = truncate_utf8_bytes(full_content, limit);
+            (slice.to_owned(), cut || jmap_truncated)
+        }
+        None => (full_content.to_owned(), jmap_truncated),
+    }
+}
+
+/// Preview source: the plain-text rendition of the body
+/// ([MS-ASAIRS] §2.2.2.35.1).
+fn eas_preview_source(plain: Option<&str>, html: Option<&str>) -> String {
+    plain.map_or_else(
+        || html.map(html_to_plain_text).unwrap_or_default(),
+        str::to_owned,
+    )
+}
+
 /// Render the `<AirSyncBase:Body>` element for one email, honoring the
 /// client's negotiated BodyPreference chain
 /// ([MS-ASAIRS] §2.2.2.12, §2.2.2.3.2, §2.2.2.40.2).
@@ -840,29 +923,7 @@ pub(crate) fn render_negotiated_eas_body(
         (NativeBodyType::PlainText, "")
     };
     let negotiated = negotiate_body(options, native, native_content.len());
-
-    // Produce the content in the negotiated format ([MS-ASAIRS] §2.2.2.3.2:
-    // plain text and HTML are interconvertible server-side).
-    let full_content: String = match negotiated.body_type {
-        1 => match sources.plain {
-            Some(plain) => plain.to_string(),
-            None => html.map(html_to_plain_text).unwrap_or_default(),
-        },
-        2 => match html {
-            Some(html) => html.to_string(),
-            None => sources.plain.map(plain_to_minimal_html).unwrap_or_default(),
-        },
-        // RTF is only negotiated when the native format is RTF; the JMAP
-        // backend stores no RTF, so fall back to the native rendition.
-        3 => native_content.to_string(),
-        // A Type 4 (MIME) body is never negotiated for conversion from a
-        // non-MIME native format (see `is_convertible`): the JMAP backend
-        // exposes structured bodyValues, not a raw RFC 5322 message, and
-        // labeling that content as MIME would misreport the body format. If
-        // a Type 4 preference slipped through, serve the native rendition
-        // truthfully instead.
-        _ => native_content.to_string(),
-    };
+    let full_content = eas_full_content(negotiated.body_type, native_content, html, sources.plain);
     // Conversion can grow the content (e.g. plain text wrapped into the
     // minimal HTML document for a Type 2 body). AllOrNone compares against
     // the bytes actually returned, so re-negotiate with the converted size
@@ -873,48 +934,21 @@ pub(crate) fn render_negotiated_eas_body(
         negotiated
     };
 
-    // EstimatedDataSize is the size of the full content in the returned
-    // format ([MS-ASAIRS] §2.2.2.23.2). When the JMAP part was truncated, its
-    // declared size is the only full-size value available; otherwise measure
-    // the sanitised/converted content actually returned, which can differ from
-    // the stored HTML after A4 filtering.
-    let true_size: u64 = match negotiated.body_type {
-        1 if sources.plain_truncated => {
-            sources.plain_true_size.unwrap_or(full_content.len() as u64)
-        }
-        2 if sources.html_truncated && html.is_some() => {
-            sources.html_true_size.unwrap_or(full_content.len() as u64)
-        }
-        _ => full_content.len() as u64,
-    };
-    // Truncated reports both an EAS TruncationSize cut and a JMAP-side
-    // isTruncated cut ([MS-ASAIRS] §2.2.2.38, RFC 8621 §4.1.4).
-    let jmap_truncated = match negotiated.body_type {
-        1 => sources.plain_truncated,
-        2 => sources.html_truncated && html.is_some(),
-        _ => false,
-    };
-    let (data, truncated) = if negotiated.data_withheld {
-        // The client's whole chain was AllOrNone-skipped: it forbade a
-        // truncated response, so no Data is returned — only the size
-        // announcement that lets it ItemOperations-Fetch the full item.
-        (String::new(), false)
-    } else {
-        match negotiated.truncation_size {
-            Some(limit) => {
-                let (slice, cut) = truncate_utf8_bytes(&full_content, limit);
-                (slice.to_owned(), cut || jmap_truncated)
-            }
-            None => (full_content.clone(), jmap_truncated),
-        }
-    };
-
-    // Preview source: the plain-text rendition of the body
-    // ([MS-ASAIRS] §2.2.2.35.1).
-    let plain_for_preview: String = match sources.plain {
-        Some(plain) => plain.to_string(),
-        None => html.map(html_to_plain_text).unwrap_or_default(),
-    };
+    let html_present = html.is_some();
+    let true_size = eas_true_size(
+        &sources,
+        negotiated.body_type,
+        full_content.len(),
+        html_present,
+    );
+    let jmap_truncated = eas_jmap_truncated(&sources, negotiated.body_type, html_present);
+    let (data, truncated) = eas_body_data(
+        negotiated.data_withheld,
+        negotiated.truncation_size,
+        &full_content,
+        jmap_truncated,
+    );
+    let plain_for_preview = eas_preview_source(sources.plain, html);
 
     let mut xml = String::with_capacity(512);
     let _ = write!(
