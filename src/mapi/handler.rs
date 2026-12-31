@@ -6677,15 +6677,14 @@ async fn open_staged_body_stream(
                     .map(|b| b.as_bytes().to_vec())
                     .unwrap_or_default(),
                 store::PR_BODY_HTML => c
-                    .body_html
-                    .as_ref()
-                    .map(|b| b.as_bytes().to_vec())
+                    .body_html_for_client()
+                    .map(|b| b.into_bytes())
                     .unwrap_or_default(),
                 // PR_RTF_COMPRESSED: a writable MS-OXRTFCP stream seeded with
                 // the current body so a read-modify-write sees existing content.
                 _ => {
                     let raw = crate::mapi::rtf::body_to_rtf(
-                        c.body_html.as_deref(),
+                        c.body_html_for_client().as_deref(),
                         c.body_text.as_deref(),
                     );
                     crate::mapi::rtf::compress(&raw).unwrap_or_default()

@@ -57,9 +57,10 @@ file starts with:
 
 - **Scope is per file.** Codec files today: `src/wbxml.rs`,
   `src/mapi/{encoding,data,converters,namedprops,transport,restrict,fxics,fxics_apply,rtf,tnef,nspi,rules,store,logon}.rs`,
-  `src/oab.rs`, and the shared escaping/string helpers in `src/util.rs`. Add a
-  new byte/text codec here when it lands. Do NOT put the set in
-  `Cargo.toml [lints.clippy]`: `src/ews.rs`, `src/eas.rs`,
+  `src/oab.rs`, `src/ews/html.rs` + `src/ews/html/budget.rs` (the A4 HTML
+  sanitiser and reconstruction budget), and the shared escaping/string helpers
+  in `src/util.rs`. Add a new byte/text codec here when it lands. Do NOT put
+  the set in `Cargo.toml [lints.clippy]`: `src/ews.rs`, `src/eas.rs`,
   `src/mapi/handler.rs` and `src/mapi/rops.rs` are dispatch/business logic with
   thousands of hits and are not codecs. The source-invariant test
   `src/codec_lint_tests.rs` fails if a listed file loses the attribute or gains
