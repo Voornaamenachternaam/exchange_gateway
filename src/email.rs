@@ -83,10 +83,13 @@ fn extract_jmap_body(email: &JmapEmail) -> (Cow<'_, str>, bool) {
             && let Some(first_part) = html_parts.first()
             && let Some(bv_entry) = bv.get(&first_part.part_id)
         {
-            return (
-                Cow::Owned(crate::html::sanitize_html(&bv_entry.value)),
-                true,
-            );
+            let sanitized = crate::html::sanitize_html(&bv_entry.value);
+            if sanitized.trim().is_empty()
+                && let Some(preview) = email.preview.as_deref().filter(|p| !p.is_empty())
+            {
+                return (Cow::Borrowed(preview), false);
+            }
+            return (Cow::Owned(sanitized), true);
         }
     }
     // Last resort: use preview (plain text snippet) to avoid empty body
@@ -824,7 +827,11 @@ pub(crate) fn render_negotiated_eas_body(
     // negotiation or plain-text conversion sees it. Both the native content
     // and every HTML-derived branch use this one sanitised value.
     let sanitized_html = sources.html.map(crate::html::sanitize_html);
-    let html = sanitized_html.as_deref();
+    // A body that was entirely active content sanitises to nothing; prefer the
+    // plain rendition rather than serving an empty HTML body.
+    let html = sanitized_html
+        .as_deref()
+        .filter(|html| !html.trim().is_empty());
     let (native, native_content): (NativeBodyType, &str) = if let Some(html) = html {
         (NativeBodyType::Html, html)
     } else if let Some(plain) = sources.plain {
@@ -875,14 +882,16 @@ pub(crate) fn render_negotiated_eas_body(
         1 if sources.plain_truncated => {
             sources.plain_true_size.unwrap_or(full_content.len() as u64)
         }
-        2 if sources.html_truncated => sources.html_true_size.unwrap_or(full_content.len() as u64),
+        2 if sources.html_truncated && html.is_some() => {
+            sources.html_true_size.unwrap_or(full_content.len() as u64)
+        }
         _ => full_content.len() as u64,
     };
     // Truncated reports both an EAS TruncationSize cut and a JMAP-side
     // isTruncated cut ([MS-ASAIRS] §2.2.2.38, RFC 8621 §4.1.4).
     let jmap_truncated = match negotiated.body_type {
         1 => sources.plain_truncated,
-        2 => sources.html_truncated,
+        2 => sources.html_truncated && html.is_some(),
         _ => false,
     };
     let (data, truncated) = if negotiated.data_withheld {
@@ -961,19 +970,32 @@ pub(crate) fn render_eas_body_part(email: &JmapEmail, pref: &EasBodyPartPreferen
     // unquoted part from the original markup first: sanitisation drops the
     // Outlook `id="divRplyFwdMsg"` marker, so extracting afterwards would
     // return the quoted history as well.
-    let raw_html = match sources.html {
-        Some(html) => html.to_string(),
-        None => sources.plain.map(plain_to_minimal_html).unwrap_or_default(),
+    let (raw_html, has_html_source) = match sources.html {
+        Some(html) => (html.to_string(), true),
+        None => (
+            sources.plain.map(plain_to_minimal_html).unwrap_or_default(),
+            false,
+        ),
     };
-    let message_part = crate::html::sanitize_html(extract_html_message_part(&raw_html));
+    let mut message_part = if has_html_source {
+        crate::html::sanitize_html(extract_html_message_part(&raw_html))
+    } else {
+        // A plain-text body has no quote-history markup; a marker in the
+        // literal text is not a quote boundary.
+        crate::html::sanitize_html(&raw_html)
+    };
     // A false marker inside a dropped subtree can leave only an empty prefix.
     // In that case fall back to the whole sanitised body rather than returning
-    // an empty message part and losing the real body that follows.
-    let message_part = if message_part.is_empty() && !raw_html.trim().is_empty() {
-        crate::html::sanitize_html(&raw_html)
-    } else {
-        message_part
-    };
+    // an empty message part and losing the real body that follows. If the HTML
+    // was entirely active content, fall back to the plain rendition.
+    if message_part.is_empty() && !raw_html.trim().is_empty() {
+        message_part = crate::html::sanitize_html(&raw_html);
+    }
+    if message_part.is_empty()
+        && let Some(plain) = sources.plain
+    {
+        message_part = crate::html::sanitize_html(&plain_to_minimal_html(plain));
+    }
     let estimated = message_part.len();
     let withheld = pref.all_or_none == Some(true)
         && pref
@@ -1103,22 +1125,26 @@ pub(crate) fn plain_to_minimal_html(plain: &str) -> String {
 /// not include the quoted text of previous messages").
 pub(crate) fn extract_html_message_part(html: &str) -> &str {
     let lower = html.to_ascii_lowercase();
-    let non_markup_ranges = non_markup_ranges(&lower);
+    let scan = MarkupScan::scan(&lower);
     for marker in [
         "<blockquote",
         "-----original message-----",
         "\"gmail_quote\"",
+        "'gmail_quote'",
         "name=\"quote\"",
+        "name='quote'",
         "id=\"appendonsend\"",
+        "id='appendonsend'",
         "id=\"divrplyfwdmsg\"",
+        "id='divrplyfwdmsg'",
     ] {
         for (pos, _) in lower.match_indices(marker) {
             // A marker inside script/style/title text or a comment is not
             // markup. Ignoring it avoids cutting a body down to a dropped
             // subtree, e.g. `<script>id="divRplyFwdMsg"</script><p>Real</p>`.
-            if non_markup_ranges
-                .iter()
-                .any(|(start, end)| *start <= pos && pos < *end)
+            if in_non_markup_range(&scan.non_markup, pos)
+                || in_non_markup_range(&scan.attribute_values, pos)
+                || !quote_marker_is_live(html, pos, marker, &scan.tags)
             {
                 continue;
             }
@@ -1135,97 +1161,212 @@ pub(crate) fn extract_html_message_part(html: &str) -> &str {
     html
 }
 
-const NON_MARKUP_ELEMENTS: &[&str] = &[
-    "applet",
-    "frameset",
-    "iframe",
-    "math",
-    "noembed",
-    "noframes",
-    "noscript",
-    "object",
-    "plaintext",
-    "script",
-    "select",
-    "style",
-    "svg",
-    "template",
-    "textarea",
-    "title",
-    "xmp",
-];
-
-/// Byte ranges whose contents are not live markup: comments, raw-text/RCDATA
-/// elements, and subtrees the allow-list drops. `html` must already be
-/// ASCII-lowercased.
-fn non_markup_ranges(html: &str) -> Vec<(usize, usize)> {
-    let bytes = html.as_bytes();
-    let mut ranges = Vec::new();
-    let mut i = 0usize;
-    while let Some(&byte) = bytes.get(i) {
-        if byte != b'<' {
-            i = i.saturating_add(1);
-            continue;
+fn quote_marker_is_live(html: &str, pos: usize, marker: &str, tags: &[(usize, usize)]) -> bool {
+    match marker {
+        "<blockquote" => is_start_tag_named(html, pos, "blockquote"),
+        "-----original message-----" => !inside_tag(tags, pos),
+        "\"gmail_quote\"" | "'gmail_quote'" => {
+            inside_tag(tags, pos) && preceded_by_equals(html, pos)
         }
-        let rest = html.get(i..).unwrap_or_default();
-        if rest.starts_with("<!--") {
-            let content_start = i.saturating_add(4);
-            match html.get(content_start..).and_then(|s| s.find("-->")) {
-                Some(rel) => {
-                    let end = content_start.saturating_add(rel).saturating_add(3);
-                    ranges.push((i, end));
-                    i = end;
-                }
-                None => {
-                    ranges.push((i, html.len()));
-                    break;
-                }
-            }
-            continue;
+        "name=\"quote\""
+        | "name='quote'"
+        | "id=\"appendonsend\""
+        | "id='appendonsend'"
+        | "id=\"divrplyfwdmsg\""
+        | "id='divrplyfwdmsg'" => {
+            enclosing_tag_range(tags, pos).is_some_and(|(start, _)| {
+                html.as_bytes().get(start.saturating_add(1)) != Some(&b'/')
+            }) && at_attribute_boundary(html, pos)
         }
-        if rest.starts_with("<![cdata[") {
-            let content_start = i.saturating_add(9);
-            match html.get(content_start..).and_then(|s| s.find("]]>")) {
-                Some(rel) => {
-                    let end = content_start.saturating_add(rel).saturating_add(3);
-                    ranges.push((i, end));
-                    i = end;
-                }
-                None => {
-                    ranges.push((i, html.len()));
-                    break;
-                }
-            }
-            continue;
-        }
-        let Some((name, closing, tag_end)) = tag_name_and_end(html, i) else {
-            i = i.saturating_add(1);
-            continue;
-        };
-        let content_start = tag_end.saturating_add(1);
-        if !closing && NON_MARKUP_ELEMENTS.contains(&name) {
-            // Mask the whole element, including its start tag: a marker in a
-            // dropped element's attributes is no more real than one in its
-            // text.
-            if name == "plaintext" {
-                ranges.push((i, html.len()));
-                break;
-            }
-            match find_raw_close(html, content_start, name) {
-                Some(close_pos) => {
-                    ranges.push((i, close_pos));
-                    i = close_pos;
-                }
-                None => {
-                    ranges.push((i, html.len()));
-                    break;
-                }
-            }
-            continue;
-        }
-        i = content_start;
+        _ => true,
     }
-    ranges
+}
+
+fn inside_tag(tags: &[(usize, usize)], pos: usize) -> bool {
+    enclosing_tag_range(tags, pos).is_some()
+}
+
+fn enclosing_tag_range(tags: &[(usize, usize)], pos: usize) -> Option<(usize, usize)> {
+    let index = tags.partition_point(|(start, _)| *start <= pos);
+    index
+        .checked_sub(1)
+        .and_then(|index| tags.get(index).copied())
+        .filter(|(_, end)| pos < *end)
+}
+
+fn is_start_tag_named(html: &str, pos: usize, name: &str) -> bool {
+    let Some(rest) = html.get(pos.saturating_add(1)..) else {
+        return false;
+    };
+    let Some(after_name) = rest.strip_prefix(name) else {
+        return false;
+    };
+    after_name
+        .as_bytes()
+        .first()
+        .is_none_or(|byte| byte.is_ascii_whitespace() || *byte == b'/' || *byte == b'>')
+}
+
+fn at_attribute_boundary(html: &str, pos: usize) -> bool {
+    html.as_bytes()
+        .get(pos.saturating_sub(1))
+        .is_some_and(|byte| byte.is_ascii_whitespace() || *byte == b'<' || *byte == b'/')
+}
+
+fn preceded_by_equals(html: &str, pos: usize) -> bool {
+    html.get(..pos)
+        .is_some_and(|before| before.trim_end().ends_with('='))
+}
+
+fn in_non_markup_range(ranges: &[(usize, usize)], pos: usize) -> bool {
+    let index = ranges.partition_point(|(start, _)| *start <= pos);
+    index
+        .checked_sub(1)
+        .and_then(|index| ranges.get(index))
+        .is_some_and(|(_, end)| pos < *end)
+}
+
+#[derive(Default)]
+struct MarkupScan {
+    non_markup: Vec<(usize, usize)>,
+    attribute_values: Vec<(usize, usize)>,
+    tags: Vec<(usize, usize)>,
+}
+
+impl MarkupScan {
+    /// Byte ranges whose contents are not live markup: comments, raw-text/
+    /// RCDATA elements, and subtrees the allow-list drops. `html` must already
+    /// be ASCII-lowercased. Ranges are non-overlapping and sorted by start.
+    fn scan(html: &str) -> Self {
+        let bytes = html.as_bytes();
+        let mut out = Self::default();
+        let mut i = 0usize;
+        while let Some(&byte) = bytes.get(i) {
+            if byte != b'<' {
+                i = i.saturating_add(1);
+                continue;
+            }
+            let rest = html.get(i..).unwrap_or_default();
+            if rest.starts_with("<!--") {
+                let content_start = i.saturating_add(4);
+                match find_comment_end(html, content_start) {
+                    Some(end) => {
+                        out.non_markup.push((i, end));
+                        i = end;
+                    }
+                    None => {
+                        out.non_markup.push((i, html.len()));
+                        break;
+                    }
+                }
+                continue;
+            }
+            if rest.starts_with("<![cdata[") {
+                let content_start = i.saturating_add(9);
+                match html.get(content_start..).and_then(|s| s.find("]]>")) {
+                    Some(rel) => {
+                        let end = content_start.saturating_add(rel).saturating_add(3);
+                        out.non_markup.push((i, end));
+                        i = end;
+                    }
+                    None => {
+                        out.non_markup.push((i, html.len()));
+                        break;
+                    }
+                }
+                continue;
+            }
+            if rest.starts_with("<!") || rest.starts_with("<?") {
+                match html.get(i..).and_then(|s| s.find('>')) {
+                    Some(rel) => {
+                        let end = i.saturating_add(rel).saturating_add(1);
+                        out.non_markup.push((i, end));
+                        i = end;
+                    }
+                    None => {
+                        out.non_markup.push((i, html.len()));
+                        break;
+                    }
+                }
+                continue;
+            }
+            let Some((name, closing, tag_end)) = tag_name_and_end(html, i) else {
+                // An unterminated tag/comment consumes the rest as text; there
+                // is no later live markup to scan.
+                if is_unterminated_markup_start(html, i) {
+                    break;
+                }
+                i = i.saturating_add(1);
+                continue;
+            };
+            out.tags.push((i, tag_end));
+            out.collect_attribute_values(html, i, tag_end);
+            let content_start = tag_end.saturating_add(1);
+            let self_closing_foreign = is_self_closing_foreign(html, name, closing, tag_end);
+            if !closing && !self_closing_foreign && crate::ews::html::is_dropped_with_content(name)
+            {
+                // Mask the whole element, including its start tag: a marker in
+                // a dropped element's attributes is no more real than one in
+                // its text. A self-closing foreign element has no content to
+                // mask.
+                if name == "plaintext" {
+                    out.non_markup.push((i, html.len()));
+                    break;
+                }
+                match find_dropped_close(html, content_start, name) {
+                    Some(close_pos) => {
+                        out.non_markup.push((i, close_pos));
+                        i = close_pos;
+                    }
+                    None => {
+                        out.non_markup.push((i, html.len()));
+                        break;
+                    }
+                }
+                continue;
+            }
+            i = content_start;
+        }
+        out
+    }
+
+    fn collect_attribute_values(&mut self, html: &str, start: usize, tag_end: usize) {
+        let bytes = html.as_bytes();
+        let mut quote = 0u8;
+        let mut quote_start = 0usize;
+        let mut i = start.saturating_add(1);
+        while i < tag_end {
+            if let Some(&byte) = bytes.get(i) {
+                if quote != 0 {
+                    if byte == quote {
+                        self.attribute_values
+                            .push((quote_start.saturating_add(1), i));
+                        quote = 0;
+                    }
+                } else if byte == b'\'' || byte == b'"' {
+                    quote = byte;
+                    quote_start = i;
+                }
+            }
+            i = i.saturating_add(1);
+        }
+    }
+}
+
+fn find_comment_end(html: &str, from: usize) -> Option<usize> {
+    let rest = html.get(from..)?;
+    let standard = rest
+        .find("-->")
+        .map(|end| from.saturating_add(end).saturating_add(3));
+    let bang = rest
+        .find("--!>")
+        .map(|end| from.saturating_add(end).saturating_add(4));
+    match (standard, bang) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 fn find_raw_close(html: &str, from: usize, name: &str) -> Option<usize> {
@@ -1244,6 +1385,138 @@ fn find_raw_close(html: &str, from: usize, name: &str) -> Option<usize> {
     None
 }
 
+/// Find the matching close tag for a dropped element, accounting for nested
+/// same-named elements. Raw-text elements use [`find_raw_close`]: their
+/// content is text, so the first matching close tag ends them.
+fn find_dropped_close(html: &str, from: usize, name: &str) -> Option<usize> {
+    if crate::ews::html::is_raw_text_element(name) {
+        return find_raw_close(html, from, name);
+    }
+    let mut depth = 1usize;
+    let mut i = from;
+    while let Some(rel) = html.get(i..).and_then(|s| s.find('<')) {
+        let pos = i.saturating_add(rel);
+        let rest = html.get(pos..).unwrap_or_default();
+        if rest.starts_with("<!--") {
+            let content_start = pos.saturating_add(4);
+            i = find_comment_end(html, content_start)?;
+            continue;
+        }
+        if rest.starts_with("<![cdata[") {
+            let content_start = pos.saturating_add(9);
+            let end = html.get(content_start..).and_then(|s| s.find("]]>"))?;
+            i = content_start.saturating_add(end).saturating_add(3);
+            continue;
+        }
+        if rest.starts_with("<!") || rest.starts_with("<?") {
+            let end = html.get(pos..).and_then(|s| s.find('>'))?;
+            i = pos.saturating_add(end).saturating_add(1);
+            continue;
+        }
+        let Some((tag_name, closing, tag_end)) = tag_name_and_end(html, pos) else {
+            if is_unterminated_markup_start(html, pos) {
+                return None;
+            }
+            i = pos.saturating_add(1);
+            continue;
+        };
+        let next = tag_end.saturating_add(1);
+        if tag_name == name {
+            if closing {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(pos);
+                }
+            } else if !is_self_closing_foreign(html, tag_name, closing, tag_end) {
+                depth = depth.saturating_add(1);
+            }
+        } else if !closing && breaks_out_of_foreign(tag_name) {
+            // An HTML start tag inside foreign content pops the foreign
+            // elements and is reprocessed in HTML. End the masked range at
+            // that tag so a marker in its live attributes or following HTML
+            // is still visible to extraction.
+            return Some(pos);
+        } else if !closing && tag_name == "plaintext" {
+            // `<plaintext>` consumes the rest of the document as text; no
+            // later close tag is live markup.
+            return None;
+        } else if !closing && crate::ews::html::is_raw_text_element(tag_name) {
+            i = find_raw_close(html, next, tag_name)?;
+            continue;
+        }
+        i = next;
+    }
+    None
+}
+
+fn is_self_closing_foreign(html: &str, name: &str, closing: bool, tag_end: usize) -> bool {
+    !closing
+        && matches!(name, "svg" | "math")
+        && html
+            .get(..tag_end)
+            .is_some_and(|prefix| prefix.trim_end().ends_with('/'))
+}
+
+fn breaks_out_of_foreign(name: &str) -> bool {
+    matches!(
+        name,
+        "b" | "big"
+            | "blockquote"
+            | "body"
+            | "br"
+            | "center"
+            | "code"
+            | "dd"
+            | "div"
+            | "dl"
+            | "dt"
+            | "em"
+            | "embed"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "head"
+            | "hr"
+            | "i"
+            | "img"
+            | "li"
+            | "listing"
+            | "menu"
+            | "meta"
+            | "nobr"
+            | "ol"
+            | "p"
+            | "pre"
+            | "ruby"
+            | "s"
+            | "small"
+            | "span"
+            | "strong"
+            | "strike"
+            | "sub"
+            | "sup"
+            | "table"
+            | "tt"
+            | "u"
+            | "ul"
+            | "var"
+    )
+}
+
+fn is_unterminated_markup_start(html: &str, start: usize) -> bool {
+    let bytes = html.as_bytes();
+    let mut i = start.saturating_add(1);
+    if bytes.get(i) == Some(&b'/') {
+        i = i.saturating_add(1);
+    }
+    bytes
+        .get(i)
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || matches!(byte, b'!' | b'?'))
+}
+
 /// Return `(name, closing, index_of_'>')` for the tag starting at `start`.
 /// `html` must already be ASCII-lowercased.
 fn tag_name_and_end(html: &str, start: usize) -> Option<(&str, bool, usize)> {
@@ -1252,6 +1525,9 @@ fn tag_name_and_end(html: &str, start: usize) -> Option<(&str, bool, usize)> {
     let closing = bytes.get(i) == Some(&b'/');
     if closing {
         i = i.saturating_add(1);
+    }
+    if !bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
+        return None;
     }
     let name_start = i;
     while let Some(&byte) = bytes.get(i) {

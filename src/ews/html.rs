@@ -115,8 +115,17 @@ const DROPPED_WITH_CONTENT: &[&str] = &[
     "xmp",
 ];
 
-pub(super) fn is_dropped_with_content(name: &str) -> bool {
+pub(crate) fn is_dropped_with_content(name: &str) -> bool {
     DROPPED_WITH_CONTENT.contains(&name)
+}
+
+/// Elements whose content is tokenised as text (raw text or RCDATA). Nested
+/// same-named tags inside them are text, not child elements.
+pub(crate) fn is_raw_text_element(name: &str) -> bool {
+    matches!(
+        name,
+        "iframe" | "noembed" | "noframes" | "script" | "style" | "textarea" | "title" | "xmp"
+    )
 }
 
 const GENERIC_ATTRIBUTES: &[&str] = &[
@@ -222,7 +231,7 @@ const STYLE_PROPERTIES: &[&str] = &[
     "word-spacing",
 ];
 
-const UNSAFE_STYLE: &[&str] = &["expression", "url(", "\\", "behavior", "binding"];
+const UNSAFE_STYLE: &[&str] = &["expression", "url(", "\\", "behavior", "binding", "/*"];
 
 pub struct HtmlFilter(Builder<'static>);
 
@@ -317,7 +326,9 @@ fn is_ascii_outside_strings(mut rest: &[u8]) -> bool {
             [b'/', b'*', tail @ ..] => memmem::find(tail, b"*/")
                 .and_then(|end| end.checked_add(2))
                 .and_then(|end| tail.get(end..)),
-            [byte, tail @ ..] if byte.is_ascii() => Some(tail),
+            [byte, tail @ ..] if byte.is_ascii() => (!byte.is_ascii_control()
+                || matches!(byte, b'\t' | b'\n' | b'\r' | 0x0c))
+            .then_some(tail),
             _ => None,
         };
         let Some(after) = after else {
@@ -346,13 +357,40 @@ fn is_url_ignored(c: char) -> bool {
         || c.is_whitespace()
         || matches!(
             c,
-            '\u{200B}'..='\u{200F}'
+            '\u{00AD}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
                 | '\u{202A}'..='\u{202E}'
                 | '\u{2060}'..='\u{206F}'
                 | '\u{FEFF}'
                 | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
                 | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0001}'
+                | '\u{E0020}'..='\u{E007F}'
         )
+}
+
+fn has_valid_scheme_prefix(value: &str) -> bool {
+    let Some(colon) = value.find(':') else {
+        return true;
+    };
+    let prefix = value.get(..colon).unwrap_or_default();
+    if prefix.contains(['/', '?', '#']) {
+        return true;
+    }
+    let mut chars = prefix.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
 /// `data:` URLs are only allowed where the caller opts in; the `accept`
@@ -362,12 +400,15 @@ fn accepts_data_url(value: &str, accept: impl Fn(&str) -> bool) -> bool {
     // URL parsers ignore several valid XML characters. Either transformation
     // can turn `java\x01script:` / `java\x7fscript:` into `javascript:`, so
     // reject any value that either step would change.
-    if value.chars().any(is_url_ignored) || !value.chars().all(is_xml_char) {
+    if value.chars().any(is_url_ignored)
+        || !value.chars().all(is_xml_char)
+        || !has_valid_scheme_prefix(value)
+    {
         return false;
     }
     match Url::parse(value) {
         Ok(url) if url.scheme() == "data" => accept(url.path()),
-        Ok(_) => true,
+        Ok(url) => URL_SCHEMES.iter().any(|scheme| *scheme == url.scheme()),
         Err(url::ParseError::RelativeUrlWithoutBase) => true,
         Err(_) => false,
     }

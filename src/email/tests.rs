@@ -264,6 +264,11 @@ fn eas_body_part_extracts_the_quote_marker_before_sanitizing() {
     let xml = super::render_eas_body_part(&email, &pref);
     assert!(xml.contains("New"), "got {xml}");
     assert!(!xml.contains("Old"), "quoted history must be cut: {xml}");
+
+    let email = html_only_email(r#"<p>New</p><div id='divRplyFwdMsg'>Old</div>"#);
+    let xml = super::render_eas_body_part(&email, &pref);
+    assert!(xml.contains("New"), "got {xml}");
+    assert!(!xml.contains("Old"), "quoted history must be cut: {xml}");
 }
 
 #[test]
@@ -302,6 +307,90 @@ fn eas_body_part_keeps_body_after_a_marker_in_a_dropped_subtree() {
     assert!(xml.contains("Real"), "got {xml}");
     assert!(xml.contains("After"), "got {xml}");
     assert!(!xml.contains("divRplyFwdMsg"), "got {xml}");
+}
+
+#[test]
+fn eas_body_part_extracts_past_a_self_closing_foreign_element() {
+    let email = html_only_email(r#"<p>real</p><svg/><div id="divRplyFwdMsg">quoted</div>"#);
+    let pref = crate::eas_sync_options::EasBodyPartPreference {
+        body_type: 2,
+        truncation_size: None,
+        all_or_none: None,
+        preview: None,
+    };
+    let xml = super::render_eas_body_part(&email, &pref);
+    assert!(xml.contains("real"), "got {xml}");
+    assert!(!xml.contains("quoted"), "got {xml}");
+}
+
+#[test]
+fn eas_body_part_masks_a_nested_dropped_subtree_to_its_outer_close() {
+    let email =
+        html_only_email(r#"<p>real</p><svg><svg></svg><div id="divRplyFwdMsg">quoted</div></svg>"#);
+    let pref = crate::eas_sync_options::EasBodyPartPreference {
+        body_type: 2,
+        truncation_size: None,
+        all_or_none: None,
+        preview: None,
+    };
+    let xml = super::render_eas_body_part(&email, &pref);
+    assert!(xml.contains("real"), "got {xml}");
+    assert!(!xml.contains("quoted"), "got {xml}");
+}
+
+#[test]
+fn eas_body_part_ignores_quote_marker_text_and_attribute_values() {
+    for body in [
+        r#"<p>New</p><p>id="divRplyFwdMsg"</p><p>Old</p>"#,
+        r#"<p>New</p><div title='id="divRplyFwdMsg"'>Old</div>"#,
+        r#"<p>New</p><div title='"gmail_quote"'>Old</div>"#,
+        r#"<p>New</p><div title="-----original message-----">Old</div>"#,
+    ] {
+        let email = html_only_email(body);
+        let pref = crate::eas_sync_options::EasBodyPartPreference {
+            body_type: 2,
+            truncation_size: None,
+            all_or_none: None,
+            preview: None,
+        };
+        let xml = super::render_eas_body_part(&email, &pref);
+        assert!(xml.contains("New"), "got {xml} for {body}");
+        assert!(xml.contains("Old"), "got {xml} for {body}");
+    }
+}
+
+#[test]
+fn eas_body_part_does_not_treat_plain_text_as_quote_markup() {
+    let mut values = HashMap::new();
+    values.insert(
+        "text".to_string(),
+        crate::jmap::JmapBodyValue {
+            value: r#"before id="divRplyFwdMsg" after"#.to_string(),
+            is_encoding_problem: None,
+            is_truncated: None,
+        },
+    );
+    let email = JmapEmail {
+        subject: Some("plain body".to_string()),
+        body_values: Some(values),
+        text_body: Some(vec![crate::jmap::JmapBodyPart {
+            part_id: "text".to_string(),
+            blob_id: None,
+            size: None,
+            content_type: Some("text/plain".to_string()),
+            charset: Some("utf-8".to_string()),
+        }]),
+        ..Default::default()
+    };
+    let pref = crate::eas_sync_options::EasBodyPartPreference {
+        body_type: 2,
+        truncation_size: None,
+        all_or_none: None,
+        preview: None,
+    };
+    let xml = super::render_eas_body_part(&email, &pref);
+    assert!(xml.contains("before"), "got {xml}");
+    assert!(xml.contains("after"), "got {xml}");
 }
 
 #[test]

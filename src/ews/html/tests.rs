@@ -50,6 +50,8 @@ fn unsafe_style_keywords_are_case_insensitive() {
         "color:red;BeHaViOr:url(x)",
         "color:red;binding:url(x)",
         "color:red;expression(alert(1))",
+        "color:red;expre/**/ssion(alert(1))",
+        "color:red;background:u/**/rl(x)",
         "color:red;background:uRl(x)",
     ] {
         let html = format!(r#"<span style="{value}">x</span>"#);
@@ -118,6 +120,30 @@ fn dangerous_url_schemes_are_dropped() {
     let cleaned = sanitize_html("<a href=\"java&#xFFFE;script:alert(1)\">x</a>");
     assert!(!cleaned.contains("script:"), "got {cleaned}");
     assert!(!cleaned.contains("href"), "got {cleaned}");
+
+    // Scheme matching is explicit and case-insensitive in the URL parser.
+    for value in [
+        "JaVaScRiPt:alert(1)",
+        "vbscript:msgbox(1)",
+        "file:///etc/passwd",
+        "blob:https://example.com/x",
+    ] {
+        let html = format!(r#"<a href="{value}">x</a>"#);
+        let cleaned = sanitize_html(&html);
+        assert!(!cleaned.contains("href"), "got {cleaned} for {value}");
+    }
+
+    // The explicit allow-list still keeps the schemes the gateway supports.
+    for value in [
+        "https://example.com/",
+        "mailto:a@example.com",
+        "cid:part1",
+        "/relative",
+    ] {
+        let html = format!(r#"<a href="{value}">x</a>"#);
+        let cleaned = sanitize_html(&html);
+        assert!(cleaned.contains("href"), "got {cleaned} for {value}");
+    }
 }
 
 #[test]
@@ -144,7 +170,17 @@ fn url_values_with_ignored_characters_are_dropped() {
     // U+007F is valid XML and survives `sanitize_for_xml`, but URL parsers
     // may discard it while resolving the scheme. The same applies to
     // whitespace and format characters that are invisible in the message.
-    for entity in ["&#x7F;", "&#xA0;", "&#x2028;", "&#x2029;"] {
+    for entity in [
+        "&#x7F;",
+        "&#xA0;",
+        "&#xAD;",
+        "&#x180E;",
+        "&#x2028;",
+        "&#x2029;",
+        "&#x1BCA0;",
+        "&#xE0041;",
+        "&#xFFFD;",
+    ] {
         let html = format!(r#"<a href="java{entity}script:alert(1)">x</a>"#);
         let cleaned = sanitize_html(&html);
         assert!(!cleaned.contains("href"), "got {cleaned} for {entity}");
@@ -252,6 +288,52 @@ fn mismatched_end_tags_charge_the_open_formatting_stack() {
 }
 
 #[test]
+fn active_formatting_end_tag_flood_charges_the_active_list() {
+    // Closing the block removes the formatting elements from the open stack
+    // but not from the active-formatting list. Adoption still scans that list
+    // for every formatting end tag.
+    let html = format!("<div>{}</div>{}", "<b>".repeat(700), "</i>".repeat(20_000));
+    assert!(reconstruction_cost(&html) > MAX_RECONSTRUCTION_COST);
+    assert!(
+        !sanitize_html(&html).contains("<b>"),
+        "budget bypass must fall back"
+    );
+}
+
+#[test]
+fn reconstructed_active_formatting_raises_the_charged_depth() {
+    // One span reconstructs the 700 active `<b>` elements onto the open stack.
+    // A later flood of unmatched end tags must charge that reconstructed depth,
+    // not just the explicit (now empty) stack.
+    let html = format!(
+        "<div>{}</div><span></span>{}",
+        "<b>".repeat(700),
+        "</div>".repeat(20_000)
+    );
+    assert!(reconstruction_cost(&html) > MAX_RECONSTRUCTION_COST);
+    assert!(
+        !sanitize_html(&html).contains("<span>"),
+        "budget bypass must fall back"
+    );
+}
+
+#[test]
+fn active_formatting_start_tag_flood_charges_the_active_list() {
+    // A non-formatting start tag reconstructs the active formatting elements
+    // before insertion, so it must charge the active list, not just the stack.
+    let html = format!(
+        "<div>{}</div>{}",
+        "<b>".repeat(700),
+        "<span></span>".repeat(10_000)
+    );
+    assert!(reconstruction_cost(&html) > MAX_RECONSTRUCTION_COST);
+    assert!(
+        !sanitize_html(&html).contains("<span>"),
+        "budget bypass must fall back"
+    );
+}
+
+#[test]
 fn non_formatting_start_tags_charge_the_open_stack() {
     // 700 active formatting elements make every following start tag walk a
     // 700-deep stack. A wide run of closed spans must not hide that work.
@@ -303,6 +385,13 @@ fn raw_text_end_tags_do_not_close_formatting_elements() {
     // budget must not let the active formatting list grow for free.
     let html = "<b><title></b></title>".repeat(1000);
     assert!(reconstruction_cost(&html) > MAX_RECONSTRUCTION_COST);
+}
+
+#[test]
+fn text_fallback_handles_nested_self_closing_foreign_elements() {
+    let text = text_fallback("<svg><svg/></svg><p>after</p>");
+    assert!(text.contains("after"), "got {text}");
+    assert!(!text.contains("svg"), "got {text}");
 }
 
 #[test]

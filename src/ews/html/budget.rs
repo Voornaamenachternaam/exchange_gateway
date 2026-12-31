@@ -14,7 +14,7 @@
 // quadratic. When the cost exceeds `MAX_RECONSTRUCTION_COST`, the caller uses
 // `text_fallback`: tokenize once more, keep text only, and escape it.
 
-use super::is_dropped_with_content;
+use super::{is_dropped_with_content, is_raw_text_element};
 use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::{
     BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
@@ -52,13 +52,6 @@ fn formatting_index(name: &str) -> Option<usize> {
         "u" => Some(13),
         _ => None,
     }
-}
-
-fn is_raw_text(name: &str) -> bool {
-    matches!(
-        name,
-        "iframe" | "noembed" | "noframes" | "script" | "style" | "textarea" | "title" | "xmp"
-    )
 }
 
 fn is_line_break(name: &str) -> bool {
@@ -210,8 +203,16 @@ impl FormattingCost {
     }
 
     fn charge_depth(&self) {
-        let depth = u64::try_from(self.stack.borrow().len()).unwrap_or(u64::MAX);
-        self.cost.set(self.cost.get().saturating_add(depth));
+        // Active-formatting elements may be reconstructed onto the open stack
+        // by a later start tag even when they are not on it now. Charge both
+        // the explicit stack and the active list so an end-tag flood after
+        // such a reconstruction cannot hide the real depth.
+        let stack = u64::try_from(self.stack.borrow().len()).unwrap_or(u64::MAX);
+        self.cost.set(
+            self.cost
+                .get()
+                .saturating_add(stack.saturating_add(self.total.get())),
+        );
     }
 
     fn count_start(&self) {
@@ -340,6 +341,9 @@ impl TokenSink for FormattingCost {
     type Handle = ();
 
     fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<()> {
+        if self.cost.get() == u64::MAX {
+            return TokenSinkResult::Continue;
+        }
         let raw_name = self.raw_text.borrow().clone();
         if let Some(raw) = raw_name {
             let closes = matches!(
@@ -374,17 +378,26 @@ impl TokenSink for FormattingCost {
                         if opens_element(&tag.name, tag.self_closing) {
                             self.push_open(tag.name.clone());
                         }
-                        // Every start tag makes the tree builder walk the open
-                        // stack; charge it so a shallow but very wide run cannot
-                        // hide repeated reconstruction work.
+                        // A non-formatting start tag reconstructs the active
+                        // formatting elements before insertion, and the tree
+                        // builder also walks the open stack. Charge both so a
+                        // wide run cannot hide either walk.
+                        self.charge();
                         self.charge_depth();
                     }
-                    if is_raw_text(&tag.name) && !self.in_foreign() {
+                    if is_raw_text_element(&tag.name) && !self.in_foreign() {
                         self.raw_text.replace(Some(tag.name));
                     }
                 }
                 TagKind::EndTag => {
+                    let is_formatting = formatting_index(&tag.name).is_some();
                     let Some(index) = self.find_open(&tag.name) else {
+                        // Adoption still scans the active-formatting list when
+                        // the element is no longer on the open stack, so a
+                        // flood of `</i>` after a block close must charge it.
+                        if is_formatting {
+                            self.charge();
+                        }
                         self.charge_depth();
                         return TokenSinkResult::Continue;
                     };
@@ -401,6 +414,7 @@ impl TokenSink for FormattingCost {
                             }
                         } else {
                             let _ = self.remove_at(index);
+                            self.charge();
                             self.charge_depth();
                         }
                     } else {
@@ -449,7 +463,7 @@ impl TokenSink for TextContent {
                 } else if let Some((name, depth)) = skipping.as_mut()
                     && *name == tag.name
                 {
-                    if is_raw_text(name) {
+                    if is_raw_text_element(name) {
                         // In raw-text/RCDATA content, a same-named start tag is
                         // text; only the matching end tag leaves the subtree.
                         if matches!(tag.kind, TagKind::EndTag) {
@@ -457,7 +471,13 @@ impl TokenSink for TextContent {
                         }
                     } else {
                         match (tag.kind, depth.checked_sub(1)) {
-                            (TagKind::StartTag, _) => *depth = depth.saturating_add(1),
+                            (TagKind::StartTag, _)
+                                if !(tag.self_closing
+                                    && matches!(tag.name.as_ref(), "svg" | "math")) =>
+                            {
+                                *depth = depth.saturating_add(1)
+                            }
+                            (TagKind::StartTag, _) => {}
                             (TagKind::EndTag, Some(left)) => *depth = left,
                             (TagKind::EndTag, None) => *skipping = None,
                         }
