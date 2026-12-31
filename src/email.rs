@@ -874,7 +874,7 @@ fn eas_body_data(
         // The client's whole chain was AllOrNone-skipped: it forbade a
         // truncated response, so no Data is returned — only the size
         // announcement that lets it ItemOperations-Fetch the full item.
-        return (String::new(), false);
+        return (String::default(), false);
     }
     match truncation_size {
         Some(limit) => {
