@@ -179,6 +179,8 @@ fn url_values_with_ignored_characters_are_dropped() {
         "&#x2029;",
         "&#x1BCA0;",
         "&#xE0041;",
+        "&#xFE0F;",
+        "&#xE0100;",
         "&#xFFFD;",
     ] {
         let html = format!(r#"<a href="java{entity}script:alert(1)">x</a>"#);
