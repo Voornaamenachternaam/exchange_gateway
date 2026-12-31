@@ -224,6 +224,44 @@ fn eas_html_body_is_sanitised_before_negotiation() {
 }
 
 #[test]
+fn eas_html_body_that_sanitizes_empty_falls_back_to_plain() {
+    let mut email = html_only_email("<script>alert(1)</script>");
+    if let Some(values) = email.body_values.as_mut() {
+        values.insert(
+            "text".to_string(),
+            crate::jmap::JmapBodyValue {
+                value: "plain body".to_string(),
+                is_encoding_problem: None,
+                is_truncated: None,
+            },
+        );
+    }
+    email.text_body = Some(vec![crate::jmap::JmapBodyPart {
+        part_id: "text".to_string(),
+        blob_id: None,
+        size: None,
+        content_type: Some("text/plain".to_string()),
+        charset: Some("utf-8".to_string()),
+    }]);
+    let options = crate::eas_sync_options::EasSyncCollectionOptions {
+        body_preferences: vec![crate::eas_sync_options::EasBodyPreference {
+            body_type: 2,
+            truncation_size: None,
+            all_or_none: None,
+            preview: None,
+        }],
+        ..Default::default()
+    };
+    let xml = super::render_negotiated_eas_body(&email, &options, true);
+    assert!(
+        xml.contains("<AirSyncBase:Type>2</AirSyncBase:Type>"),
+        "got {xml}"
+    );
+    assert!(xml.contains("plain body"), "got {xml}");
+    assert!(!xml.contains("script"), "got {xml}");
+}
+
+#[test]
 fn eas_estimated_data_size_uses_the_sanitized_html_length() {
     let raw = r#"<a href=x>link</a>"#;
     let mut email = html_only_email(raw);

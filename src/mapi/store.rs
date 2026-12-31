@@ -683,7 +683,7 @@ pub(crate) fn email_body_html_for_client(email: &JmapEmail) -> Option<String> {
 /// of running the best-body algorithm, so it always names a part the gateway
 /// actually holds.
 pub fn native_body_value(email: &JmapEmail) -> i32 {
-    if email_body_html(email).is_some_and(|h| !h.trim().is_empty()) {
+    if email_body_html_for_client(email).is_some_and(|h| !h.trim().is_empty()) {
         3
     } else if email_body_text(email).is_some_and(|t| !t.is_empty()) {
         1

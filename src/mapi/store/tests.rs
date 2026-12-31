@@ -1402,6 +1402,13 @@ fn native_body_names_the_part_the_gateway_holds() {
         native_body_value(&email_with_bodies(Some("text"), Some("<p>h</p>"))),
         3
     );
+    assert_eq!(
+        native_body_value(&email_with_bodies(
+            Some("text"),
+            Some("<script>alert(1)</script>")
+        )),
+        1
+    );
 }
 
 #[test]
