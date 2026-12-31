@@ -14,11 +14,11 @@ axum = { version = "^0.8.9", features = ["macros", "tracing", "json", "query", "
 quick-xml = { version = "^0.43.0", features = ["serialize", "async-tokio", "encoding"] }
 nom = "^8.0.0"
 serde = { version = "^1.0.230", features = ["derive", "rc", "std"] }
-serde_json = "^1.0.157"
+serde_json = "^1.0.158"
 toml = "^1.2.3"
 anyhow = "^1.0.105"
-thiserror = "^2.0.27"
-uuid = { version = "^1.30.0", features = ["v4", "v7", "serde"] }
+thiserror = "^2.0.28"
+uuid = { version = "^1.30.1", features = ["v4", "v7", "serde"] }
 chrono = { version = "^0.4.46", features = ["serde", "clock", "std"] }
 chrono-tz = "^0.10.4"
 rrule = "^0.14.0"
@@ -51,10 +51,10 @@ dashmap = "^6.2.1"
 smallvec = { version = "^1.16.7", features = ["serde", "write"] }
 http = "^1.6.0"
 const-hex = "1.20"
-bitflags = "^2.13.3"
+bitflags = "^2.13.4"
 unicode-normalization = "^0.1.26"
 phf = { version = "^0.14.0", features = ["macros"] }
-icalendar = { version = "^0.17.22", features = ["parser", "chrono-tz"] }
+icalendar = { version = "^0.17.23", features = ["parser", "chrono-tz"] }
 email_address = "0.2.10"
 iso8601-duration = "^0.2.0"
 calcard = "^0.3.14"
