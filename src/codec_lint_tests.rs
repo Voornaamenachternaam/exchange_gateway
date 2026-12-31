@@ -2,10 +2,12 @@
 
 const DENY_ATTR: &str = "#![deny(\n    clippy::indexing_slicing,\n    clippy::arithmetic_side_effects,\n    clippy::cast_possible_truncation\n)]";
 
-const CODECS: [(&str, &str); 17] = [
+const CODECS: [(&str, &str); 19] = [
     ("src/wbxml.rs", include_str!("wbxml.rs")),
     ("src/oab.rs", include_str!("oab.rs")),
     ("src/util.rs", include_str!("util.rs")),
+    ("src/ews/html.rs", include_str!("ews/html.rs")),
+    ("src/ews/html/budget.rs", include_str!("ews/html/budget.rs")),
     ("src/mapi/encoding.rs", include_str!("mapi/encoding.rs")),
     ("src/mapi/namedprops.rs", include_str!("mapi/namedprops.rs")),
     ("src/mapi/transport.rs", include_str!("mapi/transport.rs")),

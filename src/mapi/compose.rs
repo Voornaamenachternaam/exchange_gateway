@@ -338,6 +338,8 @@ impl ComposeMessage {
                 .is_some_and(|k| k.contains_key("$important")),
             recipients: recipients_from_email(email),
             body_text: crate::mapi::store::email_body_text(email),
+            // Keep the stored markup for persistence. The client-facing
+            // property/stream projections sanitise it in `body_html_for_client`.
             body_html: crate::mapi::store::email_body_html(email),
             attachments,
             next_attach_num,
@@ -349,6 +351,14 @@ impl ComposeMessage {
         };
         out.recount();
         Ok(out)
+    }
+
+    /// Sanitised HTML projection for the client. `body_html` itself stays as
+    /// the stored value so an unrelated save does not persist the lossy filter.
+    pub fn body_html_for_client(&self) -> Option<String> {
+        self.body_html
+            .as_ref()
+            .map(|html| crate::html::sanitize_html(html))
     }
 
     /// Recompute [`Self::total_attachment_bytes`].
