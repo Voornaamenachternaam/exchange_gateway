@@ -105,7 +105,7 @@ jobs:
 
       - name: Create pull request (single source of truth)
         if: env.changes_made == 'true'
-        uses: peter-evans/create-pull-request@v8.1.4
+        uses: peter-evans/create-pull-request@v8.1.5
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           branch: cargo-rust-auto-update
