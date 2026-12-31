@@ -1588,6 +1588,44 @@ async fn compose_total_attachment_budget_is_enforced() {
     );
 }
 
+#[test]
+fn opening_a_draft_keeps_stored_html_but_sanitizes_the_client_projection() {
+    use crate::jmap::{JmapBodyPart, JmapBodyValue, JmapEmail};
+    use std::collections::HashMap;
+
+    let stored = r#"<style>p{color:red}</style><p onclick="alert(1)">Hi</p>"#;
+    let email = JmapEmail {
+        body_values: Some(HashMap::from([(
+            "html".to_string(),
+            JmapBodyValue {
+                value: stored.to_string(),
+                is_encoding_problem: None,
+                is_truncated: None,
+            },
+        )])),
+        html_body: Some(vec![JmapBodyPart {
+            part_id: "html".to_string(),
+            blob_id: None,
+            size: None,
+            content_type: Some("text/html".to_string()),
+            charset: Some("utf-8".to_string()),
+        }]),
+        ..Default::default()
+    };
+
+    let compose =
+        crate::mapi::compose::ComposeMessage::from_email(&email).expect("stored body is complete");
+    assert_eq!(
+        compose.body_html.as_deref(),
+        Some(stored),
+        "persistence must keep the stored markup"
+    );
+    let client = compose.body_html_for_client().expect("html body");
+    assert!(!client.contains("style"), "got {client}");
+    assert!(!client.contains("onclick"), "got {client}");
+    assert!(client.contains("Hi"), "got {client}");
+}
+
 /// `PidTagBody` is `PT_UNICODE` for Classic Outlook: the stream bytes are
 /// UTF-16LE, so they must not be decoded as UTF-8.
 #[test]

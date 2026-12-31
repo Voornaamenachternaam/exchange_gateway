@@ -1,4 +1,6 @@
 // src/ews.rs
+pub mod html;
+
 use crate::attachment::{
     parse_create_attachment_request, parse_delete_attachment_request, parse_get_attachment_request,
     render_create_attachment_response, render_file_attachment_xml, render_get_attachment_response,

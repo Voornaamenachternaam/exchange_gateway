@@ -21,6 +21,7 @@ pub mod ews_folder_ops;
 pub mod ews_folders;
 pub mod ews_search;
 pub mod ews_update;
+pub mod html;
 pub mod ical_parser;
 pub mod jmap;
 pub mod jmap_push;
