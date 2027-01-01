@@ -8,22 +8,22 @@ use super::{
     PingInvocation, Query, Response, SYNC_RESPONSE_PREFIX, SYNC_RESPONSE_SUFFIX, SecretString,
     State, StatusCode, StdDuration, SyncCollection, SyncCtx, TRUSTED_ISSUERS, Wbxml,
     active_user_emails, calendar_attachment_outcome, classify_query_change_ops, collapse_email_ops,
-    count_sync_commands, descendant_mailboxes_deepest_first, eas_provision_doc_xml,
-    eas_supports_server_error_retry, effective_ping_heartbeat, effective_sync_window,
-    extract_all_tag_blocks, extract_body_for_multipart, extract_first_tag_text,
-    extract_inner_collection, handle, handle_email_delta_sync, handle_email_initial_sync,
-    handle_email_sync, handle_folder_create, handle_folder_sync, handle_get_hierarchy,
-    handle_get_item_estimate, handle_item_operations, handle_local_content_sync,
-    handle_meeting_response, handle_move_items, handle_ping, handle_search, handle_settings,
-    handle_sync_collections, header, item_operations_sticky_options,
-    multipart_item_operations_response, multipart_requested, oof_audience_from_oof_messages,
-    options_response, parse_basic_auth, parse_global_window_size, parse_item_operations_byte_range,
-    parse_item_operations_empty_folders, parse_item_operations_fetches,
-    parse_item_operations_moves, parse_request, parse_search_request, parse_sync_collections,
-    ping_cache_lookup, ping_cache_store, ping_device_key_part, policy_key_accepted, push_base64,
-    render_attachment_properties, route_email_sync, scan_email_keyword_changes,
-    scoped_collection_id, search_response_envelope, timeout, unauth_response, wbxml_body,
-    xml_escape, xml_or_wbxml_response,
+    count_sync_commands, decode_request_body, descendant_mailboxes_deepest_first,
+    eas_provision_doc_xml, eas_supports_server_error_retry, effective_ping_heartbeat,
+    effective_sync_window, extract_all_tag_blocks, extract_body_for_multipart,
+    extract_first_tag_text, extract_inner_collection, handle, handle_email_delta_sync,
+    handle_email_initial_sync, handle_email_sync, handle_folder_create, handle_folder_sync,
+    handle_get_hierarchy, handle_get_item_estimate, handle_item_operations,
+    handle_local_content_sync, handle_meeting_response, handle_move_items, handle_ping,
+    handle_search, handle_settings, handle_sync_collections, header,
+    item_operations_sticky_options, multipart_item_operations_response, multipart_requested,
+    oof_audience_from_oof_messages, options_response, parse_basic_auth, parse_global_window_size,
+    parse_item_operations_byte_range, parse_item_operations_empty_folders,
+    parse_item_operations_fetches, parse_item_operations_moves, parse_request,
+    parse_search_request, parse_sync_collections, ping_cache_lookup, ping_cache_store,
+    ping_device_key_part, policy_key_accepted, push_base64, render_attachment_properties,
+    route_email_sync, scan_email_keyword_changes, scoped_collection_id, search_response_envelope,
+    timeout, unauth_response, wbxml_body, xml_escape, xml_or_wbxml_response,
 };
 use axum::http::header::WWW_AUTHENTICATE;
 
@@ -14691,4 +14691,34 @@ async fn wbxml_body_streams_exactly_the_concatenated_segments() {
             .expect("encode")
             .as_slice()
     );
+}
+
+/// The request path derives its decode limits from the body it accepted: a
+/// `SendMail` carrying a 9 MiB attachment passes the ingress ceiling and must
+/// decode, even though the codec's fixed per-value default is 8 MiB.
+#[test]
+fn request_body_limits_follow_the_accepted_body_size() {
+    let raw = vec![b'A'; 9 * 1024 * 1024];
+    let attachment = base64::engine::general_purpose::STANDARD.encode(&raw);
+    let xml = format!(
+        r#"<SendMail xmlns="ComposeMail:"><ClientId>c1</ClientId><Mime>{attachment}</Mime></SendMail>"#
+    );
+    let encoded = Wbxml::new().encode(&xml).expect("encode");
+    let decoded = decode_request_body(&Wbxml::new(), &encoded).expect("decode");
+    assert!(
+        decoded.contains(&attachment),
+        "the attachment must survive the round trip"
+    );
+}
+
+/// …and the derived limits still refuse a tag bomb: the element ceiling does
+/// not scale with the body, so a body of one-byte tag tokens hits it first.
+#[test]
+fn request_body_limits_still_refuse_a_tag_bomb() {
+    let mut body = vec![0x03, 0x01, 0x6A, 0x00, 0x45];
+    body.extend(std::iter::repeat_n(0x05u8, 1_048_000));
+    body.push(0x01);
+    let err = decode_request_body(&Wbxml::new(), &body)
+        .expect_err("one-byte tag tokens must hit the element ceiling");
+    assert!(err.to_string().contains("element limit"), "{err}");
 }

@@ -1763,3 +1763,51 @@ fn empty_segments_are_well_formed() {
     assert_eq!(empty.clone().into_vec(), Vec::<u8>::new());
     assert!(empty.into_bytes().is_empty());
 }
+
+/// A legitimate `SendMail` attachment is ONE OPAQUE value, and the ingress
+/// admits such a body up to 25 MiB * 4/3 + 1 MiB — far past the fixed 8 MiB
+/// per-value default. `for_request_body` raises the per-value and output
+/// ceilings to the body length; the fixed defaults must refuse the same body,
+/// which is exactly why the request path derives its limits.
+#[test]
+fn request_limits_accept_an_attachment_the_fixed_defaults_refuse() {
+    let raw = vec![b'A'; 9 * 1024 * 1024];
+    let attachment = base64::engine::general_purpose::STANDARD.encode(&raw);
+    let xml = format!(
+        r#"<SendMail xmlns="ComposeMail:"><ClientId>c1</ClientId><Mime>{attachment}</Mime></SendMail>"#
+    );
+    let encoded = Wbxml::new().encode(&xml).expect("encode");
+    let err = Wbxml::new()
+        .decode(&encoded)
+        .expect_err("the fixed 8 MiB per-value default must refuse a 9 MiB attachment");
+    assert!(err.to_string().contains("limit"), "{err}");
+
+    let limits = WbxmlLimits::for_request_body(encoded.len());
+    let decoded = Wbxml::new()
+        .decode_with(&limits, &encoded)
+        .expect("the request limits must accept a body the ingress accepted");
+    assert!(
+        decoded.contains(&attachment),
+        "the attachment must survive the round trip"
+    );
+}
+
+/// The derived limits are never tighter than the defaults, never below the body
+/// they were derived from, and never widen the element/depth ceilings — those
+/// are what stop a tag bomb, and a large body is no reason to allow more of it.
+#[test]
+fn request_limits_never_tighten_the_defaults() {
+    for body in [0usize, 1, 1024, 1024 * 1024, 34 * 1024 * 1024, usize::MAX] {
+        let limits = WbxmlLimits::for_request_body(body);
+        assert!(limits.max_string_len >= WbxmlLimits::DEFAULT.max_string_len);
+        assert!(limits.max_opaque_len >= WbxmlLimits::DEFAULT.max_opaque_len);
+        assert!(limits.max_output_bytes >= WbxmlLimits::DEFAULT.max_output_bytes);
+        assert!(limits.max_output_bytes >= body.min(WbxmlLimits::DEFAULT.max_output_bytes));
+        assert_eq!(limits.max_elements, WbxmlLimits::DEFAULT.max_elements);
+        assert_eq!(limits.max_depth, WbxmlLimits::DEFAULT.max_depth);
+        assert_eq!(
+            limits.max_string_table_len,
+            WbxmlLimits::DEFAULT.max_string_table_len
+        );
+    }
+}

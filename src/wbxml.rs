@@ -1383,6 +1383,10 @@ pub struct WbxmlLimits {
 
 impl WbxmlLimits {
     /// The limits `Wbxml::decode` applies.
+    ///
+    /// The output ceiling is the worst case for the 1 MiB EAS ingress cap: one
+    /// byte of tag token expands to at most a 15-byte `<CollectionId>`-length
+    /// element plus its `END` byte.
     pub const DEFAULT: Self = Self {
         max_depth: 64,
         max_elements: 100_000,
@@ -1391,6 +1395,30 @@ impl WbxmlLimits {
         max_opaque_len: 8 * 1024 * 1024,
         max_output_bytes: 16 * 1024 * 1024,
     };
+
+    /// Limits for a request body the gateway has already read into
+    /// `body_bytes`.
+    ///
+    /// [`Self::DEFAULT`] assumes the 1 MiB ingress cap, but a `SendMail` body is
+    /// admitted up to the derived attachment ceiling (25 MiB * 4/3 + 1 MiB by
+    /// default, see `eas::handle`), and a legitimate attachment is one OPAQUE
+    /// value larger than 8 MiB. The per-value ceilings therefore rise to the
+    /// body length — no value can be larger than the body it arrived in — and
+    /// the output ceiling to the base64 expansion of it, so a body the ingress
+    /// accepted can never be refused by a fixed codec limit. Nothing here is
+    /// attacker-controlled beyond the ingress cap the caller already enforced.
+    pub fn for_request_body(body_bytes: usize) -> Self {
+        let base64_expansion = body_bytes
+            .div_ceil(3)
+            .saturating_mul(4)
+            .saturating_add(1024 * 1024);
+        Self {
+            max_string_len: Self::DEFAULT.max_string_len.max(body_bytes),
+            max_opaque_len: Self::DEFAULT.max_opaque_len.max(body_bytes),
+            max_output_bytes: Self::DEFAULT.max_output_bytes.max(base64_expansion),
+            ..Self::DEFAULT
+        }
+    }
 }
 
 impl Default for WbxmlLimits {
@@ -1403,9 +1431,10 @@ impl Default for WbxmlLimits {
 ///
 /// An inline string ends at the encoding's termination character ([WBXML1.2]
 /// §5.1, §5.8.4.1), so a NUL inside the value cannot be represented: written
-/// verbatim it silently truncates everything after it. XML 1.0 forbids the character outright (§2.2), so a
-/// value carrying one is already malformed upstream. OPAQUE (byte-array)
-/// values are length-prefixed and always keep their NULs.
+/// verbatim it silently truncates everything after it. XML 1.0 forbids the
+/// character outright (§2.2), so a value carrying one is already malformed
+/// upstream. OPAQUE (byte-array) values are length-prefixed and always keep
+/// their NULs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NulPolicy {
     /// Drop the NUL and keep the rest of the value (the `encode` default).

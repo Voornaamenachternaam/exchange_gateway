@@ -456,7 +456,14 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   tens of MiB. Defaults are `max_depth` 64, `max_elements` 100_000,
   `max_string_len`/`max_opaque_len` 8 MiB, `max_string_table_len` 1 MiB,
   `max_output_bytes` 16 MiB, all far above the 1 MiB EAS ingress cap
-  (`eas::MAX_BODY_SIZE`). `NulPolicy` (Strip default, Reject via `encode_with`)
+  (`eas::MAX_BODY_SIZE`). The EAS request path does NOT use the fixed defaults:
+  `eas::decode_request_body` calls `WbxmlLimits::for_request_body(body.len())`,
+  because a `SendMail` body is admitted up to the derived attachment ceiling
+  (25 MiB * 4/3 + 1 MiB) and a legitimate attachment is one OPAQUE value above
+  the 8 MiB per-value default — a fixed limit there would reject a valid send.
+  The per-value ceilings rise to the body length and the output ceiling to its
+  base64 expansion; `max_elements`/`max_depth` never scale, so a body of
+  one-byte tag tokens still hits the element cap. `NulPolicy` (Strip default, Reject via `encode_with`)
   handles a NUL in a text value, which used to be written verbatim into a
   `STR_I` whose value ends at the first NUL and silently truncate it; OPAQUE
   values are length-prefixed and keep their NULs. `Segments`/`Part` return every

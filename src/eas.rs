@@ -8,7 +8,7 @@ use crate::models::AppState;
 use crate::permission::{PermissionContext, PermissionEnforcement};
 use crate::sync::{self, SyncOptions, filter_type_to_start};
 use crate::util::{canonicalize_username, normalize_username, resolve_xml_reference, xml_escape};
-use crate::wbxml::{Segments, Wbxml};
+use crate::wbxml::{Segments, Wbxml, WbxmlLimits};
 use crate::xml_fields::RequestFields;
 use anyhow::Context;
 use axum::extract::{Query, State};
@@ -1667,6 +1667,17 @@ impl http_body::Body for SegmentBody {
 /// encoder-side segmentation plus this body keeps peak memory at the one copy
 /// the value already lives in. Every other document — all the small control
 /// responses — is a single inline segment and is served as one buffer.
+/// Decode one EAS request body with limits derived from its length.
+///
+/// A `SendMail` body is admitted up to the derived attachment ceiling (the
+/// attachment cap times 4/3, plus a 1 MiB envelope), so a legitimate attachment
+/// is an OPAQUE value larger than the codec's fixed 8 MiB per-value default: the
+/// limits have to follow the body the ingress already accepted, or a valid
+/// request would be rejected as malformed.
+fn decode_request_body(wbxml: &Wbxml, payload: &[u8]) -> anyhow::Result<String> {
+    wbxml.decode_with(&WbxmlLimits::for_request_body(payload.len()), payload)
+}
+
 fn wbxml_body(segments: Segments) -> axum::body::Body {
     if !segments.has_shared() {
         return axum::body::Body::from(segments.into_bytes());
@@ -13250,7 +13261,7 @@ pub async fn handle(
     let xml = if payload.is_empty() {
         String::new()
     } else {
-        match wbxml.decode(payload) {
+        match decode_request_body(&wbxml, payload) {
             Ok(s) => s,
             Err(e) => return bad_request_response(&request_id, &format!("Invalid body: {}", e)),
         }
