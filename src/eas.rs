@@ -8,7 +8,7 @@ use crate::models::AppState;
 use crate::permission::{PermissionContext, PermissionEnforcement};
 use crate::sync::{self, SyncOptions, filter_type_to_start};
 use crate::util::{canonicalize_username, normalize_username, resolve_xml_reference, xml_escape};
-use crate::wbxml::Wbxml;
+use crate::wbxml::{Segments, Wbxml};
 use crate::xml_fields::RequestFields;
 use anyhow::Context;
 use axum::extract::{Query, State};
@@ -1619,16 +1619,79 @@ fn eas_supports_server_error_retry(version: &str) -> bool {
     (major, minor) >= (14, 0)
 }
 
+/// A response body that hands the encoder's segments to hyper one at a time
+/// while still reporting the document's EXACT length.
+///
+/// Streaming the segments is what avoids concatenating a large payload; the
+/// exact `size_hint` is what keeps the HTTP framing (`Content-Length`, no
+/// `Transfer-Encoding: chunked`) and the router's `guard_response_size`
+/// ceiling working — a body of unknown length would pass that guard
+/// unchecked.
+struct SegmentBody {
+    chunks: std::collections::VecDeque<Bytes>,
+    remaining: u64,
+}
+
+impl http_body::Body for SegmentBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        let this = self.get_mut();
+        let Some(chunk) = this.chunks.pop_front() else {
+            return std::task::Poll::Ready(None);
+        };
+        this.remaining = this
+            .remaining
+            .saturating_sub(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+        std::task::Poll::Ready(Some(Ok(http_body::Frame::data(chunk))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact(self.remaining)
+    }
+}
+
+/// Serve an encoded WBXML document without concatenating its segments.
+///
+/// A document whose large values the encoder kept as shared segments (a body,
+/// an attachment, a MIME blob at or above `wbxml::SHARED_MIN_LEN`) is streamed
+/// segment by segment, so those bytes are never copied into a second buffer:
+/// encoder-side segmentation plus this body keeps peak memory at the one copy
+/// the value already lives in. Every other document — all the small control
+/// responses — is a single inline segment and is served as one buffer.
+fn wbxml_body(segments: Segments) -> axum::body::Body {
+    if !segments.has_shared() {
+        return axum::body::Body::from(segments.into_bytes());
+    }
+    let len = u64::try_from(segments.len()).unwrap_or(u64::MAX);
+    let chunks = segments
+        .into_parts()
+        .filter(|part| !part.is_empty())
+        .collect();
+    axum::body::Body::new(SegmentBody {
+        chunks,
+        remaining: len,
+    })
+}
+
 fn xml_or_wbxml_response(wbxml: &Wbxml, as_wbxml: bool, xml: &str, request_id: &str) -> Response {
     let mut r = if as_wbxml {
-        match wbxml.encode(xml) {
-            Ok(b) => (
+        match wbxml.encode_segments(xml) {
+            Ok(segments) => (
                 StatusCode::OK,
                 [(
                     header::CONTENT_TYPE.as_str(),
                     "application/vnd.ms-sync.wbxml",
                 )],
-                b,
+                wbxml_body(segments),
             )
                 .into_response(),
             Err(e) => {
@@ -13167,7 +13230,7 @@ pub async fn handle(
     let wbxml = Wbxml::new();
     // `Bytes` is already a cheap refcounted handle and `Wbxml::decode` takes a
     // slice, so the body is borrowed, not copied: this used to memcpy up to
-    // `MAX_BODY_SIZE` (40 MiB) on EVERY EAS request, for a buffer that is only
+    // `MAX_BODY_SIZE` (1 MiB) on EVERY EAS request, for a buffer that is only
     // ever read.
     let payload: &[u8] = body.as_ref();
     let wants_wbxml = headers

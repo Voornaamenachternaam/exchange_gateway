@@ -33,6 +33,17 @@ across the two files.
 | **21** | P2 — security/operations surface | `/metrics` served only on its exact route, exact-match rate-limit exemption, ingress deny rule | **Partial** — the endpoint is still unauthenticated on that route (ROADMAP §3) |
 | **22** | P2 — build/performance gate | CI for tests/clippy/release/coverage/mutation/performance/connectivity; unused `headers` dependency removed | **Partial** — EAS Ping/Sync load not covered (ROADMAP §3) |
 
+## Stalwart v1.3.2 reuse analysis (`docs/STALWART_EXCHANGE_REUSE.md`)
+
+The proposal doc's rows are delivered independently of the ROADMAP numbers; the
+status column there is authoritative, this table is the chronological record.
+
+| Row | Point | Status |
+| --- | --- | --- |
+| A1 | Stricter per-file codec lints (`indexing_slicing` / `arithmetic_side_effects` / `cast_possible_truncation`) | **Delivered** — the codec set carries the `#![deny(...)]` set; `src/codec_lint_tests.rs` fails if a listed file loses it |
+| A4 | HTML allow-list sanitiser + reconstruction budget (`ammonia`) | **Delivered** — `src/ews/html.rs`, `src/ews/html/budget.rs` |
+| A2 | Bounded WBXML (`WbxmlLimits` / `Segments` / `NulPolicy`) | **Delivered** (2027-01-01) — `src/wbxml.rs`: `WbxmlLimits` caps nesting depth, element count, one string value, the header string table, one OPAQUE value and the total expanded XML (`decode_with`; `Wbxml::decode` = `DEFAULT`), the output ceiling is checked before each append so the buffer cannot grow past it; `NulPolicy::{Strip,Reject}` (`encode_with`) stops a resolved `&#0;` from silently truncating a NUL-terminated `STR_I`; `Segments`/`Part` keep every value at or above `SHARED_MIN_LEN` (4096) as shared `Bytes`, and `eas::wbxml_body` streams such a document through an `http_body::Body` that yields one segment per frame while still reporting an exact length (so `Content-Length` framing and `validation::guard_response_size` keep working). `Wbxml::decode`/`Wbxml::encode` keep their signatures, so no call site changed |
+
 ## Never-crash remediation
 
 | Priority | Point | Status |

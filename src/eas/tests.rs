@@ -22,7 +22,8 @@ use super::{
     parse_item_operations_moves, parse_request, parse_search_request, parse_sync_collections,
     ping_cache_lookup, ping_cache_store, ping_device_key_part, policy_key_accepted, push_base64,
     render_attachment_properties, route_email_sync, scan_email_keyword_changes,
-    scoped_collection_id, search_response_envelope, timeout, unauth_response, xml_escape,
+    scoped_collection_id, search_response_envelope, timeout, unauth_response, wbxml_body,
+    xml_escape, xml_or_wbxml_response,
 };
 use axum::http::header::WWW_AUTHENTICATE;
 
@@ -14578,5 +14579,116 @@ async fn a_collection_that_cannot_fit_the_reply_is_skipped_before_it_is_processe
             .and_then(|o| o.filter_type),
         Some(3),
         "the admitted control must have processed collection 9 (its options were persisted)"
+    );
+}
+
+/// A WBXML response whose document carries a value at or above
+/// `wbxml::SHARED_MIN_LEN` is served straight from the encoder's segments: the
+/// shared value is streamed, never concatenated into a second buffer, and the
+/// bytes on the wire are exactly `Wbxml::encode`. A document made only of
+/// inline segments keeps one buffer (and therefore a known length).
+#[tokio::test]
+async fn large_wbxml_responses_stream_their_shared_segments() {
+    use http_body::Body as _;
+
+    let value = "A".repeat(crate::wbxml::SHARED_MIN_LEN.saturating_mul(2));
+    let xml = format!(r#"<Sync xmlns="AirSync:"><SyncKey>{value}</SyncKey></Sync>"#);
+    let wbxml = Wbxml::new();
+    let encoded = wbxml.encode(&xml).expect("encode");
+
+    let large = xml_or_wbxml_response(&wbxml, true, &xml, "req-large");
+    assert_eq!(large.status(), StatusCode::OK);
+    assert_eq!(
+        large
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/vnd.ms-sync.wbxml")
+    );
+    assert_eq!(
+        large.body().size_hint().exact(),
+        Some(u64::try_from(encoded.len()).expect("length")),
+        "a segmented body must still declare its exact length: an unknown \
+         length would slip past `validation::guard_response_size` and lose \
+         `Content-Length`"
+    );
+    assert_eq!(
+        large
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok()),
+        None,
+        "the length comes from the body's size hint, not a hand-set header"
+    );
+    let bytes = axum::body::to_bytes(large.into_body(), 1 << 20)
+        .await
+        .expect("segmented body must assemble");
+    assert_eq!(bytes.as_ref(), encoded.as_slice());
+    assert!(
+        wbxml
+            .decode(&bytes)
+            .expect("streamed body must decode")
+            .contains(&value)
+    );
+
+    let small_xml = r#"<Sync xmlns="AirSync:"><SyncKey>1</SyncKey></Sync>"#;
+    let small = xml_or_wbxml_response(&wbxml, true, small_xml, "req-small");
+    assert_eq!(
+        small.body().size_hint().exact(),
+        Some(wbxml.encode(small_xml).expect("encode").len() as u64),
+        "an inline-only document must stay one buffer with a known length"
+    );
+
+    let plain = xml_or_wbxml_response(&wbxml, false, small_xml, "req-plain");
+    assert_eq!(
+        plain
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/xml; charset=utf-8")
+    );
+}
+
+/// `wbxml_body` must never lose or reorder a byte across segments: the streamed
+/// body and the concatenated body are the same document.
+#[tokio::test]
+async fn wbxml_body_streams_exactly_the_concatenated_segments() {
+    let value = "Z".repeat(crate::wbxml::SHARED_MIN_LEN.saturating_mul(3));
+    let xml = format!(
+        r#"<Sync xmlns="AirSync:"><SyncKey>{value}</SyncKey><SyncKey>tail</SyncKey></Sync>"#
+    );
+    let wbxml = Wbxml::new();
+    let streamed = axum::body::to_bytes(
+        wbxml_body(wbxml.encode_segments(&xml).expect("encode")),
+        1 << 22,
+    )
+    .await
+    .expect("body");
+    let contiguous = axum::body::to_bytes(
+        wbxml_body(
+            wbxml
+                .encode_segments(r#"<Sync xmlns="AirSync:"><SyncKey>tail</SyncKey></Sync>"#)
+                .expect("encode"),
+        ),
+        1 << 22,
+    )
+    .await
+    .expect("body");
+    assert_eq!(
+        streamed.as_ref(),
+        wbxml.encode(&xml).expect("encode").as_slice()
+    );
+    assert!(
+        wbxml
+            .decode(&streamed)
+            .expect("decode")
+            .ends_with("tail</SyncKey></Sync>")
+    );
+    assert_eq!(
+        contiguous.as_ref(),
+        wbxml
+            .encode(r#"<Sync xmlns="AirSync:"><SyncKey>tail</SyncKey></Sync>"#)
+            .expect("encode")
+            .as_slice()
     );
 }

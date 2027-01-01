@@ -1,4 +1,8 @@
-use super::{NAME_TO_TAG, OPAQUE, TAG_TO_NAME, Wbxml, is_byte_array_element};
+use super::{
+    NAME_TO_TAG, NulPolicy, OPAQUE, Part, SHARED_MIN_LEN, STR_I, Segments, TAG_TO_NAME, Wbxml,
+    WbxmlLimits, is_byte_array_element,
+};
+use base64::Engine as _;
 
 /// MS-ASWBXML ResolveRecipients code page (10) tags.
 const CP10: u8 = 10;
@@ -1337,6 +1341,38 @@ proptest::proptest! {
     ) {
         let _ = Wbxml::new().decode(&bytes);
     }
+
+    /// Whatever the value and whatever the ceiling, a VALID body is accepted
+    /// exactly when its expansion fits: `max_output_bytes` is a hard bound and
+    /// not merely a post-hoc check. Two-sided on purpose — a body refused for
+    /// any other reason (or accepted past the limit) fails the property.
+    ///
+    /// Mutation caught: dropping the check in `XmlOutput::push_str`, which
+    /// makes the `Ok` arm return a document larger than the limit.
+    #[test]
+    fn decode_output_never_exceeds_the_limit(
+        value in "[a-zA-Z0-9 .&<>]{0,200}",
+        max_output_bytes in 0usize..300,
+    ) {
+        // <SendMail> carrying one inline string: header, STR_I, value, END.
+        let mut body = vec![0x03, 0x01, 0x6A, 0x00, 0x45, 0x03];
+        body.extend_from_slice(value.as_bytes());
+        body.extend_from_slice(&[0x00, 0x01]);
+
+        let wbxml = Wbxml::new();
+        let full = wbxml.decode(&body).expect("the fixture is a valid body");
+        let limits = WbxmlLimits {
+            max_output_bytes,
+            ..WbxmlLimits::DEFAULT
+        };
+        match wbxml.decode_with(&limits, &body) {
+            Ok(xml) => {
+                proptest::prop_assert!(xml.len() <= max_output_bytes);
+                proptest::prop_assert_eq!(xml.len(), full.len());
+            }
+            Err(_) => proptest::prop_assert!(full.len() > max_output_bytes),
+        }
+    }
 }
 
 /// [WBXML1.2] §8.1.2.1: every octet but the last carries the continuation
@@ -1356,4 +1392,374 @@ fn write_mb_uint_marks_continuation_bits() {
         super::write_mb_uint(&mut buf, value);
         assert_eq!(buf, expected, "value={value:#x}");
     }
+}
+
+/// A WBXML document whose root and every descendant is `Sync` (code page 0,
+/// token 0x05), nested `depth` levels deep.
+fn nested_sync(depth: usize) -> Vec<u8> {
+    let mut doc = vec![0x03, 0x01, 0x6A, 0x00];
+    doc.extend(std::iter::repeat_n(0x45u8, depth));
+    doc.extend(std::iter::repeat_n(0x01u8, depth));
+    doc
+}
+
+/// One element with an inline string value, for the per-value ceilings.
+fn string_document(value: &[u8]) -> Vec<u8> {
+    let mut doc = vec![0x03, 0x01, 0x6A, 0x00, 0x45, STR_I];
+    doc.extend_from_slice(value);
+    doc.push(0x00);
+    doc.push(0x01);
+    doc
+}
+
+/// `WbxmlLimits::DEFAULT` must accept every body the EAS ingress can deliver
+/// and the ceiling must still bite on a document that only expands.
+#[test]
+fn decode_limits_bound_depth_elements_and_expansion() {
+    let depth_limited = WbxmlLimits {
+        max_depth: 4,
+        ..WbxmlLimits::DEFAULT
+    };
+    let decoded = Wbxml::new()
+        .decode_with(&depth_limited, &nested_sync(4))
+        .expect("depth 4 is within a 4-level limit");
+    assert_eq!(decoded.matches("<Sync>").count(), 4);
+    let err = Wbxml::new()
+        .decode_with(&depth_limited, &nested_sync(5))
+        .expect_err("depth 5 must exceed a 4-level limit");
+    assert!(err.to_string().contains("4-level depth limit"), "{err}");
+
+    // The nesting ceiling of the default limits also fires on the deepest
+    // body the ingress accepts.
+    let err = Wbxml::new()
+        .decode(&nested_sync(
+            WbxmlLimits::DEFAULT.max_depth.saturating_add(1),
+        ))
+        .expect_err("one level past the default depth limit");
+    assert!(err.to_string().contains("depth limit"), "{err}");
+
+    let element_limited = WbxmlLimits {
+        max_elements: 3,
+        ..WbxmlLimits::DEFAULT
+    };
+    // One root element plus two empty children.
+    let three = vec![0x03, 0x01, 0x6A, 0x00, 0x45, 0x05, 0x05, 0x01];
+    assert!(Wbxml::new().decode_with(&element_limited, &three).is_ok());
+    let mut four = three.clone();
+    four.insert(6, 0x05);
+    let err = Wbxml::new()
+        .decode_with(&element_limited, &four)
+        .expect_err("a fourth element must exceed a 3-element limit");
+    assert!(err.to_string().contains("3-element limit"), "{err}");
+
+    // The output ceiling is checked against the expanded XML, not the input:
+    // 10 nested tags are 24 input bytes and 170 output bytes.
+    let doc = nested_sync(10);
+    let full = Wbxml::new().decode(&doc).expect("decode");
+    let exact = WbxmlLimits {
+        max_output_bytes: full.len(),
+        ..WbxmlLimits::DEFAULT
+    };
+    let at_limit = Wbxml::new()
+        .decode_with(&exact, &doc)
+        .expect("a document exactly at the output limit decodes");
+    assert_eq!(at_limit.len(), full.len());
+    let over = WbxmlLimits {
+        max_output_bytes: full.len().saturating_sub(1),
+        ..WbxmlLimits::DEFAULT
+    };
+    let err = Wbxml::new()
+        .decode_with(&over, &doc)
+        .expect_err("one byte past the output limit must fail");
+    assert!(err.to_string().contains("output limit"), "{err}");
+}
+
+/// The per-token ceilings: one inline string, the header string table, and one
+/// OPAQUE value are each rejected exactly one byte past their limit.
+#[test]
+fn decode_limits_bound_strings_string_table_and_opaque_values() {
+    let string_limited = WbxmlLimits {
+        max_string_len: 4,
+        ..WbxmlLimits::DEFAULT
+    };
+    assert!(
+        Wbxml::new()
+            .decode_with(&string_limited, &string_document(b"abcd"))
+            .is_ok()
+    );
+    let err = Wbxml::new()
+        .decode_with(&string_limited, &string_document(b"abcde"))
+        .expect_err("a 5-byte value must exceed a 4-byte limit");
+    assert!(err.to_string().contains("4-byte limit"), "{err}");
+
+    // STR_T reads the same ceiling from the header string table.
+    let mut table = vec![0x03, 0x01, 0x6A, 0x05];
+    table.extend_from_slice(b"abcde");
+    table.extend_from_slice(&[0x45, 0x83, 0x00, 0x01]);
+    let err = Wbxml::new()
+        .decode_with(&string_limited, &table)
+        .expect_err("a 5-byte table entry must exceed a 4-byte limit");
+    assert!(err.to_string().contains("4-byte limit"), "{err}");
+
+    let table_limited = WbxmlLimits {
+        max_string_table_len: 4,
+        ..WbxmlLimits::DEFAULT
+    };
+    let mut short_table = vec![0x03, 0x01, 0x6A, 0x04];
+    short_table.extend_from_slice(b"abcd");
+    short_table.push(0x05);
+    assert!(
+        Wbxml::new()
+            .decode_with(&table_limited, &short_table)
+            .is_ok()
+    );
+    let err = Wbxml::new()
+        .decode_with(&table_limited, &table)
+        .expect_err("a 5-byte string table must exceed a 4-byte limit");
+    assert!(err.to_string().contains("string table"), "{err}");
+
+    let opaque_limited = WbxmlLimits {
+        max_opaque_len: 4,
+        ..WbxmlLimits::DEFAULT
+    };
+    let opaque_document = |len: u8| {
+        let mut doc = vec![0x03, 0x01, 0x6A, 0x00, 0x45, OPAQUE, len];
+        doc.extend(std::iter::repeat_n(b'A', usize::from(len)));
+        doc.push(0x01);
+        doc
+    };
+    assert!(
+        Wbxml::new()
+            .decode_with(&opaque_limited, &opaque_document(4))
+            .is_ok()
+    );
+    let err = Wbxml::new()
+        .decode_with(&opaque_limited, &opaque_document(5))
+        .expect_err("a 5-byte OPAQUE must exceed a 4-byte limit");
+    assert!(err.to_string().contains("4-byte limit"), "{err}");
+}
+
+/// The ceilings are wired into the public entry point: a document at the EAS
+/// ingress cap that would expand to tens of MiB is refused, not expanded.
+#[test]
+fn decode_default_limits_stop_a_hostile_expanding_body() {
+    // A root with 100_001 empty children: 100_002 elements, 100 KB of input.
+    let mut many = vec![0x03, 0x01, 0x6A, 0x00, 0x45];
+    many.extend(std::iter::repeat_n(
+        0x05u8,
+        WbxmlLimits::DEFAULT.max_elements.saturating_add(1),
+    ));
+    many.push(0x01);
+    let err = Wbxml::new()
+        .decode(&many)
+        .expect_err("the default element limit must refuse this body");
+    assert!(err.to_string().contains("element limit"), "{err}");
+}
+
+/// …and it still accepts a maximal well-formed request: a `SendMail` carrying
+/// a 900 KiB MIME blob, the largest body the 1 MiB ingress cap can carry.
+#[test]
+fn decode_default_limits_accept_a_maximal_send_mail_request() {
+    let raw = vec![b'M'; 900 * 1024];
+    let base64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+    let xml = format!(
+        r#"<SendMail xmlns="ComposeMail:"><ClientId>c1</ClientId><Mime>{base64}</Mime></SendMail>"#
+    );
+    let wb = Wbxml::new().encode(&xml).expect("encode");
+    assert!(
+        wb.len() < 1_048_576,
+        "fixture must fit the EAS ingress cap, got {} bytes",
+        wb.len()
+    );
+    let decoded = Wbxml::new()
+        .decode(&wb)
+        .expect("the default limits must accept a maximal request");
+    assert!(
+        decoded.contains(&base64),
+        "the MIME blob must survive the round trip"
+    );
+}
+
+/// A NUL inside a text value cannot be represented — `STR_I` is NUL
+/// terminated — so it is stripped rather than written verbatim, which would
+/// silently truncate the value on the wire. Both the inline and the shared
+/// (≥ `SHARED_MIN_LEN`) paths strip.
+#[test]
+fn encode_strips_nul_from_inline_strings() {
+    let xml = r#"<Sync xmlns="AirSync:"><SyncKey>a&#0;b</SyncKey></Sync>"#;
+    let wb = Wbxml::new().encode(xml).expect("encode");
+    assert!(
+        wb.windows(4).any(|w| w == [STR_I, b'a', b'b', 0x00]),
+        "the stripped value must be one STR_I terminated by a single NUL: {wb:02x?}"
+    );
+    let decoded = Wbxml::new().decode(&wb).expect("decode");
+    assert!(decoded.contains("<SyncKey>ab</SyncKey>"), "{decoded}");
+
+    let large = format!(
+        "{}&#0;{}",
+        "x".repeat(SHARED_MIN_LEN),
+        "y".repeat(SHARED_MIN_LEN)
+    );
+    let xml = format!(r#"<Sync xmlns="AirSync:"><SyncKey>{large}</SyncKey></Sync>"#);
+    let wbxml = Wbxml::new();
+    let segments = wbxml.encode_segments(&xml).expect("encode");
+    assert!(segments.has_shared());
+    let bytes = segments.into_vec();
+    let decoded = wbxml.decode(&bytes).expect("decode");
+    let expected = format!(
+        "<SyncKey>{}{}</SyncKey>",
+        "x".repeat(SHARED_MIN_LEN),
+        "y".repeat(SHARED_MIN_LEN)
+    );
+    assert!(decoded.contains(&expected), "value was altered");
+}
+
+/// `NulPolicy::Reject` refuses the document instead of changing the value.
+#[test]
+fn encode_reject_policy_refuses_a_nul() {
+    let xml = r#"<Sync xmlns="AirSync:"><SyncKey>a&#0;b</SyncKey></Sync>"#;
+    let err = Wbxml::new()
+        .encode_with(NulPolicy::Reject, xml)
+        .expect_err("a NUL must be refused under Reject");
+    assert!(err.to_string().contains("NUL"), "{err}");
+}
+
+/// OPAQUE values are length-prefixed, so their NUL bytes are payload and must
+/// never be touched — even under `NulPolicy::Reject`.
+#[test]
+fn byte_array_values_keep_their_nuls() {
+    let raw = [0x00u8, 0x01, 0x02, 0x00, 0x03];
+    let base64 = base64::engine::general_purpose::STANDARD.encode(raw);
+    let xml = format!(r#"<SendMail xmlns="ComposeMail:"><Mime>{base64}</Mime></SendMail>"#);
+    let wbxml = Wbxml::new();
+    let wb = wbxml
+        .encode_with(NulPolicy::Reject, &xml)
+        .expect("an OPAQUE value may carry NULs");
+    assert!(wb.windows(raw.len()).any(|w| w == raw), "raw bytes lost");
+    let decoded = wbxml.decode(&wb).expect("decode");
+    assert!(decoded.contains(&base64), "{decoded}");
+}
+
+/// Values at or above `SHARED_MIN_LEN` are returned as `Bytes` segments, so a
+/// large body is never copied into the encoder's inline buffer; every
+/// consumer (`parts`, `iter`, `into_parts`, `into_vec`, `into_bytes`) yields
+/// the same document `encode` builds.
+#[test]
+fn large_values_encode_as_shared_segments() {
+    let value = "A".repeat(SHARED_MIN_LEN.saturating_mul(2));
+    let xml = format!(r#"<Sync xmlns="AirSync:"><SyncKey>{value}</SyncKey></Sync>"#);
+    let wbxml = Wbxml::new();
+    let expected = wbxml.encode(&xml).expect("encode");
+
+    let segments = wbxml.encode_segments(&xml).expect("encode");
+    assert!(segments.has_shared(), "a 8 KiB value must not be copied in");
+    assert_eq!(
+        segments.parts().len(),
+        3,
+        "inline, shared, inline: {:?}",
+        segments.parts()
+    );
+    assert!(matches!(
+        segments.parts().get(1),
+        Some(Part::Shared(bytes)) if bytes == value.as_bytes()
+    ));
+    let inline_bytes: usize = segments
+        .parts()
+        .iter()
+        .filter_map(|part| match part {
+            Part::Inline(range) => Some(range.len()),
+            Part::Shared(_) => None,
+        })
+        .sum();
+    assert!(
+        inline_bytes < value.len(),
+        "the inline buffer must not carry the 8 KiB value: {inline_bytes} bytes"
+    );
+    assert_eq!(segments.len(), expected.len());
+    assert_eq!(
+        segments.iter().map(<[u8]>::len).sum::<usize>(),
+        expected.len()
+    );
+    assert_eq!(
+        segments
+            .clone()
+            .into_parts()
+            .map(|p| p.len())
+            .sum::<usize>(),
+        expected.len()
+    );
+    assert_eq!(segments.clone().into_vec(), expected);
+    assert_eq!(segments.into_bytes().as_ref(), expected.as_slice());
+
+    let decoded = wbxml.decode(&expected).expect("decode");
+    assert!(decoded.contains(&value), "value lost across segments");
+}
+
+/// The boundary is inclusive at `SHARED_MIN_LEN` and the document below it
+/// stays one inline segment.
+#[test]
+fn segment_split_starts_exactly_at_the_shared_minimum() {
+    let wbxml = Wbxml::new();
+    let at = "A".repeat(SHARED_MIN_LEN);
+    let under = "A".repeat(SHARED_MIN_LEN.saturating_sub(1));
+    let document =
+        |value: &str| format!(r#"<Sync xmlns="AirSync:"><SyncKey>{value}</SyncKey></Sync>"#);
+
+    let shared = wbxml
+        .encode_segments(&document(&at))
+        .expect("encode at the limit");
+    assert!(shared.has_shared(), "SHARED_MIN_LEN itself must be shared");
+    assert_eq!(
+        shared.into_vec(),
+        wbxml.encode(&document(&at)).expect("encode")
+    );
+
+    let inline = wbxml
+        .encode_segments(&document(&under))
+        .expect("encode below the limit");
+    assert!(!inline.has_shared(), "one byte below must stay inline");
+    assert_eq!(inline.parts().len(), 1);
+    assert_eq!(inline.clone().into_vec(), inline.into_bytes().to_vec());
+}
+
+/// An OPAQUE value above the threshold is shared too, and a document made only
+/// of inline segments is returned without a copy.
+#[test]
+fn opaque_values_above_the_threshold_are_shared_segments() {
+    let raw = vec![b'M'; SHARED_MIN_LEN.saturating_mul(2)];
+    let base64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+    let xml = format!(r#"<SendMail xmlns="ComposeMail:"><Mime>{base64}</Mime></SendMail>"#);
+    let wbxml = Wbxml::new();
+    let segments = wbxml.encode_segments(&xml).expect("encode");
+    assert!(segments.has_shared());
+    assert!(
+        segments
+            .parts()
+            .iter()
+            .any(|part| matches!(part, Part::Shared(bytes) if bytes.as_ref() == raw.as_slice())),
+        "the decoded MIME bytes must be shared, not copied: {:?}",
+        segments.parts()
+    );
+    assert_eq!(segments.into_vec(), wbxml.encode(&xml).expect("encode"));
+
+    let small = wbxml
+        .encode_segments(r#"<Sync xmlns="AirSync:"><SyncKey>1</SyncKey></Sync>"#)
+        .expect("encode");
+    assert_eq!(small.parts().len(), 1);
+    assert!(!small.has_shared());
+    assert!(matches!(small.parts().first(), Some(Part::Inline(_))));
+}
+
+/// An empty document has no segments at all; `Segments` must stay
+/// consistent rather than panicking on the empty case.
+#[test]
+fn empty_segments_are_well_formed() {
+    let empty = Segments::default();
+    assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
+    assert_eq!(empty.parts().len(), 0);
+    assert!(!empty.has_shared());
+    assert_eq!(empty.iter().count(), 0);
+    assert_eq!(empty.clone().into_vec(), Vec::<u8>::new());
+    assert!(empty.into_bytes().is_empty());
 }

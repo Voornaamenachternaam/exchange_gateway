@@ -445,6 +445,37 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   `encode_rejects_declared_unknown_namespace_bindings`,
   `encode_rejects_character_data_outside_document_element`,
   `split_element_content_encodes_as_single_wbxml_token`.
+- **WBXML resource bounds + NUL policy + segments (A2, delivered)**:
+  `WbxmlLimits` is the whole allocation budget of the expander — nesting depth,
+  element count, one string value, the header string table, one OPAQUE value,
+  and the total expanded XML. `Wbxml::decode` = `decode_with(DEFAULT)`. The
+  output ceiling is enforced by `XmlOutput::push_str` BEFORE each copy, so the
+  expanded document never exceeds the limit (the transient escape/base64 of one
+  token is the only overshoot, and it is bounded by the string/OPAQUE limits);
+  the input buffer is NOT a bound — 1 MiB of one-byte tag tokens expands to
+  tens of MiB. Defaults are `max_depth` 64, `max_elements` 100_000,
+  `max_string_len`/`max_opaque_len` 8 MiB, `max_string_table_len` 1 MiB,
+  `max_output_bytes` 16 MiB, all far above the 1 MiB EAS ingress cap
+  (`eas::MAX_BODY_SIZE`). `NulPolicy` (Strip default, Reject via `encode_with`)
+  handles a NUL in a text value, which used to be written verbatim into a
+  `STR_I` whose value ends at the first NUL and silently truncate it; OPAQUE values are
+  length-prefixed and keep their NULs. `Segments`/`Part` return every value at
+  or above `SHARED_MIN_LEN` (4096) as a shared `Bytes` instead of copying it
+  into the inline buffer; `eas::wbxml_body` streams such a document from an
+  `http_body::Body` that yields one segment per frame (`eas::SegmentBody`), so
+  the payload is never concatenated — and because that body still reports an
+  EXACT length, `Content-Length` framing and the router's
+  `validation::guard_response_size` ceiling keep working. An inline-only
+  document keeps one buffer. Pinned by
+  `decode_limits_bound_depth_elements_and_expansion`,
+  `decode_limits_bound_strings_string_table_and_opaque_values`,
+  `decode_default_limits_stop_a_hostile_expanding_body`,
+  `decode_default_limits_accept_a_maximal_send_mail_request`,
+  `encode_strips_nul_from_inline_strings`, `encode_reject_policy_refuses_a_nul`,
+  `byte_array_values_keep_their_nuls`,
+  `large_values_encode_as_shared_segments`, `empty_segments_are_well_formed`,
+  the `decode_output_never_exceeds_the_limit` proptest, and
+  `eas::tests::large_wbxml_responses_stream_their_shared_segments`.
 - EAS request/response XML parsing uses quick-xml LOCAL names (prefix-agnostic);
   string helpers (`extract_all_tag_blocks`, `extract_first_tag_text`,
   `extract_all_tag_text`) match literal unqualified tag names — safe because

@@ -10,7 +10,7 @@ use exchange_gateway::eas_sync_options::EasSyncCollectionOptions;
 use exchange_gateway::email::render_jmap_email_as_eas_application_data_with_options;
 use exchange_gateway::jmap::{JmapBodyPart, JmapBodyValue, JmapClient, JmapEmail};
 use exchange_gateway::jscalendar::{ics_to_jscalendar_event, jscalendar_event_to_ics};
-use exchange_gateway::wbxml::Wbxml;
+use exchange_gateway::wbxml::{SHARED_MIN_LEN, Wbxml};
 use futures_util::future::join_all;
 use serde_json::json;
 use wiremock::matchers::{method, path};
@@ -54,6 +54,31 @@ fn bench_wbxml(c: &mut Criterion) {
             let encoded = codec.encode(black_box(&xml)).unwrap();
             codec.decode(black_box(&encoded)).unwrap()
         })
+    });
+    group.finish();
+}
+
+/// The segmented encoder path: a single value at or above `SHARED_MIN_LEN` is
+/// returned as a shared `Bytes` instead of being copied into the inline buffer,
+/// so the cost of building a large response must stay proportional to the rest
+/// of the document. `encode_large_body` is the retained baseline.
+fn bench_wbxml_segments(c: &mut Criterion) {
+    let codec = Wbxml::new();
+    let xml = format!(
+        "<Sync><SyncKey>{}</SyncKey></Sync>",
+        "A".repeat(SHARED_MIN_LEN.saturating_mul(4))
+    );
+    let small = "<Sync><SyncKey>1</SyncKey></Sync>";
+    let mut group = c.benchmark_group("wbxml_segments");
+    group.throughput(Throughput::Bytes(xml.len() as u64));
+    group.bench_function("encode_large_body", |b| {
+        b.iter(|| codec.encode(black_box(&xml)).unwrap())
+    });
+    group.bench_function("encode_segments_large_body", |b| {
+        b.iter(|| codec.encode_segments(black_box(&xml)).unwrap())
+    });
+    group.bench_function("encode_segments_small_document", |b| {
+        b.iter(|| codec.encode_segments(black_box(small)).unwrap())
     });
     group.finish();
 }
@@ -205,6 +230,7 @@ fn bench_auth_probe_burst(c: &mut Criterion) {
 criterion_group!(
     hot_paths,
     bench_wbxml,
+    bench_wbxml_segments,
     bench_jscalendar,
     bench_sync_delta_render,
     bench_auth_probe_burst
