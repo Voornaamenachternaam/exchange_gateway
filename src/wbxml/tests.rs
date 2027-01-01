@@ -1811,3 +1811,67 @@ fn request_limits_never_tighten_the_defaults() {
         );
     }
 }
+
+/// A truncated body must be refused, not silently accepted with the tail of the
+/// document missing: a `STR_I` that runs to the end of the payload has no
+/// terminator, and an `OPAQUE` length that runs past the payload has no data.
+#[test]
+fn decode_rejects_a_truncated_body() {
+    let codec = Wbxml::new();
+    let mut str_i = vec![0x03, 0x01, 0x6A, 0x00, 0x45, STR_I];
+    str_i.extend_from_slice(b"unterminated");
+    let err = codec
+        .decode(&str_i)
+        .expect_err("a STR_I without its terminating NUL must be refused");
+    assert!(err.to_string().contains("Unterminated"), "{err}");
+
+    let mut opaque = vec![0x03, 0x01, 0x6A, 0x00, 0x45, OPAQUE, 0x10];
+    opaque.extend_from_slice(&[0xAA; 4]);
+    let err = codec
+        .decode(&opaque)
+        .expect_err("an OPAQUE length past the payload must be refused");
+    assert!(err.to_string().contains("exceeds payload"), "{err}");
+}
+
+/// The output ceiling applies to a body that is already plain XML too: the
+/// passthrough is bounded like every other path, at the limit and one byte past.
+#[test]
+fn decode_limits_bound_the_plain_xml_passthrough() {
+    let doc = r#"<Sync xmlns="AirSync:"><SyncKey>1</SyncKey></Sync>"#;
+    let exact = WbxmlLimits {
+        max_output_bytes: doc.len(),
+        ..WbxmlLimits::DEFAULT
+    };
+    let decoded = Wbxml::new()
+        .decode_with(&exact, doc.as_bytes())
+        .expect("a plain-XML body exactly at the output limit decodes");
+    assert_eq!(decoded, doc);
+
+    let over = WbxmlLimits {
+        max_output_bytes: doc.len().saturating_sub(1),
+        ..WbxmlLimits::DEFAULT
+    };
+    let err = Wbxml::new()
+        .decode_with(&over, doc.as_bytes())
+        .expect_err("one byte past the output limit must fail");
+    assert!(err.to_string().contains("output limit"), "{err}");
+}
+
+/// `Default` is the documented constant, so a caller that writes
+/// `WbxmlLimits::default()` gets the same bounds `decode` applies.
+#[test]
+fn default_limits_are_the_documented_constant() {
+    let default = WbxmlLimits::default();
+    assert_eq!(default.max_depth, WbxmlLimits::DEFAULT.max_depth);
+    assert_eq!(default.max_elements, WbxmlLimits::DEFAULT.max_elements);
+    assert_eq!(default.max_string_len, WbxmlLimits::DEFAULT.max_string_len);
+    assert_eq!(default.max_opaque_len, WbxmlLimits::DEFAULT.max_opaque_len);
+    assert_eq!(
+        default.max_string_table_len,
+        WbxmlLimits::DEFAULT.max_string_table_len
+    );
+    assert_eq!(
+        default.max_output_bytes,
+        WbxmlLimits::DEFAULT.max_output_bytes
+    );
+}

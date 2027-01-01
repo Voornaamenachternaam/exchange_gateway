@@ -14658,12 +14658,12 @@ async fn wbxml_body_streams_exactly_the_concatenated_segments() {
         r#"<Sync xmlns="AirSync:"><SyncKey>{value}</SyncKey><SyncKey>tail</SyncKey></Sync>"#
     );
     let wbxml = Wbxml::new();
-    let streamed = axum::body::to_bytes(
-        wbxml_body(wbxml.encode_segments(&xml).expect("encode")),
-        1 << 22,
-    )
-    .await
-    .expect("body");
+    let body = wbxml_body(wbxml.encode_segments(&xml).expect("encode"));
+    assert!(
+        !http_body::Body::is_end_stream(&body),
+        "a streamed document must not report an empty body before it is read"
+    );
+    let streamed = axum::body::to_bytes(body, 1 << 22).await.expect("body");
     let contiguous = axum::body::to_bytes(
         wbxml_body(
             wbxml
