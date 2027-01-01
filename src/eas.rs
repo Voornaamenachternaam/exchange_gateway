@@ -1659,14 +1659,6 @@ impl http_body::Body for SegmentBody {
     }
 }
 
-/// Serve an encoded WBXML document without concatenating its segments.
-///
-/// A document whose large values the encoder kept as shared segments (a body,
-/// an attachment, a MIME blob at or above `wbxml::SHARED_MIN_LEN`) is streamed
-/// segment by segment, so those bytes are never copied into a second buffer:
-/// encoder-side segmentation plus this body keeps peak memory at the one copy
-/// the value already lives in. Every other document — all the small control
-/// responses — is a single inline segment and is served as one buffer.
 /// Decode one EAS request body with limits derived from its length.
 ///
 /// A `SendMail` body is admitted up to the derived attachment ceiling (the
@@ -1678,6 +1670,14 @@ fn decode_request_body(wbxml: &Wbxml, payload: &[u8]) -> anyhow::Result<String> 
     wbxml.decode_with(&WbxmlLimits::for_request_body(payload.len()), payload)
 }
 
+/// Serve an encoded WBXML document without concatenating its segments.
+///
+/// A document whose large values the encoder kept as shared segments (a body,
+/// an attachment, a MIME blob at or above `wbxml::SHARED_MIN_LEN`) is streamed
+/// segment by segment, so those bytes are never copied into a second buffer:
+/// encoder-side segmentation plus this body keeps peak memory at the one copy
+/// the value already lives in. Every other document — all the small control
+/// responses — is a single inline segment and is served as one buffer.
 fn wbxml_body(segments: Segments) -> axum::body::Body {
     if !segments.has_shared() {
         return axum::body::Body::from(segments.into_bytes());
