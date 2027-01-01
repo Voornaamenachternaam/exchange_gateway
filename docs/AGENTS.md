@@ -458,15 +458,20 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   `max_output_bytes` 16 MiB, all far above the 1 MiB EAS ingress cap
   (`eas::MAX_BODY_SIZE`). `NulPolicy` (Strip default, Reject via `encode_with`)
   handles a NUL in a text value, which used to be written verbatim into a
-  `STR_I` whose value ends at the first NUL and silently truncate it; OPAQUE values are
-  length-prefixed and keep their NULs. `Segments`/`Part` return every value at
-  or above `SHARED_MIN_LEN` (4096) as a shared `Bytes` instead of copying it
-  into the inline buffer; `eas::wbxml_body` streams such a document from an
-  `http_body::Body` that yields one segment per frame (`eas::SegmentBody`), so
-  the payload is never concatenated — and because that body still reports an
-  EXACT length, `Content-Length` framing and the router's
+  `STR_I` whose value ends at the first NUL and silently truncate it; OPAQUE
+  values are length-prefixed and keep their NULs. `Segments`/`Part` return every
+  value at or above `SHARED_MIN_LEN` (4096) as a shared `Bytes` instead of
+  copying it into the inline buffer; `eas::wbxml_body` streams such a document
+  from an `http_body::Body` that yields one segment per frame
+  (`eas::SegmentBody`), so the payload is never concatenated — and because that
+  body still reports an EXACT length, `Content-Length` framing and the router's
   `validation::guard_response_size` ceiling keep working. An inline-only
-  document keeps one buffer. Pinned by
+  document keeps one buffer. The encoder reuses ONE content buffer across
+  elements (`write_pending_content`): a value at or above `SHARED_MIN_LEN` gives
+  that buffer up to its segment, a byte-array value gives it up too so an
+  attachment's base64 text does not stay resident, and the whitespace strip
+  before base64 decoding happens in place (`String::retain`) — the copy it
+  replaced cost 22% of a 1 MiB attachment encode. Pinned by
   `decode_limits_bound_depth_elements_and_expansion`,
   `decode_limits_bound_strings_string_table_and_opaque_values`,
   `decode_default_limits_stop_a_hostile_expanding_body`,

@@ -62,6 +62,25 @@ fn bench_wbxml(c: &mut Criterion) {
 /// returned as a shared `Bytes` instead of being copied into the inline buffer,
 /// so the cost of building a large response must stay proportional to the rest
 /// of the document. `encode_large_body` is the retained baseline.
+/// A byte-array element (an attachment body) carries a large base64 value that
+/// the encoder must strip of whitespace and decode before it becomes one shared
+/// segment. `QUFB` is `AAA`, so this is a valid 1 MiB base64 value without
+/// pulling the base64 crate into the bench crate.
+fn bench_wbxml_attachment(c: &mut Criterion) {
+    let codec = Wbxml::new();
+    let xml = format!(
+        "<SendMail xmlns=\"ComposeMail:\"><ClientId>c1</ClientId><Mime>{}</Mime></SendMail>",
+        "QUFB".repeat(256 * 1024)
+    );
+    let encoded = codec.encode(&xml).unwrap();
+    let mut group = c.benchmark_group("wbxml_attachment");
+    group.throughput(Throughput::Bytes(encoded.len() as u64));
+    group.bench_function("encode_1mib_base64_body", |b| {
+        b.iter(|| codec.encode(black_box(&xml)).unwrap())
+    });
+    group.finish();
+}
+
 fn bench_wbxml_segments(c: &mut Criterion) {
     let codec = Wbxml::new();
     let xml = format!(
@@ -230,6 +249,7 @@ fn bench_auth_probe_burst(c: &mut Criterion) {
 criterion_group!(
     hot_paths,
     bench_wbxml,
+    bench_wbxml_attachment,
     bench_wbxml_segments,
     bench_jscalendar,
     bench_sync_delta_render,

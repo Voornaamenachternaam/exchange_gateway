@@ -1621,7 +1621,7 @@ impl EncodeSink {
     }
 
     fn finish(mut self) -> Segments {
-        if self.buf.len() > self.inline_start || self.parts.is_empty() {
+        if self.buf.len() > self.inline_start {
             self.parts
                 .push(Part::Inline(self.inline_start..self.buf.len()));
         }
@@ -1757,6 +1757,7 @@ impl Wbxml {
         pos = str_table_end;
 
         let mut current_code_page = 0u8;
+        let mut entity_reference = String::new();
         // The code page the root element was decoded on: the document's
         // default namespace (see the tag-emission note below).
         let mut root_code_page: Option<u8> = None;
@@ -1851,9 +1852,9 @@ impl Wbxml {
                 }
                 ENTITY => {
                     let ent = Self::read_mb_uint(bytes, &mut pos)?;
-                    let mut reference = String::with_capacity(13);
-                    let _ = write!(reference, "&#{ent};");
-                    output.push_str(&reference)?;
+                    entity_reference.clear();
+                    let _ = write!(entity_reference, "&#{ent};");
+                    output.push_str(&entity_reference)?;
                 }
                 OPAQUE => {
                     let len = usize::try_from(Self::read_mb_uint(bytes, &mut pos)?)
@@ -2399,8 +2400,9 @@ fn write_pending_content(
     if pending.is_empty() {
         return Ok(());
     }
-    let text = std::mem::take(pending);
-    write_element_content(sink, byte_array_stack, text)
+    write_element_content(sink, byte_array_stack, pending)?;
+    pending.clear();
+    Ok(())
 }
 
 /// Write one element's character content. Byte-array elements carry base64
@@ -2410,15 +2412,18 @@ fn write_pending_content(
 fn write_element_content(
     sink: &mut EncodeSink,
     byte_array_stack: &[bool],
-    text: String,
+    text: &mut String,
 ) -> Result<()> {
     let is_byte_array = byte_array_stack.last().copied().unwrap_or(false);
     if !is_byte_array {
         return write_inline_string(sink, text);
     }
+    // A byte-array value is usually an attachment, so its buffer is given up
+    // instead of being kept alive for the rest of the document.
+    let mut compact = std::mem::take(text);
     // xsd:base64Binary tolerates whitespace anywhere in the value, so
     // pretty-printed or split segments must not break the decode.
-    let compact: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    compact.retain(|c| !c.is_ascii_whitespace());
     let raw = base64::engine::general_purpose::STANDARD
         .decode(compact.as_str())
         .map_err(|e| anyhow!("WBXML encode: invalid base64 in byte-array element: {e}"))?;
@@ -2440,7 +2445,7 @@ fn write_element_content(
 /// ([`NulPolicy::Reject`]) — never written verbatim, which would silently
 /// truncate everything after it. Values at or above [`SHARED_MIN_LEN`] become
 /// shared segments so a large body is never copied into the inline buffer.
-fn write_inline_string(sink: &mut EncodeSink, text: String) -> Result<()> {
+fn write_inline_string(sink: &mut EncodeSink, text: &mut String) -> Result<()> {
     let has_nul = memchr::memchr(0, text.as_bytes()).is_some();
     if has_nul && sink.nul == NulPolicy::Reject {
         return Err(anyhow!(
@@ -2449,14 +2454,18 @@ fn write_inline_string(sink: &mut EncodeSink, text: String) -> Result<()> {
     }
     sink.push(STR_I);
     if text.len() < SHARED_MIN_LEN {
-        let mut from = 0usize;
-        for at in memchr::memchr_iter(0, text.as_bytes()) {
-            sink.extend(text.get(from..at).unwrap_or_default().as_bytes());
-            from = at.saturating_add(1);
+        for chunk in text.split('\0') {
+            sink.extend(chunk.as_bytes());
         }
-        sink.extend(text.get(from..).unwrap_or_default().as_bytes());
-    } else if has_nul {
-        let value = Bytes::from(text);
+        sink.push(0x00);
+        return Ok(());
+    }
+    // The value becomes shared segments, so its buffer moves into the document
+    // instead of being copied; `pending` starts over with a fresh one.
+    let value = Bytes::from(std::mem::take(text));
+    if !has_nul {
+        sink.push_shared(value);
+    } else {
         let mut from = 0usize;
         for at in memchr::memchr_iter(0, &value) {
             if at > from {
@@ -2467,8 +2476,6 @@ fn write_inline_string(sink: &mut EncodeSink, text: String) -> Result<()> {
         if from < value.len() {
             sink.push_shared(value.slice(from..));
         }
-    } else {
-        sink.push_shared(Bytes::from(text));
     }
     sink.push(0x00);
     Ok(())
