@@ -1993,3 +1993,42 @@ fn nul_heavy_shared_values_coalesce_short_runs() {
         "every NUL must be stripped and every byte kept"
     );
 }
+
+/// An OPAQUE value whose base64 form cannot fit is refused BEFORE the encoding
+/// is allocated, not after it overflows the buffer.
+#[test]
+fn decode_refuses_an_opaque_value_that_cannot_fit_the_ceiling() {
+    let mut doc = vec![0x03, 0x01, 0x6A, 0x00, 0x45, OPAQUE, 0x08];
+    doc.extend_from_slice(&[0xAA; 8]);
+    doc.push(0x01);
+    let limits = WbxmlLimits {
+        max_output_bytes: 10,
+        ..WbxmlLimits::DEFAULT
+    };
+    let err = Wbxml::new()
+        .decode_with(&limits, &doc)
+        .expect_err("12 base64 bytes cannot fit in a 10-byte ceiling");
+    assert!(err.to_string().contains("limit"), "{err}");
+}
+
+/// A shared value followed by inline content keeps a trailing inline part, so
+/// the document stays `Inline(..) + Shared(..) + Inline(..)` rather than
+/// losing the tail.
+#[test]
+fn a_shared_value_followed_by_inline_content_keeps_the_tail() {
+    let xml = format!(
+        r#"<Sync xmlns="AirSync:"><SyncKey>{}</SyncKey><Status>1</Status></Sync>"#,
+        "A".repeat(SHARED_MIN_LEN)
+    );
+    let segments = Wbxml::new().encode_segments(&xml).expect("encode");
+    let parts = segments.parts();
+    assert!(segments.has_shared(), "{parts:?}");
+    assert!(
+        matches!(parts.last(), Some(Part::Inline(_))),
+        "the `<Status>1</Status>` tail must stay inline: {parts:?}"
+    );
+    assert_eq!(
+        segments.into_vec(),
+        Wbxml::new().encode(&xml).expect("encode")
+    );
+}
