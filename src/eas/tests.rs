@@ -3,7 +3,7 @@ use super::{
     EXCHANGE_ACTIVESYNC_CLIENT_ID, EasRequest, EmailSyncCtx, EmailSyncRequestCtx, EmailSyncRoute,
     Engine, FolderCmdCtx, HashMap, HashSet, HeaderMap, HeaderValue, Instant, ItemOperationsCtx,
     JmapClient, KEYWORD_SCAN_MAX_PAGES, KEYWORD_SCAN_PAGE, KeywordScanCtx, LocalContentKind,
-    LocalContentSyncCtx, MAX_CLIENT_ID_LEN, MAX_PING_DEVICE_ID_LEN, MAX_PING_DEVICES_PER_OWNER,
+    LocalContentSyncCtx, MAX_CLIENT_ID_CHARS, MAX_PING_DEVICE_ID_LEN, MAX_PING_DEVICES_PER_OWNER,
     Method, PING_CACHE, PING_CACHE_TTL, PING_IN_FLIGHT, PendingEmailOp, PingCacheEntry, PingFolder,
     PingFolderKind, PingInvocation, Query, Response, SYNC_RESPONSE_PREFIX, SYNC_RESPONSE_SUFFIX,
     SecretString, State, StatusCode, StdDuration, SyncCollection, SyncCtx, TRUSTED_ISSUERS, Wbxml,
@@ -14751,16 +14751,23 @@ fn an_absurd_client_id_is_not_a_ledger_key() {
         ledger_client_id(Some(" 0f8fad5b-0000-0000-0000-000000000000 ")),
         Ok(Some("0f8fad5b-0000-0000-0000-000000000000"))
     ));
-    let longest = "a".repeat(MAX_CLIENT_ID_LEN);
+    let longest = "a".repeat(MAX_CLIENT_ID_CHARS);
     assert!(matches!(
         ledger_client_id(Some(&longest)),
         Ok(Some(id)) if id == longest
     ));
-    let past = "a".repeat(MAX_CLIENT_ID_LEN.saturating_add(1));
+    // The limit is in CHARACTERS, as `xs:maxLength` is: 40 four-byte code
+    // points are 160 bytes and still valid.
+    let wide = "\u{1F600}".repeat(MAX_CLIENT_ID_CHARS);
+    assert!(matches!(
+        ledger_client_id(Some(&wide)),
+        Ok(Some(id)) if id == wide
+    ));
+    let past = "a".repeat(MAX_CLIENT_ID_CHARS.saturating_add(1));
     assert!(
         ledger_client_id(Some(&past)).is_err(),
-        "a ClientId past the cap must be refused, not silently dropped: \
-         sending without the key would make a retry a duplicate submission"
+        "a ClientId past the protocol cap must be refused, not silently \
+         dropped: sending without the key would make a retry a duplicate"
     );
     let huge = "a".repeat(8 * 1024 * 1024);
     assert!(ledger_client_id(Some(&huge)).is_err());
@@ -14771,7 +14778,7 @@ fn an_absurd_client_id_is_not_a_ledger_key() {
 #[tokio::test]
 async fn an_unledgerable_client_id_refuses_the_send() {
     let wbxml = Wbxml::new();
-    let long = "a".repeat(MAX_CLIENT_ID_LEN.saturating_add(1));
+    let long = "a".repeat(MAX_CLIENT_ID_CHARS.saturating_add(1));
     let refusal = sendmail_client_id(Some(&long), &wbxml, false, "req-1")
         .expect_err("an oversized ClientId must be refused");
     assert_eq!(refusal.status(), StatusCode::OK);

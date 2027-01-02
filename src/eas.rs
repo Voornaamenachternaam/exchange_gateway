@@ -8692,13 +8692,20 @@ async fn handle_gal_search(
 /// a genuinely failed send is not stuck.
 const SENDMAIL_UNKNOWN_RETRY_AFTER_SECS: u64 = 300;
 
-/// Longest `ClientId` the submission ledger will accept as a key, in UTF-8
-/// bytes — the key is stored as a string, so bytes are what bounds it.
+/// Longest `ClientId` MS-ASCMD allows on SendMail/SmartReply/SmartForward: the
+/// ComposeMail schema restricts the element to 40 characters
+/// (§2.2.3.28.1, `AirSyncBase.xsd`/ComposeMail `xs:maxLength value="40"`).
 ///
-/// A `ClientId` is a client-generated request identifier — a UUID in practice —
-/// and the ledger stores it as a durable key. The decode limits scale with the
-/// request body, so a WBXML `ClientId` is no longer implicitly small.
-const MAX_CLIENT_ID_LEN: usize = 1024;
+/// Counted in characters, as `xs:maxLength` is, so a 40-character non-ASCII id
+/// is valid. The Sync `Add` ClientId is a different element with its own limit.
+const MAX_CLIENT_ID_CHARS: usize = 40;
+
+/// Longest key the submission ledger will store, in UTF-8 bytes.
+///
+/// A backstop only: the protocol cap is 40 characters (at most 160 bytes), so
+/// this bounds a durable key if that cap is ever relaxed. The decode limits
+/// scale with the request body, so a WBXML `ClientId` is not implicitly small.
+const MAX_CLIENT_ID_BYTES: usize = 1024;
 
 /// The `ClientId` a submission is deduplicated on.
 ///
@@ -8709,10 +8716,16 @@ fn ledger_client_id(client_id: Option<&str>) -> std::result::Result<Option<&str>
     let Some(id) = client_id.map(str::trim).filter(|id| !id.is_empty()) else {
         return Ok(None);
     };
-    if id.len() > MAX_CLIENT_ID_LEN {
+    if id.len() > MAX_CLIENT_ID_BYTES {
         return Err(Error::InvalidInput(format!(
-            "ClientId is {} bytes, past the {MAX_CLIENT_ID_LEN}-byte ledger key limit",
+            "ClientId is {} bytes, past the {MAX_CLIENT_ID_BYTES}-byte ledger key limit",
             id.len()
+        )));
+    }
+    let chars = id.chars().count();
+    if chars > MAX_CLIENT_ID_CHARS {
+        return Err(Error::InvalidInput(format!(
+            "ClientId is {chars} characters, past the MS-ASCMD {MAX_CLIENT_ID_CHARS}-character limit"
         )));
     }
     Ok(Some(id))

@@ -509,8 +509,10 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   `escaped_values_match_the_xml_escaper` (`XmlOutput::push_escaped` must escape
   exactly like `util::xml_escape_text`),
   `request_limits_accept_a_text_body_that_escapes_past_the_default_ceiling`,
-  `an_absurd_client_id_is_not_a_ledger_key` (a `ClientId` past
-  `eas::MAX_CLIENT_ID_LEN` is not stored as a submission-ledger key),
+  `an_absurd_client_id_is_not_a_ledger_key` / `an_unledgerable_client_id_refuses_the_send`
+  (a `ClientId` past `eas::MAX_CLIENT_ID_CHARS` — 40, the MS-ASCMD ComposeMail
+  `xs:maxLength` — or past the `MAX_CLIENT_ID_BYTES` ledger backstop REFUSES the
+  send with Status 2 rather than running it without an idempotency key),
   `byte_array_values_keep_their_nuls`,
   `large_values_encode_as_shared_segments`, `empty_segments_are_well_formed`,
   the `decode_output_never_exceeds_the_limit` proptest,
