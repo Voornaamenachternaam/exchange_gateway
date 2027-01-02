@@ -1952,6 +1952,10 @@ fn escaped_values_match_the_xml_escaper() {
         "both & <and>",
         "carriage\rreturn",
         "&<>\r&",
+        // `partial_escape` escapes neither quotes nor tab/newline: they must
+        // stay literal, exactly as `xml_escape_text` leaves them.
+        "quote\" and 'apostrophe'",
+        "tab\there\nnewline",
         "\u{fc}n\u{ef}code \u{4e2d}\u{6587} & <x>",
     ] {
         let doc = string_document(value.as_bytes());
