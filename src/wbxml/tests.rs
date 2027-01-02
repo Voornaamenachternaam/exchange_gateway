@@ -2001,13 +2001,20 @@ fn decode_refuses_an_opaque_value_that_cannot_fit_the_ceiling() {
     let mut doc = vec![0x03, 0x01, 0x6A, 0x00, 0x45, OPAQUE, 0x08];
     doc.extend_from_slice(&[0xAA; 8]);
     doc.push(0x01);
+    let full = Wbxml::new().decode(&doc).expect("decode");
+    // Everything before the 12 base64 characters, so the ceiling admits the
+    // prologue and both tags and only the OPAQUE append is refused.
+    let before = full
+        .len()
+        .saturating_sub(12)
+        .saturating_sub("</Sync>".len());
     let limits = WbxmlLimits {
-        max_output_bytes: 10,
+        max_output_bytes: before.saturating_add(11),
         ..WbxmlLimits::DEFAULT
     };
     let err = Wbxml::new()
         .decode_with(&limits, &doc)
-        .expect_err("12 base64 bytes cannot fit in a 10-byte ceiling");
+        .expect_err("12 base64 characters cannot fit in the 11 left");
     assert!(err.to_string().contains("limit"), "{err}");
 }
 
