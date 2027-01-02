@@ -8692,6 +8692,23 @@ async fn handle_gal_search(
 /// a genuinely failed send is not stuck.
 const SENDMAIL_UNKNOWN_RETRY_AFTER_SECS: u64 = 300;
 
+/// Longest `ClientId` the submission ledger will keep as a key.
+///
+/// A `ClientId` is a client-generated request identifier — a UUID in practice —
+/// and the ledger stores it as a durable key. The decode limits scale with the
+/// request body, so a WBXML `ClientId` is no longer implicitly small; an absurd
+/// one is treated as absent (the send proceeds without idempotency) rather than
+/// written to the ledger.
+const MAX_CLIENT_ID_LEN: usize = 1024;
+
+/// The `ClientId` a submission is deduplicated on, if it can be a ledger key.
+fn ledger_client_id(client_id: Option<&str>) -> Option<&str> {
+    client_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .filter(|id| id.len() <= MAX_CLIENT_ID_LEN)
+}
+
 /// Handle EAS SendMail / SmartReply / SmartForward commands
 /// (MS-ASCMD §2.2.1.17/2.2.1.19/2.2.1.20).
 ///
@@ -8789,10 +8806,7 @@ async fn handle_send_mail(
     // Previously Sent"). The ledger below makes a client retry — a lost
     // response, a network drop — idempotent instead of submitting the message a
     // second time.
-    let client_id = req_ref
-        .and_then(|r| r.client_id.as_deref())
-        .map(str::trim)
-        .filter(|id| !id.is_empty());
+    let client_id = ledger_client_id(req_ref.and_then(|r| r.client_id.as_deref()));
     if let Some(client_id) = client_id {
         // A pending ClientId is NOT released on elapsed time alone: the earlier
         // attempt's outcome is unknown, so reconcile it against the backend

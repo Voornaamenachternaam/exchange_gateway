@@ -452,9 +452,10 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   output ceiling is enforced BEFORE each copy — `XmlOutput::push_str` for a
   value, `XmlOutput::push_tag` for a whole `<name>`/`</name>` (its pieces are
   atomic, so one claim bounds them and the unchecked appends stay mergeable) —
-  so the expanded document never exceeds the limit (the transient escape/base64
-  of one token is the only overshoot, and it is bounded by the string/OPAQUE
-  limits);
+  so the expanded document never exceeds the limit — and a value whose escaped
+  or base64 form is larger than itself claims that exact length first
+  (`XmlOutput::push_escaped`/`push_base64`), so no temporary outside the buffer
+  is ever built for a value the document cannot hold;
   the input buffer is NOT a bound — 1 MiB of one-byte tag tokens expands to
   tens of MiB. Defaults are `max_depth` 64, `max_elements` 100_000,
   `max_string_len`/`max_opaque_len` 8 MiB, `max_string_table_len` 1 MiB,
@@ -464,9 +465,11 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   because a `SendMail` body is admitted up to the derived attachment ceiling
   (25 MiB * 4/3 + 1 MiB) and a legitimate attachment is one OPAQUE value above
   the 8 MiB per-value default — a fixed limit there would reject a valid send.
-  The per-value ceilings rise to the body length and the output ceiling to its
-  base64 expansion; `max_elements`/`max_depth` never scale, so a body of
-  one-byte tag tokens still hits the element cap. `NulPolicy` (Strip default, Reject via `encode_with`)
+  Only the per-value ceilings and the output ceiling are derived: the per-value
+  ones rise to the body length, the output one to 5x the body (the escaped form
+  of a text value, which is larger than the 4/3 of base64). The structural
+  ceilings — `max_elements`, `max_depth`, `max_string_table_len` — stay at their
+  fixed defaults, so a body of one-byte tag tokens still hits the element cap. `NulPolicy` (Strip default, Reject via `encode_with`)
   handles a NUL in a text value, which used to be written verbatim into a
   `STR_I` whose value ends at the first NUL and silently truncate it; OPAQUE
   values are length-prefixed and keep their NULs. `Segments`/`Part` return every
@@ -480,9 +483,11 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   elements (`write_pending_content`): a value at or above `SHARED_MIN_LEN` gives
   that buffer up to its segment, a byte-array value gives it up too so an
   attachment's base64 text does not stay resident, and the whitespace strip
-  before base64 decoding happens in place (`String::retain`) — the copy it
-  replaced cost 22% of a 1 MiB attachment encode. Pinned by
-  `decode_limits_bound_depth_elements_and_expansion`,
+  before base64 decoding happens in place (`String::retain`) — on a folded
+  (CRLF every 76 columns) 1 MiB attachment the copy it replaced cost more than
+  half of the encode (4.9300 ms → 2.0592 ms). Pinned by
+  `decode_limits_bound_depth_elements_and_expansion` (an EMPTY tag counts as a
+  level too — the cap is on nesting, not on content),
   `decode_limits_bound_strings_string_table_and_opaque_values`,
   `decode_limits_bound_the_plain_xml_passthrough`,
   `decode_rejects_a_truncated_body`,
@@ -492,6 +497,14 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   `request_limits_never_tighten_the_defaults`,
   `default_limits_are_the_documented_constant`,
   `encode_strips_nul_from_inline_strings`, `encode_reject_policy_refuses_a_nul`,
+  `nul_heavy_shared_values_coalesce_short_runs` (a NUL-separated run shorter
+  than `SHARED_MIN_LEN` is copied inline, so a value alternating byte and NUL
+  cannot become one segment — and one response frame — per byte),
+  `escaped_values_match_the_xml_escaper` (`XmlOutput::push_escaped` must escape
+  exactly like `util::xml_escape_text`),
+  `request_limits_accept_a_text_body_that_escapes_past_the_default_ceiling`,
+  `an_absurd_client_id_is_not_a_ledger_key` (a `ClientId` past
+  `eas::MAX_CLIENT_ID_LEN` is not stored as a submission-ledger key),
   `byte_array_values_keep_their_nuls`,
   `large_values_encode_as_shared_segments`, `empty_segments_are_well_formed`,
   the `decode_output_never_exceeds_the_limit` proptest,

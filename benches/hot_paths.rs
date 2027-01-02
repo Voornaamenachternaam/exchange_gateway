@@ -65,18 +65,31 @@ fn bench_wbxml(c: &mut Criterion) {
 /// A byte-array element (an attachment body) carries a large base64 value that
 /// the encoder must strip of whitespace and decode before it becomes one shared
 /// segment. `QUFB` is `AAA`, so this is a valid 1 MiB base64 value without
-/// pulling the base64 crate into the bench crate.
+/// pulling the base64 crate into the bench crate. The value is FOLDED at 76
+/// columns, the way a MIME writer emits it, so the whitespace strip is on the
+/// measured path.
 fn bench_wbxml_attachment(c: &mut Criterion) {
     let codec = Wbxml::new();
+    let folded = "QUFB"
+        .repeat(256 * 1024)
+        .as_bytes()
+        .chunks(76)
+        .map(|line| String::from_utf8_lossy(line).into_owned())
+        .collect::<Vec<_>>()
+        .join("\r\n");
     let xml = format!(
-        "<SendMail xmlns=\"ComposeMail:\"><ClientId>c1</ClientId><Mime>{}</Mime></SendMail>",
-        "QUFB".repeat(256 * 1024)
+        "<SendMail xmlns=\"ComposeMail:\"><ClientId>c1</ClientId><Mime>{folded}</Mime></SendMail>"
     );
     let encoded = codec.encode(&xml).unwrap();
     let mut group = c.benchmark_group("wbxml_attachment");
     group.throughput(Throughput::Bytes(encoded.len() as u64));
     group.bench_function("encode_1mib_base64_body", |b| {
         b.iter(|| codec.encode(black_box(&xml)).unwrap())
+    });
+    // The same document on the segmented path, which is what the EAS response
+    // path uses: the attachment becomes a shared handle instead of a copy.
+    group.bench_function("encode_segments_1mib_base64_body", |b| {
+        b.iter(|| codec.encode_segments(black_box(&xml)).unwrap())
     });
     group.finish();
 }
@@ -96,6 +109,9 @@ fn bench_wbxml_segments(c: &mut Criterion) {
     group.bench_function("encode_segments_large_body", |b| {
         b.iter(|| codec.encode_segments(black_box(&xml)).unwrap())
     });
+    // Throughput is per case: inheriting the large document's size would report
+    // a throughput the small document never moved.
+    group.throughput(Throughput::Bytes(small.len() as u64));
     group.bench_function("encode_segments_small_document", |b| {
         b.iter(|| codec.encode_segments(black_box(small)).unwrap())
     });

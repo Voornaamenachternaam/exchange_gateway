@@ -5,7 +5,7 @@
     clippy::cast_possible_truncation
 )]
 
-use crate::util::{resolve_xml_reference_strict, xml_escape_text};
+use crate::util::resolve_xml_reference_strict;
 use anyhow::{Result, anyhow};
 use base64::Engine;
 use bytes::{Bytes, BytesMut};
@@ -1408,14 +1408,14 @@ impl WbxmlLimits {
     /// accepted can never be refused by a fixed codec limit. Nothing here is
     /// attacker-controlled beyond the ingress cap the caller already enforced.
     pub fn for_request_body(body_bytes: usize) -> Self {
-        let base64_expansion = body_bytes
-            .div_ceil(3)
-            .saturating_mul(4)
-            .saturating_add(1024 * 1024);
+        // A body expands by 4/3 as base64, but a text-only body of `&` or CR
+        // expands 5x through XML escaping, so the ceiling must cover the larger
+        // of the two or a valid send is refused for being what it is.
+        let expansion = body_bytes.saturating_mul(5).saturating_add(1024 * 1024);
         Self {
             max_string_len: Self::DEFAULT.max_string_len.max(body_bytes),
             max_opaque_len: Self::DEFAULT.max_opaque_len.max(body_bytes),
-            max_output_bytes: Self::DEFAULT.max_output_bytes.max(base64_expansion),
+            max_output_bytes: Self::DEFAULT.max_output_bytes.max(expansion),
             ..Self::DEFAULT
         }
     }
@@ -1570,9 +1570,10 @@ fn is_contiguous(inline: &[u8], parts: &[Part]) -> bool {
 ///
 /// Every append is checked BEFORE the bytes are copied in, so the expanded
 /// document can never exceed the limit — this is not a size check on a buffer
-/// that has already been built. The only memory outside the buffer is the
-/// transient escape/base64 expansion of a single token, itself bounded by
-/// [`WbxmlLimits::max_string_len`] / [`WbxmlLimits::max_opaque_len`].
+/// that has already been built. A value whose escaped or base64 form is larger
+/// than itself claims that exact length first ([`XmlOutput::push_escaped`],
+/// [`XmlOutput::push_base64`]), so the limit also bounds the transient: nothing
+/// outside the buffer is allocated for a value the document cannot hold.
 struct XmlOutput {
     text: String,
     limit: usize,
@@ -1592,6 +1593,68 @@ impl XmlOutput {
             return Err(Self::over_limit(self.limit));
         }
         self.text.push_str(s);
+        Ok(())
+    }
+
+    /// Append `s` as XML character data, escaped the way
+    /// `quick_xml::escape::partial_escape` does it (`&`/CR become five bytes,
+    /// `<`/`>` four).
+    ///
+    /// The escaped length is claimed before the escape runs, so a value that
+    /// cannot fit is refused without ever materialising the escaped copy of it.
+    #[inline]
+    fn push_escaped(&mut self, s: &str) -> Result<()> {
+        let need = Self::escaped_len(s);
+        if self.text.len().saturating_add(need) > self.limit {
+            return Err(Self::over_limit(self.limit));
+        }
+        if need == s.len() {
+            self.text.push_str(s);
+            return Ok(());
+        }
+        self.text.reserve(need);
+        let mut rest = s;
+        while let Some(at) = rest.find(['&', '<', '>', '\r']) {
+            let (head, tail) = rest.split_at(at);
+            self.text.push_str(head);
+            let (escapee, tail) = tail.split_at(1);
+            self.text.push_str(match escapee {
+                "&" => "&amp;",
+                "<" => "&lt;",
+                ">" => "&gt;",
+                _ => "&#13;",
+            });
+            rest = tail;
+        }
+        self.text.push_str(rest);
+        Ok(())
+    }
+
+    /// Length of `s` once escaped by `push_escaped`.
+    fn escaped_len(s: &str) -> usize {
+        let mut len = s.len();
+        for &b in s.as_bytes() {
+            match b {
+                b'&' | b'\r' => len = len.saturating_add(4),
+                b'<' | b'>' => len = len.saturating_add(3),
+                _ => {}
+            }
+        }
+        len
+    }
+
+    /// Append `raw` as base64 text, under the output ceiling.
+    ///
+    /// The encoded length is exact, so a value that cannot fit is refused
+    /// before the encoded copy of it is allocated.
+    #[inline]
+    fn push_base64(&mut self, raw: &[u8]) -> Result<()> {
+        let need = raw.len().div_ceil(3).saturating_mul(4);
+        if self.text.len().saturating_add(need) > self.limit {
+            return Err(Self::over_limit(self.limit));
+        }
+        self.text.reserve(need);
+        base64::engine::general_purpose::STANDARD.encode_string(raw, &mut self.text);
         Ok(())
     }
 
@@ -1872,7 +1935,7 @@ impl Wbxml {
                             limits.max_string_len
                         ));
                     }
-                    output.push_str(&xml_escape_text(content))?;
+                    output.push_escaped(content)?;
                 }
                 STR_T => {
                     let offset = usize::try_from(Self::read_mb_uint(bytes, &mut pos)?)
@@ -1899,7 +1962,7 @@ impl Wbxml {
                             limits.max_string_len
                         ));
                     }
-                    output.push_str(&xml_escape_text(content))?;
+                    output.push_escaped(content)?;
                 }
                 ENTITY => {
                     let ent = Self::read_mb_uint(bytes, &mut pos)?;
@@ -1923,7 +1986,7 @@ impl Wbxml {
                         .get(pos..end)
                         .ok_or_else(|| anyhow!("OPAQUE data exceeds payload"))?;
                     pos = end;
-                    output.push_str(&base64::engine::general_purpose::STANDARD.encode(opaque))?;
+                    output.push_base64(opaque)?;
                 }
                 LITERAL => {
                     return Err(anyhow!("LITERAL token unsupported in this profile"));
@@ -1983,7 +2046,7 @@ impl Wbxml {
                         ));
                     }
                     element_count = element_count.saturating_add(1);
-                    if has_content && xml_stack.len() >= limits.max_depth {
+                    if xml_stack.len() >= limits.max_depth {
                         return Err(anyhow!(
                             "WBXML decode: element nesting exceeds the {}-level depth limit",
                             limits.max_depth
@@ -2513,19 +2576,33 @@ fn write_inline_string(sink: &mut EncodeSink, text: &mut String) -> Result<()> {
     if !has_nul {
         sink.push_shared(value);
     } else {
+        // A run shorter than the share threshold is copied into the inline
+        // buffer instead of becoming a segment of its own: a value alternating
+        // one byte and one NUL would otherwise become a segment — and, through
+        // `eas::wbxml_body`, a response frame — per byte.
         let mut from = 0usize;
         for at in memchr::memchr_iter(0, &value) {
-            if at > from {
-                sink.push_shared(value.slice(from..at));
-            }
+            push_run(sink, &value, from..at);
             from = at.saturating_add(1);
         }
-        if from < value.len() {
-            sink.push_shared(value.slice(from..));
-        }
+        push_run(sink, &value, from..value.len());
     }
     sink.push(0x00);
     Ok(())
+}
+
+/// Share `run` of `value` if it is worth a segment, otherwise copy it inline.
+fn push_run(sink: &mut EncodeSink, value: &Bytes, run: std::ops::Range<usize>) {
+    if run.is_empty() {
+        return;
+    }
+    if run.len() < SHARED_MIN_LEN {
+        if let Some(small) = value.get(run) {
+            sink.extend(small);
+        }
+    } else {
+        sink.push_shared(value.slice(run));
+    }
 }
 
 /// Write a multi-byte unsigned integer ([WBXML1.2] §8.1.2.1): 7 bits per

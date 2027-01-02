@@ -3,10 +3,10 @@ use super::{
     EXCHANGE_ACTIVESYNC_CLIENT_ID, EasRequest, EmailSyncCtx, EmailSyncRequestCtx, EmailSyncRoute,
     Engine, FolderCmdCtx, HashMap, HashSet, HeaderMap, HeaderValue, Instant, ItemOperationsCtx,
     JmapClient, KEYWORD_SCAN_MAX_PAGES, KEYWORD_SCAN_PAGE, KeywordScanCtx, LocalContentKind,
-    LocalContentSyncCtx, MAX_PING_DEVICE_ID_LEN, MAX_PING_DEVICES_PER_OWNER, Method, PING_CACHE,
-    PING_CACHE_TTL, PING_IN_FLIGHT, PendingEmailOp, PingCacheEntry, PingFolder, PingFolderKind,
-    PingInvocation, Query, Response, SYNC_RESPONSE_PREFIX, SYNC_RESPONSE_SUFFIX, SecretString,
-    State, StatusCode, StdDuration, SyncCollection, SyncCtx, TRUSTED_ISSUERS, Wbxml,
+    LocalContentSyncCtx, MAX_CLIENT_ID_LEN, MAX_PING_DEVICE_ID_LEN, MAX_PING_DEVICES_PER_OWNER,
+    Method, PING_CACHE, PING_CACHE_TTL, PING_IN_FLIGHT, PendingEmailOp, PingCacheEntry, PingFolder,
+    PingFolderKind, PingInvocation, Query, Response, SYNC_RESPONSE_PREFIX, SYNC_RESPONSE_SUFFIX,
+    SecretString, State, StatusCode, StdDuration, SyncCollection, SyncCtx, TRUSTED_ISSUERS, Wbxml,
     active_user_emails, calendar_attachment_outcome, classify_query_change_ops, collapse_email_ops,
     count_sync_commands, decode_request_body, descendant_mailboxes_deepest_first,
     eas_provision_doc_xml, eas_supports_server_error_retry, effective_ping_heartbeat,
@@ -16,14 +16,15 @@ use super::{
     handle_get_hierarchy, handle_get_item_estimate, handle_item_operations,
     handle_local_content_sync, handle_meeting_response, handle_move_items, handle_ping,
     handle_search, handle_settings, handle_sync_collections, header,
-    item_operations_sticky_options, multipart_item_operations_response, multipart_requested,
-    oof_audience_from_oof_messages, options_response, parse_basic_auth, parse_global_window_size,
-    parse_item_operations_byte_range, parse_item_operations_empty_folders,
-    parse_item_operations_fetches, parse_item_operations_moves, parse_request,
-    parse_search_request, parse_sync_collections, ping_cache_lookup, ping_cache_store,
-    ping_device_key_part, policy_key_accepted, push_base64, render_attachment_properties,
-    route_email_sync, scan_email_keyword_changes, scoped_collection_id, search_response_envelope,
-    timeout, unauth_response, wbxml_body, xml_escape, xml_or_wbxml_response,
+    item_operations_sticky_options, ledger_client_id, multipart_item_operations_response,
+    multipart_requested, oof_audience_from_oof_messages, options_response, parse_basic_auth,
+    parse_global_window_size, parse_item_operations_byte_range,
+    parse_item_operations_empty_folders, parse_item_operations_fetches,
+    parse_item_operations_moves, parse_request, parse_search_request, parse_sync_collections,
+    ping_cache_lookup, ping_cache_store, ping_device_key_part, policy_key_accepted, push_base64,
+    render_attachment_properties, route_email_sync, scan_email_keyword_changes,
+    scoped_collection_id, search_response_envelope, timeout, unauth_response, wbxml_body,
+    xml_escape, xml_or_wbxml_response,
 };
 use axum::http::header::WWW_AUTHENTICATE;
 
@@ -14620,13 +14621,29 @@ async fn large_wbxml_responses_stream_their_shared_segments() {
         None,
         "the length comes from the body's size hint, not a hand-set header"
     );
-    let bytes = axum::body::to_bytes(large.into_body(), 1 << 20)
-        .await
-        .expect("segmented body must assemble");
-    assert_eq!(bytes.as_ref(), encoded.as_slice());
+    // Count the FRAMES, not just the bytes: a regression that concatenated
+    // every segment into one buffer would still pass the byte comparison.
+    let mut body = std::pin::pin!(large.into_body());
+    let mut frames = 0usize;
+    let mut streamed: Vec<u8> = Vec::new();
+    while let Some(frame) = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
+        let data = frame.expect("frame");
+        let chunk = data.into_data().expect("a data frame");
+        assert!(!chunk.is_empty(), "no empty frames");
+        frames = frames.saturating_add(1);
+        streamed.extend_from_slice(&chunk);
+    }
+    assert!(
+        frames >= 2,
+        "a document with a shared value must arrive in more than one frame, got {frames}"
+    );
+    assert_eq!(
+        streamed, encoded,
+        "the frames must assemble to the encoding"
+    );
     assert!(
         wbxml
-            .decode(&bytes)
+            .decode(&streamed)
             .expect("streamed body must decode")
             .contains(&value)
     );
@@ -14721,4 +14738,27 @@ fn request_body_limits_still_refuse_a_tag_bomb() {
     let err = decode_request_body(&Wbxml::new(), &body)
         .expect_err("one-byte tag tokens must hit the element ceiling");
     assert!(err.to_string().contains("element limit"), "{err}");
+}
+
+/// A `ClientId` becomes a durable ledger key, so an absurd one is dropped
+/// instead of stored: the decode limits now scale with the request body, which
+/// no longer implies a small value.
+#[test]
+fn an_absurd_client_id_is_not_a_ledger_key() {
+    assert_eq!(ledger_client_id(None), None);
+    assert_eq!(ledger_client_id(Some("   ")), None);
+    assert_eq!(
+        ledger_client_id(Some(" 0f8fad5b-0000-0000-0000-000000000000 ")),
+        Some("0f8fad5b-0000-0000-0000-000000000000")
+    );
+    let longest = "a".repeat(MAX_CLIENT_ID_LEN);
+    assert_eq!(ledger_client_id(Some(&longest)), Some(longest.as_str()));
+    let past = "a".repeat(MAX_CLIENT_ID_LEN.saturating_add(1));
+    assert_eq!(
+        ledger_client_id(Some(&past)),
+        None,
+        "a ClientId past the cap must not become a durable key"
+    );
+    let huge = "a".repeat(8 * 1024 * 1024);
+    assert_eq!(ledger_client_id(Some(&huge)), None);
 }

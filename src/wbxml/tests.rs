@@ -1429,6 +1429,35 @@ fn decode_limits_bound_depth_elements_and_expansion() {
         .expect_err("depth 5 must exceed a 4-level limit");
     assert!(err.to_string().contains("4-level depth limit"), "{err}");
 
+    // An EMPTY tag is a level too: the cap is on nesting, not on content.
+    let mut empty_leaf = vec![0x03, 0x01, 0x6A, 0x00];
+    empty_leaf.extend(std::iter::repeat_n(0x45u8, 3));
+    empty_leaf.push(0x05);
+    empty_leaf.extend(std::iter::repeat_n(0x01u8, 3));
+    assert!(
+        Wbxml::new()
+            .decode_with(&depth_limited, &empty_leaf)
+            .is_ok(),
+        "an empty element at depth 4 is within a 4-level limit"
+    );
+    let mut empty_past = vec![0x03, 0x01, 0x6A, 0x00];
+    empty_past.extend(std::iter::repeat_n(0x45u8, 4));
+    empty_past.push(0x05);
+    empty_past.extend(std::iter::repeat_n(0x01u8, 4));
+    let err = Wbxml::new()
+        .decode_with(&depth_limited, &empty_past)
+        .expect_err("an empty element at depth 5 must exceed a 4-level limit");
+    assert!(err.to_string().contains("4-level depth limit"), "{err}");
+    let no_depth = WbxmlLimits {
+        max_depth: 0,
+        ..WbxmlLimits::DEFAULT
+    };
+    let empty_root = vec![0x03, 0x01, 0x6A, 0x00, 0x05];
+    assert!(
+        Wbxml::new().decode_with(&no_depth, &empty_root).is_err(),
+        "a 0-level limit admits no element at all, empty or not"
+    );
+
     // The nesting ceiling of the default limits also fires on the deepest
     // body the ingress accepts.
     let err = Wbxml::new()
@@ -1740,7 +1769,18 @@ fn opaque_values_above_the_threshold_are_shared_segments() {
         "the decoded MIME bytes must be shared, not copied: {:?}",
         segments.parts()
     );
-    assert_eq!(segments.into_vec(), wbxml.encode(&xml).expect("encode"));
+    let bytes = segments.into_vec();
+    assert_eq!(bytes, wbxml.encode(&xml).expect("encode"));
+    // The assembled document must DECODE, and back to the same value: a
+    // segmented encode that omits or miscomputes the OPAQUE length prefix
+    // would still contain the raw bytes as a `Shared` part above.
+    let decoded = wbxml
+        .decode(&bytes)
+        .expect("a segmented document must decode");
+    assert!(
+        decoded.contains(&base64),
+        "the base64 value must survive a decode of the assembled segments"
+    );
 
     let small = wbxml
         .encode_segments(r#"<Sync xmlns="AirSync:"><SyncKey>1</SyncKey></Sync>"#)
@@ -1802,7 +1842,13 @@ fn request_limits_never_tighten_the_defaults() {
         assert!(limits.max_string_len >= WbxmlLimits::DEFAULT.max_string_len);
         assert!(limits.max_opaque_len >= WbxmlLimits::DEFAULT.max_opaque_len);
         assert!(limits.max_output_bytes >= WbxmlLimits::DEFAULT.max_output_bytes);
-        assert!(limits.max_output_bytes >= body.min(WbxmlLimits::DEFAULT.max_output_bytes));
+        // The ceiling must cover the worst expansion of an accepted body — 5x
+        // for a text value of `&` — not just its base64 size, or a valid send
+        // is refused for being what it is.
+        assert!(
+            limits.max_output_bytes >= body.saturating_mul(5),
+            "a {body}-byte body needs room for its 5x escaped form"
+        );
         assert_eq!(limits.max_elements, WbxmlLimits::DEFAULT.max_elements);
         assert_eq!(limits.max_depth, WbxmlLimits::DEFAULT.max_depth);
         assert_eq!(
@@ -1873,5 +1919,73 @@ fn default_limits_are_the_documented_constant() {
     assert_eq!(
         default.max_output_bytes,
         WbxmlLimits::DEFAULT.max_output_bytes
+    );
+}
+
+/// A body the ingress accepted must not be refused for expanding under XML
+/// escaping: 4 MiB of `&` is 20 MiB of XML, above the 16 MiB default ceiling.
+#[test]
+fn request_limits_accept_a_text_body_that_escapes_past_the_default_ceiling() {
+    let body = string_document(&vec![b'&'; 4 * 1024 * 1024]);
+    assert!(body.len() < WbxmlLimits::DEFAULT.max_output_bytes);
+    let err = Wbxml::new()
+        .decode(&body)
+        .expect_err("the fixed 16 MiB ceiling must refuse a 20 MiB expansion");
+    assert!(err.to_string().contains("limit"), "{err}");
+
+    let limits = WbxmlLimits::for_request_body(body.len());
+    let decoded = Wbxml::new()
+        .decode_with(&limits, &body)
+        .expect("the request limits must admit the escaped form of an accepted body");
+    assert_eq!(decoded.matches("&amp;").count(), 4 * 1024 * 1024);
+}
+
+/// The decoder escapes exactly the way `crate::util::xml_escape_text` does, so
+/// the streaming escape cannot drift from the escaper the rest of the gateway
+/// uses.
+#[test]
+fn escaped_values_match_the_xml_escaper() {
+    for value in [
+        "plain",
+        "a&b",
+        "<tag>",
+        "both & <and>",
+        "carriage\rreturn",
+        "&<>\r&",
+        "\u{fc}n\u{ef}code \u{4e2d}\u{6587} & <x>",
+    ] {
+        let doc = string_document(value.as_bytes());
+        let decoded = Wbxml::new().decode(&doc).expect("decode");
+        let expected = crate::util::xml_escape_text(value);
+        assert!(
+            decoded.contains(expected.as_ref()),
+            "{value:?} must escape to {expected:?}, got {decoded:?}"
+        );
+    }
+}
+
+/// A NUL-heavy value must not become one segment — and, through
+/// `eas::wbxml_body`, one response frame — per non-NUL run: short runs are
+/// copied into the inline buffer, so the handle count stays bounded.
+#[test]
+fn nul_heavy_shared_values_coalesce_short_runs() {
+    let runs = SHARED_MIN_LEN.div_ceil(2);
+    let mut value = String::with_capacity(runs.saturating_mul(2));
+    for _ in 0..runs {
+        value.push('a');
+        value.push('\0');
+    }
+    assert!(value.len() >= SHARED_MIN_LEN, "must take the shared path");
+    let xml = format!(r#"<Sync xmlns="AirSync:"><SyncKey>{value}</SyncKey></Sync>"#);
+    let segments = Wbxml::new().encode_segments(&xml).expect("encode");
+    assert!(
+        segments.parts().len() <= 2,
+        "2048 one-byte runs must coalesce into the inline buffer, got {} parts",
+        segments.parts().len()
+    );
+    let decoded = Wbxml::new().decode(&segments.into_vec()).expect("decode");
+    assert!(
+        decoded.contains(&"a".repeat(runs)),
+        "every NUL must be stripped and every byte kept"
     );
 }
