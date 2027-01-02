@@ -23,8 +23,8 @@ use super::{
     parse_item_operations_moves, parse_request, parse_search_request, parse_sync_collections,
     ping_cache_lookup, ping_cache_store, ping_device_key_part, policy_key_accepted, push_base64,
     render_attachment_properties, route_email_sync, scan_email_keyword_changes,
-    scoped_collection_id, search_response_envelope, timeout, unauth_response, wbxml_body,
-    xml_escape, xml_or_wbxml_response,
+    scoped_collection_id, search_response_envelope, sendmail_client_id, timeout, unauth_response,
+    wbxml_body, xml_escape, xml_or_wbxml_response,
 };
 use axum::http::header::WWW_AUTHENTICATE;
 
@@ -14764,4 +14764,32 @@ fn an_absurd_client_id_is_not_a_ledger_key() {
     );
     let huge = "a".repeat(8 * 1024 * 1024);
     assert!(ledger_client_id(Some(&huge)).is_err());
+}
+
+/// A ClientId that cannot be a ledger key refuses the send (Status 2) instead
+/// of letting it through unledgered, where a retry would duplicate it.
+#[tokio::test]
+async fn an_unledgerable_client_id_refuses_the_send() {
+    let wbxml = Wbxml::new();
+    let long = "a".repeat(MAX_CLIENT_ID_LEN.saturating_add(1));
+    let refusal = sendmail_client_id(Some(&long), &wbxml, false, "req-1")
+        .expect_err("an oversized ClientId must be refused");
+    assert_eq!(refusal.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(refusal.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let text = String::from_utf8_lossy(&body);
+    assert!(
+        text.contains(">2<"),
+        "MS-ASCMD 2.2.1.17 Status 2 = protocol error, got {text}"
+    );
+    // A normal UUID-shaped id passes through unchanged.
+    let id = sendmail_client_id(
+        Some(" 0f8fad5b-0000-0000-0000-000000000000 "),
+        &wbxml,
+        false,
+        "r",
+    )
+    .expect("a UUID is a fine key");
+    assert_eq!(id, Some("0f8fad5b-0000-0000-0000-000000000000"));
 }

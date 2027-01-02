@@ -8718,6 +8718,33 @@ fn ledger_client_id(client_id: Option<&str>) -> std::result::Result<Option<&str>
     Ok(Some(id))
 }
 
+/// The submission `ClientId`, or the response that refuses the request.
+///
+/// MS-ASCMD §2.2.1.17, Status 2 = "Protocol error": sending without the ledger
+/// key would make a client retry a duplicate submission.
+fn sendmail_client_id<'a>(
+    client_id: Option<&'a str>,
+    wbxml: &Wbxml,
+    as_wbxml: bool,
+    request_id: &str,
+) -> std::result::Result<Option<&'a str>, Response> {
+    match ledger_client_id(client_id) {
+        Ok(id) => Ok(id),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "EAS SendMail: refusing a ClientId that cannot be a ledger key"
+            );
+            Err(xml_or_wbxml_response(
+                wbxml,
+                as_wbxml,
+                r#"<?xml version="1.0" encoding="utf-8"?><Status xmlns="ComposeMail:">2</Status>"#,
+                request_id,
+            ))
+        }
+    }
+}
+
 /// Handle EAS SendMail / SmartReply / SmartForward commands
 /// (MS-ASCMD §2.2.1.17/2.2.1.19/2.2.1.20).
 ///
@@ -8815,19 +8842,14 @@ async fn handle_send_mail(
     // Previously Sent"). The ledger below makes a client retry — a lost
     // response, a network drop — idempotent instead of submitting the message a
     // second time.
-    let client_id = match ledger_client_id(req_ref.and_then(|r| r.client_id.as_deref())) {
+    let client_id = match sendmail_client_id(
+        req_ref.and_then(|r| r.client_id.as_deref()),
+        wbxml,
+        as_wbxml,
+        request_id,
+    ) {
         Ok(id) => id,
-        Err(e) => {
-            // MS-ASCMD §2.2.1.17, Status 2 = "Protocol error". Sending without
-            // the ledger key would make a client retry a duplicate submission.
-            tracing::warn!(error = %e, "EAS SendMail: refusing a ClientId that cannot be a ledger key");
-            return xml_or_wbxml_response(
-                wbxml,
-                as_wbxml,
-                r#"<?xml version="1.0" encoding="utf-8"?><Status xmlns="ComposeMail:">2</Status>"#,
-                request_id,
-            );
-        }
+        Err(refusal) => return refusal,
     };
     if let Some(client_id) = client_id {
         // A pending ClientId is NOT released on elapsed time alone: the earlier
