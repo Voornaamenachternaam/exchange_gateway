@@ -8,7 +8,7 @@ use crate::models::AppState;
 use crate::permission::{PermissionContext, PermissionEnforcement};
 use crate::sync::{self, SyncOptions, filter_type_to_start};
 use crate::util::{canonicalize_username, normalize_username, resolve_xml_reference, xml_escape};
-use crate::wbxml::Wbxml;
+use crate::wbxml::{Segments, Wbxml, WbxmlLimits};
 use crate::xml_fields::RequestFields;
 use anyhow::Context;
 use axum::extract::{Query, State};
@@ -1619,16 +1619,90 @@ fn eas_supports_server_error_retry(version: &str) -> bool {
     (major, minor) >= (14, 0)
 }
 
+/// A response body that hands the encoder's segments to hyper one at a time
+/// while still reporting the document's EXACT length.
+///
+/// Streaming the segments is what avoids concatenating a large payload; the
+/// exact `size_hint` is what keeps the HTTP framing (`Content-Length`, no
+/// `Transfer-Encoding: chunked`) and the router's `guard_response_size`
+/// ceiling working — a body of unknown length would pass that guard
+/// unchecked.
+struct SegmentBody {
+    chunks: std::collections::VecDeque<Bytes>,
+    remaining: u64,
+}
+
+impl http_body::Body for SegmentBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        let this = self.get_mut();
+        let Some(chunk) = this.chunks.pop_front() else {
+            return std::task::Poll::Ready(None);
+        };
+        this.remaining = this
+            .remaining
+            .saturating_sub(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+        std::task::Poll::Ready(Some(Ok(http_body::Frame::data(chunk))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact(self.remaining)
+    }
+}
+
+/// Decode one EAS request body with limits derived from its length.
+///
+/// A `SendMail` body is admitted up to the derived attachment ceiling (the
+/// attachment cap times 4/3, plus a 1 MiB envelope), so a legitimate attachment
+/// is an OPAQUE value larger than the codec's fixed 8 MiB per-value default: the
+/// limits have to follow the body the ingress already accepted, or a valid
+/// request would be rejected as malformed.
+fn decode_request_body(wbxml: &Wbxml, payload: &[u8]) -> anyhow::Result<String> {
+    wbxml.decode_with(&WbxmlLimits::for_request_body(payload.len()), payload)
+}
+
+/// Serve an encoded WBXML document without concatenating its segments.
+///
+/// A document whose large values the encoder kept as shared segments (a body,
+/// an attachment, a MIME blob at or above `wbxml::SHARED_MIN_LEN`) is streamed
+/// segment by segment, so those bytes are never copied into a second buffer:
+/// encoder-side segmentation plus this body keeps peak memory at the one copy
+/// the value already lives in. Every other document — all the small control
+/// responses — is a single inline segment and is served as one buffer.
+fn wbxml_body(segments: Segments) -> axum::body::Body {
+    if !segments.has_shared() {
+        return axum::body::Body::from(segments.into_bytes());
+    }
+    let len = u64::try_from(segments.len()).unwrap_or(u64::MAX);
+    let chunks = segments
+        .into_parts()
+        .filter(|part| !part.is_empty())
+        .collect();
+    axum::body::Body::new(SegmentBody {
+        chunks,
+        remaining: len,
+    })
+}
+
 fn xml_or_wbxml_response(wbxml: &Wbxml, as_wbxml: bool, xml: &str, request_id: &str) -> Response {
     let mut r = if as_wbxml {
-        match wbxml.encode(xml) {
-            Ok(b) => (
+        match wbxml.encode_segments(xml) {
+            Ok(segments) => (
                 StatusCode::OK,
                 [(
                     header::CONTENT_TYPE.as_str(),
                     "application/vnd.ms-sync.wbxml",
                 )],
-                b,
+                wbxml_body(segments),
             )
                 .into_response(),
             Err(e) => {
@@ -8618,6 +8692,72 @@ async fn handle_gal_search(
 /// a genuinely failed send is not stuck.
 const SENDMAIL_UNKNOWN_RETRY_AFTER_SECS: u64 = 300;
 
+/// Longest `ClientId` MS-ASCMD allows on SendMail/SmartReply/SmartForward: the
+/// ComposeMail schema restricts the element to 40 characters
+/// (§2.2.3.28.1, `AirSyncBase.xsd`/ComposeMail `xs:maxLength value="40"`).
+///
+/// Counted in characters, as `xs:maxLength` is, so a 40-character non-ASCII id
+/// is valid. The Sync `Add` ClientId is a different element with its own limit.
+const MAX_CLIENT_ID_CHARS: usize = 40;
+
+/// Longest key the submission ledger will store, in UTF-8 bytes.
+///
+/// A backstop only: the protocol cap is 40 characters (at most 160 bytes), so
+/// this bounds a durable key if that cap is ever relaxed. The decode limits
+/// scale with the request body, so a WBXML `ClientId` is not implicitly small.
+const MAX_CLIENT_ID_BYTES: usize = 1024;
+
+/// The `ClientId` a submission is deduplicated on.
+///
+/// `Err` when the value cannot be a ledger key: sending anyway would silently
+/// drop the idempotency the client is relying on, so a lost response could be
+/// retried into a duplicate submission. The caller refuses the request instead.
+fn ledger_client_id(client_id: Option<&str>) -> std::result::Result<Option<&str>, Error> {
+    let Some(id) = client_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
+    if id.len() > MAX_CLIENT_ID_BYTES {
+        return Err(Error::InvalidInput(format!(
+            "ClientId is {} bytes, past the {MAX_CLIENT_ID_BYTES}-byte ledger key limit",
+            id.len()
+        )));
+    }
+    let chars = id.chars().count();
+    if chars > MAX_CLIENT_ID_CHARS {
+        return Err(Error::InvalidInput(format!(
+            "ClientId is {chars} characters, past the MS-ASCMD {MAX_CLIENT_ID_CHARS}-character limit"
+        )));
+    }
+    Ok(Some(id))
+}
+
+/// The submission `ClientId`, or the response that refuses the request.
+///
+/// MS-ASCMD §2.2.1.17, Status 2 = "Protocol error": sending without the ledger
+/// key would make a client retry a duplicate submission.
+fn sendmail_client_id<'a>(
+    client_id: Option<&'a str>,
+    wbxml: &Wbxml,
+    as_wbxml: bool,
+    request_id: &str,
+) -> std::result::Result<Option<&'a str>, Response> {
+    match ledger_client_id(client_id) {
+        Ok(id) => Ok(id),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "EAS SendMail: refusing a ClientId that cannot be a ledger key"
+            );
+            Err(xml_or_wbxml_response(
+                wbxml,
+                as_wbxml,
+                r#"<?xml version="1.0" encoding="utf-8"?><Status xmlns="ComposeMail:">2</Status>"#,
+                request_id,
+            ))
+        }
+    }
+}
+
 /// Handle EAS SendMail / SmartReply / SmartForward commands
 /// (MS-ASCMD §2.2.1.17/2.2.1.19/2.2.1.20).
 ///
@@ -8715,10 +8855,15 @@ async fn handle_send_mail(
     // Previously Sent"). The ledger below makes a client retry — a lost
     // response, a network drop — idempotent instead of submitting the message a
     // second time.
-    let client_id = req_ref
-        .and_then(|r| r.client_id.as_deref())
-        .map(str::trim)
-        .filter(|id| !id.is_empty());
+    let client_id = match sendmail_client_id(
+        req_ref.and_then(|r| r.client_id.as_deref()),
+        wbxml,
+        as_wbxml,
+        request_id,
+    ) {
+        Ok(id) => id,
+        Err(refusal) => return refusal,
+    };
     if let Some(client_id) = client_id {
         // A pending ClientId is NOT released on elapsed time alone: the earlier
         // attempt's outcome is unknown, so reconcile it against the backend
@@ -13167,7 +13312,7 @@ pub async fn handle(
     let wbxml = Wbxml::new();
     // `Bytes` is already a cheap refcounted handle and `Wbxml::decode` takes a
     // slice, so the body is borrowed, not copied: this used to memcpy up to
-    // `MAX_BODY_SIZE` (40 MiB) on EVERY EAS request, for a buffer that is only
+    // `MAX_BODY_SIZE` (1 MiB) on EVERY EAS request, for a buffer that is only
     // ever read.
     let payload: &[u8] = body.as_ref();
     let wants_wbxml = headers
@@ -13187,7 +13332,7 @@ pub async fn handle(
     let xml = if payload.is_empty() {
         String::new()
     } else {
-        match wbxml.decode(payload) {
+        match decode_request_body(&wbxml, payload) {
             Ok(s) => s,
             Err(e) => return bad_request_response(&request_id, &format!("Invalid body: {}", e)),
         }

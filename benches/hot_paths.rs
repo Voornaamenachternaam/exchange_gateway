@@ -10,7 +10,7 @@ use exchange_gateway::eas_sync_options::EasSyncCollectionOptions;
 use exchange_gateway::email::render_jmap_email_as_eas_application_data_with_options;
 use exchange_gateway::jmap::{JmapBodyPart, JmapBodyValue, JmapClient, JmapEmail};
 use exchange_gateway::jscalendar::{ics_to_jscalendar_event, jscalendar_event_to_ics};
-use exchange_gateway::wbxml::Wbxml;
+use exchange_gateway::wbxml::{SHARED_MIN_LEN, Wbxml};
 use futures_util::future::join_all;
 use serde_json::json;
 use wiremock::matchers::{method, path};
@@ -54,6 +54,66 @@ fn bench_wbxml(c: &mut Criterion) {
             let encoded = codec.encode(black_box(&xml)).unwrap();
             codec.decode(black_box(&encoded)).unwrap()
         })
+    });
+    group.finish();
+}
+
+/// The segmented encoder path: a single value at or above `SHARED_MIN_LEN` is
+/// returned as a shared `Bytes` instead of being copied into the inline buffer,
+/// so the cost of building a large response must stay proportional to the rest
+/// of the document. `encode_large_body` is the retained baseline.
+/// A byte-array element (an attachment body) carries a large base64 value that
+/// the encoder must strip of whitespace and decode before it becomes one shared
+/// segment. `QUFB` is `AAA`, so this is a valid 1 MiB base64 value without
+/// pulling the base64 crate into the bench crate. The value is FOLDED at 76
+/// columns, the way a MIME writer emits it, so the whitespace strip is on the
+/// measured path.
+fn bench_wbxml_attachment(c: &mut Criterion) {
+    let codec = Wbxml::new();
+    let folded = "QUFB"
+        .repeat(256 * 1024)
+        .as_bytes()
+        .chunks(76)
+        .map(|line| String::from_utf8_lossy(line).into_owned())
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    let xml = format!(
+        "<SendMail xmlns=\"ComposeMail:\"><ClientId>c1</ClientId><Mime>{folded}</Mime></SendMail>"
+    );
+    let encoded = codec.encode(&xml).unwrap();
+    let mut group = c.benchmark_group("wbxml_attachment");
+    group.throughput(Throughput::Bytes(encoded.len() as u64));
+    group.bench_function("encode_1mib_base64_body", |b| {
+        b.iter(|| codec.encode(black_box(&xml)).unwrap())
+    });
+    // The same document on the segmented path, which is what the EAS response
+    // path uses: the attachment becomes a shared handle instead of a copy.
+    group.bench_function("encode_segments_1mib_base64_body", |b| {
+        b.iter(|| codec.encode_segments(black_box(&xml)).unwrap())
+    });
+    group.finish();
+}
+
+fn bench_wbxml_segments(c: &mut Criterion) {
+    let codec = Wbxml::new();
+    let xml = format!(
+        "<Sync><SyncKey>{}</SyncKey></Sync>",
+        "A".repeat(SHARED_MIN_LEN.saturating_mul(4))
+    );
+    let small = "<Sync><SyncKey>1</SyncKey></Sync>";
+    let mut group = c.benchmark_group("wbxml_segments");
+    group.throughput(Throughput::Bytes(xml.len() as u64));
+    group.bench_function("encode_large_body", |b| {
+        b.iter(|| codec.encode(black_box(&xml)).unwrap())
+    });
+    group.bench_function("encode_segments_large_body", |b| {
+        b.iter(|| codec.encode_segments(black_box(&xml)).unwrap())
+    });
+    // Throughput is per case: inheriting the large document's size would report
+    // a throughput the small document never moved.
+    group.throughput(Throughput::Bytes(small.len() as u64));
+    group.bench_function("encode_segments_small_document", |b| {
+        b.iter(|| codec.encode_segments(black_box(small)).unwrap())
     });
     group.finish();
 }
@@ -205,6 +265,8 @@ fn bench_auth_probe_burst(c: &mut Criterion) {
 criterion_group!(
     hot_paths,
     bench_wbxml,
+    bench_wbxml_attachment,
+    bench_wbxml_segments,
     bench_jscalendar,
     bench_sync_delta_render,
     bench_auth_probe_burst

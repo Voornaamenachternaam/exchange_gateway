@@ -5,10 +5,13 @@
     clippy::cast_possible_truncation
 )]
 
-use crate::util::{resolve_xml_reference_strict, xml_escape_text};
+use crate::util::resolve_xml_reference_strict;
 use anyhow::{Result, anyhow};
 use base64::Engine;
+use bytes::{Bytes, BytesMut};
+use smallvec::SmallVec;
 use std::fmt::Write as _;
+use std::ops::Range;
 
 const SWITCH_PAGE: u8 = 0x00;
 const END: u8 = 0x01;
@@ -1353,6 +1356,410 @@ fn find_encode_tag(qualified_or_local: &str, override_cp: Option<u8>) -> Option<
     None
 }
 
+/// Resource bounds applied while an untrusted WBXML body is expanded into XML.
+///
+/// Every field is a hard ceiling: `Wbxml::decode_with` returns an error the
+/// moment the body would cross it, so a hostile body cannot turn a bounded
+/// request into an unbounded allocation. The defaults leave headroom over any
+/// well-formed EAS request (the EAS ingress caps a request body at
+/// `crate::eas::MAX_BODY_SIZE`, 1 MiB) while staying far below what an
+/// unconstrained expansion allows — a 1 MiB body of one-byte tag tokens
+/// expands to tens of MiB of XML (`<Collection>`/`</Collection>` per token).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WbxmlLimits {
+    /// Maximum number of nested open elements.
+    pub max_depth: usize,
+    /// Maximum number of elements in the whole document.
+    pub max_elements: usize,
+    /// Maximum byte length of one string value (`STR_I`, or one `STR_T` entry).
+    pub max_string_len: usize,
+    /// Maximum byte length of the document's string table.
+    pub max_string_table_len: usize,
+    /// Maximum byte length of one `OPAQUE` value.
+    pub max_opaque_len: usize,
+    /// Maximum byte length of the expanded XML document.
+    pub max_output_bytes: usize,
+}
+
+impl WbxmlLimits {
+    /// The limits `Wbxml::decode` applies.
+    ///
+    /// The output ceiling is the worst case for the 1 MiB EAS ingress cap: one
+    /// byte of tag token expands to at most a 15-byte `<CollectionId>`-length
+    /// element plus its `END` byte.
+    pub const DEFAULT: Self = Self {
+        max_depth: 64,
+        max_elements: 100_000,
+        max_string_len: 8 * 1024 * 1024,
+        max_string_table_len: 1024 * 1024,
+        max_opaque_len: 8 * 1024 * 1024,
+        max_output_bytes: 16 * 1024 * 1024,
+    };
+
+    /// Limits for a request body the gateway has already read into
+    /// `body_bytes`.
+    ///
+    /// [`Self::DEFAULT`] assumes the 1 MiB ingress cap, but a `SendMail` body is
+    /// admitted up to the derived attachment ceiling (25 MiB * 4/3 + 1 MiB by
+    /// default, see `eas::handle`), and a legitimate attachment is one OPAQUE
+    /// value larger than 8 MiB. The per-value ceilings therefore rise to the
+    /// body length — no value can be larger than the body it arrived in — and
+    /// the output ceiling to the base64 expansion of it, so a body the ingress
+    /// accepted can never be refused by a fixed codec limit. Nothing here is
+    /// attacker-controlled beyond the ingress cap the caller already enforced.
+    pub fn for_request_body(body_bytes: usize) -> Self {
+        // Base64 grows a body by 4/3; XML escaping grows a TEXT value by up to
+        // 5x. Escaping only ever applies to text, and a value past the default
+        // per-value ceiling is an attachment (base64 in the MIME), so the text
+        // allowance is 5x the body CAPPED at 5x that ceiling: a 34 MiB body of
+        // `&` then reserves tens of MiB rather than the 172 MiB an uncapped 5x
+        // would allow, while every legitimate request still fits (a 4 MiB
+        // attachment body decodes to under 6 MiB, a 4 MiB text body to 20 MiB).
+        let base64 = body_bytes
+            .div_ceil(3)
+            .saturating_mul(4)
+            .saturating_add(1024 * 1024);
+        let text = body_bytes
+            .min(Self::DEFAULT.max_string_len)
+            .saturating_mul(5)
+            .saturating_add(1024 * 1024);
+        let expansion = base64.max(text);
+        Self {
+            max_string_len: Self::DEFAULT.max_string_len.max(body_bytes),
+            max_opaque_len: Self::DEFAULT.max_opaque_len.max(body_bytes),
+            max_output_bytes: Self::DEFAULT.max_output_bytes.max(expansion),
+            ..Self::DEFAULT
+        }
+    }
+}
+
+impl Default for WbxmlLimits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Policy for a NUL byte (`#x00`) inside an element's text value.
+///
+/// An inline string ends at the encoding's termination character ([WBXML1.2]
+/// §5.1, §5.8.4.1), so a NUL inside the value cannot be represented: written
+/// verbatim it silently truncates everything after it. XML 1.0 forbids the
+/// character outright (§2.2), so a value carrying one is already malformed
+/// upstream. OPAQUE (byte-array) values are length-prefixed and always keep
+/// their NULs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NulPolicy {
+    /// Drop the NUL and keep the rest of the value (the `encode` default).
+    Strip,
+    /// Refuse to encode the document instead of changing the value.
+    Reject,
+}
+
+/// Minimum length, in bytes, at which the encoder keeps a value as a shared
+/// `Bytes` segment instead of copying it into the inline buffer.
+pub const SHARED_MIN_LEN: usize = 4096;
+
+/// One piece of an encoded WBXML document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Part {
+    /// A byte range of the encoder's own inline buffer.
+    Inline(Range<usize>),
+    /// A value the encoder never copied into the inline buffer.
+    Shared(Bytes),
+}
+
+/// An encoded WBXML document as a list of byte segments.
+///
+/// Values at or above [`SHARED_MIN_LEN`] are kept as `Bytes` handles, so a
+/// multi-megabyte body or attachment is neither copied into the encoder's
+/// output buffer nor copied again when the response is written. Callers that
+/// need one contiguous buffer use [`Segments::into_vec`] or
+/// [`Segments::into_bytes`]; a document made only of inline segments is
+/// returned without any copy at all.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Segments {
+    inline: Vec<u8>,
+    parts: SmallVec<[Part; 4]>,
+}
+
+impl Segments {
+    /// Total length of the document in bytes.
+    pub fn len(&self) -> usize {
+        self.parts.iter().fold(0usize, |total, part| {
+            total.saturating_add(match part {
+                Part::Inline(range) => range.len(),
+                Part::Shared(bytes) => bytes.len(),
+            })
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
+
+    /// Whether any value was kept out of the inline buffer.
+    pub fn has_shared(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|part| matches!(part, Part::Shared(_)))
+    }
+
+    pub fn parts(&self) -> &[Part] {
+        &self.parts
+    }
+
+    /// The document's bytes, segment by segment.
+    pub fn iter(&self) -> impl Iterator<Item = &[u8]> + '_ {
+        self.parts.iter().map(|part| match part {
+            Part::Inline(range) => self.inline.get(range.clone()).unwrap_or_default(),
+            Part::Shared(bytes) => bytes.as_ref(),
+        })
+    }
+
+    /// The document's segments as owned handles, for a vectored write.
+    ///
+    /// `Bytes::slice` panics on an out-of-range range, so the ranges must be
+    /// trusted: they are only ever produced by `EncodeSink` from `buf.len()`
+    /// boundaries of this very buffer, and `Segments` has no public
+    /// constructor that takes a `Part`.
+    pub fn into_parts(self) -> impl Iterator<Item = Bytes> {
+        let inline = Bytes::from(self.inline);
+        self.parts.into_iter().map(move |part| match part {
+            Part::Inline(range) => inline.slice(range),
+            Part::Shared(bytes) => bytes,
+        })
+    }
+
+    /// Concatenate the segments into one buffer, without copying a document
+    /// that is already contiguous.
+    pub fn into_vec(self) -> Vec<u8> {
+        let total = self.len();
+        let Segments { inline, parts } = self;
+        if is_contiguous(&inline, &parts) {
+            return inline;
+        }
+        let mut out = Vec::with_capacity(total);
+        for part in &parts {
+            match part {
+                Part::Inline(range) => {
+                    out.extend_from_slice(inline.get(range.clone()).unwrap_or_default());
+                }
+                Part::Shared(bytes) => out.extend_from_slice(bytes),
+            }
+        }
+        out
+    }
+
+    /// Concatenate the segments into one `Bytes`, without copying a document
+    /// that is already contiguous.
+    pub fn into_bytes(self) -> Bytes {
+        let total = self.len();
+        let Segments { inline, parts } = self;
+        if is_contiguous(&inline, &parts) {
+            return Bytes::from(inline);
+        }
+        let inline = Bytes::from(inline);
+        let mut out = BytesMut::with_capacity(total);
+        for part in &parts {
+            match part {
+                Part::Inline(range) => {
+                    out.extend_from_slice(inline.get(range.clone()).unwrap_or_default());
+                }
+                Part::Shared(bytes) => out.extend_from_slice(bytes),
+            }
+        }
+        out.freeze()
+    }
+}
+
+/// Whether `parts` is exactly one inline range covering the whole buffer, i.e.
+/// concatenating it would be a pure copy.
+fn is_contiguous(inline: &[u8], parts: &[Part]) -> bool {
+    matches!(parts, [Part::Inline(range)] if range.start == 0 && range.end == inline.len())
+}
+
+/// The decoder's output buffer, refusing to grow past `limit`.
+///
+/// Every append is checked BEFORE the bytes are copied in, so the expanded
+/// document can never exceed the limit — this is not a size check on a buffer
+/// that has already been built. A value whose escaped or base64 form is larger
+/// than itself claims that exact length first ([`XmlOutput::push_escaped`],
+/// [`XmlOutput::push_base64`]), so the limit also bounds the transient: nothing
+/// outside the buffer is allocated for a value the document cannot hold.
+struct XmlOutput {
+    text: String,
+    limit: usize,
+}
+
+impl XmlOutput {
+    fn new(limit: usize, reserve: usize) -> Self {
+        Self {
+            text: String::with_capacity(reserve.min(limit)),
+            limit,
+        }
+    }
+
+    #[inline]
+    fn push_str(&mut self, s: &str) -> Result<()> {
+        if self.text.len().saturating_add(s.len()) > self.limit {
+            return Err(Self::over_limit(self.limit));
+        }
+        self.text.push_str(s);
+        Ok(())
+    }
+
+    /// Append `s` as XML character data, escaped the way
+    /// `quick_xml::escape::partial_escape` does it (`&`/CR become five bytes,
+    /// `<`/`>` four).
+    ///
+    /// The escaped length is claimed before the escape runs, so a value that
+    /// cannot fit is refused without ever materialising the escaped copy of it.
+    #[inline]
+    fn push_escaped(&mut self, s: &str) -> Result<()> {
+        let need = Self::escaped_len(s);
+        if self.text.len().saturating_add(need) > self.limit {
+            return Err(Self::over_limit(self.limit));
+        }
+        if need == s.len() {
+            self.text.push_str(s);
+            return Ok(());
+        }
+        self.text.reserve(need);
+        let mut rest = s;
+        while let Some(at) = rest.find(['&', '<', '>', '\r']) {
+            let (head, tail) = rest.split_at(at);
+            self.text.push_str(head);
+            let (escapee, tail) = tail.split_at(1);
+            self.text.push_str(match escapee {
+                "&" => "&amp;",
+                "<" => "&lt;",
+                ">" => "&gt;",
+                _ => "&#13;",
+            });
+            rest = tail;
+        }
+        self.text.push_str(rest);
+        Ok(())
+    }
+
+    /// Length of `s` once escaped by `push_escaped`.
+    fn escaped_len(s: &str) -> usize {
+        let mut len = s.len();
+        for &b in s.as_bytes() {
+            match b {
+                b'&' | b'\r' => len = len.saturating_add(4),
+                b'<' | b'>' => len = len.saturating_add(3),
+                _ => {}
+            }
+        }
+        len
+    }
+
+    /// Append `raw` as base64 text, under the output ceiling.
+    ///
+    /// The encoded length is exact, so a value that cannot fit is refused
+    /// before the encoded copy of it is allocated.
+    #[inline]
+    fn push_base64(&mut self, raw: &[u8]) -> Result<()> {
+        let need = raw.len().div_ceil(3).saturating_mul(4);
+        if self.text.len().saturating_add(need) > self.limit {
+            return Err(Self::over_limit(self.limit));
+        }
+        self.text.reserve(need);
+        base64::engine::general_purpose::STANDARD.encode_string(raw, &mut self.text);
+        Ok(())
+    }
+
+    /// Append one whole element tag — `<name>` or `</name>` — under a single
+    /// bound check. The pieces are atomic, so one claim bounds all of them, and
+    /// the unchecked appends after it stay mergeable into one copy: a check
+    /// between every piece is what costs on a document with thousands of tags.
+    #[inline]
+    fn push_tag(&mut self, closing: bool, name: &str) -> Result<()> {
+        let need = name.len().saturating_add(if closing { 3 } else { 2 });
+        if self.text.len().saturating_add(need) > self.limit {
+            return Err(Self::over_limit(self.limit));
+        }
+        self.text.reserve(need);
+        self.text.push('<');
+        if closing {
+            self.text.push('/');
+        }
+        self.text.push_str(name);
+        self.text.push('>');
+        Ok(())
+    }
+
+    /// Kept out of line so the per-token check above stays two instructions and
+    /// the formatting machinery does not sit in the decoder's hot loop.
+    #[cold]
+    #[inline(never)]
+    fn over_limit(limit: usize) -> anyhow::Error {
+        anyhow!(
+            "WBXML decode: expanded XML exceeds the {}-byte output limit",
+            limit
+        )
+    }
+
+    fn into_string(self) -> String {
+        self.text
+    }
+}
+
+/// The encoder's sink: the inline byte buffer, the shared values kept out of
+/// it, and the NUL policy for text values.
+struct EncodeSink {
+    buf: Vec<u8>,
+    parts: SmallVec<[Part; 4]>,
+    inline_start: usize,
+    nul: NulPolicy,
+}
+
+impl EncodeSink {
+    fn new(nul: NulPolicy) -> Self {
+        Self {
+            buf: Vec::from([0x03, 0x01, 0x6A, 0x00]),
+            parts: SmallVec::new(),
+            inline_start: 0,
+            nul,
+        }
+    }
+
+    fn push(&mut self, byte: u8) {
+        self.buf.push(byte);
+    }
+
+    fn extend(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    fn buf_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.buf
+    }
+
+    /// Record `value` as a shared segment: everything written so far becomes
+    /// one inline range, and later writes start a new one after it.
+    fn push_shared(&mut self, value: Bytes) {
+        if self.buf.len() > self.inline_start {
+            self.parts
+                .push(Part::Inline(self.inline_start..self.buf.len()));
+        }
+        self.inline_start = self.buf.len();
+        self.parts.push(Part::Shared(value));
+    }
+
+    fn finish(mut self) -> Segments {
+        if self.buf.len() > self.inline_start {
+            self.parts
+                .push(Part::Inline(self.inline_start..self.buf.len()));
+        }
+        Segments {
+            inline: self.buf,
+            parts: self.parts,
+        }
+    }
+}
+
 /// WBXML codec for the [MS-ASWBXML] v20250520 profile: the only wire format
 /// Exchange ActiveSync clients speak. `decode` turns a WBXML request body
 /// into the in-memory XML this gateway's handlers parse; `encode` turns a
@@ -1402,20 +1809,20 @@ impl Wbxml {
     /// escapes it straight into the output, so no intermediate `String` is
     /// allocated per string token.
     fn read_inline_str<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<&'a str> {
-        let start = *pos;
-        while let Some(&b) = bytes.get(*pos) {
-            if b == 0 {
-                break;
-            }
-            *pos = pos.saturating_add(1);
-        }
-        if *pos >= bytes.len() {
-            return Err(anyhow!("Unterminated STR_I string"));
-        }
-        let end = *pos;
-        let s = std::str::from_utf8(bytes.get(start..end).unwrap_or_default())?;
-        *pos = pos.saturating_add(1);
+        let rest = bytes
+            .get(*pos..)
+            .ok_or_else(|| anyhow!("Unterminated STR_I string"))?;
+        let len = memchr::memchr(0, rest).ok_or_else(|| anyhow!("Unterminated STR_I string"))?;
+        let end = pos.saturating_add(len);
+        let s = std::str::from_utf8(bytes.get(*pos..end).unwrap_or_default())?;
+        *pos = end.saturating_add(1);
         Ok(s)
+    }
+
+    /// Decode a WBXML body into this gateway's in-memory XML form, with the
+    /// [`WbxmlLimits::DEFAULT`] resource bounds.
+    pub fn decode(&self, bytes: &[u8]) -> Result<String> {
+        self.decode_with(&WbxmlLimits::DEFAULT, bytes)
     }
 
     /// Decode a WBXML body into this gateway's in-memory XML form.
@@ -1430,14 +1837,27 @@ impl Wbxml {
     /// reference, and `STR_T` (0x83), which can only index the (always
     /// empty in this profile) string table. A body already starting with
     /// `<` is passed through unchanged (the callers' plain-XML escape
-    /// hatch). The decoded document's root code page is its default
-    /// namespace: root-page tags expand unqualified, SWITCH_PAGE-reached
-    /// tags keep their `Prefix:` form.
-    pub fn decode(&self, bytes: &[u8]) -> Result<String> {
+    /// hatch); that copy is exactly the input size and is checked against
+    /// `max_output_bytes` too, so the output ceiling holds on every path.
+    ///
+    /// Every allocation the expansion can force is bounded by `limits`: the
+    /// number of elements, the nesting depth, one string/`OPAQUE` value, the
+    /// string table, and the total expanded XML (checked before each append,
+    /// so the buffer never grows past it). The decoded document's root code
+    /// page is its default namespace: root-page tags expand unqualified,
+    /// SWITCH_PAGE-reached tags keep their `Prefix:` form.
+    pub fn decode_with(&self, limits: &WbxmlLimits, bytes: &[u8]) -> Result<String> {
         if bytes.is_empty() {
             return Err(anyhow!("Empty WBXML payload"));
         }
         if bytes.first() == Some(&b'<') {
+            if bytes.len() > limits.max_output_bytes {
+                return Err(anyhow!(
+                    "WBXML decode: {} bytes of plain XML exceeds the {}-byte output limit",
+                    bytes.len(),
+                    limits.max_output_bytes
+                ));
+            }
             return Ok(std::str::from_utf8(bytes)?.to_owned());
         }
 
@@ -1450,6 +1870,12 @@ impl Wbxml {
         let _charset = Self::read_mb_uint(bytes, &mut pos)?;
         let str_table_len = usize::try_from(Self::read_mb_uint(bytes, &mut pos)?)
             .map_err(|_| anyhow!("Invalid WBXML string table length"))?;
+        if str_table_len > limits.max_string_table_len {
+            return Err(anyhow!(
+                "WBXML decode: string table of {str_table_len} bytes exceeds the {}-byte limit",
+                limits.max_string_table_len
+            ));
+        }
         let str_table_end = pos
             .checked_add(str_table_len)
             .ok_or_else(|| anyhow!("WBXML string table length overflows"))?;
@@ -1459,10 +1885,12 @@ impl Wbxml {
         pos = str_table_end;
 
         let mut current_code_page = 0u8;
+        let mut entity_reference = String::new();
         // The code page the root element was decoded on: the document's
         // default namespace (see the tag-emission note below).
         let mut root_code_page: Option<u8> = None;
         let mut seen_root = false;
+        let mut element_count = 0usize;
         // Every name comes from `TAG_TO_NAME` (`&'static str`), and the
         // root-page rule only takes a `rsplit(':')` slice of it, so the open
         // element stack needs no owned `String` per element.
@@ -1470,10 +1898,14 @@ impl Wbxml {
         const XML_DECL: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n";
         // WBXML expands to XML at roughly 2–4x, so reserve the expansion up
         // front (the declaration is already accounted for) instead of growing
-        // through a dozen reallocations for a large Sync response.
-        let mut output =
-            String::with_capacity(XML_DECL.len().saturating_add(bytes.len().saturating_mul(2)));
-        output.push_str(XML_DECL);
+        // through a dozen reallocations for a large Sync response. The reserve
+        // is clamped to the output limit, so a body far larger than the limit
+        // cannot force a matching allocation before the first check runs.
+        let mut output = XmlOutput::new(
+            limits.max_output_bytes,
+            XML_DECL.len().saturating_add(bytes.len().saturating_mul(2)),
+        );
+        output.push_str(XML_DECL)?;
 
         while pos < bytes.len() {
             // A WBXML document's body is exactly one element; character data
@@ -1504,13 +1936,18 @@ impl Wbxml {
                     let Some(tag) = xml_stack.pop() else {
                         return Err(anyhow!("WBXML END with no open element"));
                     };
-                    output.push_str("</");
-                    output.push_str(tag);
-                    output.push('>');
+                    output.push_tag(true, tag)?;
                 }
                 STR_I => {
                     let content = Self::read_inline_str(bytes, &mut pos)?;
-                    output.push_str(&xml_escape_text(content));
+                    if content.len() > limits.max_string_len {
+                        return Err(anyhow!(
+                            "WBXML decode: inline string of {} bytes exceeds the {}-byte limit",
+                            content.len(),
+                            limits.max_string_len
+                        ));
+                    }
+                    output.push_escaped(content)?;
                 }
                 STR_T => {
                     let offset = usize::try_from(Self::read_mb_uint(bytes, &mut pos)?)
@@ -1530,15 +1967,30 @@ impl Wbxml {
                             .get(offset..end)
                             .ok_or_else(|| anyhow!("STR_T slice outside string table"))?,
                     )?;
-                    output.push_str(&xml_escape_text(content));
+                    if content.len() > limits.max_string_len {
+                        return Err(anyhow!(
+                            "WBXML decode: string-table value of {} bytes exceeds the {}-byte limit",
+                            content.len(),
+                            limits.max_string_len
+                        ));
+                    }
+                    output.push_escaped(content)?;
                 }
                 ENTITY => {
                     let ent = Self::read_mb_uint(bytes, &mut pos)?;
-                    let _ = write!(output, "&#{ent};");
+                    entity_reference.clear();
+                    let _ = write!(entity_reference, "&#{ent};");
+                    output.push_str(&entity_reference)?;
                 }
                 OPAQUE => {
                     let len = usize::try_from(Self::read_mb_uint(bytes, &mut pos)?)
                         .map_err(|_| anyhow!("Invalid OPAQUE length"))?;
+                    if len > limits.max_opaque_len {
+                        return Err(anyhow!(
+                            "WBXML decode: OPAQUE value of {len} bytes exceeds the {}-byte limit",
+                            limits.max_opaque_len
+                        ));
+                    }
                     let end = pos
                         .checked_add(len)
                         .ok_or_else(|| anyhow!("OPAQUE length overflows"))?;
@@ -1546,7 +1998,7 @@ impl Wbxml {
                         .get(pos..end)
                         .ok_or_else(|| anyhow!("OPAQUE data exceeds payload"))?;
                     pos = end;
-                    output.push_str(&base64::engine::general_purpose::STANDARD.encode(opaque));
+                    output.push_base64(opaque)?;
                 }
                 LITERAL => {
                     return Err(anyhow!("LITERAL token unsupported in this profile"));
@@ -1599,6 +2051,19 @@ impl Wbxml {
                             tag_id
                         ));
                     };
+                    if element_count >= limits.max_elements {
+                        return Err(anyhow!(
+                            "WBXML decode: document exceeds the {}-element limit",
+                            limits.max_elements
+                        ));
+                    }
+                    element_count = element_count.saturating_add(1);
+                    if xml_stack.len() >= limits.max_depth {
+                        return Err(anyhow!(
+                            "WBXML decode: element nesting exceeds the {}-level depth limit",
+                            limits.max_depth
+                        ));
+                    }
                     root_code_page.get_or_insert(current_code_page);
                     seen_root = true;
                     // WBXML code pages ARE namespaces: the document's
@@ -1614,15 +2079,11 @@ impl Wbxml {
                     } else {
                         name
                     };
-                    output.push('<');
-                    output.push_str(display_name);
-                    output.push('>');
+                    output.push_tag(false, display_name)?;
                     if has_content {
                         xml_stack.push(display_name);
                     } else {
-                        output.push_str("</");
-                        output.push_str(display_name);
-                        output.push('>');
+                        output.push_tag(true, display_name)?;
                     }
                 }
             }
@@ -1641,7 +2102,7 @@ impl Wbxml {
             return Err(anyhow!("Truncated WBXML: unclosed element <{outermost}>"));
         }
 
-        Ok(output)
+        Ok(output.into_string())
     }
 
     /// Encode the in-memory XML form into WBXML bytes.
@@ -1659,8 +2120,32 @@ impl Wbxml {
     /// [MS-ASWBXML] namespace still resolves to its own code page so
     /// decode output re-encodes without re-declaration; unqualified
     /// descendants fall back to the root's code page.
+    ///
+    /// A NUL inside a text value is stripped ([`NulPolicy::Strip`]): an
+    /// inline string is NUL-terminated, so writing it verbatim would truncate
+    /// the value on the wire.
     pub fn encode(&self, xml: &str) -> Result<Vec<u8>> {
-        let mut buf: Vec<u8> = vec![0x03, 0x01, 0x6A, 0x00];
+        self.encode_with(NulPolicy::Strip, xml)
+    }
+
+    /// Encode the in-memory XML form into WBXML bytes under `nul`.
+    pub fn encode_with(&self, nul: NulPolicy, xml: &str) -> Result<Vec<u8>> {
+        self.encode_segments_with(nul, xml).map(Segments::into_vec)
+    }
+
+    /// Encode the in-memory XML form into WBXML segments, with
+    /// [`NulPolicy::Strip`].
+    ///
+    /// Values at or above [`SHARED_MIN_LEN`] are returned as [`Part::Shared`]
+    /// handles instead of being copied into the inline buffer, so the caller
+    /// can write them straight to the wire (see `eas::wbxml_body`).
+    pub fn encode_segments(&self, xml: &str) -> Result<Segments> {
+        self.encode_segments_with(NulPolicy::Strip, xml)
+    }
+
+    /// Encode the in-memory XML form into WBXML segments under `nul`.
+    pub fn encode_segments_with(&self, nul: NulPolicy, xml: &str) -> Result<Segments> {
+        let mut buf = EncodeSink::new(nul);
         let mut current_code_page = 0u8;
         // The root element's code page once it resolves. A decoded EAS
         // document carries no xmlns declarations, yet by the decode
@@ -1856,7 +2341,7 @@ impl Wbxml {
             event_buf.clear();
         }
 
-        Ok(buf)
+        Ok(buf.finish())
     }
 
     /// Emit one element's open tag: resolve the name to its (code page,
@@ -1865,7 +2350,7 @@ impl Wbxml {
     /// element has a matching End token to come. Unknown names are errors.
     fn encode_open_tag(
         &self,
-        buf: &mut Vec<u8>,
+        sink: &mut EncodeSink,
         current_cp: &mut u8,
         name_str: &str,
         hint_cp: Option<u8>,
@@ -1873,12 +2358,12 @@ impl Wbxml {
     ) -> Result<()> {
         if let Some((cp, tag_id)) = find_encode_tag(name_str, hint_cp) {
             if cp != *current_cp {
-                buf.push(SWITCH_PAGE);
-                buf.push(cp);
+                sink.push(SWITCH_PAGE);
+                sink.push(cp);
                 *current_cp = cp;
             }
             let token = if has_content { tag_id | 0x40 } else { tag_id };
-            buf.push(token);
+            sink.push(token);
             return Ok(());
         }
         Err(anyhow!("WBXML encode: unknown tag '{}'", name_str))
@@ -2030,39 +2515,106 @@ fn is_byte_array_element(code_page: u8, token: u8) -> bool {
 /// would emit a separate OPAQUE — or STR_I — per segment, corrupting the
 /// wire instead of transmitting one value.
 fn write_pending_content(
-    buf: &mut Vec<u8>,
+    sink: &mut EncodeSink,
     byte_array_stack: &[bool],
     pending: &mut String,
 ) -> Result<()> {
     if pending.is_empty() {
         return Ok(());
     }
-    let text = std::mem::take(pending);
-    write_element_content(buf, byte_array_stack, &text)
+    write_element_content(sink, byte_array_stack, pending)?;
+    pending.clear();
+    Ok(())
 }
 
 /// Write one element's character content. Byte-array elements carry base64
 /// text in the XML representation, which is decoded and emitted as OPAQUE
 /// data with raw bytes ([MS-ASDTYPE] §2.7.1); every other element uses an
 /// inline string (STR_I).
-fn write_element_content(buf: &mut Vec<u8>, byte_array_stack: &[bool], text: &str) -> Result<()> {
+fn write_element_content(
+    sink: &mut EncodeSink,
+    byte_array_stack: &[bool],
+    text: &mut String,
+) -> Result<()> {
     let is_byte_array = byte_array_stack.last().copied().unwrap_or(false);
     if !is_byte_array {
-        buf.push(STR_I);
-        buf.extend_from_slice(text.as_bytes());
-        buf.push(0x00);
-        return Ok(());
+        return write_inline_string(sink, text);
     }
+    // A byte-array value is usually an attachment, so its buffer is given up
+    // instead of being kept alive for the rest of the document.
+    let mut compact = std::mem::take(text);
     // xsd:base64Binary tolerates whitespace anywhere in the value, so
     // pretty-printed or split segments must not break the decode.
-    let compact: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    compact.retain(|c| !c.is_ascii_whitespace());
     let raw = base64::engine::general_purpose::STANDARD
         .decode(compact.as_str())
         .map_err(|e| anyhow!("WBXML encode: invalid base64 in byte-array element: {e}"))?;
-    buf.push(OPAQUE);
-    write_mb_uint(buf, raw.len() as u64);
-    buf.extend_from_slice(&raw);
+    sink.push(OPAQUE);
+    write_mb_uint(sink.buf_mut(), raw.len() as u64);
+    if raw.len() < SHARED_MIN_LEN {
+        sink.extend(&raw);
+    } else {
+        sink.push_shared(Bytes::from(raw));
+    }
     Ok(())
+}
+
+/// Write one inline-string value as `STR_I`, the bytes, and the NUL terminator
+/// ([WBXML1.2] §5.1, §5.8.4.1).
+///
+/// The value is NUL-terminated on the wire, so a NUL inside it cannot be
+/// represented: it is stripped ([`NulPolicy::Strip`]) or refused
+/// ([`NulPolicy::Reject`]) — never written verbatim, which would silently
+/// truncate everything after it. Values at or above [`SHARED_MIN_LEN`] become
+/// shared segments so a large body is never copied into the inline buffer.
+fn write_inline_string(sink: &mut EncodeSink, text: &mut String) -> Result<()> {
+    let has_nul = memchr::memchr(0, text.as_bytes()).is_some();
+    if has_nul && sink.nul == NulPolicy::Reject {
+        return Err(anyhow!(
+            "WBXML encode: element text contains a NUL, which an inline string terminated by the encoding's NUL ([WBXML1.2] \u{a7}5.1, \u{a7}5.8.4.1) cannot carry"
+        ));
+    }
+    sink.push(STR_I);
+    if text.len() < SHARED_MIN_LEN {
+        for chunk in text.split('\0') {
+            sink.extend(chunk.as_bytes());
+        }
+        sink.push(0x00);
+        return Ok(());
+    }
+    // The value becomes shared segments, so its buffer moves into the document
+    // instead of being copied; `pending` starts over with a fresh one.
+    let value = Bytes::from(std::mem::take(text));
+    if !has_nul {
+        sink.push_shared(value);
+    } else {
+        // A run shorter than the share threshold is copied into the inline
+        // buffer instead of becoming a segment of its own: a value alternating
+        // one byte and one NUL would otherwise become a segment — and, through
+        // `eas::wbxml_body`, a response frame — per byte.
+        let mut from = 0usize;
+        for at in memchr::memchr_iter(0, &value) {
+            push_run(sink, &value, from..at);
+            from = at.saturating_add(1);
+        }
+        push_run(sink, &value, from..value.len());
+    }
+    sink.push(0x00);
+    Ok(())
+}
+
+/// Share `run` of `value` if it is worth a segment, otherwise copy it inline.
+fn push_run(sink: &mut EncodeSink, value: &Bytes, run: std::ops::Range<usize>) {
+    if run.is_empty() {
+        return;
+    }
+    if run.len() < SHARED_MIN_LEN {
+        if let Some(small) = value.get(run) {
+            sink.extend(small);
+        }
+    } else {
+        sink.push_shared(value.slice(run));
+    }
 }
 
 /// Write a multi-byte unsigned integer ([WBXML1.2] §8.1.2.1): 7 bits per

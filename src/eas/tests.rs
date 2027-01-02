@@ -3,26 +3,28 @@ use super::{
     EXCHANGE_ACTIVESYNC_CLIENT_ID, EasRequest, EmailSyncCtx, EmailSyncRequestCtx, EmailSyncRoute,
     Engine, FolderCmdCtx, HashMap, HashSet, HeaderMap, HeaderValue, Instant, ItemOperationsCtx,
     JmapClient, KEYWORD_SCAN_MAX_PAGES, KEYWORD_SCAN_PAGE, KeywordScanCtx, LocalContentKind,
-    LocalContentSyncCtx, MAX_PING_DEVICE_ID_LEN, MAX_PING_DEVICES_PER_OWNER, Method, PING_CACHE,
-    PING_CACHE_TTL, PING_IN_FLIGHT, PendingEmailOp, PingCacheEntry, PingFolder, PingFolderKind,
-    PingInvocation, Query, Response, SYNC_RESPONSE_PREFIX, SYNC_RESPONSE_SUFFIX, SecretString,
-    State, StatusCode, StdDuration, SyncCollection, SyncCtx, TRUSTED_ISSUERS, Wbxml,
+    LocalContentSyncCtx, MAX_CLIENT_ID_CHARS, MAX_PING_DEVICE_ID_LEN, MAX_PING_DEVICES_PER_OWNER,
+    Method, PING_CACHE, PING_CACHE_TTL, PING_IN_FLIGHT, PendingEmailOp, PingCacheEntry, PingFolder,
+    PingFolderKind, PingInvocation, Query, Response, SYNC_RESPONSE_PREFIX, SYNC_RESPONSE_SUFFIX,
+    SecretString, State, StatusCode, StdDuration, SyncCollection, SyncCtx, TRUSTED_ISSUERS, Wbxml,
     active_user_emails, calendar_attachment_outcome, classify_query_change_ops, collapse_email_ops,
-    count_sync_commands, descendant_mailboxes_deepest_first, eas_provision_doc_xml,
-    eas_supports_server_error_retry, effective_ping_heartbeat, effective_sync_window,
-    extract_all_tag_blocks, extract_body_for_multipart, extract_first_tag_text,
-    extract_inner_collection, handle, handle_email_delta_sync, handle_email_initial_sync,
-    handle_email_sync, handle_folder_create, handle_folder_sync, handle_get_hierarchy,
-    handle_get_item_estimate, handle_item_operations, handle_local_content_sync,
-    handle_meeting_response, handle_move_items, handle_ping, handle_search, handle_settings,
-    handle_sync_collections, header, item_operations_sticky_options,
-    multipart_item_operations_response, multipart_requested, oof_audience_from_oof_messages,
-    options_response, parse_basic_auth, parse_global_window_size, parse_item_operations_byte_range,
+    count_sync_commands, decode_request_body, descendant_mailboxes_deepest_first,
+    eas_provision_doc_xml, eas_supports_server_error_retry, effective_ping_heartbeat,
+    effective_sync_window, extract_all_tag_blocks, extract_body_for_multipart,
+    extract_first_tag_text, extract_inner_collection, handle, handle_email_delta_sync,
+    handle_email_initial_sync, handle_email_sync, handle_folder_create, handle_folder_sync,
+    handle_get_hierarchy, handle_get_item_estimate, handle_item_operations,
+    handle_local_content_sync, handle_meeting_response, handle_move_items, handle_ping,
+    handle_search, handle_settings, handle_sync_collections, header,
+    item_operations_sticky_options, ledger_client_id, multipart_item_operations_response,
+    multipart_requested, oof_audience_from_oof_messages, options_response, parse_basic_auth,
+    parse_global_window_size, parse_item_operations_byte_range,
     parse_item_operations_empty_folders, parse_item_operations_fetches,
     parse_item_operations_moves, parse_request, parse_search_request, parse_sync_collections,
     ping_cache_lookup, ping_cache_store, ping_device_key_part, policy_key_accepted, push_base64,
     render_attachment_properties, route_email_sync, scan_email_keyword_changes,
-    scoped_collection_id, search_response_envelope, timeout, unauth_response, xml_escape,
+    scoped_collection_id, search_response_envelope, sendmail_client_id, timeout, unauth_response,
+    wbxml_body, xml_escape, xml_or_wbxml_response,
 };
 use axum::http::header::WWW_AUTHENTICATE;
 
@@ -14579,4 +14581,222 @@ async fn a_collection_that_cannot_fit_the_reply_is_skipped_before_it_is_processe
         Some(3),
         "the admitted control must have processed collection 9 (its options were persisted)"
     );
+}
+
+/// A WBXML response whose document carries a value at or above
+/// `wbxml::SHARED_MIN_LEN` is served straight from the encoder's segments: the
+/// shared value is streamed, never concatenated into a second buffer, and the
+/// bytes on the wire are exactly `Wbxml::encode`. A document made only of
+/// inline segments keeps one buffer (and therefore a known length).
+#[tokio::test]
+async fn large_wbxml_responses_stream_their_shared_segments() {
+    use http_body::Body as _;
+
+    let value = "A".repeat(crate::wbxml::SHARED_MIN_LEN.saturating_mul(2));
+    let xml = format!(r#"<Sync xmlns="AirSync:"><SyncKey>{value}</SyncKey></Sync>"#);
+    let wbxml = Wbxml::new();
+    let encoded = wbxml.encode(&xml).expect("encode");
+
+    let large = xml_or_wbxml_response(&wbxml, true, &xml, "req-large");
+    assert_eq!(large.status(), StatusCode::OK);
+    assert_eq!(
+        large
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/vnd.ms-sync.wbxml")
+    );
+    assert_eq!(
+        large.body().size_hint().exact(),
+        Some(u64::try_from(encoded.len()).expect("length")),
+        "a segmented body must still declare its exact length: an unknown \
+         length would slip past `validation::guard_response_size` and lose \
+         `Content-Length`"
+    );
+    assert_eq!(
+        large
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok()),
+        None,
+        "the length comes from the body's size hint, not a hand-set header"
+    );
+    // Count the FRAMES, not just the bytes: a regression that concatenated
+    // every segment into one buffer would still pass the byte comparison.
+    let mut body = std::pin::pin!(large.into_body());
+    let mut frames = 0usize;
+    let mut streamed: Vec<u8> = Vec::new();
+    while let Some(frame) = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
+        let data = frame.expect("frame");
+        let chunk = data.into_data().expect("a data frame");
+        assert!(!chunk.is_empty(), "no empty frames");
+        frames = frames.saturating_add(1);
+        streamed.extend_from_slice(&chunk);
+    }
+    assert!(
+        frames >= 2,
+        "a document with a shared value must arrive in more than one frame, got {frames}"
+    );
+    assert_eq!(
+        streamed, encoded,
+        "the frames must assemble to the encoding"
+    );
+    assert!(
+        wbxml
+            .decode(&streamed)
+            .expect("streamed body must decode")
+            .contains(&value)
+    );
+
+    let small_xml = r#"<Sync xmlns="AirSync:"><SyncKey>1</SyncKey></Sync>"#;
+    let small = xml_or_wbxml_response(&wbxml, true, small_xml, "req-small");
+    assert_eq!(
+        small.body().size_hint().exact(),
+        Some(wbxml.encode(small_xml).expect("encode").len() as u64),
+        "an inline-only document must stay one buffer with a known length"
+    );
+
+    let plain = xml_or_wbxml_response(&wbxml, false, small_xml, "req-plain");
+    assert_eq!(
+        plain
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/xml; charset=utf-8")
+    );
+}
+
+/// `wbxml_body` must never lose or reorder a byte across segments: the streamed
+/// body and the concatenated body are the same document.
+#[tokio::test]
+async fn wbxml_body_streams_exactly_the_concatenated_segments() {
+    let value = "Z".repeat(crate::wbxml::SHARED_MIN_LEN.saturating_mul(3));
+    let xml = format!(
+        r#"<Sync xmlns="AirSync:"><SyncKey>{value}</SyncKey><SyncKey>tail</SyncKey></Sync>"#
+    );
+    let wbxml = Wbxml::new();
+    let body = wbxml_body(wbxml.encode_segments(&xml).expect("encode"));
+    assert!(
+        !http_body::Body::is_end_stream(&body),
+        "a streamed document must not report an empty body before it is read"
+    );
+    let streamed = axum::body::to_bytes(body, 1 << 22).await.expect("body");
+    let contiguous = axum::body::to_bytes(
+        wbxml_body(
+            wbxml
+                .encode_segments(r#"<Sync xmlns="AirSync:"><SyncKey>tail</SyncKey></Sync>"#)
+                .expect("encode"),
+        ),
+        1 << 22,
+    )
+    .await
+    .expect("body");
+    assert_eq!(
+        streamed.as_ref(),
+        wbxml.encode(&xml).expect("encode").as_slice()
+    );
+    assert!(
+        wbxml
+            .decode(&streamed)
+            .expect("decode")
+            .ends_with("tail</SyncKey></Sync>")
+    );
+    assert_eq!(
+        contiguous.as_ref(),
+        wbxml
+            .encode(r#"<Sync xmlns="AirSync:"><SyncKey>tail</SyncKey></Sync>"#)
+            .expect("encode")
+            .as_slice()
+    );
+}
+
+/// The request path derives its decode limits from the body it accepted: a
+/// `SendMail` carrying a 9 MiB attachment passes the ingress ceiling and must
+/// decode, even though the codec's fixed per-value default is 8 MiB.
+#[test]
+fn request_body_limits_follow_the_accepted_body_size() {
+    let raw = vec![b'A'; 9 * 1024 * 1024];
+    let attachment = base64::engine::general_purpose::STANDARD.encode(&raw);
+    let xml = format!(
+        r#"<SendMail xmlns="ComposeMail:"><ClientId>c1</ClientId><Mime>{attachment}</Mime></SendMail>"#
+    );
+    let encoded = Wbxml::new().encode(&xml).expect("encode");
+    let decoded = decode_request_body(&Wbxml::new(), &encoded).expect("decode");
+    assert!(
+        decoded.contains(&attachment),
+        "the attachment must survive the round trip"
+    );
+}
+
+/// …and the derived limits still refuse a tag bomb: the element ceiling does
+/// not scale with the body, so a body of one-byte tag tokens hits it first.
+#[test]
+fn request_body_limits_still_refuse_a_tag_bomb() {
+    let mut body = vec![0x03, 0x01, 0x6A, 0x00, 0x45];
+    body.extend(std::iter::repeat_n(0x05u8, 1_048_000));
+    body.push(0x01);
+    let err = decode_request_body(&Wbxml::new(), &body)
+        .expect_err("one-byte tag tokens must hit the element ceiling");
+    assert!(err.to_string().contains("element limit"), "{err}");
+}
+
+/// A `ClientId` becomes a durable ledger key, so an absurd one is dropped
+/// instead of stored: the decode limits now scale with the request body, which
+/// no longer implies a small value.
+#[test]
+fn an_absurd_client_id_is_not_a_ledger_key() {
+    assert!(matches!(ledger_client_id(None), Ok(None)));
+    assert!(matches!(ledger_client_id(Some("   ")), Ok(None)));
+    assert!(matches!(
+        ledger_client_id(Some(" 0f8fad5b-0000-0000-0000-000000000000 ")),
+        Ok(Some("0f8fad5b-0000-0000-0000-000000000000"))
+    ));
+    let longest = "a".repeat(MAX_CLIENT_ID_CHARS);
+    assert!(matches!(
+        ledger_client_id(Some(&longest)),
+        Ok(Some(id)) if id == longest
+    ));
+    // The limit is in CHARACTERS, as `xs:maxLength` is: 40 four-byte code
+    // points are 160 bytes and still valid.
+    let wide = "\u{1F600}".repeat(MAX_CLIENT_ID_CHARS);
+    assert!(matches!(
+        ledger_client_id(Some(&wide)),
+        Ok(Some(id)) if id == wide
+    ));
+    let past = "a".repeat(MAX_CLIENT_ID_CHARS.saturating_add(1));
+    assert!(
+        ledger_client_id(Some(&past)).is_err(),
+        "a ClientId past the protocol cap must be refused, not silently \
+         dropped: sending without the key would make a retry a duplicate"
+    );
+    let huge = "a".repeat(8 * 1024 * 1024);
+    assert!(ledger_client_id(Some(&huge)).is_err());
+}
+
+/// A ClientId that cannot be a ledger key refuses the send (Status 2) instead
+/// of letting it through unledgered, where a retry would duplicate it.
+#[tokio::test]
+async fn an_unledgerable_client_id_refuses_the_send() {
+    let wbxml = Wbxml::new();
+    let long = "a".repeat(MAX_CLIENT_ID_CHARS.saturating_add(1));
+    let refusal = sendmail_client_id(Some(&long), &wbxml, false, "req-1")
+        .expect_err("an oversized ClientId must be refused");
+    assert_eq!(refusal.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(refusal.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let text = String::from_utf8_lossy(&body);
+    assert!(
+        text.contains(">2<"),
+        "MS-ASCMD 2.2.1.17 Status 2 = protocol error, got {text}"
+    );
+    // A normal UUID-shaped id passes through unchanged.
+    let id = sendmail_client_id(
+        Some(" 0f8fad5b-0000-0000-0000-000000000000 "),
+        &wbxml,
+        false,
+        "r",
+    )
+    .expect("a UUID is a fine key");
+    assert_eq!(id, Some("0f8fad5b-0000-0000-0000-000000000000"));
 }

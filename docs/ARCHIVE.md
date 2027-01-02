@@ -33,6 +33,17 @@ across the two files.
 | **21** | P2 — security/operations surface | `/metrics` served only on its exact route, exact-match rate-limit exemption, ingress deny rule | **Partial** — the endpoint is still unauthenticated on that route (ROADMAP §3) |
 | **22** | P2 — build/performance gate | CI for tests/clippy/release/coverage/mutation/performance/connectivity; unused `headers` dependency removed | **Partial** — EAS Ping/Sync load not covered (ROADMAP §3) |
 
+## Stalwart v1.3.2 reuse analysis (`docs/STALWART_EXCHANGE_REUSE.md`)
+
+The proposal doc's rows are delivered independently of the ROADMAP numbers; the
+status column there is authoritative, this table is the chronological record.
+
+| Row | Point | Status |
+| --- | --- | --- |
+| A1 | Stricter per-file codec lints (`indexing_slicing` / `arithmetic_side_effects` / `cast_possible_truncation`) | **Delivered** — the codec set carries the `#![deny(...)]` set; `src/codec_lint_tests.rs` fails if a listed file loses it |
+| A4 | HTML allow-list sanitiser + reconstruction budget (`ammonia`) | **Delivered** — `src/ews/html.rs`, `src/ews/html/budget.rs` |
+| A2 | Bounded WBXML (`WbxmlLimits` / `Segments` / `NulPolicy`) | **Delivered** (2027-01-01) — `src/wbxml.rs`: `WbxmlLimits` caps nesting depth, element count, one string value, the header string table, one OPAQUE value and the total expanded XML (`decode_with`; `Wbxml::decode` = `DEFAULT`), the output ceiling is checked before each append so the buffer cannot grow past it; `NulPolicy::{Strip,Reject}` (`encode_with`) stops a resolved `&#0;` from silently truncating a NUL-terminated `STR_I`; `Segments`/`Part` keep every NUL-free value at or above `SHARED_MIN_LEN` (4096) as shared `Bytes` (a value with NULs shares only its runs that reach the threshold, so one-byte runs stay inline), and `eas::wbxml_body` streams such a document through an `http_body::Body` that yields one segment per frame while still reporting an exact length (so `Content-Length` framing and `validation::guard_response_size` keep working). `Wbxml::decode`/`Wbxml::encode` keep their signatures, so their call sites did not change; the EAS paths were moved to `eas::decode_request_body`/`encode_segments` because they need the body-derived limits and the streamed body. Follow-ups from the PR review: the encoder reuses ONE content buffer across the SMALL inline-text elements instead of dropping it per element (a value at or above `SHARED_MIN_LEN`, and every byte-array value, still gives the buffer up so a large payload is not kept resident), and strips base64 whitespace in place (`String::retain`) rather than copying the whole value (4.9300 ms → 2.0592 ms on a folded 1 MiB attachment); the request path decodes with `WbxmlLimits::for_request_body(body.len())` (`eas::decode_request_body`), because a `SendMail` body is admitted up to the derived attachment ceiling and a legitimate attachment is one OPAQUE value above the fixed 8 MiB default — the per-value ceilings and the output ceiling scale with the body (4/3 for base64; 5x for the escaped form of a text value, capped at 5x the per-value ceiling plus 1 MiB so a huge body cannot reserve 5x of itself), the element/depth ceilings never do |
+
 ## Never-crash remediation
 
 | Priority | Point | Status |

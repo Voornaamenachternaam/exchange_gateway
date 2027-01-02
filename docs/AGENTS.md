@@ -445,6 +445,84 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   `encode_rejects_declared_unknown_namespace_bindings`,
   `encode_rejects_character_data_outside_document_element`,
   `split_element_content_encodes_as_single_wbxml_token`.
+- **WBXML resource bounds + NUL policy + segments (A2, delivered)**:
+  `WbxmlLimits` is the whole allocation budget of the expander — nesting depth,
+  element count, one string value, the header string table, one OPAQUE value,
+  and the total expanded XML. `Wbxml::decode` = `decode_with(DEFAULT)`. The
+  output ceiling is enforced BEFORE each copy — `XmlOutput::push_str` for a
+  value, `XmlOutput::push_tag` for a whole `<name>`/`</name>` (its pieces are
+  atomic, so one claim bounds them and the unchecked appends stay mergeable) —
+  so the expanded document never exceeds the limit — and a value whose escaped
+  or base64 form is larger than itself claims that exact length first
+  (`XmlOutput::push_escaped`/`push_base64`), so no temporary outside the buffer
+  is ever built for a value the document cannot hold;
+  the input buffer is NOT a bound — 1 MiB of one-byte tag tokens expands to
+  tens of MiB. Defaults are `max_depth` 64, `max_elements` 100_000,
+  `max_string_len`/`max_opaque_len` 8 MiB, `max_string_table_len` 1 MiB,
+  `max_output_bytes` 16 MiB, all far above the 1 MiB EAS ingress cap
+  (`eas::MAX_BODY_SIZE`). The EAS request path does NOT use the fixed defaults:
+  `eas::decode_request_body` calls `WbxmlLimits::for_request_body(body.len())`,
+  because a `SendMail` body is admitted up to the derived attachment ceiling
+  (25 MiB * 4/3 + 1 MiB) and a legitimate attachment is one OPAQUE value above
+  the 8 MiB per-value default — a fixed limit there would reject a valid send.
+  Only the per-value ceilings and the output ceiling are derived: the per-value
+  ones rise to the body length, the output one to the larger of the base64 form
+  of the body (4/3) and its escaped text form — 5x, CAPPED at 5x the default
+  per-value ceiling plus 1 MiB, because a text value larger than that ceiling
+  is an attachment, not text. A 34 MiB body of `&` therefore reserves tens of
+  MiB, not the 172 MiB an uncapped 5x would allow. The structural ceilings —
+  `max_elements`, `max_depth`, `max_string_table_len` — stay at their fixed
+  defaults, so a body of one-byte tag tokens still hits the element cap. `NulPolicy` (Strip default, Reject via `encode_with`)
+  handles a NUL in a text value, which used to be written verbatim into a
+  `STR_I` whose value ends at the first NUL and silently truncate it; OPAQUE
+  values are length-prefixed and keep their NULs. `Segments`/`Part` return every
+  NUL-free value at or above `SHARED_MIN_LEN` (4096) as a shared `Bytes` instead
+  of copying it into the inline buffer; a value WITH NULs shares only its runs
+  that reach the threshold, so a long value made of one-byte runs stays inline. `eas::wbxml_body` streams such a document
+  from an `http_body::Body` that yields one segment per frame
+  (`eas::SegmentBody`), so the payload is never concatenated — and because that
+  body still reports an EXACT length, `Content-Length` framing and the router's
+  `validation::guard_response_size` ceiling keep working. An inline-only
+  document keeps one buffer. The encoder reuses ONE content buffer across
+  elements (`write_pending_content`): a value at or above `SHARED_MIN_LEN` gives
+  that buffer up to its segment, a byte-array value gives it up too so an
+  attachment's base64 text does not stay resident, and the whitespace strip
+  before base64 decoding happens in place (`String::retain`) — on a fixture of
+  1 MiB of base64 text (768 KiB of attachment bytes) folded at 76 columns with
+  CRLF, the strip-and-copy it replaced costs more than half of the TOTAL encode
+  (4.9300 ms → 2.0592 ms, §6C of the PR); the difference is the strip plus the
+  copy plus the decoder's fast path, not the copy alone. Pinned by
+  `decode_limits_bound_depth_elements_and_expansion` (an EMPTY tag counts as a
+  level too — the cap is on nesting, not on content),
+  `decode_limits_bound_strings_string_table_and_opaque_values`,
+  `decode_limits_bound_the_plain_xml_passthrough`,
+  `decode_rejects_a_truncated_body`,
+  `decode_default_limits_stop_a_hostile_expanding_body`,
+  `decode_default_limits_accept_a_maximal_send_mail_request`,
+  `request_limits_accept_an_attachment_the_fixed_defaults_refuse`,
+  `request_limits_never_tighten_the_defaults`,
+  `default_limits_are_the_documented_constant`,
+  `encode_strips_nul_from_inline_strings`, `encode_reject_policy_refuses_a_nul`,
+  `nul_heavy_shared_values_coalesce_short_runs` (a NUL-separated run shorter
+  than `SHARED_MIN_LEN` is copied inline, so a value alternating byte and NUL
+  cannot become one segment — and one response frame — per byte),
+  `escaped_values_match_the_xml_escaper` (`XmlOutput::push_escaped` must escape
+  exactly like `util::xml_escape_text`),
+  `request_limits_accept_a_text_body_that_escapes_past_the_default_ceiling`,
+  `an_absurd_client_id_is_not_a_ledger_key` / `an_unledgerable_client_id_refuses_the_send`
+  (a `ClientId` past `eas::MAX_CLIENT_ID_CHARS` — 40, the MS-ASCMD ComposeMail
+  `xs:maxLength` — or past the `MAX_CLIENT_ID_BYTES` ledger backstop REFUSES the
+  send with Status 2 rather than running it without an idempotency key),
+  `byte_array_values_keep_their_nuls`,
+  `large_values_encode_as_shared_segments`, `empty_segments_are_well_formed`,
+  the `decode_output_never_exceeds_the_limit` proptest,
+  `eas::tests::large_wbxml_responses_stream_their_shared_segments`, and
+  `eas::tests::request_body_limits_still_refuse_a_tag_bomb`.
+  Cost of the bound, measured A/B on one runner (same binary, same settings):
+  `wbxml_codec/decode_64_collections` 15.6 µs -> 17.2 µs (+10%) — the price of
+  the per-token ceiling check and the `memchr` scan of each `STR_I`. Do NOT
+  put a check between the pieces of one tag: per-piece checking cost +31% on the
+  same bench, because it stops the pieces merging into one copy.
 - EAS request/response XML parsing uses quick-xml LOCAL names (prefix-agnostic);
   string helpers (`extract_all_tag_blocks`, `extract_first_tag_text`,
   `extract_all_tag_text`) match literal unqualified tag names — safe because
