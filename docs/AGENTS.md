@@ -449,9 +449,12 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   `WbxmlLimits` is the whole allocation budget of the expander — nesting depth,
   element count, one string value, the header string table, one OPAQUE value,
   and the total expanded XML. `Wbxml::decode` = `decode_with(DEFAULT)`. The
-  output ceiling is enforced by `XmlOutput::push_str` BEFORE each copy, so the
-  expanded document never exceeds the limit (the transient escape/base64 of one
-  token is the only overshoot, and it is bounded by the string/OPAQUE limits);
+  output ceiling is enforced BEFORE each copy — `XmlOutput::push_str` for a
+  value, `XmlOutput::push_tag` for a whole `<name>`/`</name>` (its pieces are
+  atomic, so one claim bounds them and the unchecked appends stay mergeable) —
+  so the expanded document never exceeds the limit (the transient escape/base64
+  of one token is the only overshoot, and it is bounded by the string/OPAQUE
+  limits);
   the input buffer is NOT a bound — 1 MiB of one-byte tag tokens expands to
   tens of MiB. Defaults are `max_depth` 64, `max_elements` 100_000,
   `max_string_len`/`max_opaque_len` 8 MiB, `max_string_table_len` 1 MiB,
@@ -481,13 +484,24 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   replaced cost 22% of a 1 MiB attachment encode. Pinned by
   `decode_limits_bound_depth_elements_and_expansion`,
   `decode_limits_bound_strings_string_table_and_opaque_values`,
+  `decode_limits_bound_the_plain_xml_passthrough`,
+  `decode_rejects_a_truncated_body`,
   `decode_default_limits_stop_a_hostile_expanding_body`,
   `decode_default_limits_accept_a_maximal_send_mail_request`,
+  `request_limits_accept_an_attachment_the_fixed_defaults_refuse`,
+  `request_limits_never_tighten_the_defaults`,
+  `default_limits_are_the_documented_constant`,
   `encode_strips_nul_from_inline_strings`, `encode_reject_policy_refuses_a_nul`,
   `byte_array_values_keep_their_nuls`,
   `large_values_encode_as_shared_segments`, `empty_segments_are_well_formed`,
-  the `decode_output_never_exceeds_the_limit` proptest, and
-  `eas::tests::large_wbxml_responses_stream_their_shared_segments`.
+  the `decode_output_never_exceeds_the_limit` proptest,
+  `eas::tests::large_wbxml_responses_stream_their_shared_segments`, and
+  `eas::tests::request_body_limits_still_refuse_a_tag_bomb`.
+  Cost of the bound, measured A/B on one runner (same binary, same settings):
+  `wbxml_codec/decode_64_collections` 15.6 µs -> 17.2 µs (+10%) — the price of
+  the per-token ceiling check and the `memchr` scan of each `STR_I`. Do NOT
+  put a check between the pieces of one tag: per-piece checking cost +31% on the
+  same bench, because it stops the pieces merging into one copy.
 - EAS request/response XML parsing uses quick-xml LOCAL names (prefix-agnostic);
   string helpers (`extract_all_tag_blocks`, `extract_first_tag_text`,
   `extract_all_tag_text`) match literal unqualified tag names — safe because

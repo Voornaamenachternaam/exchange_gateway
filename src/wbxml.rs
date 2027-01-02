@@ -1586,20 +1586,44 @@ impl XmlOutput {
         }
     }
 
+    #[inline]
     fn push_str(&mut self, s: &str) -> Result<()> {
         if self.text.len().saturating_add(s.len()) > self.limit {
-            return Err(anyhow!(
-                "WBXML decode: expanded XML exceeds the {}-byte output limit",
-                self.limit
-            ));
+            return Err(Self::over_limit(self.limit));
         }
         self.text.push_str(s);
         Ok(())
     }
 
-    fn push(&mut self, c: char) -> Result<()> {
-        let mut buf = [0u8; 4];
-        self.push_str(c.encode_utf8(&mut buf))
+    /// Append one whole element tag — `<name>` or `</name>` — under a single
+    /// bound check. The pieces are atomic, so one claim bounds all of them, and
+    /// the unchecked appends after it stay mergeable into one copy: a check
+    /// between every piece is what costs on a document with thousands of tags.
+    #[inline]
+    fn push_tag(&mut self, closing: bool, name: &str) -> Result<()> {
+        let need = name.len().saturating_add(if closing { 3 } else { 2 });
+        if self.text.len().saturating_add(need) > self.limit {
+            return Err(Self::over_limit(self.limit));
+        }
+        self.text.reserve(need);
+        self.text.push('<');
+        if closing {
+            self.text.push('/');
+        }
+        self.text.push_str(name);
+        self.text.push('>');
+        Ok(())
+    }
+
+    /// Kept out of line so the per-token check above stays two instructions and
+    /// the formatting machinery does not sit in the decoder's hot loop.
+    #[cold]
+    #[inline(never)]
+    fn over_limit(limit: usize) -> anyhow::Error {
+        anyhow!(
+            "WBXML decode: expanded XML exceeds the {}-byte output limit",
+            limit
+        )
     }
 
     fn into_string(self) -> String {
@@ -1837,9 +1861,7 @@ impl Wbxml {
                     let Some(tag) = xml_stack.pop() else {
                         return Err(anyhow!("WBXML END with no open element"));
                     };
-                    output.push_str("</")?;
-                    output.push_str(tag)?;
-                    output.push('>')?;
+                    output.push_tag(true, tag)?;
                 }
                 STR_I => {
                     let content = Self::read_inline_str(bytes, &mut pos)?;
@@ -1982,15 +2004,11 @@ impl Wbxml {
                     } else {
                         name
                     };
-                    output.push('<')?;
-                    output.push_str(display_name)?;
-                    output.push('>')?;
+                    output.push_tag(false, display_name)?;
                     if has_content {
                         xml_stack.push(display_name);
                     } else {
-                        output.push_str("</")?;
-                        output.push_str(display_name)?;
-                        output.push('>')?;
+                        output.push_tag(true, display_name)?;
                     }
                 }
             }
