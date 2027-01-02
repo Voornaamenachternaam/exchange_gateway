@@ -423,7 +423,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "51b7f2aaf6791c6517669240b82ef12c1283b39772f0cad3bc5c73f19f6e7f16"
 dependencies = [
  "byteorder",
- "thiserror 2.0.30",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
@@ -966,7 +966,7 @@ dependencies = [
  "sqlx",
  "strum",
  "subtle",
- "thiserror 2.0.30",
+ "thiserror 2.0.32",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -1687,7 +1687,7 @@ dependencies = [
  "jni-sys",
  "log",
  "simd_cesu8",
- "thiserror 2.0.30",
+ "thiserror 2.0.32",
  "walkdir",
  "windows-link 0.2.1",
 ]
@@ -2400,7 +2400,7 @@ dependencies = [
  "memchr",
  "parking_lot 0.12.5",
  "protobuf",
- "thiserror 2.0.30",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
@@ -2496,7 +2496,7 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "socket2",
- "thiserror 2.0.30",
+ "thiserror 2.0.32",
  "tokio",
  "tracing",
  "web-time",
@@ -2519,7 +2519,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "slab",
- "thiserror 2.0.30",
+ "thiserror 2.0.32",
  "tinyvec",
  "tracing",
  "web-time",
@@ -2792,7 +2792,7 @@ dependencies = [
  "chrono-tz",
  "log",
  "regex",
- "thiserror 2.0.30",
+ "thiserror 2.0.32",
 ]
 
 [[package]]
@@ -3170,7 +3170,7 @@ checksum = "0d585997b0ac10be3c5ee635f1bab02d512760d14b7c468801ac8a01d9ae5f1d"
 dependencies = [
  "num-bigint",
  "num-traits",
- "thiserror 2.0.30",
+ "thiserror 2.0.32",
  "time",
 ]
 
@@ -3285,7 +3285,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "smallvec",
- "thiserror 2.0.30",
+ "thiserror 2.0.32",
  "tokio",
  "tokio-stream",
  "tracing",
@@ -3370,7 +3370,7 @@ dependencies = [
  "smallvec",
  "sqlx-core",
  "stringprep",
- "thiserror 2.0.30",
+ "thiserror 2.0.32",
  "tracing",
  "uuid",
  "whoami",
@@ -3409,7 +3409,7 @@ dependencies = [
  "smallvec",
  "sqlx-core",
  "stringprep",
- "thiserror 2.0.30",
+ "thiserror 2.0.32",
  "tracing",
  "uuid",
  "whoami",
@@ -3435,7 +3435,7 @@ dependencies = [
  "serde",
  "serde_urlencoded",
  "sqlx-core",
- "thiserror 2.0.30",
+ "thiserror 2.0.32",
  "tracing",
  "url",
  "uuid",
@@ -3577,11 +3577,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.30"
+version = "2.0.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e72bd5725cd8a3a56d81a92de131c7ee547b4197a9936e3002faa58f2ab4fbf9"
+checksum = "9e8694ddce8283bcba300341399ee0ec1700ca7765170f9b03f85e5ec829a35c"
 dependencies = [
- "thiserror-impl 2.0.30",
+ "thiserror-impl 2.0.32",
 ]
 
 [[package]]
@@ -3597,9 +3597,9 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.30"
+version = "2.0.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ae202eebd806adbad2b4f062a93543f8994f95f6fb710b3a6a57b4b1a3f6b38"
+checksum = "dfb610aeb9fc84e5366be6490386efb0ea1525a3a194ddb143c6b2bfe6478a79"
 dependencies = [
  "proc-macro2",
  "quote",
