@@ -1408,10 +1408,22 @@ impl WbxmlLimits {
     /// accepted can never be refused by a fixed codec limit. Nothing here is
     /// attacker-controlled beyond the ingress cap the caller already enforced.
     pub fn for_request_body(body_bytes: usize) -> Self {
-        // A body expands by 4/3 as base64, but a text-only body of `&` or CR
-        // expands 5x through XML escaping, so the ceiling must cover the larger
-        // of the two or a valid send is refused for being what it is.
-        let expansion = body_bytes.saturating_mul(5).saturating_add(1024 * 1024);
+        // Base64 grows a body by 4/3; XML escaping grows a TEXT value by up to
+        // 5x. Escaping only ever applies to text, and a value past the default
+        // per-value ceiling is an attachment (base64 in the MIME), so the text
+        // allowance is 5x the body CAPPED at 5x that ceiling: a 34 MiB body of
+        // `&` then reserves tens of MiB rather than the 172 MiB an uncapped 5x
+        // would allow, while every legitimate request still fits (a 4 MiB
+        // attachment body decodes to under 6 MiB, a 4 MiB text body to 20 MiB).
+        let base64 = body_bytes
+            .div_ceil(3)
+            .saturating_mul(4)
+            .saturating_add(1024 * 1024);
+        let text = body_bytes
+            .min(Self::DEFAULT.max_string_len)
+            .saturating_mul(5)
+            .saturating_add(1024 * 1024);
+        let expansion = base64.max(text);
         Self {
             max_string_len: Self::DEFAULT.max_string_len.max(body_bytes),
             max_opaque_len: Self::DEFAULT.max_opaque_len.max(body_bytes),

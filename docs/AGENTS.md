@@ -466,15 +466,19 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   (25 MiB * 4/3 + 1 MiB) and a legitimate attachment is one OPAQUE value above
   the 8 MiB per-value default — a fixed limit there would reject a valid send.
   Only the per-value ceilings and the output ceiling are derived: the per-value
-  ones rise to the body length, the output one to 5x the body (the escaped form
-  of a text value, which is larger than the 4/3 of base64). The structural
-  ceilings — `max_elements`, `max_depth`, `max_string_table_len` — stay at their
-  fixed defaults, so a body of one-byte tag tokens still hits the element cap. `NulPolicy` (Strip default, Reject via `encode_with`)
+  ones rise to the body length, the output one to the larger of the base64 form
+  of the body (4/3) and its escaped text form — 5x, CAPPED at 5x the default
+  per-value ceiling plus 1 MiB, because a text value larger than that ceiling
+  is an attachment, not text. A 34 MiB body of `&` therefore reserves tens of
+  MiB, not the 172 MiB an uncapped 5x would allow. The structural ceilings —
+  `max_elements`, `max_depth`, `max_string_table_len` — stay at their fixed
+  defaults, so a body of one-byte tag tokens still hits the element cap. `NulPolicy` (Strip default, Reject via `encode_with`)
   handles a NUL in a text value, which used to be written verbatim into a
   `STR_I` whose value ends at the first NUL and silently truncate it; OPAQUE
   values are length-prefixed and keep their NULs. `Segments`/`Part` return every
-  value at or above `SHARED_MIN_LEN` (4096) as a shared `Bytes` instead of
-  copying it into the inline buffer; `eas::wbxml_body` streams such a document
+  NUL-free value at or above `SHARED_MIN_LEN` (4096) as a shared `Bytes` instead
+  of copying it into the inline buffer; a value WITH NULs shares only its runs
+  that reach the threshold, so a long value made of one-byte runs stays inline. `eas::wbxml_body` streams such a document
   from an `http_body::Body` that yields one segment per frame
   (`eas::SegmentBody`), so the payload is never concatenated — and because that
   body still reports an EXACT length, `Content-Length` framing and the router's
@@ -483,9 +487,11 @@ Then re-read the **entire `git diff`** and, for each changed function, answer th
   elements (`write_pending_content`): a value at or above `SHARED_MIN_LEN` gives
   that buffer up to its segment, a byte-array value gives it up too so an
   attachment's base64 text does not stay resident, and the whitespace strip
-  before base64 decoding happens in place (`String::retain`) — on a folded
-  (CRLF every 76 columns) 1 MiB attachment the copy it replaced cost more than
-  half of the encode (4.9300 ms → 2.0592 ms). Pinned by
+  before base64 decoding happens in place (`String::retain`) — on a fixture of
+  1 MiB of base64 text (768 KiB of attachment bytes) folded at 76 columns with
+  CRLF, the strip-and-copy it replaced costs more than half of the TOTAL encode
+  (4.9300 ms → 2.0592 ms, §6C of the PR); the difference is the strip plus the
+  copy plus the decoder's fast path, not the copy alone. Pinned by
   `decode_limits_bound_depth_elements_and_expansion` (an EMPTY tag counts as a
   level too — the cap is on nesting, not on content),
   `decode_limits_bound_strings_string_table_and_opaque_values`,

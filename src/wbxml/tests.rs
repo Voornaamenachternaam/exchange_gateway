@@ -1843,11 +1843,24 @@ fn request_limits_never_tighten_the_defaults() {
         assert!(limits.max_opaque_len >= WbxmlLimits::DEFAULT.max_opaque_len);
         assert!(limits.max_output_bytes >= WbxmlLimits::DEFAULT.max_output_bytes);
         // The ceiling must cover the worst expansion of an accepted body — 5x
-        // for a text value of `&` — not just its base64 size, or a valid send
-        // is refused for being what it is.
+        // for a text value of `&`, capped at 5x the default per-value ceiling
+        // because a value larger than that is an attachment, not text — and
+        // the base64 form of an attachment body.
+        let text = body
+            .min(WbxmlLimits::DEFAULT.max_string_len)
+            .saturating_mul(5)
+            .saturating_add(1024 * 1024);
+        let base64 = body
+            .div_ceil(3)
+            .saturating_mul(4)
+            .saturating_add(1024 * 1024);
         assert!(
-            limits.max_output_bytes >= body.saturating_mul(5),
-            "a {body}-byte body needs room for its 5x escaped form"
+            limits.max_output_bytes >= text,
+            "a {body}-byte body needs room for its escaped text form"
+        );
+        assert!(
+            limits.max_output_bytes >= base64,
+            "a {body}-byte body needs room for its base64 form"
         );
         assert_eq!(limits.max_elements, WbxmlLimits::DEFAULT.max_elements);
         assert_eq!(limits.max_depth, WbxmlLimits::DEFAULT.max_depth);
@@ -2037,5 +2050,19 @@ fn a_shared_value_followed_by_inline_content_keeps_the_tail() {
     assert_eq!(
         segments.into_vec(),
         Wbxml::new().encode(&xml).expect("encode")
+    );
+}
+
+/// A huge body must not buy an unbounded ceiling: the text allowance is capped,
+/// so a 34 MiB body of `&` cannot reserve 5x of itself.
+#[test]
+fn request_limits_bound_the_amplification_of_a_huge_body() {
+    let body = 34 * 1024 * 1024;
+    let limits = WbxmlLimits::for_request_body(body);
+    assert!(limits.max_output_bytes >= body.div_ceil(3) * 4);
+    assert!(
+        limits.max_output_bytes < body.saturating_mul(5),
+        "{} bytes for a {body}-byte body is an unbounded 5x allowance",
+        limits.max_output_bytes
     );
 }

@@ -14745,20 +14745,23 @@ fn request_body_limits_still_refuse_a_tag_bomb() {
 /// no longer implies a small value.
 #[test]
 fn an_absurd_client_id_is_not_a_ledger_key() {
-    assert_eq!(ledger_client_id(None), None);
-    assert_eq!(ledger_client_id(Some("   ")), None);
-    assert_eq!(
+    assert!(matches!(ledger_client_id(None), Ok(None)));
+    assert!(matches!(ledger_client_id(Some("   ")), Ok(None)));
+    assert!(matches!(
         ledger_client_id(Some(" 0f8fad5b-0000-0000-0000-000000000000 ")),
-        Some("0f8fad5b-0000-0000-0000-000000000000")
-    );
+        Ok(Some("0f8fad5b-0000-0000-0000-000000000000"))
+    ));
     let longest = "a".repeat(MAX_CLIENT_ID_LEN);
-    assert_eq!(ledger_client_id(Some(&longest)), Some(longest.as_str()));
+    assert!(matches!(
+        ledger_client_id(Some(&longest)),
+        Ok(Some(id)) if id == longest
+    ));
     let past = "a".repeat(MAX_CLIENT_ID_LEN.saturating_add(1));
-    assert_eq!(
-        ledger_client_id(Some(&past)),
-        None,
-        "a ClientId past the cap must not become a durable key"
+    assert!(
+        ledger_client_id(Some(&past)).is_err(),
+        "a ClientId past the cap must be refused, not silently dropped: \
+         sending without the key would make a retry a duplicate submission"
     );
     let huge = "a".repeat(8 * 1024 * 1024);
-    assert_eq!(ledger_client_id(Some(&huge)), None);
+    assert!(ledger_client_id(Some(&huge)).is_err());
 }
